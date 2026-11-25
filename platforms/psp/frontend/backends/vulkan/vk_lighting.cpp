@@ -151,19 +151,25 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, pipe_sets.data(), 1, &pcr};
     if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) return false;
 
-    auto make_pipe_spec = [&](const auto &spv, const VkSpecializationInfo *spec) -> VkPipeline {
+    // Initialize True 3D Froxel Volumetric Fog (160x90x64 RGBA16F) and build 3-set composite layout (Set 2 = sampler3D).
+    if (!froxel_.init(ctx, bindless_layout)) return false;
+    std::array<VkDescriptorSetLayout, 3> comp_sets = {bindless_layout, storage_layout_, froxel_.sample_set_layout()};
+    VkPipelineLayoutCreateInfo cplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 3, comp_sets.data(), 1, &pcr};
+    if (vkCreatePipelineLayout(ctx.device, &cplci, nullptr, &comp_pipe_layout_) != VK_SUCCESS) return false;
+
+    auto make_pipe_layout = [&](const auto &spv, VkPipelineLayout layout, const VkSpecializationInfo *spec) -> VkPipeline {
         VkShaderModule mod = ctx.create_shader_module(spv);
         if (!mod) return VK_NULL_HANDLE;
         VkComputePipelineCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", spec};
-        ci.layout = pipe_layout_;
+        ci.layout = layout;
         VkPipeline pipe = VK_NULL_HANDLE;
         vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &ci, nullptr, &pipe);
         vkDestroyShaderModule(ctx.device, mod, nullptr);
         return pipe;
     };
-    auto make_pipe = [&](const auto &spv) -> VkPipeline { return make_pipe_spec(spv, nullptr); };
+    auto make_pipe = [&](const auto &spv) -> VkPipeline { return make_pipe_layout(spv, pipe_layout_, nullptr); };
 
     gtao_pipe_ = make_pipe(shaders::kGtaoCompSpv);
     gtao_denoise_pipe_ = make_pipe(shaders::kGtaoDenoiseCompSpv);
@@ -172,11 +178,11 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
     glow_blur_pipe_ = make_pipe(shaders::kGlowBlurCompSpv);
     flash_pipe_ = make_pipe(shaders::kEmissiveFlashCompSpv);
-    comp_pipe_ = make_pipe(shaders::kLightingCompositeCompSpv);
+    comp_pipe_ = make_pipe_layout(shaders::kLightingCompositeCompSpv, comp_pipe_layout_, nullptr);
     const std::uint32_t inplace_val = 1u;
     const VkSpecializationMapEntry inplace_entry{0, 0, sizeof(std::uint32_t)};
     const VkSpecializationInfo inplace_spec{1, &inplace_entry, sizeof(inplace_val), &inplace_val};
-    comp_inplace_pipe_ = make_pipe_spec(shaders::kLightingCompositeCompSpv, &inplace_spec);
+    comp_inplace_pipe_ = make_pipe_layout(shaders::kLightingCompositeCompSpv, comp_pipe_layout_, &inplace_spec);
     exposure_pipe_ = make_pipe(shaders::kExposureCompSpv);
     fxaa_pipe_ = make_pipe(shaders::kFxaaPrehudCompSpv);
     taa_pipe_ = make_pipe(shaders::kTaaResolveCompSpv);
@@ -235,6 +241,12 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     flash_tex_.destroy(ctx, desc);
     lit_tmp_tex_.destroy(ctx, desc);
     exposure_tex_.destroy(ctx, desc);
+    noise3d_tex_.destroy(ctx, desc);
+    if (noise3d_stage_buf_ != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(ctx.allocator, noise3d_stage_buf_, noise3d_stage_alloc_);
+        noise3d_stage_buf_ = VK_NULL_HANDLE;
+        noise3d_stage_alloc_ = VK_NULL_HANDLE;
+    }
     exposure_initialized_ = false;
     exposure_reset_ = true;
     taa_hist_[0].destroy(ctx, desc);
@@ -259,6 +271,11 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(fxaa_pipe_);
     kill_pipe(taa_pipe_);
     scene_set_views_.fill(VK_NULL_HANDLE);
+    if (comp_pipe_layout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(ctx.device, comp_pipe_layout_, nullptr);
+        comp_pipe_layout_ = VK_NULL_HANDLE;
+    }
+    froxel_.shutdown(ctx);
     if (pipe_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx.device, pipe_layout_, nullptr);
         pipe_layout_ = VK_NULL_HANDLE;
@@ -624,6 +641,119 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
     p.ext_slots[2] = static_cast<std::uint32_t>(active_biome_);
 }
 
+bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
+    if (noise3d_tex_.image != VK_NULL_HANDLE && noise3d_tex_.slot != 0u) return true;
+    // Generate a tileable 32x32x32 3D Perlin-Worley vapor noise volume packed into a 256x128 (8x4) R8_UNORM atlas (32 KB).
+    constexpr std::uint32_t kN = 32u;
+    constexpr std::uint32_t kCols = 8u;
+    constexpr std::uint32_t kRows = 4u;
+    constexpr std::uint32_t kAtlasW = kN * kCols;
+    constexpr std::uint32_t kAtlasH = kN * kRows;
+    constexpr VkDeviceSize kBytes = kAtlasW * kAtlasH;
+
+    auto hash3 = [](int x, int y, int z, int period) noexcept -> float {
+        const int px = ((x % period) + period) % period;
+        const int py = ((y % period) + period) % period;
+        const int pz = ((z % period) + period) % period;
+        std::uint32_t h = static_cast<std::uint32_t>(px * 374761393 + py * 668265263 + pz * 2147483647);
+        h = (h ^ (h >> 13u)) * 1274126177u;
+        return static_cast<float>((h ^ (h >> 16u)) & 0xFFFFu) / 65535.0f;
+    };
+    auto smooth_vnoise = [&](float fx, float fy, float fz, int period) noexcept -> float {
+        const float sx = fx * static_cast<float>(period);
+        const float sy = fy * static_cast<float>(period);
+        const float sz = fz * static_cast<float>(period);
+        const int x0 = static_cast<int>(std::floor(sx));
+        const int y0 = static_cast<int>(std::floor(sy));
+        const int z0 = static_cast<int>(std::floor(sz));
+        float tx = sx - static_cast<float>(x0); tx = tx * tx * (3.0f - 2.0f * tx);
+        float ty = sy - static_cast<float>(y0); ty = ty * ty * (3.0f - 2.0f * ty);
+        float tz = sz - static_cast<float>(z0); tz = tz * tz * (3.0f - 2.0f * tz);
+        auto mixf = [](float a, float b, float t) noexcept { return a + (b - a) * t; };
+        const float c000 = hash3(x0, y0, z0, period),     c100 = hash3(x0 + 1, y0, z0, period);
+        const float c010 = hash3(x0, y0 + 1, z0, period), c110 = hash3(x0 + 1, y0 + 1, z0, period);
+        const float c001 = hash3(x0, y0, z0 + 1, period), c101 = hash3(x0 + 1, y0, z0 + 1, period);
+        const float c011 = hash3(x0, y0 + 1, z0 + 1, period), c111 = hash3(x0 + 1, y0 + 1, z0 + 1, period);
+        const float c00 = mixf(c000, c100, tx), c10 = mixf(c010, c110, tx);
+        const float c01 = mixf(c001, c101, tx), c11 = mixf(c011, c111, tx);
+        return mixf(mixf(c00, c10, ty), mixf(c01, c11, ty), tz);
+    };
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kBytes,
+                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    VmaAllocationCreateInfo bvaci{};
+    bvaci.usage = VMA_MEMORY_USAGE_AUTO;
+    bvaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo binfo{};
+    if (vmaCreateBuffer(ctx.allocator, &bci, &bvaci, &noise3d_stage_buf_, &noise3d_stage_alloc_, &binfo) != VK_SUCCESS ||
+        !binfo.pMappedData) {
+        return false;
+    }
+    auto *dst = static_cast<std::uint8_t *>(binfo.pMappedData);
+    for (std::uint32_t z = 0u; z < kN; ++z) {
+        const std::uint32_t tx = (z % kCols) * kN;
+        const std::uint32_t ty = (z / kCols) * kN;
+        const float fz = (static_cast<float>(z) + 0.5f) / static_cast<float>(kN);
+        for (std::uint32_t y = 0u; y < kN; ++y) {
+            const float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(kN);
+            for (std::uint32_t x = 0u; x < kN; ++x) {
+                const float fx = (static_cast<float>(x) + 0.5f) / static_cast<float>(kN);
+                // 3-octave tileable FBM cloud/vapor density.
+                const float n = smooth_vnoise(fx, fy, fz, 4) * 0.55f +
+                                smooth_vnoise(fx, fy, fz, 8) * 0.30f +
+                                smooth_vnoise(fx, fy, fz, 16) * 0.15f;
+                const float shaped = std::clamp((n - 0.18f) * 1.45f, 0.0f, 1.0f);
+                dst[(ty + y) * kAtlasW + (tx + x)] = static_cast<std::uint8_t>(std::lround(shaped * 255.0f));
+            }
+        }
+    }
+
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8_UNORM;
+    ici.extent = {kAtlasW, kAtlasH, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VmaAllocationCreateInfo ivaci{};
+    ivaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(ctx.allocator, &ici, &ivaci, &noise3d_tex_.image, &noise3d_tex_.alloc, nullptr) != VK_SUCCESS) {
+        return false;
+    }
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr};
+    ivci.image = noise3d_tex_.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R8_UNORM;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx.device, &ivci, nullptr, &noise3d_tex_.view) != VK_SUCCESS) {
+        noise3d_tex_.destroy(ctx, desc);
+        return false;
+    }
+    noise3d_tex_.w = kAtlasW;
+    noise3d_tex_.h = kAtlasH;
+    noise3d_tex_.slot = desc.allocate_texture(ctx, noise3d_tex_.view);
+    if (noise3d_tex_.slot == 0u) {
+        noise3d_tex_.destroy(ctx, desc);
+        return false;
+    }
+
+    Context::cmd_transition_image(cmd, noise3d_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kAtlasW, kAtlasH, 1};
+    vkCmdCopyBufferToImage(cmd, noise3d_stage_buf_, noise3d_tex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    Context::cmd_transition_image(cmd, noise3d_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return true;
+}
+
 bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                                 VkImage scene_color, VkImageView scene_color_view, std::uint32_t scene_color_slot,
                                 std::uint32_t scene_depth_slot, std::uint32_t scene_w, std::uint32_t scene_h,
@@ -631,9 +761,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                                 bool run_fxaa, std::uint32_t hdr_input_slot, std::uint32_t gbuf_normal_slot,
                                 VkDeviceAddress lights_bda, std::uint32_t light_count,
                                 std::uint32_t shadow_map_slot, const float *shadow_from_view,
-                                std::uint32_t rt_shadow_slot) {
+                                std::uint32_t rt_shadow_slot, const float *view_mat, float elapsed_sec) {
     if (!ready() || !params_cpu_ptr || params_bda == 0 || scene_depth_slot == 0 || scene_color_slot == 0) return false;
     if (!ensure_targets(ctx, desc, scene_w, scene_h)) return false;
+    ensure_noise3d(cmd, ctx, desc);
+    froxel_.ensure_fallback(cmd);
+    if (exposure_reset_) froxel_.reset_history();
 
     VkDescriptorSet scene_set = get_or_bind_scene_set(ctx, scene_color_view);
 
@@ -697,7 +830,73 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         base.shadow_info[1] = 0u;
     }
     base.shadow_info[2] = rt_shadow_slot;
-    base.shadow_info[3] = 0u;
+    base.shadow_info[3] = noise3d_tex_.slot;
+    const float *fog_view = in.fog_camera.valid ? in.fog_camera.world_to_eye.data() : view_mat;
+    if (fog_view != nullptr) {
+        // Rigid column-major inverse: [R | t; 0 1] -> [R^T | -R^T t; 0 1]
+        base.inv_view[0] = fog_view[0]; base.inv_view[1] = fog_view[4]; base.inv_view[2]  = fog_view[8];  base.inv_view[3]  = 0.0f;
+        base.inv_view[4] = fog_view[1]; base.inv_view[5] = fog_view[5]; base.inv_view[6]  = fog_view[9];  base.inv_view[7]  = 0.0f;
+        base.inv_view[8] = fog_view[2]; base.inv_view[9] = fog_view[6]; base.inv_view[10] = fog_view[10]; base.inv_view[11] = 0.0f;
+        const float tx = fog_view[12], ty = fog_view[13], tz = fog_view[14];
+        base.inv_view[12] = -(fog_view[0] * tx + fog_view[1] * ty + fog_view[2] * tz);
+        base.inv_view[13] = -(fog_view[4] * tx + fog_view[5] * ty + fog_view[6] * tz);
+        base.inv_view[14] = -(fog_view[8] * tx + fog_view[9] * ty + fog_view[10] * tz);
+        base.inv_view[15] = 1.0f;
+        base.env_time[0] = elapsed_sec;
+        base.env_time[1] = base.inv_view[13]; // camera world Y (cm)
+        // Per-biome + live PSP fog intensity modulation:
+        // Clear areas (e.g. Base Camp, Pokke, dry Desert) stay clean (vstr < 0.12 -> no ground mist);
+        // Misty Swamp/Forest numbers get thin static ground mist across the whole basin;
+        // when the area's live PSP fog surges (closer kFogEnd / whiter kFogColor), it smoothly intensifies!
+        const float live_fog = in.has_psp_fog ? in.psp_fog_intensity : 0.0f;
+        const float psp_luma = in.has_psp_fog
+            ? (in.psp_fog_rgb[0] * 0.2126f + in.psp_fog_rgb[1] * 0.7152f + in.psp_fog_rgb[2] * 0.0722f)
+            : 0.35f;
+        // Detect white/bright fog surges (e.g. Swamp Area 6/8 mist rolling in).
+        const float white_surge = std::clamp((psp_luma - 0.24f) * 1.85f, 0.0f, 1.0f);
+        float vstr = 0.0f;
+        if (active_biome_ == BiomeKind::Swamp) {
+            // Swamp: thin wispy ground mist in marsh areas (~0.38), surging denser/whiter/taller (~1.30) during fog events!
+            vstr = (live_fog > 0.08f)
+                ? std::clamp(0.32f + live_fog * 0.72f + white_surge * 0.45f, 0.0f, 1.40f)
+                : 0.0f;
+        } else if (active_biome_ == BiomeKind::DesertSandstorm) {
+            vstr = std::clamp(0.40f + live_fog * 0.75f, 0.0f, 1.25f);
+        } else if (active_biome_ == BiomeKind::GreatForest || active_biome_ == BiomeKind::Jungle) {
+            vstr = (live_fog > 0.14f)
+                ? std::clamp(live_fog * 0.75f + white_surge * live_fog * 0.25f, 0.0f, 1.10f)
+                : 0.0f;
+        } else if (active_biome_ == BiomeKind::SnowyPeak || active_biome_ == BiomeKind::IceCave) {
+            vstr = (live_fog > 0.18f)
+                ? std::clamp(live_fog * 0.65f + white_surge * live_fog * 0.25f, 0.0f, 1.00f)
+                : 0.0f;
+        } else if (active_biome_ == BiomeKind::DarkCave) {
+            vstr = (live_fog > 0.20f) ? std::clamp(live_fog * 0.48f, 0.0f, 0.65f) : 0.0f;
+        } else {
+            vstr = (live_fog > 0.38f) ? std::clamp((live_fog - 0.38f) * 0.65f, 0.0f, 0.55f) : 0.0f;
+        }
+        if (active_biome_ == BiomeKind::Swamp) {
+            const float weather = std::max(white_surge * live_fog, in.translucent_fog_signal);
+            const float response = std::clamp((weather - 0.15f) / 0.55f, 0.0f, 1.0f);
+            vstr = std::max(vstr, 1.10f * response);
+        }
+        const float weather = in.fog_camera.ground_mist_weather;
+        if (active_biome_ == BiomeKind::Swamp && weather >= 0.0f) {
+            base.phase1_slots[3] = 1u + static_cast<std::uint32_t>(std::round(weather * 1024.0f));
+        }
+        base.env_time[2] = vstr;
+        base.env_time[3] = 1.0f;
+    } else {
+        base.env_time[0] = elapsed_sec;
+        base.env_time[3] = 0.0f;
+    }
+
+    const bool use_3d_froxel = want_vol && want_froxel && froxel_.ready() && (fog_view != nullptr);
+    const bool run_2d_vol    = want_vol && !use_3d_froxel;
+    if (use_3d_froxel) {
+        base.ext_slots[3] |= 32u;
+        base.tex_slots[3] = 0u;
+    }
 
     auto *slots = reinterpret_cast<LightingComputeParams *>(params_cpu_ptr);
     slots[kPassGtao]        = base; slots[kPassGtao].aux_slots[2]        = gtao_tex_.w;       slots[kPassGtao].aux_slots[3]        = gtao_tex_.h;
@@ -754,7 +953,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         queue_to_general(gtao_tex_.image);
         queue_to_general(gtao_blur_tex_.image);
     }
-    if (want_vol)       queue_to_general(vol_tex_.image);
+    if (run_2d_vol)     queue_to_general(vol_tex_.image);
     if (need_bloom_src) queue_to_general(bloom_tex_.image);
     if (want_bloom)     queue_to_general(bloom_blur_tex_.image);
     if (want_ssgi) {
@@ -769,8 +968,60 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     flush_barriers();
 
-    // Bind global bindless Set 0 once; individual passes only rebind Set 1.
+    // True 3D Froxel Volumetric Fog (160x90x64 RGBA16F): world-locked vapor + directional self-shadowing +
+    // temporal reprojection + Frostbite analytical integration.
     const VkDescriptorSet bindless_set = desc.set();
+    bool froxel_dispatched = false;
+    if (use_3d_froxel) {
+        auto srgb_to_lin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
+        const float fog_lin[4] = {
+            srgb_to_lin(base.fog_color[0]), srgb_to_lin(base.fog_color[1]), srgb_to_lin(base.fog_color[2]),
+            base.fog_color[3]
+        };
+        const float scat_lin[4] = {
+            srgb_to_lin(base.scatter_color[0]), srgb_to_lin(base.scatter_color[1]), srgb_to_lin(base.scatter_color[2]),
+            base.scatter_color[3]
+        };
+        constexpr std::size_t kSlotFroxelInject = 11u;
+        constexpr std::size_t kSlotFroxelInteg  = 12u;
+        constexpr std::size_t kSlotFroxelFluid  = 13u;
+        float ground_info[4]{};
+        const bool has_hunter = in.fog_camera.has_hunter_feet && active_biome_ == BiomeKind::Swamp;
+        const auto &feet = in.fog_camera.hunter_feet;
+        const FogActor hunter{feet[0], feet[1], feet[2], 68.0f};
+        froxel_dispatched = froxel_.dispatch(
+            cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
+            fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index, active_biome_ == BiomeKind::Swamp,
+            has_hunter ? in.fog_camera.ground_area : 0u,
+            noise3d_tex_.slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
+            (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
+            lights_bda, base.light_count,
+            has_hunter ? &hunter : in.fog_actors, has_hunter ? 1u : in.fog_actor_count,
+            &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
+            &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
+            &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
+            ground_info);
+        if (froxel_dispatched) {
+            std::memcpy(slots[kPassComposite].ground_fog_info, ground_info, sizeof(ground_info));
+            static std::uint64_t s_last_fog_log = ~0ull;
+            static const bool s_log_fog = [] {
+                const char *v = std::getenv("MHF_VK_PROFILE");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (s_log_fog && (in.frame_index != s_last_fog_log) && ((in.frame_index % 60u) == 0u)) {
+                s_last_fog_log = in.frame_index;
+                std::fprintf(stderr,
+                             "[vk][fog] biome=%u live_fog=%.2f psp_rgb=(%.2f,%.2f,%.2f) vstr=%.2f translucent=%.2f weather=%.2f actors=%u cam=(%.0f,%.0f,%.0f) floor_y=%.1f\n",
+                             static_cast<unsigned>(active_biome_),
+                             in.has_psp_fog ? in.psp_fog_intensity : -1.0f,
+                             in.psp_fog_rgb[0], in.psp_fog_rgb[1], in.psp_fog_rgb[2],
+                             base.env_time[2], in.translucent_fog_signal, in.fog_camera.ground_mist_weather, in.fog_actor_count,
+                             base.inv_view[12], base.inv_view[13], base.inv_view[14], ground_info[1]);
+            }
+        }
+    }
+
+    // Bind global bindless Set 0 once; individual passes only rebind Set 1.
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &bindless_set, 0, nullptr);
 
     // Stage 1: Enabled half/quarter-res passes + 1-WG adaptive exposure run in parallel across GPU CUs.
@@ -783,7 +1034,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     };
 
     if (need_gtao_pass) run_pass(gtao_pipe_, gtao_set_, gtao_tex_.w, gtao_tex_.h, kPassGtao);
-    if (want_vol)       run_pass(vol_pipe_, vol_set_, vol_tex_.w, vol_tex_.h, kPassVol);
+    if (run_2d_vol)     run_pass(vol_pipe_, vol_set_, vol_tex_.w, vol_tex_.h, kPassVol);
     if (need_bloom_src) run_pass(bloom_pipe_, bloom_set_, bloom_tex_.w, bloom_tex_.h, kPassBloom);
     if (want_ssgi)      run_pass(ssgi_pipe_, ssgi_set_, ssgi_tex_.w, ssgi_tex_.h, kPassSsgi);
     {
@@ -810,16 +1061,26 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
     // Barrier batch: transition produced targets -> SHADER_READ_ONLY.
     if (need_gtao_pass) queue_to_read(gtao_blur_tex_.image);
-    if (want_vol)       queue_to_read(vol_tex_.image);
+    if (run_2d_vol)     queue_to_read(vol_tex_.image);
     if (want_bloom)     queue_to_read(bloom_blur_tex_.image);
     if (want_ssgi) {
         queue_to_read(ssgi_blur_tex_.image);
     }
 
+    auto run_comp = [&](VkPipeline pipe, VkDescriptorSet out_set) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        const VkDescriptorSet froxel_set = froxel_dispatched ? froxel_.sample_set() : froxel_.fallback_sample_set();
+        const std::array<VkDescriptorSet, 3> sets = {bindless_set, out_set, froxel_set};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 3, sets.data(), 0, nullptr);
+        const VkDeviceAddress addr = params_bda + kPassComposite * sizeof(LightingComputeParams);
+        vkCmdPushConstants(cmd, comp_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(addr), &addr);
+        vkCmdDispatch(cmd, (scene_w + 7u) / 8u, (scene_h + 7u) / 8u, 1u);
+    };
+
     if (want_fxaa) {
         flush_barriers();
-        // Stage 3: Unified full-res composite reading src_color_slot -> writing lit_tmp_tex_.
-        run_pass(comp_pipe_, lit_tmp_set_, scene_w, scene_h, kPassComposite);
+        // Stage 3: Unified full-res composite reading src_color_slot + 3D froxel volume -> writing lit_tmp_tex_.
+        run_comp(comp_pipe_, lit_tmp_set_);
 
         // Stage 4: Pre-HUD Edge Anti-Aliasing (FXAA 3.11) -> scene_color.
         queue_to_read(lit_tmp_tex_.image);
@@ -829,20 +1090,21 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                      use_hdr_src ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &bindless_set, 0, nullptr);
         run_pass(fxaa_pipe_, scene_set, scene_w, scene_h, kPassFxaa);
     } else if (use_hdr_src) {
         // HDR input -> composite & tonemap directly into RGBA8 scene_color (no in-place read needed!).
         push_barrier(scene_color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                      0, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
-        run_pass(comp_pipe_, scene_set, scene_w, scene_h, kPassComposite);
+        run_comp(comp_pipe_, scene_set);
     } else {
         // FXAA off, LDR input: composite in place directly on scene_color!
         push_barrier(scene_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
-        run_pass(comp_inplace_pipe_, scene_set, scene_w, scene_h, kPassComposite);
+        run_comp(comp_inplace_pipe_, scene_set);
     }
     return true;
 }

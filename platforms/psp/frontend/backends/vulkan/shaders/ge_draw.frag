@@ -167,7 +167,13 @@ void main() {
             }
         }
         if ((bits & 0x80u) != 0u) {
-            c.rgb = mix(p.fog_and_zmin.rgb, c.rgb, clamp(v_fog, 0.0, 1.0));
+            float f = clamp(v_fog, 0.0, 1.0);
+            if (p.jitter_and_lod.w > 0.5) {
+                // Replace PSP's flat radial camera-distance fog with our true 3D world-locked froxel fog,
+                // keeping only the extreme far clip-plane horizon seam fade (f < 0.08).
+                f = smoothstep(0.0, 0.08, f);
+            }
+            c.rgb = mix(p.fog_and_zmin.rgb, c.rgb, f);
         }
         if (kSpecAlphaTest != 0u) {
             uint af = p.alpha_bits & 7u;

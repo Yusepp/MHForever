@@ -12,6 +12,7 @@
 
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
+#include "vk_froxel_fog.hpp"
 #include "../gpu_common.hpp"
 #include "texture_pack.hpp"
 
@@ -63,14 +64,17 @@ struct alignas(16) LightingComputeParams {
     std::uint32_t tex_slots[4]{}; // x = color_slot, y = depth_slot, z = gtao_slot, w = vol_slot
     std::uint32_t aux_slots[4]{}; // x = bloom_slot, y = linear_sampler, z = out_w, w = out_h
     std::uint32_t ext_slots[4]{}; // x = ssgi_slot, y = gtao_raw/flash_slot, z = biome_id, w = flags (bit0=cave, bit1=vig, bit2=fxaa)
-    std::uint32_t phase1_slots[4]{}; // x = gbuf_normal_slot, y = exposure_slot, z = hdr_flags (bit0=hdr, bit1=exp_reset), w = 0
+    std::uint32_t phase1_slots[4]{}; // x = gbuf_normal_slot, y = exposure_slot, z = hdr_flags (bit0=hdr, bit1=exp_reset), w = ground weather (0 absent, 1..1025)
     VkDeviceAddress lights_bda{0};
     std::uint32_t light_count{0};
     std::uint32_t lights_pad{0};
     float shadow_from_view[16]{}; // column-major: PSP view (+Y up) -> shadow clip space
-    std::uint32_t shadow_info[4]{}; // x = shadow_map_slot, y = nearest_sampler, z = 0, w = 0
+    std::uint32_t shadow_info[4]{}; // x = shadow_map_slot, y = nearest_sampler, z = rt_shadow_slot, w = noise3d_slot
+    float inv_view[16]{};           // column-major: PSP view (+Y up) -> world space (cm)
+    float env_time[4]{};            // x = elapsed_sec, y = cam_world_y, z = vapor_strength, w = has_inv_view
+    float ground_fog_info[4]{};     // x = fluid_origin_x, y = ground_floor_y, z = fluid_origin_z, w = fluid_world_size
 };
-static_assert(sizeof(LightingComputeParams) == 336);
+static_assert(sizeof(LightingComputeParams) == 432);
 
 struct alignas(16) TaaComputeParams {
     float proj_info[4]{};       // x = 1/p00, y = 1/p11, z = p10, w = p14
@@ -85,6 +89,7 @@ struct alignas(16) TaaComputeParams {
 static_assert(sizeof(TaaComputeParams) == 128);
 
 struct LightingFrameInput {
+    SceneCamera fog_camera{};
     static constexpr std::size_t kMaxViewLights = 64;
     float proj[16]{};         // active 3D perspective projection matrix (column-major)
     float view_rot[9]{1.0f, 0.0f, 0.0f,
@@ -96,8 +101,12 @@ struct LightingFrameInput {
     float light0_dir[3]{0.35f, 0.78f, 0.52f}; // live PSP GE directional light 0 (world space)
     bool has_light0 = false;
     float psp_fog_rgb[3]{0.72f, 0.78f, 0.86f};
+    float psp_fog_intensity = 0.0f; // live PSP fog density at mid-range (0 = clear area, 1 = dense/surging fog)
     bool has_psp_fog = false;
+    float translucent_fog_signal = 0.0f;
     std::uint64_t frame_index = 0;
+    FogActor fog_actors[FroxelFog::kMaxActors]{};
+    std::uint32_t fog_actor_count = 0u;
 };
 
 class LightingPipeline {
@@ -131,7 +140,8 @@ public:
                   std::uint32_t hdr_input_slot = 0, std::uint32_t gbuf_normal_slot = 0,
                   VkDeviceAddress lights_bda = 0, std::uint32_t light_count = 0,
                   std::uint32_t shadow_map_slot = 0, const float *shadow_from_view = nullptr,
-                  std::uint32_t rt_shadow_slot = 0);
+                  std::uint32_t rt_shadow_slot = 0, const float *view_mat = nullptr,
+                  float elapsed_sec = 0.0f);
 
     // Standalone pre-HUD FXAA 3.11 pass (used when Enhanced Lighting is OFF and AA Mode == FXAA).
     // Expects `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; leaves it in VK_IMAGE_LAYOUT_GENERAL.
@@ -152,6 +162,7 @@ public:
 
     void reset_taa_history() noexcept { taa_hist_valid_ = false; }
     void reset_exposure() noexcept { exposure_reset_ = true; }
+    void reset_froxel_history() noexcept { froxel_.reset_history(); }
     [[nodiscard]] bool active_is_cave() const noexcept { return active_is_cave_; }
     void resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept;
 
@@ -164,11 +175,13 @@ public:
     }
 
     // Number of LightingComputeParams structs needed per dispatch
-    // (gtao, vol, bloom, ssgi, gtao_denoise, bloom_blur, ssgi_blur, flash, composite, fxaa, exposure).
-    static constexpr std::size_t kParamSlotsPerDispatch = 11;
+    // (gtao, vol, bloom, ssgi, gtao_denoise, bloom_blur, ssgi_blur, flash, composite, fxaa, exposure,
+    //  froxel_inject, froxel_integ, froxel_fluid).
+    static constexpr std::size_t kParamSlotsPerDispatch = 14;
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
+    bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_taa_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     VkDescriptorSet get_or_bind_scene_set(const Context &ctx, VkImageView scene_color_view);
     void fill_biome_params(LightingComputeParams &p, const LightingFrameInput &in) noexcept;
@@ -202,6 +215,8 @@ private:
     std::size_t scene_set_cursor_ = 0;
 
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout comp_pipe_layout_ = VK_NULL_HANDLE;
+    FroxelFog froxel_;
     VkPipeline gtao_pipe_ = VK_NULL_HANDLE;
     VkPipeline gtao_denoise_pipe_ = VK_NULL_HANDLE;
     VkPipeline vol_pipe_ = VK_NULL_HANDLE;
@@ -225,6 +240,9 @@ private:
     Target2D flash_tex_;      // 4x2 RGBA16F (coarse dynamic emissive flash light-field)
     Target2D lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA input)
     Target2D exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
+    Target2D noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
+    VkBuffer noise3d_stage_buf_ = VK_NULL_HANDLE;
+    VmaAllocation noise3d_stage_alloc_ = VK_NULL_HANDLE;
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
     std::array<Target2D, 2> taa_hist_{}; // full-res RGBA8 ping-pong TAA history
