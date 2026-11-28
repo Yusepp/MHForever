@@ -49,6 +49,8 @@ SHADERS = [
     ("kHiZGenCompSpv", "hiz_gen.comp"),
     ("kWaterSsrCompSpv", "water_ssr.comp"),
     ("kSnowDeformCompSpv", "snow_deform.comp"),
+    ("kWeatherVertSpv", "weather.vert"),
+    ("kWeatherFragSpv", "weather.frag"),
 ]
 
 

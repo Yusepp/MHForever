@@ -41,7 +41,8 @@ struct alignas(16) WaterFrameParams {
     float sigma_abs[4]{0.011f, 0.005f, 0.004f, 0.0f};
     std::uint32_t slots[4]{0u, 0u, 0u, 0u};
     std::uint32_t ripple_count{0u};
-    std::uint32_t pad[3]{0u, 0u, 0u};
+    float rain_intensity{0.0f};
+    std::uint32_t pad[2]{0u, 0u};
     float ripples[24][4]{};
 };
 static_assert(sizeof(WaterFrameParams) == 608);

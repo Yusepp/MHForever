@@ -691,6 +691,7 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               ['vkKillcamDof', 'Killcam depth of field', 'Peripheral bokeh blur during the monster killcam.', true],
               ['vkRayTracing', 'Hardware RT shadows (Ultra)', 'VK_KHR_ray_query hardware ray-traced sun shadows via partitioned Static+Dynamic BVH.', false],
               ['vkWaterReflections', 'Water waves & reflections', 'Area-aware animated water ripples, Beer-Lambert depth tint, and screen-space reflections.', true],
+              ['vkWeather', '3D weather & rain ripples', 'Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen.', true],
             ] as const).map(([key, label, help, defOn]) => (
               <ToggleRow key={key} label={label} help={help} on={s[key] ?? defOn} onToggle={() => onChange({ [key]: !(s[key] ?? defOn) })} />
             ))}

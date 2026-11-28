@@ -85,6 +85,15 @@ struct SceneSnowImpact {
     float depth = 1.0f;
 };
 
+enum class WeatherKind : std::uint8_t {
+    None      = 0,
+    Rain      = 1, // Velocity-stretched rain streaks + Lagarde puddle ripples + wet sheen
+    Snow      = 2, // Gentle ambient drifting snow flurries (e.g., Pokke Village)
+    Blizzard  = 3, // High-wind curl-noise diagonal blizzard (e.g., Snowy Peak)
+    Sandstorm = 4, // Warm ochre wind-streaked sand grains & ground dust ribbons (e.g., Desert Area 2)
+    Embers    = 5, // Rising glowing volcanic embers & drifting ash (e.g., Volcano)
+};
+
 struct SceneCamera {
     static constexpr std::size_t kMaxWakeActors = 16u;
     static constexpr std::size_t kMaxSnowImpacts = 4u;
@@ -95,6 +104,10 @@ struct SceneCamera {
     bool hunter_rolling = false;
     std::uint16_t ground_area = 0;
     float ground_mist_weather = -1.0f; // 0..1 when supplied by the game host
+    WeatherKind weather_kind = WeatherKind::None;
+    float weather_intensity = 0.0f;    // 0..1 precipitation density/strength
+    float weather_flash = 0.0f;        // 0..1 lightning flash intensity (from stage flash state)
+    std::uint32_t stage_effect_mode = 0u;
     std::array<SceneWakeActor, kMaxWakeActors> wake_actors{};
     std::uint32_t wake_actor_count = 0u;
     std::array<SceneSnowImpact, kMaxSnowImpacts> snow_impacts{};

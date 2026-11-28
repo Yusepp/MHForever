@@ -171,6 +171,10 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
         add(data_h, clut_h, -1, cls);
     }
 
+    // MHFU Jungle & Swamp rain streak/drop overlay textures (blended) -> WeatherSheet so 3D rain replaces them cleanly.
+    add(0x1b79291cu, 0x06bca910u, -1, MC::WeatherSheet); // Jungle rain overlay (32x32)
+    add(0x9f2b3333u, 0xde8d56d2u, -1, MC::WeatherSheet); // Swamp rain overlay (64x64)
+
     return out;
 }
 

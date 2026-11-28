@@ -582,6 +582,25 @@ void main() {
             }
         }
 
+        // 3d. Step 5A: Rain surface wetness (subtle porous darkening + grazing sky sheen) & lightning flash lift.
+        float rain_wetness = float(p.ext_slots.y & 0xFFu) / 255.0;
+        float weather_flash = float((p.ext_slots.y >> 8u) & 0xFFu) / 255.0;
+        if (!is_cave && rain_wetness > 0.01 && mat_id != 1u && mat_id != 2u && mat_id != 8u && mat_id != 9u) {
+            float up_w = smoothstep(0.30, 0.82, dot(N, U));
+            float wet = rain_wetness * up_w;
+            if (wet > 0.005) {
+                col_lin *= mix(1.0, 0.74, wet);
+                float ndotv_w = max(dot(N, V), 0.02);
+                float wet_fres = pow(1.0 - ndotv_w, 3.2) * wet * (0.35 + 0.65 * ao);
+                vec3 H_wet = normalize(L + V);
+                float wet_spec = pow(clamp(dot(N, H_wet), 0.0, 1.0), 40.0) * wet * (0.40 + 0.60 * sun_vis);
+                col_lin += (shadow_tint_lin * 0.65 + vec3(0.14)) * (wet_fres * 0.85 + wet_spec * 0.42);
+            }
+        }
+        if (!is_cave && weather_flash > 0.01) {
+            col_lin += (albedo_est * 0.22 + vec3(0.04)) * vec3(0.84, 0.92, 1.0) * (weather_flash * (0.35 + 0.65 * ao));
+        }
+
         // 4. Quarter-res SSGI-lite Colored Bounce (coarse 4x2 screen-space flash smear removed in favor of
         // true world-space dynamic point lights above).
         if (p.ext_slots.x != 0u && p.world_up_view.w > 0.001) {

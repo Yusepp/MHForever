@@ -940,19 +940,31 @@ void on_swamp_effect13_update(Runtime &rt, Context &ctx) {
 }
 void on_swamp_effect19_update(Runtime &rt, Context &ctx) { trace_swamp_effect(rt, ctx, 19u); }
 
+std::uint32_t g_stage_effect_mode = 0u;
+std::uint32_t g_stage_flash_word = 0u;
+std::uint16_t g_stage_weather_area = 0u;
+std::uint64_t g_stage_weather_sample_us = 0u;
+
 void on_stage_fog_draw(Runtime &rt, Context &ctx) {
+    if (!g_monster_tracker.in_active_quest()) return;
+    const auto stage = ctx.gpr[4];
+    auto &memory = rt.memory();
+    if (stage == 0 || !memory.contains(stage, 0x454u)) return;
+    const std::uint32_t flash_word = memory.load32(stage + 0x3a0);
+    const std::uint32_t effect_mode = memory.load32(stage + 0x444);
+    g_stage_effect_mode = effect_mode;
+    g_stage_flash_word = flash_word;
+    g_stage_weather_area = g_monster_tracker.player_area();
+    g_stage_weather_sample_us = rt.now_us();
+
     static const bool profile = [] {
         const char *value = std::getenv("MHF_VK_PROFILE");
         return value != nullptr && value[0] == '1';
     }();
-    if (!profile || !g_monster_tracker.in_active_quest()) return;
-    const auto stage = ctx.gpr[4];
-    auto &memory = rt.memory();
-    if (stage == 0 || !memory.contains(stage, 0x454u)) return;
-    const std::array state{stage, static_cast<std::uint32_t>(g_monster_tracker.player_area()),
+    if (!profile) return;
+    const std::array state{stage, static_cast<std::uint32_t>(g_stage_weather_area),
                            memory.load32(stage + 0x448), memory.load32(stage + 0x44c),
-                           memory.load32(stage + 0x450), memory.load32(stage + 0x3a0),
-                           memory.load32(stage + 0x444)};
+                           memory.load32(stage + 0x450), flash_word, effect_mode};
     static std::array<std::uint32_t, 7> previous{};
     if (state == previous) return;
     previous = state;
@@ -1183,6 +1195,17 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
         } else {
             g_swamp_whitening_sample_us = 0;
             g_swamp_whitening_area = 0u;
+        }
+        if (g_stage_weather_area == pose.ground_area && g_stage_weather_sample_us != 0 &&
+            now >= g_stage_weather_sample_us && now - g_stage_weather_sample_us < 500'000u) {
+            pose.stage_effect_mode = g_stage_effect_mode;
+            const std::uint32_t flash_val = g_stage_flash_word & 0xFFFFu;
+            if (flash_val > 0u) {
+                pose.weather_flash = std::clamp(static_cast<float>(flash_val) / 255.0f, 0.0f, 1.0f);
+                // Active stage lightning flash -> storm rain active.
+                pose.weather_kind = mhf::psp::WeatherKind::Rain;
+                pose.weather_intensity = 0.85f;
+            }
         }
         if (g_mist_ground && g_mist_ground->area == g_monster_tracker.player_area()) {
             const auto &sample = g_mist_ground->point;

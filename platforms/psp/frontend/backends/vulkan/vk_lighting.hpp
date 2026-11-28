@@ -89,6 +89,19 @@ struct alignas(16) SnowDeformParams {
 };
 static_assert(sizeof(SnowDeformParams) == 560);
 
+struct alignas(16) WeatherParams {
+    float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float cam_pos_time[4]{};     // xyz = camera world pos (cm), w = elapsed_sec (120 Hz)
+    float cam_right_kind[4]{};   // xyz = camera world right, w = float(weather_kind: 1..5)
+    float cam_up_intensity[4]{}; // xyz = camera world up, w = intensity (0..1)
+    float wind_flash[4]{};       // xyz = wind velocity (cm/s), w = lightning_flash (0..1)
+    float proj_info[4]{};        // x = 1/p00, y = 1/p11, z = p10, w = p14
+    float vz_and_size[4]{};      // x = vz_scale, y = vz_center, z = full_w, w = full_h
+    float tint_and_floor[4]{};   // rgb = base weather tint (sRGB), w = ground floor_y (cm)
+    std::uint32_t slots[4]{};    // x = depth_slot, y = noise3d_slot, z = linear_sampler, w = instance_count
+};
+static_assert(sizeof(WeatherParams) == 192);
+
 struct alignas(16) TaaComputeParams {
     float proj_info[4]{};       // x = 1/p00, y = 1/p11, z = p10, w = p14
     float vz_and_size[4]{};     // x = vz_scale, y = vz_center, z = scene_w, w = scene_h
@@ -201,6 +214,7 @@ public:
     [[nodiscard]] bool active_is_cave() const noexcept { return active_is_cave_; }
     [[nodiscard]] bool active_is_ice_cave() const noexcept { return active_biome_ == BiomeKind::IceCave; }
     [[nodiscard]] bool active_is_snowy_peak() const noexcept { return active_biome_ == BiomeKind::SnowyPeak; }
+    [[nodiscard]] bool active_weather_is_rain() const noexcept { return active_weather_is_rain_; }
     [[nodiscard]] int active_zone() const noexcept { return active_zone_; }
     [[nodiscard]] std::uint32_t noise3d_slot() const noexcept { return noise3d_tex_.slot; }
     void fill_water_frame_params(struct WaterFrameParams &out, const LightingFrameInput &in,
@@ -213,6 +227,8 @@ public:
         return "unknown";
     }
     void resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept;
+    void resolve_active_weather(const LightingFrameInput &in, WeatherKind &out_kind,
+                                float &out_intensity, float &out_flash) const noexcept;
 
     // Invalidates any cached VkImageView -> VkDescriptorSet entry matching a retired view.
     void invalidate_scene_view(VkImageView view) noexcept {
@@ -272,6 +288,7 @@ private:
 
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout comp_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout weather_layout_ = VK_NULL_HANDLE;
     FroxelFog froxel_;
     std::uint32_t froxel_subframe_idx_ = 0u;
     bool froxel_has_valid_ = false;
@@ -292,6 +309,7 @@ private:
     VkPipeline hiz_pipe_ = VK_NULL_HANDLE;
     VkPipeline water_ssr_pipe_ = VK_NULL_HANDLE;
     VkPipeline snow_deform_pipe_ = VK_NULL_HANDLE;
+    VkPipeline weather_pipe_ = VK_NULL_HANDLE;
 
     static constexpr std::uint32_t kSnowGridSize = 512u;
     static constexpr float kSnowWorldSize = 2400.0f; // 24m x 24m rolling snow heightfield (4.6875 cm/texel)
@@ -397,6 +415,7 @@ private:
     std::uint32_t pending_zone_streak_ = 0;
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;
     bool active_is_cave_ = false;
+    bool active_weather_is_rain_ = false;
 
     // Smoothly interpolated mood state (prevents abrupt lighting pops on outdoor <-> cave transitions).
     struct SmoothedMood {

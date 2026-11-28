@@ -1893,6 +1893,18 @@ void VkBackend::draw_batch() {
     }
 
     const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
+    const bool is_untex_rain_streak = !clear && lighting_.active_weather_is_rain() &&
+                                      !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&
+                                      (R(kZWriteDisable) & 1u) && is_shown_target(setup_.target) &&
+                                      (!setup_.through || batch_.size() >= 18u);
+    if (!clear && (mat_cls == MaterialClass::WeatherSheet || is_untex_rain_streak) &&
+        want_vk_effect(LiveSettings::kVkEffectWeather)) {
+        batch_.clear();
+        cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
+        cur_shadow_batch_start_ = static_cast<std::uint32_t>(cur_shadow_verts_.size());
+        cur_rt_static_batch_start_ = static_cast<std::uint32_t>(cur_rt_static_verts_.size());
+        return;
+    }
     const std::uint32_t bm_raw = R(kBlendMode);
     const bool is_add_blend = is_water_overlay_blend(R(kAlphaBlendEnable), bm_raw, R(kBlendFixedB));
     const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
@@ -4540,6 +4552,13 @@ void VkBackend::render_interpolated_subframe(float phase) {
         const bool clear = (R(kClearMode) & 1u) != 0;
 
         const auto mat_cls = static_cast<MaterialClass>(rb.setup.material_id);
+        const bool is_untex_rain_streak = !clear && lighting_.active_weather_is_rain() &&
+                                          !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&
+                                          (R(kZWriteDisable) & 1u) && (!rb.setup.through || rb.v_count >= 18u);
+        if (!clear && (mat_cls == MaterialClass::WeatherSheet || is_untex_rain_streak) &&
+            want_vk_effect(LiveSettings::kVkEffectWeather)) {
+            continue;
+        }
         const std::uint32_t bm_raw = R(kBlendMode);
         const bool is_add_blend = is_water_overlay_blend(R(kAlphaBlendEnable), bm_raw, R(kBlendFixedB));
         const bool is_water_surf = !clear && !rb.setup.through &&
@@ -4876,9 +4895,11 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
                 lit_3d_this_frame_ = true;
             }
-            maybe_save_vk_snapshot(it->second.color,
-                                   std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                   std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
+            if (it != targets_.end()) {
+                maybe_save_vk_snapshot(it->second.color,
+                                       std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
+                                       std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
+            }
             show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_);
         }
         interp_active_ = true;
@@ -4886,9 +4907,11 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         next_subframe_at_ = now + flip_period_ / subframes_;
     } else {
         if (it != targets_.end()) {
-            maybe_save_vk_snapshot(it->second.color,
-                                   std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                   std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
+            if (it != targets_.end()) {
+                maybe_save_vk_snapshot(it->second.color,
+                                       std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
+                                       std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
+            }
         }
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_);
     }

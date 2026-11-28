@@ -41,7 +41,7 @@ struct WaterFrameParams {
     vec4 sigma_abs;       // rgb = Beer-Lambert absorption (1/cm), w = caustic_str
     uvec4 slots;          // x = water_bg_color_slot, y = water_bg_depth_slot, z = noise3d_slot, w = linear_sampler_idx
     uint ripple_count;
-    uint pad0;
+    float rain_intensity;
     uint pad1;
     uint pad2;
     vec4 ripples[24];     // xy = world (x, z), z = age_sec, w = radius_cm
@@ -118,6 +118,36 @@ vec2 eval_analytic_wave_slope(vec2 wxz, float t, float chop, float close_fade) {
 
     vec2 slope = (d0 * g0 + d1 * g1 + d2 * g2 + d3 * g3) * chop;
     return clamp(slope, vec2(-0.28), vec2(0.28));
+}
+
+// Sebastien Lagarde-style procedural raindrop impact rings (pure ALU, 3 staggered world-space grids, 0 fetches).
+vec2 eval_rain_ripples(vec2 wxz, float t, float rain_int, out float crest) {
+    vec2 s_acc = vec2(0.0);
+    crest = 0.0;
+    const float cell_sizes[3] = float[3](46.0, 74.0, 112.0);
+    const float speeds[3] = float[3](1.55, 1.20, 0.92);
+    for (int layer = 0; layer < 3; ++layer) {
+        vec2 g = wxz / cell_sizes[layer] + vec2(float(layer) * 0.41, float(layer) * 0.67);
+        vec2 id = floor(g);
+        vec2 lv = fract(g);
+        vec3 h = fract(sin(vec3(dot(id, vec2(127.1, 311.7)),
+                                dot(id, vec2(269.5, 183.3)),
+                                dot(id, vec2(419.2, 371.9)))) * 43758.5453);
+        float life = fract(t * speeds[layer] + h.z);
+        vec2 center = vec2(0.20) + h.xy * 0.60;
+        vec2 d = lv - center;
+        float dist = length(d);
+        float front = life * 0.44;
+        float fade = (1.0 - life) * (1.0 - life) * smoothstep(0.0, 0.06, life);
+        // Primary expanding ring crest (cos peaks at 1.0 right on the wavefront!) + trailing secondary ripple.
+        float ring_env = exp(-abs(dist - front) * 16.0) * fade;
+        float wave = cos((dist - front) * 34.0) * ring_env;
+        float slope_w = -sin((dist - front) * 34.0) * ring_env;
+        vec2 dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
+        s_acc += dir * (slope_w * 0.24 * rain_int);
+        crest += max(wave, 0.0) * 0.85 * rain_int;
+    }
+    return s_acc;
 }
 
 bool alpha_compare(uint f, uint a, uint b) {
@@ -250,6 +280,15 @@ void main() {
         }
         slope = clamp(slope, vec2(-0.24), vec2(0.24));
         ripple_crest = clamp(ripple_crest, 0.0, 1.0) * close_fade;
+    }
+
+    // Procedural raindrop impact rings on water & puddles when raining (world-locked, 120 Hz).
+    if (has_world && wf.rain_intensity > 0.01 && z_water < 2400.0) {
+        float rain_fade = (1.0 - smoothstep(900.0, 2400.0, z_water)) * wf.rain_intensity;
+        float rain_crest = 0.0;
+        vec2 rain_slope = eval_rain_ripples(wxz, t, rain_fade, rain_crest);
+        slope = clamp(slope + rain_slope, vec2(-0.28), vec2(0.28));
+        ripple_crest = clamp(ripple_crest + rain_crest, 0.0, 1.0);
     }
 
     vec3 N_water = U;

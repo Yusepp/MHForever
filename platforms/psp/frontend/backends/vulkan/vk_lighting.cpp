@@ -249,6 +249,69 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     water_ssr_pipe_ = make_pipe_layout(shaders::kWaterSsrCompSpv, comp_pipe_layout_, nullptr);
     snow_deform_pipe_ = make_pipe(shaders::kSnowDeformCompSpv);
 
+    // Stateless Toroidal 3D Weather Volume graphics pipeline (pre-HUD, alpha-blended onto RGBA8).
+    {
+        VkPushConstantRange wpcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkDeviceAddress)};
+        VkPipelineLayoutCreateInfo wplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bindless_layout, 1, &wpcr};
+        if (vkCreatePipelineLayout(ctx.device, &wplci, nullptr, &weather_layout_) == VK_SUCCESS) {
+            VkShaderModule vs = ctx.create_shader_module(shaders::kWeatherVertSpv);
+            VkShaderModule fs = ctx.create_shader_module(shaders::kWeatherFragSpv);
+            if (vs != VK_NULL_HANDLE && fs != VK_NULL_HANDLE) {
+                VkPipelineShaderStageCreateInfo stages[2]{};
+                stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+                stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr};
+                VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+                VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+                ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+                vp.viewportCount = 1;
+                vp.scissorCount = 1;
+                VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+                rs.polygonMode = VK_POLYGON_MODE_FILL;
+                rs.cullMode = VK_CULL_MODE_NONE;
+                rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+                rs.lineWidth = 1.0f;
+                VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+                ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+                VkPipelineColorBlendAttachmentState cba{};
+                cba.blendEnable = VK_TRUE;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cba.colorBlendOp = VK_BLEND_OP_ADD;
+                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.alphaBlendOp = VK_BLEND_OP_ADD;
+                cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+                cb.attachmentCount = 1;
+                cb.pAttachments = &cba;
+                const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+                VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dyn.dynamicStateCount = 2;
+                dyn.pDynamicStates = dyn_states;
+                const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+                rci.colorAttachmentCount = 1;
+                rci.pColorAttachmentFormats = &color_fmt;
+                VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                gpci.pNext = &rci;
+                gpci.stageCount = 2;
+                gpci.pStages = stages;
+                gpci.pVertexInputState = &vi;
+                gpci.pInputAssemblyState = &ia;
+                gpci.pViewportState = &vp;
+                gpci.pRasterizationState = &rs;
+                gpci.pMultisampleState = &ms;
+                gpci.pColorBlendState = &cb;
+                gpci.pDynamicState = &dyn;
+                gpci.layout = weather_layout_;
+                vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &weather_pipe_);
+            }
+            if (vs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, vs, nullptr);
+            if (fs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, fs, nullptr);
+        }
+    }
+
     // Build fast zone & biome lookup tables from LiveSettings (supports MHFU zones + graceful MHF1 fallback).
     if (live && !live->shadow_zone_names.empty()) {
         std::unordered_set<std::string> caves(live->shadow_cave_zones.begin(), live->shadow_cave_zones.end());
@@ -350,7 +413,12 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(hiz_pipe_);
     kill_pipe(water_ssr_pipe_);
     kill_pipe(snow_deform_pipe_);
+    kill_pipe(weather_pipe_);
     scene_set_views_.fill(VK_NULL_HANDLE);
+    if (weather_layout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(ctx.device, weather_layout_, nullptr);
+        weather_layout_ = VK_NULL_HANDLE;
+    }
     if (comp_pipe_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx.device, comp_pipe_layout_, nullptr);
         comp_pipe_layout_ = VK_NULL_HANDLE;
@@ -542,7 +610,8 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         exposure_reset_ = true;
     }
 
-    auto make_target = [&](Target2D &t, std::uint32_t w, std::uint32_t h, VkFormat fmt, VkDescriptorSet dset) -> bool {
+    auto make_target = [&](Target2D &t, std::uint32_t w, std::uint32_t h, VkFormat fmt, VkDescriptorSet dset,
+                           VkImageUsageFlags extra_usage = 0) -> bool {
         if (t.image != VK_NULL_HANDLE && t.w == w && t.h == h) return true;
         t.destroy(ctx, desc);
         VkImageCreateInfo ici{};
@@ -555,7 +624,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
         ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | extra_usage;
         VmaAllocationCreateInfo vaci{};
         vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         if (vmaCreateImage(ctx.allocator, &ici, &vaci, &t.image, &t.alloc, nullptr) != VK_SUCCESS) return false;
@@ -596,7 +665,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
            make_target(ssgi_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_set_) &&
            make_target(ssgi_blur_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_blur_set_) &&
            make_target(flash_tex_, 4u, 2u, VK_FORMAT_R16G16B16A16_SFLOAT, flash_set_) &&
-           make_target(lit_tmp_tex_, full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM, lit_tmp_set_) &&
+           make_target(lit_tmp_tex_, full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM, lit_tmp_set_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
            make_target(exposure_tex_, 1u, 1u, VK_FORMAT_R16_SFLOAT, exposure_set_);
 }
 
@@ -849,11 +918,70 @@ void LightingPipeline::fill_water_frame_params(WaterFrameParams &out, const Ligh
     out.slots[3] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
 
     out.ripple_count = static_cast<std::uint32_t>(kMaxRipples);
+    WeatherKind wk = WeatherKind::None;
+    float w_int = 0.0f, w_flash = 0.0f;
+    resolve_active_weather(in, wk, w_int, w_flash);
+    out.rain_intensity = (wk == WeatherKind::Rain) ? w_int : 0.0f;
     for (std::size_t i = 0; i < kMaxRipples; ++i) {
         out.ripples[i][0] = ripples_[i].x;
         out.ripples[i][1] = ripples_[i].z;
         out.ripples[i][2] = elapsed_sec - ripples_[i].birth_sec;
         out.ripples[i][3] = ripples_[i].radius;
+    }
+}
+
+void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, WeatherKind &out_kind,
+                                              float &out_intensity, float &out_flash) const noexcept {
+    out_kind = WeatherKind::None;
+    out_intensity = 0.0f;
+    out_flash = 0.0f;
+    const std::uint32_t mask = live_ ? live_->vulkan_effects_mask.load(std::memory_order_relaxed) : LiveSettings::kVkEffectAll;
+    if ((mask & LiveSettings::kVkEffectWeather) == 0u) return;
+    if (active_is_cave_ && active_biome_ != BiomeKind::Volcano) return;
+
+    out_flash = std::clamp(in.fog_camera.weather_flash, 0.0f, 1.0f);
+    if (in.fog_camera.weather_kind != WeatherKind::None && in.fog_camera.weather_intensity > 0.01f) {
+        out_kind = in.fog_camera.weather_kind;
+        out_intensity = std::clamp(in.fog_camera.weather_intensity, 0.0f, 1.0f);
+        return;
+    }
+
+    switch (active_biome_) {
+    case BiomeKind::Jungle:
+    case BiomeKind::Swamp:
+    case BiomeKind::ForestHills:
+    case BiomeKind::GreatForest:
+    case BiomeKind::FortressSiege:
+    case BiomeKind::Tower:
+        // Deterministic MHFU stage rain trigger: StageBase::effect_mode == 1u ramps weather intensity via effect13.
+        if (in.fog_camera.stage_effect_mode == 1u) {
+            out_kind = WeatherKind::Rain;
+            const float w = std::max(0.0f, in.fog_camera.ground_mist_weather);
+            out_intensity = std::clamp(0.68f + w * 0.55f, 0.68f, 1.00f);
+        }
+        break;
+    case BiomeKind::SnowyPeak:
+        out_kind = WeatherKind::Blizzard;
+        out_intensity = 0.78f;
+        break;
+    case BiomeKind::PokkeVillage:
+        out_kind = WeatherKind::Snow;
+        out_intensity = 0.42f;
+        break;
+    case BiomeKind::Desert:
+        out_kind = WeatherKind::Sandstorm;
+        out_intensity = 0.36f;
+        break;
+    case BiomeKind::DesertSandstorm:
+        out_kind = WeatherKind::Sandstorm;
+        out_intensity = 0.82f;
+        break;
+    case BiomeKind::Volcano:
+        out_kind = WeatherKind::Embers;
+        out_intensity = 0.58f;
+        break;
+    default:
+        break;
     }
 }
 
@@ -1764,6 +1892,132 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
     }
 
+    WeatherKind active_weather = WeatherKind::None;
+    float weather_intensity = 0.0f;
+    float weather_flash = 0.0f;
+    resolve_active_weather(in, active_weather, weather_intensity, weather_flash);
+    active_weather_is_rain_ = (active_weather == WeatherKind::Rain && weather_intensity > 0.01f);
+    const float rain_wetness = (active_weather == WeatherKind::Rain) ? weather_intensity : 0.0f;
+    const std::uint32_t weather_pack =
+        (static_cast<std::uint32_t>(std::lround(std::clamp(rain_wetness, 0.0f, 1.0f) * 255.0f)) & 0xFFu) |
+        ((static_cast<std::uint32_t>(std::lround(std::clamp(weather_flash, 0.0f, 1.0f) * 255.0f)) & 0xFFu) << 8u);
+    slots[kPassComposite].ext_slots[1] = weather_pack;
+
+    const bool run_weather_pass = (active_weather != WeatherKind::None) && (weather_intensity > 0.01f) &&
+                                  (fog_view != nullptr) && (weather_pipe_ != VK_NULL_HANDLE);
+    {
+        static std::uint64_t s_last_wlog = ~0ull;
+        static const bool s_log_w = [] {
+            const char *v = std::getenv("MHF_VK_PROFILE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (s_log_w && (in.frame_index != s_last_wlog) && ((in.frame_index % 60u) == 0u)) {
+            s_last_wlog = in.frame_index;
+            std::fprintf(stderr,
+                         "[vk][weather] mask_on=%u biome=%u cave=%u emode=%u kind=%u int=%.2f fog_view=%u run=%u\n",
+                         (mask & LiveSettings::kVkEffectWeather) ? 1u : 0u,
+                         static_cast<unsigned>(active_biome_), active_is_cave_ ? 1u : 0u,
+                         in.fog_camera.stage_effect_mode, static_cast<unsigned>(active_weather),
+                         weather_intensity, fog_view != nullptr ? 1u : 0u, run_weather_pass ? 1u : 0u);
+        }
+    }
+    auto run_weather = [&](VkImage target_img, VkImageView target_view, VkImageLayout post_layout,
+                           VkPipelineStageFlags2 post_stage, VkAccessFlags2 post_access) {
+        WeatherParams wp{};
+        std::memcpy(wp.view, fog_view, sizeof(wp.view));
+        wp.cam_pos_time[0] = base.inv_view[12];
+        wp.cam_pos_time[1] = base.inv_view[13];
+        wp.cam_pos_time[2] = base.inv_view[14];
+        wp.cam_pos_time[3] = elapsed_sec;
+        wp.cam_right_kind[0] = base.inv_view[0];
+        wp.cam_right_kind[1] = base.inv_view[1];
+        wp.cam_right_kind[2] = base.inv_view[2];
+        wp.cam_right_kind[3] = static_cast<float>(static_cast<std::uint32_t>(active_weather));
+        wp.cam_up_intensity[0] = base.inv_view[4];
+        wp.cam_up_intensity[1] = base.inv_view[5];
+        wp.cam_up_intensity[2] = base.inv_view[6];
+        wp.cam_up_intensity[3] = weather_intensity;
+        std::uint32_t inst_count = 2048u;
+        switch (active_weather) {
+        case WeatherKind::Rain:
+            wp.wind_flash[0] = -320.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 180.0f;
+            wp.tint_and_floor[0] = 0.80f; wp.tint_and_floor[1] = 0.88f; wp.tint_and_floor[2] = 0.98f;
+            inst_count = 2560u;
+            break;
+        case WeatherKind::Snow:
+            wp.wind_flash[0] = -45.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 30.0f;
+            wp.tint_and_floor[0] = 0.94f; wp.tint_and_floor[1] = 0.97f; wp.tint_and_floor[2] = 1.00f;
+            inst_count = 2048u;
+            break;
+        case WeatherKind::Blizzard:
+            wp.wind_flash[0] = -340.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 190.0f;
+            wp.tint_and_floor[0] = 0.92f; wp.tint_and_floor[1] = 0.96f; wp.tint_and_floor[2] = 1.00f;
+            inst_count = 3200u;
+            break;
+        case WeatherKind::Sandstorm:
+            wp.wind_flash[0] = -520.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 260.0f;
+            wp.tint_and_floor[0] = 0.86f; wp.tint_and_floor[1] = 0.72f; wp.tint_and_floor[2] = 0.48f;
+            inst_count = 2400u;
+            break;
+        case WeatherKind::Embers:
+            wp.wind_flash[0] = -45.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 35.0f;
+            wp.tint_and_floor[0] = 1.00f; wp.tint_and_floor[1] = 0.58f; wp.tint_and_floor[2] = 0.20f;
+            inst_count = 1024u;
+            break;
+        default:
+            inst_count = 0u;
+            break;
+        }
+        wp.wind_flash[3] = weather_flash;
+        std::memcpy(wp.proj_info, base.proj_info, sizeof(wp.proj_info));
+        std::memcpy(wp.vz_and_size, base.vz_and_size, sizeof(wp.vz_and_size));
+        wp.tint_and_floor[3] = in.fog_camera.has_hunter_feet
+            ? (in.fog_camera.hunter_feet[1] - 80.0f)
+            : (base.inv_view[13] - 650.0f);
+        wp.slots[0] = scene_depth_slot;
+        wp.slots[1] = noise3d_tex_.slot;
+        wp.slots[2] = base.aux_slots[1];
+        wp.slots[3] = inst_count;
+
+        constexpr std::size_t kSlotWeather = 17u;
+        static_assert(sizeof(WeatherParams) <= sizeof(LightingComputeParams));
+        std::memcpy(&slots[kSlotWeather], &wp, sizeof(wp));
+
+        Context::cmd_transition_image(cmd, target_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+
+        VkRenderingAttachmentInfo color_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color_att.imageView = target_view;
+        color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {scene_w, scene_h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &color_att;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, weather_pipe_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, weather_layout_, 0, 1, &bindless_set, 0, nullptr);
+        VkViewport vp{0.0f, 0.0f, static_cast<float>(scene_w), static_cast<float>(scene_h), 0.0f, 1.0f};
+        VkRect2D sc{{0, 0}, {scene_w, scene_h}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        const VkDeviceAddress waddr = params_bda + kSlotWeather * sizeof(LightingComputeParams);
+        vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(waddr), &waddr);
+        vkCmdDraw(cmd, 6u, inst_count, 0u, 0u);
+        vkCmdEndRendering(cmd);
+
+        Context::cmd_transition_image(cmd, target_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, post_layout,
+                                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                      post_stage, post_access);
+    };
+
     auto run_comp = [&](VkPipeline pipe, VkDescriptorSet out_set) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         const VkDescriptorSet froxel_set = froxel_dispatched ? froxel_.sample_set() : froxel_.fallback_sample_set();
@@ -1779,8 +2033,15 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         // Stage 3: Unified full-res composite reading src_color_slot + 3D froxel volume -> writing lit_tmp_tex_.
         run_comp(comp_pipe_, lit_tmp_set_);
 
+        // Stage 3b: Toroidal 3D Weather Volume (rendered pre-FXAA so thin rain streaks get anti-aliased!).
+        if (run_weather_pass) {
+            run_weather(lit_tmp_tex_.image, lit_tmp_tex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        } else {
+            queue_to_read(lit_tmp_tex_.image);
+        }
+
         // Stage 4: Pre-HUD Edge Anti-Aliasing (FXAA 3.11) -> scene_color.
-        queue_to_read(lit_tmp_tex_.image);
         push_barrier(scene_color,
                      use_hdr_src ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                      VK_IMAGE_LAYOUT_GENERAL,
@@ -1795,6 +2056,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                      0, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
         run_comp(comp_pipe_, scene_set);
+        if (run_weather_pass) {
+            run_weather(scene_color, scene_color_view, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+        }
     } else {
         // FXAA off, LDR input: composite in place directly on scene_color!
         push_barrier(scene_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -1802,6 +2070,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
         run_comp(comp_inplace_pipe_, scene_set);
+        if (run_weather_pass) {
+            run_weather(scene_color, scene_color_view, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+        }
     }
     return true;
 }
