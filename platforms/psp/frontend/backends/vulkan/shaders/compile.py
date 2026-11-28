@@ -48,6 +48,7 @@ SHADERS = [
     ("kTaaResolveCompSpv", "taa_resolve.comp"),
     ("kHiZGenCompSpv", "hiz_gen.comp"),
     ("kWaterSsrCompSpv", "water_ssr.comp"),
+    ("kSnowDeformCompSpv", "snow_deform.comp"),
 ]
 
 

@@ -194,7 +194,9 @@ void main() {
 
     uint bg_col_slot = wf.slots.x;
     uint bg_dep_slot = wf.slots.y;
-    ivec2 bg_max = max(textureSize(u_textures[bg_col_slot], 0) - ivec2(1), ivec2(0));
+    ivec2 bg_sz = textureSize(u_textures[bg_col_slot], 0);
+    ivec2 bg_max = max(bg_sz - ivec2(1), ivec2(0));
+    vec2 bg_vp = (float(bg_sz.x) < vp_size.x * 0.75) ? (vp_size * 0.5) : vp_size;
     float z_water = linear_eye_z(wf, gl_FragCoord.z);
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 P = vec3(ndc.x * z_water * wf.proj_info.x, ndc.y * z_water * wf.proj_info.y, -z_water);
@@ -289,7 +291,7 @@ void main() {
                 vec2 sample_uv = (q.xy / (eye_z * inv_proj)) * 0.5 + 0.5;
                 if (any(lessThan(sample_uv, vec2(0.002))) ||
                     any(greaterThan(sample_uv, vec2(0.998)))) break;
-                ivec2 sample_ip = clamp(ivec2(sample_uv * vp_size), ivec2(0), bg_max);
+                ivec2 sample_ip = clamp(ivec2(sample_uv * bg_vp), ivec2(0), bg_max);
                 float sample_d = texelFetch(u_textures[bg_dep_slot], sample_ip, 0).r;
                 float scene_z = linear_eye_z(wf, sample_d);
                 float delta = eye_z - scene_z;
@@ -302,7 +304,7 @@ void main() {
                         vec3 qmid = P + ray * mid;
                         float mid_z = -qmid.z;
                         vec2 mid_uv = (qmid.xy / (mid_z * inv_proj)) * 0.5 + 0.5;
-                        ivec2 mid_ip = clamp(ivec2(mid_uv * vp_size), ivec2(0), bg_max);
+                        ivec2 mid_ip = clamp(ivec2(mid_uv * bg_vp), ivec2(0), bg_max);
                         float mid_d = texelFetch(u_textures[bg_dep_slot], mid_ip, 0).r;
                         if (mid_d < 0.99998 && mid_z > linear_eye_z(wf, mid_d)) {
                             hi = mid;
@@ -314,7 +316,7 @@ void main() {
                             lo = mid;
                         }
                     }
-                    vec2 sample_ndc = ((vec2(sample_ip) + 0.5) / vp_size) * 2.0 - 1.0;
+                    vec2 sample_ndc = ((vec2(sample_ip) + 0.5) / bg_vp) * 2.0 - 1.0;
                     vec3 scene_p = vec3(sample_ndc * inv_proj * scene_z, -scene_z);
                     float above_water = dot(scene_p - P, U);
                     if (above_water > 0.0 && delta < tolerance) {

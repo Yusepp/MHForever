@@ -675,6 +675,8 @@ void on_combine_rate_done(Runtime &rt, Context &ctx) {
                                                         g_combo_books_from_box.load(std::memory_order_relaxed));
 }
 
+std::vector<mhf::psp::SceneSnowImpact> g_pending_snow_impacts;
+
 void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
     const std::uint64_t now = rt.now_us();
     g_damage_numbers.on_enemy_damage_hook(rt.memory(), ctx.gpr[kRegS5], ctx.gpr[kRegSp], now,
@@ -704,6 +706,10 @@ void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
                 std::lock_guard<std::mutex> lock(g_hit_flash_mutex);
                 if (g_hit_flashes.size() >= 12u) g_hit_flashes.erase(g_hit_flashes.begin());
                 g_hit_flashes.push_back(hf);
+                if (g_pending_snow_impacts.size() < mhf::psp::SceneCamera::kMaxSnowImpacts) {
+                    const float imp_rad = std::clamp(44.0f + strength * 26.0f, 44.0f, 88.0f);
+                    g_pending_snow_impacts.push_back({wx, wz, imp_rad, 1.0f});
+                }
             }
         }
     }
@@ -1186,7 +1192,7 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
         }
         pose.has_hunter_feet = std::all_of(pose.hunter_feet.begin(), pose.hunter_feet.end(),
                                            [](float value) { return std::isfinite(value); });
-        // Populate area-space wake actors: hunter (slot 0) + active large monsters in the same area!
+        // Populate area-space wake actors: hunter (slot 0) + active large AND small monsters in the same area!
         if (pose.has_hunter_feet) {
             pose.wake_actors[pose.wake_actor_count++] = {
                 pose.hunter_feet[0], pose.hunter_feet[1], pose.hunter_feet[2], 74.0f
@@ -1196,8 +1202,62 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
             if (pose.wake_actor_count >= mhf::psp::SceneCamera::kMaxWakeActors) break;
             if (mon.area != pose.ground_area || mon.hp <= 0) continue;
             if (!std::all_of(mon.pos.begin(), mon.pos.end(), [](float v) { return std::isfinite(v); })) continue;
-            const float rad = (mon.max_hp > 3500) ? 185.0f : 145.0f;
+            const float rad = (mon.max_hp > 3500) ? 195.0f : 145.0f;
             pose.wake_actors[pose.wake_actor_count++] = {mon.pos[0], mon.pos[1], mon.pos[2], rad};
+        }
+        for (const auto &mon : g_monster_tracker.small_monsters()) {
+            if (pose.wake_actor_count >= mhf::psp::SceneCamera::kMaxWakeActors) break;
+            if (mon.area != pose.ground_area || mon.hp <= 0) continue;
+            if (!std::all_of(mon.pos.begin(), mon.pos.end(), [](float v) { return std::isfinite(v); })) continue;
+            const float rad = (mon.max_hp > 180) ? 95.0f : 65.0f;
+            pose.wake_actors[pose.wake_actor_count++] = {mon.pos[0], mon.pos[1], mon.pos[2], rad};
+        }
+        // Detect hunter evade roll (X) and melee ground-slam attacks (Triangle / Circle) in active quests.
+        {
+            static std::uint32_t s_prev_btns = 0u;
+            static std::uint64_t s_roll_until_us = 0u;
+            static std::uint64_t s_attack_impact_us = 0u;
+            static std::uint64_t s_last_attack_us = 0u;
+            const std::uint32_t btns = mhf::psp::controller_state(rt).buttons;
+            const std::uint32_t pressed = btns & ~s_prev_btns;
+            s_prev_btns = btns;
+            constexpr std::uint32_t kBtnCross = 0x4000u;
+            constexpr std::uint32_t kBtnTriangle = 0x1000u;
+            constexpr std::uint32_t kBtnCircle = 0x2000u;
+            if ((pressed & kBtnCross) != 0u) {
+                s_roll_until_us = now + 460'000u;
+            }
+            pose.hunter_rolling = (now < s_roll_until_us);
+            if ((pressed & (kBtnTriangle | kBtnCircle)) != 0u && now >= s_last_attack_us + 520'000u) {
+                s_attack_impact_us = now + 260'000u;
+                s_last_attack_us = now;
+            }
+            if (s_attack_impact_us != 0u && now >= s_attack_impact_us && pose.has_hunter_feet) {
+                s_attack_impact_us = 0u;
+                float fx = 0.0f, fz = 1.0f;
+                const std::uint32_t player = g_monster_tracker.player_address();
+                if (player != 0u && rt.memory().contains(player + kPlayerAimYaw, 2u)) {
+                    const float yaw = static_cast<float>(rt.memory().load16(player + kPlayerAimYaw)) *
+                                      (6.2831853f / 65536.0f);
+                    fx = std::sin(yaw);
+                    fz = std::cos(yaw);
+                }
+                if (pose.snow_impact_count < mhf::psp::SceneCamera::kMaxSnowImpacts) {
+                    pose.snow_impacts[pose.snow_impact_count++] = {
+                        pose.hunter_feet[0] + fx * 85.0f,
+                        pose.hunter_feet[2] + fz * 85.0f,
+                        52.0f,
+                        1.0f
+                    };
+                }
+            }
+            // Drain melee hit-impact craters from on_enemy_damage_apply.
+            std::lock_guard<std::mutex> lock(g_hit_flash_mutex);
+            for (const auto &imp : g_pending_snow_impacts) {
+                if (pose.snow_impact_count >= mhf::psp::SceneCamera::kMaxSnowImpacts) break;
+                pose.snow_impacts[pose.snow_impact_count++] = imp;
+            }
+            g_pending_snow_impacts.clear();
         }
         if (g_area_height_cache.initialized && g_area_height_cache.area == pose.ground_area &&
             g_area_height_cache.published) {

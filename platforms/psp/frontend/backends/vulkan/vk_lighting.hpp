@@ -76,8 +76,18 @@ struct alignas(16) LightingComputeParams {
     float mist_shape[4]{};          // x = base_h_cm, y = surge_h_cm, z = base_dens, w = surge_dens
     float mist_tint[4]{};           // rgb = multiplicative mist tint, w = mist_enabled (1.0 or 0.0)
     float ground_hf_info[4]{};      // x = hf_origin_x, y = hf_origin_z, z = hf_cell_size, w = hf_grid_n (64.0 or 0.0)
+    float snow_grid_info[4]{};      // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
 };
-static_assert(sizeof(LightingComputeParams) == 480);
+static_assert(sizeof(LightingComputeParams) == 496);
+
+struct alignas(16) SnowDeformParams {
+    float grid_info[4]{};            // origin_x, origin_z, world_size, heal_rate
+    std::int32_t shift_and_flags[4]{}; // shift_tx, shift_tz, prev_slot, reset_flag
+    std::uint32_t counts[4]{};       // stamp_count, grid_size, 0, 0
+    float stamp_pos_rad[16][4]{};    // world_x, world_z, radius_cm, depth
+    float stamp_dir_kind[16][4]{};   // dir_x, dir_z, length_cm, is_boot
+};
+static_assert(sizeof(SnowDeformParams) == 560);
 
 struct alignas(16) TaaComputeParams {
     float proj_info[4]{};       // x = 1/p00, y = 1/p11, z = p10, w = p14
@@ -187,8 +197,10 @@ public:
 
     void reset_taa_history() noexcept { taa_hist_valid_ = false; }
     void reset_exposure() noexcept { exposure_reset_ = true; }
-    void reset_froxel_history() noexcept { froxel_.reset_history(); }
+    void reset_froxel_history() noexcept { froxel_.reset_history(); froxel_has_valid_ = false; }
     [[nodiscard]] bool active_is_cave() const noexcept { return active_is_cave_; }
+    [[nodiscard]] bool active_is_ice_cave() const noexcept { return active_biome_ == BiomeKind::IceCave; }
+    [[nodiscard]] bool active_is_snowy_peak() const noexcept { return active_biome_ == BiomeKind::SnowyPeak; }
     [[nodiscard]] int active_zone() const noexcept { return active_zone_; }
     [[nodiscard]] std::uint32_t noise3d_slot() const noexcept { return noise3d_tex_.slot; }
     void fill_water_frame_params(struct WaterFrameParams &out, const LightingFrameInput &in,
@@ -219,6 +231,7 @@ public:
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
+    bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_taa_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     VkDescriptorSet get_or_bind_scene_set(const Context &ctx, VkImageView scene_color_view);
@@ -252,6 +265,7 @@ private:
     std::array<VkDescriptorSet, 2> taa_hist_sets_{};
     std::array<VkDescriptorSet, 4> hiz_sets_{};
     VkDescriptorSet water_ssr_set_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> snow_sets_{};
     std::array<VkDescriptorSet, kSceneSetCount> scene_sets_{};
     std::array<VkImageView, kSceneSetCount> scene_set_views_{};
     std::size_t scene_set_cursor_ = 0;
@@ -259,6 +273,10 @@ private:
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout comp_pipe_layout_ = VK_NULL_HANDLE;
     FroxelFog froxel_;
+    std::uint32_t froxel_subframe_idx_ = 0u;
+    bool froxel_has_valid_ = false;
+    float froxel_last_ground_info_[4]{};
+    float froxel_last_hf_info_[4]{};
     VkPipeline gtao_pipe_ = VK_NULL_HANDLE;
     VkPipeline gtao_denoise_pipe_ = VK_NULL_HANDLE;
     VkPipeline vol_pipe_ = VK_NULL_HANDLE;
@@ -273,6 +291,19 @@ private:
     VkPipeline taa_pipe_ = VK_NULL_HANDLE;
     VkPipeline hiz_pipe_ = VK_NULL_HANDLE;
     VkPipeline water_ssr_pipe_ = VK_NULL_HANDLE;
+    VkPipeline snow_deform_pipe_ = VK_NULL_HANDLE;
+
+    static constexpr std::uint32_t kSnowGridSize = 512u;
+    static constexpr float kSnowWorldSize = 2400.0f; // 24m x 24m rolling snow heightfield (4.6875 cm/texel)
+    std::array<Target2D, 2> snow_tex_{};
+    int snow_idx_ = 0;
+    bool snow_valid_ = false;
+    std::uint16_t snow_area_ = 0u;
+    float snow_origin_x_ = 0.0f;
+    float snow_origin_z_ = 0.0f;
+    std::uint64_t snow_last_frame_ = UINT64_MAX;
+    bool snow_boot_left_ = false;
+    float snow_stride_accum_ = 0.0f;
 
     Target2D gtao_tex_;       // half-res RGBA8 (ao, nx, ny, contact_shadow)
     Target2D gtao_blur_tex_;  // half-res RGBA8 (denoised ao, crisp nx, ny, denoised contact_shadow)
@@ -357,6 +388,7 @@ private:
     std::array<RippleRing, kMaxRipples> ripples_{};
     std::size_t ripple_cursor_ = 0u;
     std::array<PrevRippleActor, SceneCamera::kMaxWakeActors> prev_ripple_actors_{};
+    std::array<PrevRippleActor, SceneCamera::kMaxWakeActors> snow_prev_actors_{};
     std::uint16_t ripple_area_ = 0u;
     std::unique_ptr<textures::Pack> zone_keys_;
     std::vector<std::uint32_t> zone_votes_;

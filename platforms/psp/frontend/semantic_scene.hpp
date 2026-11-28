@@ -78,16 +78,27 @@ struct GroundHeightField {
     std::shared_ptr<const std::array<float, kSize * kSize>> heights;
 };
 
+struct SceneSnowImpact {
+    float x = 0.0f;
+    float z = 0.0f;
+    float radius = 52.0f;
+    float depth = 1.0f;
+};
+
 struct SceneCamera {
-    static constexpr std::size_t kMaxWakeActors = 8u;
+    static constexpr std::size_t kMaxWakeActors = 16u;
+    static constexpr std::size_t kMaxSnowImpacts = 4u;
     std::array<float, 16> world_to_eye{};
     bool valid = false;
     std::array<float, 3> hunter_feet{};
     bool has_hunter_feet = false;
+    bool hunter_rolling = false;
     std::uint16_t ground_area = 0;
     float ground_mist_weather = -1.0f; // 0..1 when supplied by the game host
     std::array<SceneWakeActor, kMaxWakeActors> wake_actors{};
     std::uint32_t wake_actor_count = 0u;
+    std::array<SceneSnowImpact, kMaxSnowImpacts> snow_impacts{};
+    std::uint32_t snow_impact_count = 0u;
     GroundHeightField heightfield{};
 };
 

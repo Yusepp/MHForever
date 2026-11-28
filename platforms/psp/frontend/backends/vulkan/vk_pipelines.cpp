@@ -144,13 +144,15 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     const std::uint64_t h = key.hash();
     if (const auto it = ge_pipes.find(h); it != ge_pipes.end()) return it->second;
 
-    const std::uint32_t spec_data[5] = {key.spec_clear, key.spec_textured, key.spec_alpha_test, key.spec_zrange, key.hdr_3d};
-    const std::array<VkSpecializationMapEntry, 5> spec_entries = {{
+    const std::uint32_t spec_data[6] = {key.spec_clear, key.spec_textured, key.spec_alpha_test,
+                                        key.spec_zrange, key.hdr_3d, key.spec_proc_mat};
+    const std::array<VkSpecializationMapEntry, 6> spec_entries = {{
         {0, 0, sizeof(std::uint32_t)},
         {1, sizeof(std::uint32_t), sizeof(std::uint32_t)},
         {2, 2 * sizeof(std::uint32_t), sizeof(std::uint32_t)},
         {3, 3 * sizeof(std::uint32_t), sizeof(std::uint32_t)},
         {4, 4 * sizeof(std::uint32_t), sizeof(std::uint32_t)},
+        {5, 5 * sizeof(std::uint32_t), sizeof(std::uint32_t)},
     }};
     VkSpecializationInfo spec{static_cast<std::uint32_t>(spec_entries.size()), spec_entries.data(),
                               sizeof(spec_data), spec_data};

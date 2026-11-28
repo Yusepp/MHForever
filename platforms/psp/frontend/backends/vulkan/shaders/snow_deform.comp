@@ -1,0 +1,105 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+// 512x512 rolling world-space snow deformation heightfield (24m x 24m, 4.6875 cm/texel, R16F):
+//   0.0 = undisturbed snow
+//  <0.0 = carved depression (hunter boot footprints, monster tracks & plowed trenches, down to -1.0)
+//  >0.0 = raised displaced snow rim pushed around footprints & trenches (up to +0.55)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_textures[];
+layout(set = 1, binding = 0, r16f) uniform writeonly image2D u_snow_out;
+
+struct SnowDeformParams {
+    vec4 grid_info;        // x = origin_x, y = origin_z, z = world_size (2400 cm), w = heal_rate (0.9992)
+    ivec4 shift_and_flags; // x = shift_tx, y = shift_tz, z = prev_slot, w = reset_flag (1 = clear)
+    uvec4 counts;          // x = stamp_count (0..16), y = grid_size (512), z = 0, w = 0
+    vec4 stamp_pos_rad[16];  // x = world_x, y = world_z, z = radius_cm, w = depth (0..1)
+    vec4 stamp_dir_kind[16]; // x = dir_x, y = dir_z, z = length_cm, w = is_boot (1.0 = boot oval, 0.0 = round/trench)
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer SnowDeformBuf {
+    SnowDeformParams p;
+};
+
+layout(push_constant) uniform SnowDeformPush {
+    SnowDeformBuf buf;
+} pc;
+
+float hash12_snow(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    SnowDeformParams p = pc.buf.p;
+    int N = int(p.counts.y);
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (ip.x >= N || ip.y >= N) return;
+
+    float h = 0.0;
+    if (p.shift_and_flags.w == 0 && p.shift_and_flags.z != 0) {
+        ivec2 src = ip + p.shift_and_flags.xy;
+        if (src.x >= 0 && src.y >= 0 && src.x < N && src.y < N) {
+            h = texelFetch(u_textures[uint(p.shift_and_flags.z)], src, 0).r;
+            // Gentle wind-fill healing back toward 0.0 (undisturbed snow).
+            h *= p.grid_info.w;
+            if (abs(h) < 0.0015) h = 0.0;
+        }
+    }
+
+    float cell_cm = p.grid_info.z / float(N);
+    vec2 world_xz = p.grid_info.xy + (vec2(ip) + 0.5) * cell_cm;
+    float grain = (hash12_snow(floor(world_xz * 0.25)) - 0.5) * 0.14;
+
+    uint n_stamps = min(p.counts.x, 16u);
+    for (uint i = 0u; i < n_stamps; ++i) {
+        vec4 pr = p.stamp_pos_rad[i];
+        vec4 dk = p.stamp_dir_kind[i];
+        vec2 d = world_xz - pr.xy;
+        float rad = max(pr.z, 6.0);
+        float max_r = max(rad, dk.z) * 1.65;
+        if (dot(d, d) > max_r * max_r) continue;
+
+        float dist_norm;
+        if (dk.w > 0.5) {
+            // Oriented hunter boot print (slightly wider at forefoot, narrower at heel).
+            vec2 fwd = dk.xy;
+            vec2 right = vec2(-fwd.y, fwd.x);
+            float lx = dot(d, fwd);
+            float ly = dot(d, right);
+            float half_len = max(dk.z * 0.5, rad);
+            float arch = 1.0 - 0.14 * exp(-pow((lx / half_len) * 2.5, 2.0));
+            vec2 q = vec2(lx / half_len, ly / (rad * arch));
+            dist_norm = length(q);
+        } else {
+            // Monster paw / body trench (isotropic radial profile).
+            dist_norm = length(d) / rad;
+        }
+
+        // Subtle organic snow-crumb edge irregularity so tracks look like real packed snow.
+        float dn = dist_norm + grain * 0.22;
+
+        // Inner depression cavity (smooth flat-bottomed boot/trench impression).
+        if (dn < 1.05) {
+            float cav = 1.0 - smoothstep(0.45, 1.05, dn);
+            float target_dep = -pr.w * cav;
+            h = min(h, target_dep);
+        }
+        // Raised displaced snow rim pushed outward around the depression (only if not already carved deeper).
+        if (dn > 0.78 && dn < 1.58) {
+            float rim_u = (dn - 1.18) / 0.36;
+            float rim_bump = exp(-rim_u * rim_u * 2.2) * (pr.w * 0.44);
+            if (h > -0.18) {
+                h = max(h, min(h + rim_bump * 0.65, 0.55));
+            }
+        }
+    }
+
+    imageStore(u_snow_out, ip, vec4(clamp(h, -1.0, 0.55), 0.0, 0.0, 1.0));
+}

@@ -46,6 +46,7 @@ public:
     void clear() noexcept;
 
     [[nodiscard]] const std::vector<TrackedMonster> &large_monsters() const noexcept { return monsters_; }
+    [[nodiscard]] const std::vector<TrackedMonster> &small_monsters() const noexcept { return small_monsters_; }
     [[nodiscard]] std::uint16_t player_area() const noexcept { return player_area_; }
     [[nodiscard]] std::uint32_t player_address() const noexcept { return player_address_; }
     [[nodiscard]] std::array<float, 3> player_pos() const noexcept { return player_pos_; }
@@ -63,6 +64,7 @@ private:
     std::uint32_t player_address_ = 0;
     std::array<float, 3> player_pos_{};
     std::vector<TrackedMonster> monsters_;
+    std::vector<TrackedMonster> small_monsters_;
 };
 
 } // namespace mhf::mhfu

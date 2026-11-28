@@ -67,7 +67,7 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     }
     //   0xc2e72331 = Pokke Farm 8-frame additive water sparkle strip (du=+0.125/frame, Z_WRITE=OFF)
     add_data(0xc2e72331u, MC::WaterSparkle);
-    for (std::uint32_t h : {0x6070f000u, 0x36b1775fu, 0x399f060au, 0x5cc69a1du}) {
+    for (std::uint32_t h : {0x6070f000u, 0x36b1775fu, 0x399f060au, 0x5cc69a1du, 0xf7e6d1a1u, 0x10a06e90u}) {
         add_data(h, MC::Wood);
     }
     for (std::uint32_t h : {0x93f9e6cdu, 0xbd456c28u}) {
@@ -75,6 +75,36 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     }
     for (std::uint32_t h : {0x058ca67eu, 0x2868fc9cu, 0x4a330b66u, 0x4e45c94cu}) {
         add_data(h, MC::Foliage);
+    }
+    // Pokke Village, Pokke Farm, Snowy Mountains & Snowy Peak snowpack (opaque snow & packed-snow floors)
+    for (std::uint32_t h : {0xa958b2e2u, 0x9e313131u, 0xf5e738afu, 0x5be2af49u, 0x26e8b80bu, 0x38e5ef19u, 0x81a7dc22u,
+                            0x7382ed86u, 0xdaf171fau, 0xde8d9b04u, 0x0663beedu, 0x0bbd1a7eu,
+                            0x13cdce33u, 0x374d2237u, 0x37e6e5bau, 0x3a5c4f88u, 0x46ceab0fu, 0x58279c8du,
+                            0x61aee177u, 0x76c84131u, 0x7c893bbeu, 0x97ad8819u, 0x9ec99e3eu, 0xc31ff3bdu,
+                            0xc950a67au, 0xd1f6ae1eu,
+                            0x3069d361u, 0x4a583a08u, 0x4c3effdbu, 0x54cd8dfbu, 0x6f40cf5au, 0xa22d7880u,
+                            0xce5009feu, 0xf2cfeab2u,
+                            0x01c704cfu, 0x08412a74u, 0x0cd0ea5au, 0x227b93acu, 0x232573b3u, 0x36321728u,
+                            0x363b26ccu, 0x3772018bu, 0x496fa3f5u, 0x61aa0309u, 0x620b0f53u, 0x83765e58u,
+                            0x98ff7376u, 0x9bde3701u, 0xceec6938u, 0xcf6d6e59u, 0xf4c44c0cu, 0x55df4eb6u,
+                            0x347293f5u, 0x3f5ee034u, 0x977434fau, 0xe1540ea3u, 0x130b33cfu, 0x1b16cb5du,
+                            0x6df4a785u, 0x6f50c714u, 0x8215a9ecu, 0x8ed0da5du, 0x994ad412u, 0xc25913afu}) {
+        add_data(h, MC::Snow);
+    }
+    // Snowy Mountains Areas 3, 4 & 5 glacial/cracked-ice cave surfaces
+    for (std::uint32_t h : {0x750fec80u, 0x86f10a73u, 0x4820ebbdu, 0x3a5661d2u, 0x7625c18au}) {
+        add_data(h, MC::Ice);
+    }
+    // Campfire / torch / flame billboards (Pokke, Forest & Hills, Jungle, Volcano)
+    for (std::uint32_t h : {0x64137b4au, 0x30035d49u, 0x16144919u, 0xef42a055u}) {
+        add_data(h, MC::Fire);
+    }
+
+    // --- Volcano & Old Volcano: Molten magma rivers, lava pools & glowing fissure crusts ---
+    for (std::uint32_t h : {0xfad46838u, 0x199e285fu, 0x1a3ef7dfu, 0x393eaa8du, 0x67c5bf3fu,
+                            0x344e23dfu, 0xdd5f98cau, 0xf7ecb979u, 0x6978d657u, 0xbc4574eau,
+                            0x0930b123u, 0x971bcb5cu, 0xab7e755du, 0x165e641eu, 0x278f3116u}) {
+        add_data(h, MC::Lava);
     }
 
     // --- Jungle: Forensically verified Layer-1 river/ocean/cave water, Layer-2 additive glints, and sky/flare cards ---
@@ -92,13 +122,25 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     for (std::uint32_t h : {0x5563b924u, 0x84c1a2dau, 0x8c163b48u, 0xc6e5952cu, 0x6c090717u}) {
         add_data(h, MC::HazeIgnore);
     }
+    for (std::uint32_t h : {0x8a5659a4u, 0x9b7047bdu, 0xd0a1af47u, 0xe6213b49u, 0xbed82d4au,
+                            0x1c7c8702u, 0xa95afca0u, 0xcea4f75bu, 0x3c4ad95cu, 0x614765f5u,
+                            0x7ce0b4cdu, 0xeef19cc9u, 0x0b3674fau, 0x2418f7d3u, 0xa4976341u,
+                            0x49057e12u, 0x7da95abfu}) {
+        add_data(h, MC::Foliage);
+    }
 
-    // --- Forest & Hills: Stream/river water and sky/flare cards ---
+    // --- Forest & Hills: Stream/river water, foliage canopies, and sky/flare cards ---
     //   0x09de2e1b, 0x8199e3ba = Base Camp / river scrolling water (dv=+0.004/frame)
     //   0xa1d5b88d, 0xa9884b11 = Area 10 shallow stream & animated pool water
     //   0x89f831a6, 0x29145457 = Area 11 waterfall pool & river water
     for (std::uint32_t h : {0x09de2e1bu, 0x8199e3bau, 0xa1d5b88du, 0xa9884b11u, 0x89f831a6u, 0x29145457u}) {
         add_data(h, MC::Water);
+    }
+    for (std::uint32_t h : {0x1d5ec56au, 0x3b4db72du, 0xf4e1336au, 0x6b72aef2u, 0x7603cd6au,
+                            0xa662b4f0u, 0xfbf5a331u, 0x2d7b5cccu, 0x6bac55bau, 0xdfe024ecu,
+                            0xe422c5d5u, 0xd9188898u, 0xeadc99acu, 0x3616db33u, 0x00074bdcu,
+                            0x38446f90u}) {
+        add_data(h, MC::Foliage);
     }
     for (std::uint32_t h : {0x31d56309u, 0x7f4bc010u, 0xbee06581u, 0xc6d1373eu, 0x712622deu, 0xc372fb49u}) {
         add_data(h, MC::HazeIgnore);

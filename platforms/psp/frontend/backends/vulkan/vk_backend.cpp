@@ -186,6 +186,7 @@ struct DrawSetup {
     std::uint32_t tex_clut_hash = 0;
     bool is_skinned = false;
     bool is_additive_vfx = false;
+    bool soft_billboard = false;
 };
 
 struct FrameSlice {
@@ -240,7 +241,8 @@ private:
         return std::clamp(m, static_cast<int>(LiveSettings::kAaOff), static_cast<int>(LiveSettings::kAaTaa));
     }
     [[nodiscard]] bool want_enhanced_3d_hdr() const noexcept {
-        if (!lighting_.ready() || !live_->enhanced_lighting.load(std::memory_order_relaxed)) return false;
+        if (!lighting_.ready() || !live_->enhanced_lighting.load(std::memory_order_relaxed) ||
+            lighting_.active_is_ice_cave()) return false;
         constexpr std::uint32_t kNonFxaaMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
         return (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & kNonFxaaMask) != 0u;
     }
@@ -291,6 +293,7 @@ private:
     bool snapshot_water_bg(RenderTarget &rt, bool use_hdr);
     [[nodiscard]] bool want_vk_effect(std::uint32_t bit) const noexcept {
         return live_->enhanced_lighting.load(std::memory_order_relaxed) &&
+               !lighting_.active_is_ice_cave() &&
                (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & bit) != 0u;
     }
     void apply_draw_fx_bits(vk::DrawParams &dp, bool is_soft_particle, bool is_killcam,
@@ -942,7 +945,8 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need
     if (hdr_color_.image == VK_NULL_HANDLE || hdr_color_.width != pw || hdr_color_.height != ph) {
         retire_image(hdr_color_);
         if (!hdr_color_.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
-                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
@@ -1217,7 +1221,22 @@ void VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
 
 void VkBackend::apply_state(const gpu::Ge &ge) {
     const std::uint64_t sgen = ge.state_generation();
-    if (have_state_ && sgen == last_state_gen_) return;
+    // Only evaluate camera-facing billboard orientation on depth-tested, non-depth-writing blended draws;
+    // opaque 3D draws never split batches and hit the zero-cost sgen early-return!
+    const bool soft_regs = (ge.reg(kAlphaBlendEnable) & 1u) != 0 && (ge.reg(kZTestEnable) & 1u) != 0 &&
+                           (ge.reg(kZWriteDisable) & 1u) != 0;
+    bool soft_billboard = false;
+    if (soft_regs && (ge.reg(0x1Du) & 1u) == 0) {
+        const auto &wm_cur = ge.world_matrix().m;
+        const auto &vm_cur = ge.view_matrix().m;
+        const float c2x = vm_cur[0] * wm_cur[6] + vm_cur[3] * wm_cur[7] + vm_cur[6] * wm_cur[8];
+        const float c2y = vm_cur[1] * wm_cur[6] + vm_cur[4] * wm_cur[7] + vm_cur[7] * wm_cur[8];
+        const float c2z = vm_cur[2] * wm_cur[6] + vm_cur[5] * wm_cur[7] + vm_cur[8] * wm_cur[8];
+        const float c2xy2 = c2x * c2x + c2y * c2y;
+        const float c2z2 = c2z * c2z;
+        soft_billboard = (c2z2 > 1e-6f) && (c2xy2 < 0.01f * (c2xy2 + c2z2));
+    }
+    if (have_state_ && sgen == last_state_gen_ && soft_billboard == setup_.soft_billboard) return;
 
     DrawKey key{};
     for (std::size_t i = 0; i < kStateRegs.size(); ++i) key[i] = ge.reg(kStateRegs[i]);
@@ -1225,7 +1244,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
     key[kStateRegs.size() + 1] = ge.reg(kMaskAlpha);
 
     last_state_gen_ = sgen;
-    if (have_state_ && key == state_key_) return;
+    if (have_state_ && key == state_key_ && soft_billboard == setup_.soft_billboard) return;
     draw_batch();
     ScopedTimer prof_scope(prof_.enabled, prof_.apply_ns);
 
@@ -1527,21 +1546,22 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
         }
     }
     const auto RS = [&](std::uint32_t reg) { return key_reg(setup_.key, reg); };
+    setup_.soft_billboard = soft_billboard;
+    {
+        const auto &wm = ge.world_matrix().m;
+        const bool rot_identity =
+            std::fabs(wm[0] - 1.0f) < 1e-3f && std::fabs(wm[4] - 1.0f) < 1e-3f && std::fabs(wm[8] - 1.0f) < 1e-3f &&
+            std::fabs(wm[1]) < 1e-3f && std::fabs(wm[2]) < 1e-3f && std::fabs(wm[3]) < 1e-3f &&
+            std::fabs(wm[5]) < 1e-3f && std::fabs(wm[6]) < 1e-3f && std::fabs(wm[7]) < 1e-3f;
+        setup_rt_world_identity_ = rot_identity &&
+            std::fabs(wm[9]) < 1e-3f && std::fabs(wm[10]) < 1e-3f && std::fabs(wm[11]) < 1e-3f;
+    }
     const bool opaque_3d = !setup_.through && (RS(kClearMode) & 1u) == 0 && (RS(kZTestEnable) & 1u) != 0 &&
                            (RS(kAlphaBlendEnable) & 1u) == 0 && (RS(kZWriteDisable) & 1u) == 0 &&
                            is_shown_target(setup_.target);
     const bool want_rt = rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
     setup_is_rt_caster_ = want_rt && opaque_3d;
-    if (setup_is_rt_caster_) {
-        const auto &wm = ge.world_matrix().m;
-        setup_rt_world_identity_ =
-            std::fabs(wm[0] - 1.0f) < 1e-3f && std::fabs(wm[4] - 1.0f) < 1e-3f && std::fabs(wm[8] - 1.0f) < 1e-3f &&
-            std::fabs(wm[1]) < 1e-3f && std::fabs(wm[2]) < 1e-3f && std::fabs(wm[3]) < 1e-3f &&
-            std::fabs(wm[5]) < 1e-3f && std::fabs(wm[6]) < 1e-3f && std::fabs(wm[7]) < 1e-3f &&
-            std::fabs(wm[9]) < 1e-3f && std::fabs(wm[10]) < 1e-3f && std::fabs(wm[11]) < 1e-3f;
-    } else {
-        setup_rt_world_identity_ = false;
-    }
+    setup_rt_world_identity_ = setup_is_rt_caster_ && setup_rt_world_identity_;
     setup_is_shadow_caster_ = !want_rt && sun_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectSunShadows) &&
                               !lighting_.active_is_cave() && opaque_3d;
 }
@@ -1573,6 +1593,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     vk::DrawParams dp{};
     std::copy_n(setup.uv_xform, 4, dp.uv_xform);
     unpack_rgb(R(kTexEnvColor), dp.env_and_flags);
+    dp.env_and_flags[3] = static_cast<float>(frame_number_ % 30000u) * (1.0f / 30.0f);
     unpack_rgb(R(kFogColor), dp.fog_and_zmin);
     dp.fog_and_zmin[3] = static_cast<float>(minz);
     dp.target_size[0] = static_cast<float>(rt_w);
@@ -1595,7 +1616,13 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                                ? 1.0f
                                : 0.0f;
     const bool use_forward_water = (water_params_addr != 0u) && !clear && !setup.through;
-    dp.pbr_slots[3] = (!clear && !setup.through) ? static_cast<std::uint32_t>(setup.material_id) : 0u;
+    // Forward procedural materials (Glacial Ice parallax, Fire, Lava) stay active even when deferred IceCave is bypassed.
+    const bool want_pbr_mat = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
+                              (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
+                               LiveSettings::kVkEffectPbrMaterials) != 0u;
+    dp.pbr_slots[3] = (!clear && !setup.through)
+                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u))
+                          : 0u;
     if (wtrace_.highlight_cave_layer && wtrace_.game_area == 69u && !clear && !setup.through &&
         is_shown_target(setup.target) && setup.tex_data_hash == 0x9fb226a7u &&
         setup.tex_clut_hash == 0xf852e614u) {
@@ -1701,6 +1728,11 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
 
     pkey.mat_write = write_mat ? 1u : 0u;
     pkey.is_water = use_forward_water ? 1u : 0u;
+    pkey.spec_proc_mat = (!use_forward_water && !clear && !setup.through && textured && want_pbr_mat &&
+                          (mat_cls == MaterialClass::Ice || mat_cls == MaterialClass::Fire ||
+                           mat_cls == MaterialClass::Lava))
+                             ? 1u
+                             : 0u;
     pkey.blend_enable = blend_en ? 1u : 0u;
     pkey.color_op = static_cast<std::uint8_t>(blend_eq.colorBlendOp);
     pkey.src_factor = static_cast<std::uint8_t>(blend_eq.srcColorBlendFactor);
@@ -1720,9 +1752,15 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     const std::uint32_t sy2 = std::min((R(kScissor2) >> 10u) & 0x3FFu, rt_h - 1u);
     VkRect2D scissor{{0, 0}, {0, 0}};
     if (sx1 <= sx2 && sy1 <= sy2) {
-        scissor.offset = {static_cast<std::int32_t>(sx1) * scale_, static_cast<std::int32_t>(sy1) * scale_};
-        scissor.extent = {(sx2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_),
-                          (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(scale_)};
+        if (reflection_replay) {
+            scissor.offset = {static_cast<std::int32_t>(sx1) * scale_ / 2, static_cast<std::int32_t>(sy1) * scale_ / 2};
+            scissor.extent = {std::max(1u, (sx2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_) / 2u),
+                              std::max(1u, (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(scale_) / 2u)};
+        } else {
+            scissor.offset = {static_cast<std::int32_t>(sx1) * scale_, static_cast<std::int32_t>(sy1) * scale_};
+            scissor.extent = {(sx2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_),
+                              (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(scale_)};
+        }
     }
     if (!cache.has_scissor || scissor.offset.x != cache.scissor.offset.x || scissor.offset.y != cache.scissor.offset.y ||
         scissor.extent.width != cache.scissor.extent.width || scissor.extent.height != cache.scissor.extent.height) {
@@ -1848,7 +1886,7 @@ void VkBackend::draw_batch() {
                 lit_3d_this_frame_ = true;
             }
             main_3d_finished_ = true;
-            if (!captured_clean_3d_) {
+            if (!main_rt_skipped && !captured_clean_3d_) {
                 capture_clean_3d_snapshot(rt);
             }
         }
@@ -1857,18 +1895,19 @@ void VkBackend::draw_batch() {
     const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
     const std::uint32_t bm_raw = R(kBlendMode);
     const bool is_add_blend = is_water_overlay_blend(R(kAlphaBlendEnable), bm_raw, R(kBlendFixedB));
-    const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections);
+    const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
+                                   !lighting_.active_is_snowy_peak();
     const bool is_water_surf = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater ||
                                 mat_cls == MaterialClass::CutoutPuddle);
     const bool is_water_sparkle = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                   mat_cls == MaterialClass::WaterSparkle && is_add_blend;
+    // Only apply Soft Particles to unculled camera-facing billboards (MV col 2 aligned to view +-Z),
+    // never to world-space terrain/floor/cave transition layers!
     const bool is_soft_particle = !clear && !setup_.through && is_shown_target(setup_.target) &&
-                                  !is_water_surf && !is_water_sparkle &&
-                                  (R(kAlphaBlendEnable) & 1u) != 0 && (R(kZTestEnable) & 1u) != 0 &&
-                                  (R(kZWriteDisable) & 1u) != 0 &&
+                                  !is_water_surf && !is_water_sparkle && setup_.soft_billboard &&
                                   want_vk_effect(LiveSettings::kVkEffectSoftParticles);
-    if (is_soft_particle && !main_depth_snapped_) {
+    if (!main_rt_skipped && is_soft_particle && !main_depth_snapped_) {
         snapshot_soft_depth(rt);
         main_depth_snapped_ = true;
     }
@@ -1903,7 +1942,15 @@ void VkBackend::draw_batch() {
             water_params_addr = main_water_params_addr_;
         }
     }
-    begin_target_pass(rt, use_main_msaa, use_main_hdr);
+    // When 120+ Hz frame-gen is actively presenting interp_rt_, skip rasterizing the discarded 5th pass
+    // (clear, 3D, AND HUD) into main_rt so the CPU display list overlaps 100% in parallel with the GPU!
+    const bool skip_main_3d_draw =
+        main_rt_skipped && is_shown_target(setup_.target) && !setup_.self_sampled;
+    if (!skip_main_3d_draw) {
+        begin_target_pass(rt, use_main_msaa, use_main_hdr);
+    } else {
+        rt.last_draw = frame_number_;
+    }
 
     // Quest HUD detection, HUD scaling, and widescreen 2D aspect preservation (single tight pass).
     float hud_scale = 1.0f, hud_ax = 0.0f, hud_ay = 0.0f;
@@ -1956,34 +2003,36 @@ void VkBackend::draw_batch() {
         }
     }
 
-    FrameSlice &f = frames_[frame_slot_];
-    const std::size_t vbytes = batch_.size() * sizeof(GpuVertex);
-    auto vslice = f.vertices.allocate(vbytes, 16);
-    if (!vslice.ptr) {
-        batch_.clear();
-        return;
+    if (!skip_main_3d_draw) {
+        FrameSlice &f = frames_[frame_slot_];
+        const std::size_t vbytes = batch_.size() * sizeof(GpuVertex);
+        auto vslice = f.vertices.allocate(vbytes, 16);
+        if (!vslice.ptr) {
+            batch_.clear();
+            return;
+        }
+        std::memcpy(vslice.ptr, batch_.data(), vbytes);
+
+        VkCommandBuffer cmd = f.cmd;
+        VkDeviceAddress params_addr = 0;
+        const bool apply_main_taa_jitter = main_taa_jitter_set_ && !clear && !setup_.through && is_shown_target(setup_.target);
+        if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, active_pass_msaa_, active_pass_hdr_,
+                                apply_main_taa_jitter ? main_taa_jitter_ndc_[0] : 0.0f,
+                                apply_main_taa_jitter ? main_taa_jitter_ndc_[1] : 0.0f,
+                                apply_main_taa_jitter ? -0.5f : 0.0f,
+                                params_addr, main_pass_state_, water_params_addr)) {
+            batch_.clear();
+            return;
+        }
+
+        const VkDeviceSize voff = vslice.offset;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &f.vertices.buffer, &voff);
+
+        vk::DrawPush push{params_addr, 0u};
+        vkCmdPushConstants(cmd, pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(push), &push);
+        vkCmdDraw(cmd, static_cast<std::uint32_t>(batch_.size()), 1, 0, 0);
     }
-    std::memcpy(vslice.ptr, batch_.data(), vbytes);
-
-    VkCommandBuffer cmd = f.cmd;
-    VkDeviceAddress params_addr = 0;
-    const bool apply_main_taa_jitter = main_taa_jitter_set_ && !clear && !setup_.through && is_shown_target(setup_.target);
-    if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, active_pass_msaa_, active_pass_hdr_,
-                            apply_main_taa_jitter ? main_taa_jitter_ndc_[0] : 0.0f,
-                            apply_main_taa_jitter ? main_taa_jitter_ndc_[1] : 0.0f,
-                            apply_main_taa_jitter ? -0.5f : 0.0f,
-                            params_addr, main_pass_state_, water_params_addr)) {
-        batch_.clear();
-        return;
-    }
-
-    const VkDeviceSize voff = vslice.offset;
-    vkCmdBindVertexBuffers(cmd, 0, 1, &f.vertices.buffer, &voff);
-
-    vk::DrawPush push{params_addr, 0u};
-    vkCmdPushConstants(cmd, pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0, sizeof(push), &push);
-    vkCmdDraw(cmd, static_cast<std::uint32_t>(batch_.size()), 1, 0, 0);
 
     if (subframes_ > 1) {
         if (setup_.self_sampled) cur_snap_.unblendable = true;
@@ -3499,19 +3548,22 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
 
     const VkFormat col_fmt = (use_hdr && hdr_color_.image != VK_NULL_HANDLE) ? VK_FORMAT_B10G11R11_UFLOAT_PACK32
                                                                               : VK_FORMAT_R8G8B8A8_UNORM;
-    if (water_bg_color_.image == VK_NULL_HANDLE || water_bg_color_.width != src_col.width ||
-        water_bg_color_.height != src_col.height || water_bg_color_.format != col_fmt) {
+    // Half-res reflection snapshot & replay (4x lower fillrate/bandwidth, visually identical under water waves!).
+    const std::uint32_t rw = std::max(1u, src_col.width / 2u);
+    const std::uint32_t rh = std::max(1u, src_col.height / 2u);
+    if (water_bg_color_.image == VK_NULL_HANDLE || water_bg_color_.width != rw ||
+        water_bg_color_.height != rh || water_bg_color_.format != col_fmt) {
         retire_image(water_bg_color_);
-        if (!water_bg_color_.create(ctx_, &descriptors_, src_col.width, src_col.height, col_fmt,
+        if (!water_bg_color_.create(ctx_, &descriptors_, rw, rh, col_fmt,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                     VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
     }
-    if (water_bg_depth_.image == VK_NULL_HANDLE || water_bg_depth_.width != rt.depth.width ||
-        water_bg_depth_.height != rt.depth.height) {
+    if (water_bg_depth_.image == VK_NULL_HANDLE || water_bg_depth_.width != rw ||
+        water_bg_depth_.height != rh) {
         retire_image(water_bg_depth_);
-        if (!water_bg_depth_.create(ctx_, &descriptors_, rt.depth.width, rt.depth.height, VK_FORMAT_D32_SFLOAT,
+        if (!water_bg_depth_.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                     VK_IMAGE_ASPECT_DEPTH_BIT)) {
             return false;
@@ -3527,19 +3579,21 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     transition_resource(water_bg_depth_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
-    VkImageCopy cp_c{};
-    cp_c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    cp_c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    cp_c.extent = {src_col.width, src_col.height, 1};
-    vkCmdCopyImage(frames_[frame_slot_].cmd, src_col.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   water_bg_color_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp_c);
+    VkImageBlit bl_c{};
+    bl_c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl_c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl_c.srcOffsets[1] = {static_cast<std::int32_t>(src_col.width), static_cast<std::int32_t>(src_col.height), 1};
+    bl_c.dstOffsets[1] = {static_cast<std::int32_t>(rw), static_cast<std::int32_t>(rh), 1};
+    vkCmdBlitImage(frames_[frame_slot_].cmd, src_col.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   water_bg_color_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl_c, VK_FILTER_LINEAR);
 
-    VkImageCopy cp_d{};
-    cp_d.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-    cp_d.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-    cp_d.extent = {rt.depth.width, rt.depth.height, 1};
-    vkCmdCopyImage(frames_[frame_slot_].cmd, rt.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   water_bg_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp_d);
+    VkImageBlit bl_d{};
+    bl_d.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    bl_d.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    bl_d.srcOffsets[1] = {static_cast<std::int32_t>(rt.depth.width), static_cast<std::int32_t>(rt.depth.height), 1};
+    bl_d.dstOffsets[1] = {static_cast<std::int32_t>(rw), static_cast<std::int32_t>(rh), 1};
+    vkCmdBlitImage(frames_[frame_slot_].cmd, rt.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   water_bg_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl_d, VK_FILTER_NEAREST);
 
     transition_resource(water_bg_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -3649,6 +3703,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     const std::uint32_t mask = live_->vulkan_effects_mask.load(std::memory_order_relaxed);
     constexpr std::uint32_t kNonFxaaLightingMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
     const bool want_lighting = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
+                               !lighting_.active_is_ice_cave() &&
                                ((mask & kNonFxaaLightingMask) != 0u);
     const bool want_fxaa = (aa == LiveSettings::kAaFxaa);
     const bool want_taa = (aa == LiveSettings::kAaTaa);
@@ -4345,7 +4400,8 @@ void VkBackend::render_interpolated_subframe(float phase) {
     bool interp_depth_snapped = false;
     bool interp_water_snapped = false;
     VkDeviceAddress interp_water_params_addr = 0u;
-    const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections);
+    const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
+                                   !lighting_.active_is_snowy_peak();
 
     std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> interp_vlights{};
     std::uint32_t interp_vl_count = 0u;
@@ -4402,11 +4458,13 @@ void VkBackend::render_interpolated_subframe(float phase) {
     // Seed the reflection source at the original water boundary, then add later
     // depth-writing geometry using the same interpolated vertices as the main scene.
     const auto replay_reflection_scene = [&](auto first) {
+        const std::uint32_t rw = water_bg_color_.width;
+        const std::uint32_t rh = water_bg_color_.height;
         if (pass_hdr) {
             if (water_replay_mat_.image == VK_NULL_HANDLE ||
-                water_replay_mat_.width != pw || water_replay_mat_.height != ph) {
+                water_replay_mat_.width != rw || water_replay_mat_.height != rh) {
                 retire_image(water_replay_mat_);
-                if (!water_replay_mat_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8_UINT,
+                if (!water_replay_mat_.create(ctx_, nullptr, rw, rh, VK_FORMAT_R8_UINT,
                                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return;
             }
             if (water_replay_mat_.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
@@ -4446,9 +4504,12 @@ void VkBackend::render_interpolated_subframe(float phase) {
         reflection_depth.resolveMode = VK_RESOLVE_MODE_NONE;
         reflection_depth.resolveImageView = VK_NULL_HANDLE;
         auto reflection_pass = ri;
+        reflection_pass.renderArea = {{0, 0}, {rw, rh}};
         reflection_pass.pColorAttachments = reflection_colors.data();
         reflection_pass.pDepthAttachment = &reflection_depth;
         vkCmdBeginRendering(f.cmd, &reflection_pass);
+        VkViewport vp_refl{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
+        vkCmdSetViewport(f.cmd, 0, 1, &vp_refl);
         interp_state.reset();
 
         for (auto it = first; it != blend_older_.batches.end(); ++it) {
@@ -4487,10 +4548,9 @@ void VkBackend::render_interpolated_subframe(float phase) {
         const bool is_water_sparkle = !clear && !rb.setup.through &&
                                       mat_cls == MaterialClass::WaterSparkle && is_add_blend;
 
-        // Snapshot opaque 3D depth once before depth-tested non-depth-writing blended particles (Soft Particles!).
+        // Snapshot opaque 3D depth once before depth-tested non-depth-writing camera-facing billboards (Soft Particles!).
         const bool is_soft_particle = !clear && !rb.setup.through && !is_water_surf && !is_water_sparkle &&
-                                      (R(kAlphaBlendEnable) & 1u) != 0 && (R(kZTestEnable) & 1u) != 0 &&
-                                      (R(kZWriteDisable) & 1u) != 0 &&
+                                      rb.setup.soft_billboard &&
                                       want_vk_effect(LiveSettings::kVkEffectSoftParticles);
         if (is_soft_particle && !interp_depth_snapped) {
             vkCmdEndRendering(f.cmd);

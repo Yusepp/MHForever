@@ -77,6 +77,7 @@ struct GePipelineKey {
     std::uint8_t hdr_3d{0};
     std::uint8_t mat_write{1};
     std::uint8_t is_water{0};
+    std::uint8_t spec_proc_mat{0};
     std::uint8_t blend_enable{0};
     std::uint8_t color_op{0};
     std::uint8_t src_factor{1};
@@ -95,7 +96,8 @@ struct GePipelineKey {
                                         (static_cast<std::uint64_t>(is_water & 1u) << 7u);
         return spec_bits | (static_cast<std::uint64_t>(blend_enable) << 8u) |
                (static_cast<std::uint64_t>(color_op) << 16u) | (static_cast<std::uint64_t>(src_factor) << 24u) |
-               (static_cast<std::uint64_t>(dst_factor) << 32u) | (static_cast<std::uint64_t>(color_mask) << 40u);
+               (static_cast<std::uint64_t>(dst_factor) << 32u) | (static_cast<std::uint64_t>(color_mask) << 40u) |
+               (static_cast<std::uint64_t>(spec_proc_mat & 1u) << 48u);
     }
 };
 
@@ -112,6 +114,7 @@ struct Pipelines {
     VkShaderModule ge_frag = VK_NULL_HANDLE;
     VkShaderModule ge_water_frag = VK_NULL_HANDLE;
     VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    // 32-bit B10G11R11_UFLOAT_PACK32: half the memory bandwidth of RGBA16F for locked 120 FPS SDR on iGPUs!
     VkFormat hdr_color_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     VkFormat mat_id_format = VK_FORMAT_R8_UINT;
     VkFormat gbuf_format = VK_FORMAT_R8G8B8A8_UNORM;

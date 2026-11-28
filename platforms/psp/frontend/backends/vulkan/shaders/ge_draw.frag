@@ -37,6 +37,7 @@ layout(constant_id = 1) const uint kSpecTextured = 1u;
 layout(constant_id = 2) const uint kSpecAlphaTest = 1u;
 layout(constant_id = 3) const uint kSpecZRange = 0u;
 layout(constant_id = 4) const uint kSpecHdr = 0u;
+layout(constant_id = 5) const uint kSpecProcMat = 0u;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_color;
@@ -57,6 +58,64 @@ bool alpha_compare(uint f, uint a, uint b) {
     if (f == 5u) return a <= b;
     if (f == 6u) return a > b;
     return a >= b;
+}
+
+// Step 4 procedural Fire & Lava helpers (fast value noise, 2-octave FBM, Voronoi crust cracks, Planckian blackbody).
+vec2 hash22_mat(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash22_mat(i).x;
+    float b = hash22_mat(i + vec2(1.0, 0.0)).x;
+    float c = hash22_mat(i + vec2(0.0, 1.0)).x;
+    float d = hash22_mat(i + vec2(1.0, 1.0)).x;
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm2(vec2 p) {
+    return 0.65 * vnoise2(p) + 0.35 * vnoise2(p * 2.03 + vec2(17.1, 31.7));
+}
+
+// Fast 3x3 cellular edge-distance approximation (f2 - f1) for glowing lava crust cracks.
+float voronoi_crack_dist(vec2 x, float t) {
+    vec2 n = floor(x);
+    vec2 f = fract(x);
+    float d1 = 8.0;
+    float d2 = 8.0;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            vec2 g = vec2(float(i), float(j));
+            vec2 o = hash22_mat(n + g);
+            o = 0.5 + 0.42 * sin(t * 0.45 + 6.2831853 * o);
+            vec2 r = g + o - f;
+            float d = dot(r, r);
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+            } else if (d < d2) {
+                d2 = d;
+            }
+        }
+    }
+    return sqrt(d2) - sqrt(d1);
+}
+
+// Planckian-inspired blackbody thermal ramp: dark crimson -> molten orange -> bright gold -> white-hot HDR core.
+vec3 blackbody_hdr(float heat, bool is_hdr) {
+    float h = clamp(heat, 0.0, 1.6);
+    vec3 col;
+    col.r = smoothstep(0.05, 0.42, h);
+    col.g = smoothstep(0.28, 0.88, h);
+    col.b = smoothstep(0.72, 1.35, h);
+    float boost = is_hdr ? mix(0.65, 2.65, smoothstep(0.25, 1.35, h))
+                         : mix(0.65, 1.15, smoothstep(0.25, 1.25, h));
+    return col * boost;
 }
 
 void main() {
@@ -169,6 +228,137 @@ void main() {
                 c.rgb += em * (kSpecHdr != 0u ? 1.45 : 0.85);
             }
         }
+        // Step 4: Forward In-Place Multi-Layer Parallax Glacial Ice (mat_id == 4) — inspired by MHW: Iceborne / GoW.
+        // Runs directly in the forward pass on smooth interpolated vertex normals so vertex-alpha floor/wall
+        // transitions stay 100% seamless with zero deferred depth-normal faceting or sawtooth artifacts!
+        if (kSpecProcMat != 0u && kSpecTextured != 0u && ((p.pbr_slots.w & 0x400u) != 0u) && mat_id == 4u && p.pbr_slots.y == 0u) {
+            vec3 N = (v_has_normal > 0.5) ? normalize(v_normal) : vec3(0.0, 0.0, 1.0);
+            vec3 V = vec3(0.0, 0.0, 1.0);
+            float ndotv = clamp(dot(N, V), 0.05, 1.0);
+            float luma = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+            // Keep bright powdery frost/snow dust matte; give bare translucent ice full parallax depth & sheen.
+            float bare_ice = (1.0 - smoothstep(0.62, 0.88, luma)) * smoothstep(0.04, 0.18, luma);
+
+            // Screen-space cotangent frame -> refract view ray (IOR_ice = 1.31, eta = 0.763) into UV space.
+            vec3 dp1 = dFdx(vec3(gl_FragCoord.xy, gl_FragCoord.z * 65535.0));
+            vec3 dp2 = dFdy(vec3(gl_FragCoord.xy, gl_FragCoord.z * 65535.0));
+            vec2 duv1 = dFdx(v_uv);
+            vec2 duv2 = dFdy(v_uv);
+            vec3 dp2perp = cross(dp2, N);
+            vec3 dp1perp = cross(N, dp1);
+            vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+            vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+            float tb_len2 = max(dot(T, T), dot(B, B));
+            vec2 par_uv = vec2(0.0);
+            vec3 N_micro = N;
+            if (tb_len2 > 1e-8) {
+                float invmax = inversesqrt(tb_len2);
+                vec3 Tn = T * invmax;
+                vec3 Bn = B * invmax;
+                vec3 R_in = refract(-V, N, 0.763);
+                par_uv = clamp(vec2(dot(R_in, Tn), dot(R_in, Bn)) * 0.075, vec2(-0.055), vec2(0.055));
+                // KHD-derived micro-relief normal from hardware luminance derivatives (0 extra texture fetches):
+                // makes every hand-painted crack edge and frost ridge catch directional glints.
+                float gx = clamp(dFdx(luma) * 3.2, -0.38, 0.38);
+                float gy = clamp(dFdy(luma) * 3.2, -0.38, 0.38);
+                N_micro = normalize(N - Tn * (gx * 0.58) - Bn * (gy * 0.58));
+            }
+
+            // Three refracted virtual depth layers of the real KHD texture with Beer-Lambert glacial absorption
+            // plus subtle physical RGB chromatic dispersion (IOR 1.307..1.314) on the deepest interior layer.
+            vec3 t_d1 = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                v_uv + par_uv * 0.35, p.jitter_and_lod.z).rgb * v_color.rgb;
+            vec3 t_d2 = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                v_uv + par_uv * 0.75, p.jitter_and_lod.z).rgb * v_color.rgb;
+            float t_d3r = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                  v_uv + par_uv * 1.16, p.jitter_and_lod.z).r * v_color.r;
+            float t_d3g = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                  v_uv + par_uv * 1.24, p.jitter_and_lod.z).g * v_color.g;
+            float t_d3b = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                  v_uv + par_uv * 1.32, p.jitter_and_lod.z).b * v_color.b;
+            vec3 t_d3 = vec3(t_d3r, t_d3g, t_d3b);
+            vec3 interior = t_d1 * vec3(0.66, 0.90, 0.99) * 0.48
+                          + t_d2 * vec3(0.36, 0.78, 0.96) * 0.32
+                          + t_d3 * vec3(0.14, 0.56, 0.86) * 0.20;
+
+            // Domain-warped, sparse organic internal stress veins + delicate trapped air-bubble flecks (zero grid look).
+            vec2 warp = vec2(fbm2(v_uv * 2.4 + par_uv * 1.8),
+                             fbm2(v_uv * 2.4 + par_uv * 1.8 + vec2(5.2, 1.3))) - 0.5;
+            float patch_m = smoothstep(0.46, 0.78, fbm2(v_uv * 1.5 + par_uv * 2.2));
+            float cd1 = voronoi_crack_dist(v_uv * 4.2 + par_uv * 3.5 + warp * 1.65, 0.0);
+            float cd2 = voronoi_crack_dist(v_uv * 7.8 + par_uv * 6.5 - warp * 1.35 + vec2(3.7, 8.1), 0.0);
+            float crack1 = (1.0 - smoothstep(0.008, 0.055, cd1)) * patch_m;
+            float crack2 = (1.0 - smoothstep(0.008, 0.050, cd2)) * patch_m;
+            float bubbles = smoothstep(0.78, 0.95, fbm2(v_uv * 24.0 + par_uv * 9.0 + warp * 0.6));
+            interior += vec3(0.62, 0.90, 1.00) * (crack1 * 0.09)
+                      + vec3(0.28, 0.74, 0.96) * (crack2 * 0.07)
+                      + vec3(0.74, 0.93, 1.00) * (bubbles * 0.06);
+
+            // Composite translucent interior underneath surface frost without altering c.a.
+            c.rgb = mix(c.rgb, interior, bare_ice * 0.42);
+
+            // Dual-lobe OpenPBR/Frostbite glazed ice specular + Schlick dielectric Fresnel (F0 = 0.018):
+            // sharp clearcoat glint on bare polished black ice + broad soft frosted sheen on textured ridges.
+            vec3 N_fres = normalize(mix(N, N_micro, 0.55));
+            float ndotv_m = clamp(dot(N_fres, V), 0.05, 1.0);
+            float fres = 0.018 + (1.0 - 0.018) * pow(1.0 - ndotv_m, 4.0);
+            vec3 L_cave1 = normalize(vec3(0.22, 0.86, 0.46));
+            vec3 L_cave2 = normalize(vec3(-0.34, 0.70, 0.62));
+            vec3 H1 = normalize(L_cave1 + V);
+            vec3 H2 = normalize(L_cave2 + V);
+            float coat_spec = (pow(clamp(dot(N_micro, H1), 0.0, 1.0), 96.0) * 0.24
+                             + pow(clamp(dot(N_micro, H2), 0.0, 1.0), 72.0) * 0.14) * (bare_ice * bare_ice);
+            float frost_spec = pow(clamp(dot(N, H1), 0.0, 1.0), 18.0) * (0.04 + 0.07 * bare_ice);
+
+            // Ultra-fine crystalline micro-glints along the frost-to-ice border (view-dependent shimmer, zero noise).
+            vec2 gcell = floor(v_uv * 165.0);
+            vec2 grnd = hash22_mat(gcell) * 2.0 - 1.0;
+            vec3 N_crys = normalize(N_micro + vec3(grnd * 0.42, 0.0));
+            float frost_rim = smoothstep(0.28, 0.62, luma) * (1.0 - smoothstep(0.76, 0.94, luma));
+            float crys_glint = pow(clamp(dot(N_crys, H1), 0.0, 1.0), 128.0) * frost_rim * 0.22;
+
+            c.rgb += vec3(0.50, 0.79, 0.97) * (fres * (0.14 + 0.28 * bare_ice))
+                   + vec3(0.84, 0.95, 1.00) * (coat_spec + crys_glint)
+                   + vec3(0.68, 0.88, 0.98) * frost_spec;
+        }
+        // Step 4: In-Place Procedural Fire (8) & Lava (9) Upgrade — locked to MHFU's exact 3D billboards/meshes,
+        // emitting physically-inspired blackbody HDR cores (>1.0) that naturally feed Karis bloom.
+        if (kSpecProcMat != 0u && kSpecTextured != 0u && ((p.pbr_slots.w & 0x400u) != 0u) && (mat_id == 8u || mat_id == 9u)) {
+            float t_anim = p.env_and_flags.w;
+            if (mat_id == 8u) {
+                // Fire (campfires, torches, fireballs, flame breath): upward-scrolling 2-octave FBM UV turbulence
+                // faded cleanly near UV borders so billboard quads never clip or seam.
+                vec2 fuv = fract(v_uv);
+                float edge = min(min(fuv.x, 1.0 - fuv.x), min(fuv.y, 1.0 - fuv.y));
+                float edge_fade = smoothstep(0.02, 0.18, edge);
+                vec2 turb_p = v_uv * 5.5 + vec2(0.0, t_anim * 2.8);
+                vec2 warp = vec2(fbm2(turb_p) - 0.5, fbm2(turb_p + vec2(4.3, 9.1)) - 0.5);
+                vec4 tw = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                  v_uv + warp * (0.032 * edge_fade), p.jitter_and_lod.z);
+                float flicker = 0.88 + 0.24 * fbm2(v_uv * 7.0 + vec2(t_anim * 1.3, t_anim * 4.2));
+                float luma = dot(tw.rgb, vec3(0.30, 0.55, 0.15));
+                float warm = clamp((tw.r - tw.b * 0.65) * 1.4, 0.0, 1.0);
+                float heat = clamp(luma * (0.85 + 0.55 * warm) * flicker, 0.0, 1.5);
+                vec3 bb = blackbody_hdr(heat, kSpecHdr != 0u);
+                float fire_w = smoothstep(0.10, 0.55, luma) * (0.45 + 0.55 * warm);
+                c.rgb = mix(c.rgb, bb * max(v_color.rgb, vec3(0.35)), clamp(fire_w * 0.78, 0.0, 0.85));
+            } else {
+                // Lava (Volcano magma rivers/pools): convective domain-warped Voronoi crust cracks over
+                // incandescent blackbody veins, preserving MHFU's cooled basalt crust & rock banks.
+                vec2 q = vec2(fbm2(v_uv * 3.2 + vec2(t_anim * 0.07, -t_anim * 0.05)),
+                              fbm2(v_uv * 3.2 + vec2(5.2, 1.3) - vec2(t_anim * 0.05, t_anim * 0.06)));
+                vec2 warped = v_uv * 4.5 + (q - 0.5) * 1.15;
+                float crack_d = voronoi_crack_dist(warped, t_anim);
+                float vein = 1.0 - smoothstep(0.02, 0.26, crack_d);
+                float orig_molten = smoothstep(0.10, 0.62, c.r - c.b * 0.65);
+                float pulse = 0.90 + 0.18 * sin(t_anim * 1.6 + q.x * 6.283);
+                float heat = clamp((orig_molten * 0.75 + vein * (0.55 + 0.45 * orig_molten)) * pulse, 0.0, 1.45);
+                vec3 lava_bb = blackbody_hdr(heat, kSpecHdr != 0u);
+                vec3 crust = c.rgb * mix(0.45, 0.92, 1.0 - vein * 0.5);
+                float glow_mix = clamp(vein * 0.65 + orig_molten * 0.50, 0.0, 1.0);
+                c.rgb = mix(crust, lava_bb, glow_mix * (0.35 + 0.65 * orig_molten));
+            }
+        }
         // The footstep splash / water ring occupies one tile in the shared effect atlas:
         // crisp sunlit spray highlight & slightly fuller droplet presence (SDR-safe).
         if ((p.pbr_slots.w & 0x200u) != 0u &&
@@ -208,16 +398,21 @@ void main() {
             ivec2 dip = clamp(ivec2(gl_FragCoord.xy), ivec2(0), dsize - ivec2(1));
             float scene_d = texelFetch(u_textures[soft_depth_slot], dip, 0).r;
             if (scene_d < 0.99992) {
-                // Perspective depth delta scales with (1 - d)^2; scale fade smoothly across view distance.
-                float inv_z = max(1.0 - gl_FragCoord.z, 0.002);
-                float fade_range = p.zmax_pad.y * inv_z;
-                float diff = scene_d - gl_FragCoord.z;
-                float soft_fade = clamp(diff / max(fade_range, 1e-6), 0.0, 1.0);
-                soft_fade = soft_fade * soft_fade * (3.0 - 2.0 * soft_fade);
-                if ((bits & 0x200u) != 0u) {
-                    c.rgb *= soft_fade; // additive (ONE+ONE) fire/sparks
+                // Camera-facing billboards have near-zero screen-space depth slope (constant Z across the quad);
+                // angled floor/wall/cave transition meshes have large depth slope (> 4e-5) and must never be erased!
+                vec2 dz_frag = vec2(dFdx(gl_FragCoord.z), dFdy(gl_FragCoord.z));
+                if (length(dz_frag) < 3e-6) {
+                    // Perspective depth delta scales with (1 - d)^2; scale fade smoothly across view distance.
+                    float inv_z = max(1.0 - gl_FragCoord.z, 0.002);
+                    float fade_range = p.zmax_pad.y * inv_z;
+                    float diff = scene_d - gl_FragCoord.z;
+                    float soft_fade = clamp(diff / max(fade_range, 1e-6), 0.0, 1.0);
+                    soft_fade = soft_fade * soft_fade * (3.0 - 2.0 * soft_fade);
+                    if ((bits & 0x200u) != 0u) {
+                        c.rgb *= soft_fade; // additive (ONE+ONE) fire/sparks
+                    }
+                    c.a *= soft_fade;
                 }
-                c.a *= soft_fade;
             }
         }
         // Color only the surviving fragments of the traced cave layer.
@@ -235,8 +430,16 @@ void main() {
     if ((mat_id == 1u || mat_id == 2u) && c.a < 0.05) {
         discard;
     }
+    // If an explicit moddable PBR roughness/metallic map (_r) is bound on Snow/Ice/Metal/Wood,
+    // clear the procedural MaterialClass nibble so lighting_composite.comp never double-shades modded PBR packs.
+    uint out_mat = mat_id;
+    if (kSpecClear == 0u && kSpecTextured != 0u && mat_id >= 3u && mat_id <= 6u) {
+        if (pc.params.items[pc.draw_idx].pbr_slots.y != 0u) {
+            out_mat = 0u;
+        }
+    }
     // Pack MaterialClass (low 4 bits) + surface opacity (high 4 bits, 0..15) into the single R8_UINT byte
     // so water reflections & ripples fade smoothly along vertex-alpha shorelines with zero hard quad edges!
     uint a4 = uint(clamp(c.a, 0.0, 1.0) * 15.0 + 0.5);
-    o_mat_id = (mat_id & 0xFu) | (a4 << 4u);
+    o_mat_id = (out_mat & 0xFu) | (a4 << 4u);
 }

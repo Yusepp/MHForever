@@ -35,9 +35,9 @@ constexpr BiomePreset kBiomePresets[] = {
     // SnowyPeak (high slopes Areas 6-8 & Peak)
     {{0.68f, 0.80f, 0.98f}, 0.56f, {0.82f, 0.89f, 0.98f}, 0.00046f, {0.92f, 0.97f, 1.00f}, 0.24f,
      0.85f, 0.24f, 0.17f, 0.14f, {0.84f, 0.91f, 1.00f}, 0.11f, 0.19f, 44.0f, 0.54f, 0.16f, 0.04f},
-    // IceCave (Snowy Mountains Areas 3-5)
-    {{0.62f, 0.78f, 0.96f}, 0.68f, {0.34f, 0.46f, 0.58f}, 0.00034f, {0.78f, 0.92f, 1.00f}, 0.00f,
-     0.76f, 0.32f, 0.12f, 0.09f, {0.46f, 0.66f, 0.82f}, 0.10f, 0.22f, 48.0f, 0.36f, 0.38f, 0.06f},
+    // IceCave (Snowy Mountains Areas 3-5) — restrained key/hemi so low-poly cave trim never facets
+    {{0.62f, 0.78f, 0.96f}, 0.64f, {0.34f, 0.46f, 0.58f}, 0.00034f, {0.78f, 0.92f, 1.00f}, 0.00f,
+     0.76f, 0.32f, 0.12f, 0.03f, {0.46f, 0.66f, 0.82f}, 0.04f, 0.18f, 44.0f, 0.30f, 0.34f, 0.06f},
     // CozyIndoor (Pokke Hall, House, Kitchen)
     {{0.76f, 0.70f, 0.66f}, 0.68f, {0.32f, 0.26f, 0.22f}, 0.00022f, {1.00f, 0.84f, 0.62f}, 0.00f,
      0.75f, 0.30f, 0.09f, 0.08f, {0.56f, 0.38f, 0.22f}, 0.09f, 0.13f, 32.0f, 0.34f, 0.36f, 0.05f},
@@ -120,7 +120,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &storage_layout_) != VK_SUCCESS) return false;
 
-    constexpr std::uint32_t kTotalSets = 17u + static_cast<std::uint32_t>(kSceneSetCount);
+    constexpr std::uint32_t kTotalSets = 19u + static_cast<std::uint32_t>(kSceneSetCount);
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kTotalSets, 1, &ps};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &storage_pool_) != VK_SUCCESS) return false;
@@ -147,8 +147,10 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     hiz_sets_[2] = sets[14];
     hiz_sets_[3] = sets[15];
     water_ssr_set_ = sets[16];
+    snow_sets_[0] = sets[17];
+    snow_sets_[1] = sets[18];
     for (std::size_t i = 0; i < kSceneSetCount; ++i) {
-        scene_sets_[i] = sets[17 + i];
+        scene_sets_[i] = sets[19 + i];
     }
     scene_set_cursor_ = 0;
 
@@ -245,6 +247,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     taa_pipe_ = make_pipe(shaders::kTaaResolveCompSpv);
     hiz_pipe_ = make_pipe(shaders::kHiZGenCompSpv);
     water_ssr_pipe_ = make_pipe_layout(shaders::kWaterSsrCompSpv, comp_pipe_layout_, nullptr);
+    snow_deform_pipe_ = make_pipe(shaders::kSnowDeformCompSpv);
 
     // Build fast zone & biome lookup tables from LiveSettings (supports MHFU zones + graceful MHF1 fallback).
     if (live && !live->shadow_zone_names.empty()) {
@@ -323,6 +326,9 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     taa_hist_[0].destroy(ctx, desc);
     taa_hist_[1].destroy(ctx, desc);
     taa_hist_valid_ = false;
+    snow_tex_[0].destroy(ctx, desc);
+    snow_tex_[1].destroy(ctx, desc);
+    snow_valid_ = false;
     auto kill_pipe = [&](VkPipeline &p) {
         if (p != VK_NULL_HANDLE) {
             vkDestroyPipeline(ctx.device, p, nullptr);
@@ -343,6 +349,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(taa_pipe_);
     kill_pipe(hiz_pipe_);
     kill_pipe(water_ssr_pipe_);
+    kill_pipe(snow_deform_pipe_);
     scene_set_views_.fill(VK_NULL_HANDLE);
     if (comp_pipe_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx.device, comp_pipe_layout_, nullptr);
@@ -632,6 +639,48 @@ bool LightingPipeline::ensure_taa_targets(const Context &ctx, BindlessDescriptor
         t.slot = desc.allocate_texture(ctx, t.view);
         VkDescriptorImageInfo dii{VK_NULL_HANDLE, t.view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, taa_hist_sets_[static_cast<std::size_t>(i)],
+                                 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
+        vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
+        if (t.slot == 0) return false;
+    }
+    return true;
+}
+
+bool LightingPipeline::ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc) {
+    if (snow_tex_[0].image != VK_NULL_HANDLE && snow_tex_[1].image != VK_NULL_HANDLE) return true;
+    ctx.wait_idle();
+    snow_valid_ = false;
+    snow_idx_ = 0;
+    for (int i = 0; i < 2; ++i) {
+        Target2D &t = snow_tex_[static_cast<std::size_t>(i)];
+        t.destroy(ctx, desc);
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R16_SFLOAT;
+        ici.extent = {kSnowGridSize, kSnowGridSize, 1u};
+        ici.mipLevels = 1u;
+        ici.arrayLayers = 1u;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VmaAllocationCreateInfo vaci{};
+        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateImage(ctx.allocator, &ici, &vaci, &t.image, &t.alloc, nullptr) != VK_SUCCESS) return false;
+
+        VkImageViewCreateInfo ivci{};
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = t.image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = VK_FORMAT_R16_SFLOAT;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(ctx.device, &ivci, nullptr, &t.view) != VK_SUCCESS) return false;
+
+        t.w = kSnowGridSize;
+        t.h = kSnowGridSize;
+        t.slot = desc.allocate_texture(ctx, t.view);
+        VkDescriptorImageInfo dii{VK_NULL_HANDLE, t.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, snow_sets_[static_cast<std::size_t>(i)],
                                  0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
         vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
         if (t.slot == 0) return false;
@@ -1111,8 +1160,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool want_vig     = (mask & LiveSettings::kVkEffectVignette) != 0u;
     const bool want_froxel  = (mask & LiveSettings::kVkEffectFroxelFog) != 0u;
     const bool want_water   = (mask & LiveSettings::kVkEffectWaterReflections) != 0u;
+    const bool want_pbr     = (mask & LiveSettings::kVkEffectPbrMaterials) != 0u;
 
-    const bool need_gtao_pass  = want_ao || want_contact || want_spec || want_ssgi ||
+    const bool need_gtao_pass  = want_ao || want_contact || want_spec || want_ssgi || want_pbr ||
                                  (mask & LiveSettings::kVkEffectSunShadows) != 0u ||
                                  (mask & LiveSettings::kVkEffectDynamicLights) != 0u ||
                                  (mask & LiveSettings::kVkEffectRayTracing) != 0u;
@@ -1170,7 +1220,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }();
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) | (want_fxaa ? 4u : 0u) |
                         (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
-                        (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u);
+                        (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);
     base.tex_slots[0] = src_color_slot;
@@ -1385,22 +1435,37 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             wake_buf[wake_count++] = FogActor{feet[0], feet[1], feet[2], 68.0f};
         }
         const bool use_host_actors = (wake_count > 0u);
-        froxel_dispatched = froxel_.dispatch(
-            cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
-            fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index,
-            active_mist.enabled && active_mist.ground_mist_only,
-            in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
-            active_mist.wind_x, active_mist.wind_z,
-            in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
-            noise3d_tex_.slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
-            (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
-            lights_bda, base.light_count,
-            use_host_actors ? wake_buf.data() : in.fog_actors,
-            use_host_actors ? wake_count : in.fog_actor_count,
-            &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
-            &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
-            &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
-            ground_info, hf_info);
+        // Step the 160x90x64 3D froxel volume at 60 Hz (even subframes) and sample at full 120 Hz:
+        // froxel_inject.comp already temporally reprojects across 7 frames -> 2x lower 3D compute cost, zero visual loss!
+        const bool step_froxel = !froxel_has_valid_ || ((froxel_subframe_idx_ & 1u) == 0u);
+        ++froxel_subframe_idx_;
+        if (step_froxel) {
+            froxel_dispatched = froxel_.dispatch(
+                cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
+                fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index,
+                active_mist.enabled && active_mist.ground_mist_only,
+                in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
+                active_mist.wind_x, active_mist.wind_z,
+                in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
+                noise3d_tex_.slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
+                (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
+                lights_bda, base.light_count,
+                use_host_actors ? wake_buf.data() : in.fog_actors,
+                use_host_actors ? wake_count : in.fog_actor_count,
+                &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
+                &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
+                &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
+                ground_info, hf_info);
+            if (froxel_dispatched) {
+                froxel_has_valid_ = true;
+                std::memcpy(froxel_last_ground_info_, ground_info, sizeof(ground_info));
+                std::memcpy(froxel_last_hf_info_, hf_info, sizeof(hf_info));
+            }
+        } else {
+            froxel_dispatched = true;
+            std::memcpy(ground_info, froxel_last_ground_info_, sizeof(ground_info));
+            std::memcpy(hf_info, froxel_last_hf_info_, sizeof(hf_info));
+        }
         if (froxel_dispatched) {
             std::memcpy(slots[kPassComposite].ground_fog_info, ground_info, sizeof(ground_info));
             std::memcpy(slots[kPassComposite].ground_hf_info, hf_info, sizeof(hf_info));
@@ -1545,6 +1610,158 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
         slots[kPassComposite].ext_slots[1] = water_ssr_tex_.slot;
         slots[kPassComposite].phase1_slots[0] = soft_depth_slot;
+    }
+
+    // Interactive Deformable Snow Heightfield (512x512 R16F, 24m x 24m, stepped once per 30 Hz game frame):
+    // Active in snow biomes (PokkeVillage / SnowyPeak) when PBR Materials are enabled.
+    const bool snow_biome = (active_biome_ == BiomeKind::PokkeVillage || active_biome_ == BiomeKind::SnowyPeak);
+    if (want_pbr && snow_biome && snow_deform_pipe_ != VK_NULL_HANDLE &&
+        in.fog_camera.wake_actor_count > 0u && ensure_snow_targets(ctx, desc)) {
+        const auto &hunter = in.fog_camera.wake_actors[0];
+        const bool area_changed = (!snow_valid_ || in.fog_camera.ground_area != snow_area_);
+        const bool new_game_frame = (in.frame_index != snow_last_frame_);
+        if (area_changed || new_game_frame) {
+            constexpr float kCellCm = kSnowWorldSize / static_cast<float>(kSnowGridSize);
+            const float want_ox = std::floor((hunter.x - kSnowWorldSize * 0.5f) / kCellCm) * kCellCm;
+            const float want_oz = std::floor((hunter.z - kSnowWorldSize * 0.5f) / kCellCm) * kCellCm;
+            std::int32_t shift_tx = 0, shift_tz = 0;
+            bool do_reset = area_changed;
+            if (!do_reset) {
+                shift_tx = static_cast<std::int32_t>(std::lround((want_ox - snow_origin_x_) / kCellCm));
+                shift_tz = static_cast<std::int32_t>(std::lround((want_oz - snow_origin_z_) / kCellCm));
+                if (std::abs(shift_tx) >= static_cast<std::int32_t>(kSnowGridSize) ||
+                    std::abs(shift_tz) >= static_cast<std::int32_t>(kSnowGridSize)) {
+                    do_reset = true;
+                }
+            }
+            if (do_reset) {
+                snow_area_ = in.fog_camera.ground_area;
+                snow_stride_accum_ = 0.0f;
+                for (auto &pa : snow_prev_actors_) pa.valid = false;
+            }
+            snow_origin_x_ = want_ox;
+            snow_origin_z_ = want_oz;
+
+            SnowDeformParams sp{};
+            sp.grid_info[0] = snow_origin_x_;
+            sp.grid_info[1] = snow_origin_z_;
+            sp.grid_info[2] = kSnowWorldSize;
+            sp.grid_info[3] = 0.9992f; // ~40s gentle wind-fill healing at 30 Hz
+            sp.shift_and_flags[0] = shift_tx;
+            sp.shift_and_flags[1] = shift_tz;
+            sp.shift_and_flags[2] = static_cast<std::int32_t>(snow_tex_[static_cast<std::size_t>(snow_idx_)].slot);
+            sp.shift_and_flags[3] = do_reset ? 1 : 0;
+            sp.counts[1] = kSnowGridSize;
+
+            std::uint32_t n_stamps = 0u;
+            auto push_stamp = [&](float wx, float wz, float rad, float depth, float dx, float dz, float len, bool boot) {
+                if (n_stamps >= 16u) return;
+                sp.stamp_pos_rad[n_stamps][0] = wx;
+                sp.stamp_pos_rad[n_stamps][1] = wz;
+                sp.stamp_pos_rad[n_stamps][2] = rad;
+                sp.stamp_pos_rad[n_stamps][3] = depth;
+                sp.stamp_dir_kind[n_stamps][0] = dx;
+                sp.stamp_dir_kind[n_stamps][1] = dz;
+                sp.stamp_dir_kind[n_stamps][2] = len;
+                sp.stamp_dir_kind[n_stamps][3] = boot ? 1.0f : 0.0f;
+                ++n_stamps;
+            };
+
+            // Explicit heavy ground impacts (weapon slams, melee hits, monster landings).
+            const std::uint32_t n_imp = std::min<std::uint32_t>(
+                in.fog_camera.snow_impact_count, static_cast<std::uint32_t>(SceneCamera::kMaxSnowImpacts));
+            for (std::uint32_t k = 0u; k < n_imp; ++k) {
+                const auto &imp = in.fog_camera.snow_impacts[k];
+                push_stamp(imp.x, imp.z, std::clamp(imp.radius, 24.0f, 110.0f),
+                           std::clamp(imp.depth, 0.5f, 1.0f), 0.0f, 1.0f, imp.radius, false);
+            }
+
+            const std::uint32_t n_act = std::min<std::uint32_t>(in.fog_camera.wake_actor_count,
+                                                                static_cast<std::uint32_t>(SceneCamera::kMaxWakeActors));
+            for (std::uint32_t i = 0u; i < n_act; ++i) {
+                const auto &wa = in.fog_camera.wake_actors[i];
+                auto &pa = snow_prev_actors_[i];
+                if (!pa.valid) {
+                    pa = {wa.x, wa.z, true};
+                    if (i == 0u) {
+                        // Stamp standing pair of boots right under hunter on entry.
+                        push_stamp(wa.x - 14.0f, wa.z, 13.5f, 0.90f, 0.0f, 1.0f, 28.0f, true);
+                        push_stamp(wa.x + 14.0f, wa.z, 13.5f, 0.90f, 0.0f, 1.0f, 28.0f, true);
+                    }
+                    continue;
+                }
+                const float ddx = wa.x - pa.x;
+                const float ddz = wa.z - pa.z;
+                const float dist = std::sqrt(ddx * ddx + ddz * ddz);
+                if (dist > 450.0f) {
+                    pa = {wa.x, wa.z, true};
+                    continue;
+                }
+                if (i == 0u) {
+                    const bool is_rolling = in.fog_camera.hunter_rolling || (dist >= 19.5f);
+                    if (is_rolling && dist >= 4.0f) {
+                        // Evade roll / superman dive: carve a wide, deep plowed body-roll snow trough!
+                        const float mx = 0.5f * (pa.x + wa.x);
+                        const float mz = 0.5f * (pa.z + wa.z);
+                        push_stamp(mx, mz, 38.0f, 0.98f, 0.0f, 1.0f, 38.0f, false);
+                        push_stamp(wa.x, wa.z, 40.0f, 1.00f, 0.0f, 1.0f, 40.0f, false);
+                        snow_stride_accum_ = 0.0f;
+                        pa = {wa.x, wa.z, true};
+                    } else if (dist >= 4.0f) {
+                        // Hunter walking/running: alternating left/right oriented boot prints + continuous trail.
+                        const float fx = ddx / dist;
+                        const float fz = ddz / dist;
+                        const float rx = -fz;
+                        const float rz = fx;
+                        snow_stride_accum_ += dist;
+                        if (snow_stride_accum_ >= 44.0f) {
+                            snow_stride_accum_ = std::fmod(snow_stride_accum_, 44.0f);
+                            snow_boot_left_ = !snow_boot_left_;
+                            const float side = snow_boot_left_ ? -14.0f : 14.0f;
+                            push_stamp(wa.x + rx * side, wa.z + rz * side, 14.5f, 0.96f, fx, fz, 30.0f, true);
+                        } else {
+                            push_stamp(wa.x, wa.z, 21.0f, 0.66f, fx, fz, 22.0f, false);
+                        }
+                        pa = {wa.x, wa.z, true};
+                    }
+                } else if (dist >= 6.0f) {
+                    // Small & large monsters: snow tracks / plowed boss trenches scaled by actor radius.
+                    const float mrad = std::clamp(wa.radius * 0.45f, 18.0f, 92.0f);
+                    const float mdep = (wa.radius >= 120.0f) ? 1.00f : 0.88f;
+                    const float mx = 0.5f * (pa.x + wa.x);
+                    const float mz = 0.5f * (pa.z + wa.z);
+                    push_stamp(mx, mz, mrad, mdep * 0.92f, 0.0f, 1.0f, mrad, false);
+                    push_stamp(wa.x, wa.z, mrad, mdep, 0.0f, 1.0f, mrad, false);
+                    pa = {wa.x, wa.z, true};
+                }
+            }
+            sp.counts[0] = n_stamps;
+
+            const int dst = 1 - snow_idx_;
+            queue_to_general(snow_tex_[static_cast<std::size_t>(dst)].image);
+            flush_barriers();
+
+            static_assert(sizeof(SnowDeformParams) <= 2u * sizeof(LightingComputeParams));
+            std::memcpy(&slots[14], &sp, sizeof(sp));
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, snow_deform_pipe_);
+            const std::array<VkDescriptorSet, 2> ssets = {bindless_set, snow_sets_[static_cast<std::size_t>(dst)]};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, ssets.data(), 0, nullptr);
+            const VkDeviceAddress saddr = params_bda + 14u * sizeof(LightingComputeParams);
+            vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(saddr), &saddr);
+            vkCmdDispatch(cmd, (kSnowGridSize + 7u) / 8u, (kSnowGridSize + 7u) / 8u, 1u);
+            queue_to_read(snow_tex_[static_cast<std::size_t>(dst)].image);
+
+            snow_idx_ = dst;
+            snow_valid_ = true;
+            snow_last_frame_ = in.frame_index;
+        }
+        if (snow_valid_) {
+            slots[kPassComposite].lights_pad = snow_tex_[static_cast<std::size_t>(snow_idx_)].slot;
+            slots[kPassComposite].snow_grid_info[0] = snow_origin_x_;
+            slots[kPassComposite].snow_grid_info[1] = snow_origin_z_;
+            slots[kPassComposite].snow_grid_info[2] = kSnowWorldSize;
+            slots[kPassComposite].snow_grid_info[3] = 1.0f;
+        }
     }
 
     auto run_comp = [&](VkPipeline pipe, VkDescriptorSet out_set) {
