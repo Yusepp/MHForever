@@ -94,9 +94,36 @@ enum class WeatherKind : std::uint8_t {
     Embers    = 5, // Rising glowing volcanic embers & drifting ash (e.g., Volcano)
 };
 
+enum class CombatVfxKind : std::uint8_t {
+    Physical  = 0,
+    Fire      = 1,
+    Water     = 2,
+    Thunder   = 3,
+    Dragon    = 4,
+    Ice       = 5,
+    Poison    = 6,
+    Paralysis = 7,
+    Sleep     = 8,
+};
+
+struct SceneCombatHit {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float dir_x = 0.0f;
+    float dir_y = 0.3f;
+    float dir_z = 1.0f;
+    float strength = 1.0f;
+    float color[3]{1.0f, 0.84f, 0.56f};
+    CombatVfxKind kind = CombatVfxKind::Physical;
+    bool heavy_crit = false;
+    std::uint32_t seq = 0u;
+};
+
 struct SceneCamera {
     static constexpr std::size_t kMaxWakeActors = 16u;
     static constexpr std::size_t kMaxSnowImpacts = 4u;
+    static constexpr std::size_t kMaxCombatHits = 8u;
     std::array<float, 16> world_to_eye{};
     bool valid = false;
     std::array<float, 3> hunter_feet{};
@@ -112,6 +139,8 @@ struct SceneCamera {
     std::uint32_t wake_actor_count = 0u;
     std::array<SceneSnowImpact, kMaxSnowImpacts> snow_impacts{};
     std::uint32_t snow_impact_count = 0u;
+    std::array<SceneCombatHit, kMaxCombatHits> combat_hits{};
+    std::uint32_t combat_hit_count = 0u;
     GroundHeightField heightfield{};
 };
 

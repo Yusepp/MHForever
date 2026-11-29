@@ -95,8 +95,11 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     for (std::uint32_t h : {0x750fec80u, 0x86f10a73u, 0x4820ebbdu, 0x3a5661d2u, 0x7625c18au}) {
         add_data(h, MC::Ice);
     }
-    // Campfire / torch / flame billboards (Pokke, Forest & Hills, Jungle, Volcano)
-    for (std::uint32_t h : {0x64137b4au, 0x30035d49u, 0x16144919u, 0xef42a055u}) {
+    // Campfire / torch / hearth flame flipbooks (Pokke Village, Gathering Hall, House hearth, Forest & Hills, Jungle, Volcano)
+    //   0x014ca8b4 = Pokke Village & House hearth 4x4 flame flipbook (additive quads)
+    //   0x34184b55 = Pokke Gathering Hall hearth & torches 4x4 flame flipbook (additive quads)
+    //   (Note: 0x8c8be196 = Pokke House 3-candle dresser strip is intentionally kept native so the 3 tiny wicks don't merge.)
+    for (std::uint32_t h : {0x014ca8b4u, 0x34184b55u, 0x64137b4au, 0x30035d49u, 0x16144919u, 0xef42a055u}) {
         add_data(h, MC::Fire);
     }
 
@@ -109,16 +112,20 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
 
     // --- Jungle: Forensically verified Layer-1 river/ocean/cave water, Layer-2 additive glints, and sky/flare cards ---
     //   0x6a7dff00, 0x0d40e304 = Jungle Base Camp beach/ocean & stream water
-    //   0x49a84412, 0xbadc0995 = Jungle Area 3/4/10 ocean Layer-1 water (du=+0.002/frame)
+    //   0x49a84412, 0xbadc0995, 0x9e4268f8 = Jungle Area 3/4/10 ocean Layer-1 water (day & night, du=+0.002/frame)
     //   0x8cbe626d, 0x864671b1 = Jungle Area 7 river/marsh water
     //   0xfa558fc5             = Jungle Area 9 underground cave pool (du/dv=+0.001/frame)
-    for (std::uint32_t h : {0x6a7dff00u, 0x0d40e304u, 0x49a84412u, 0xbadc0995u,
+    //   (Note: 0x1ad0f53a and 0xadbbaa85 are Jungle skybox domes, NOT water!)
+    for (std::uint32_t h : {0x6a7dff00u, 0x0d40e304u, 0x49a84412u, 0xbadc0995u, 0x9e4268f8u,
                             0x8cbe626du, 0x864671b1u, 0xfa558fc5u,
-                            0x919270f5u, 0x1ad0f53au, 0x35909976u, 0x8294b799u, 0xadbbaa85u}) {
+                            0x919270f5u, 0x35909976u, 0x8294b799u}) {
         add_data(h, MC::Water);
     }
     //   0xc9c4fa61 = Jungle Area 3/4 4-frame additive caustic/glint strip (du=+0.250/frame)
-    add_data(0xc9c4fa61u, MC::WaterSparkle);
+    //   0xd02d5db0, 0x98688529 = Jungle Area 3/4 additive shore-wave/foam overlay sheets
+    for (std::uint32_t h : {0xc9c4fa61u, 0xd02d5db0u, 0x98688529u}) {
+        add_data(h, MC::WaterSparkle);
+    }
     for (std::uint32_t h : {0x5563b924u, 0x84c1a2dau, 0x8c163b48u, 0xc6e5952cu, 0x6c090717u}) {
         add_data(h, MC::HazeIgnore);
     }

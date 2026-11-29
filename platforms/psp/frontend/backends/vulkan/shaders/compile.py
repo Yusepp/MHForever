@@ -51,6 +51,10 @@ SHADERS = [
     ("kSnowDeformCompSpv", "snow_deform.comp"),
     ("kWeatherVertSpv", "weather.vert"),
     ("kWeatherFragSpv", "weather.frag"),
+    ("kCombatVfxVertSpv", "combat_vfx.vert"),
+    ("kCombatVfxFragSpv", "combat_vfx.frag"),
+    ("kVolFireVertSpv", "vol_fire.vert"),
+    ("kVolFireFragSpv", "vol_fire.frag"),
 ]
 
 

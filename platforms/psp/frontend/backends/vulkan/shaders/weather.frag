@@ -60,11 +60,22 @@ void main() {
         float head = mix(0.45, 1.35, smoothstep(-0.85, 0.70, q.y));
         shape = across * along * head;
     } else if (v_kind < 1.65) {
-        // Rain ground-impact splash puff: soft translucent silver spray burst.
+        // Rain ground-impact splash crown: crisp base impact ring + tiny upward fountain spray arcs.
         float r2 = dot(q, q);
         if (r2 >= 1.0) discard;
-        shape = pow(1.0 - r2, 1.9);
-        depth_feather = 28.0;
+        // Base elliptical splash ring near the bottom of the quad (q.y > 0.15 in Vulkan Y-down).
+        vec2 bq = vec2(q.x, (q.y - 0.38) * 2.4);
+        float br = length(bq);
+        float base_ring = exp(-abs(br - 0.58) * 9.0) * smoothstep(1.0, 0.55, br);
+        // Upward V-shaped spray droplets rising from the impact point (q.y < 0.45).
+        float h = clamp((0.45 - q.y) / 1.35, 0.0, 1.0);
+        float spread = 0.16 + h * 0.52;
+        float jet_l = exp(-pow((q.x + spread) * 6.5, 2.0));
+        float jet_r = exp(-pow((q.x - spread) * 6.5, 2.0));
+        float jet_c = exp(-pow(q.x * 7.5, 2.0)) * smoothstep(0.75, 0.05, h);
+        float crown = (jet_l + jet_r + jet_c * 0.85) * smoothstep(0.0, 0.18, h) * smoothstep(1.0, 0.25, h);
+        shape = clamp(base_ring * 0.90 + crown * 0.85, 0.0, 1.25);
+        depth_feather = 24.0;
     } else if (v_kind < 2.0) {
         // Sweeping volumetric rain-mist curtain: soft Perlin-Worley downpour veil.
         float r2 = q.x * q.x + q.y * q.y * 1.1;

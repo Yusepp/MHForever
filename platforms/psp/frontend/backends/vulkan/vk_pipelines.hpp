@@ -42,7 +42,8 @@ struct alignas(16) WaterFrameParams {
     std::uint32_t slots[4]{0u, 0u, 0u, 0u};
     std::uint32_t ripple_count{0u};
     float rain_intensity{0.0f};
-    std::uint32_t pad[2]{0u, 0u};
+    float storm_night_mood{0.0f};
+    std::uint32_t pad{0u};
     float ripples[24][4]{};
 };
 static_assert(sizeof(WaterFrameParams) == 608);
@@ -115,8 +116,8 @@ struct Pipelines {
     VkShaderModule ge_frag = VK_NULL_HANDLE;
     VkShaderModule ge_water_frag = VK_NULL_HANDLE;
     VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
-    // 32-bit B10G11R11_UFLOAT_PACK32: half the memory bandwidth of RGBA16F for locked 120 FPS SDR on iGPUs!
-    VkFormat hdr_color_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    // RGBA16F preserves destination alpha (needed for PSP DST_ALPHA / ONE_MINUS_DST_ALPHA cave-entrance masks).
+    VkFormat hdr_color_format = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkFormat mat_id_format = VK_FORMAT_R8_UINT;
     VkFormat gbuf_format = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormat depth_format = VK_FORMAT_D32_SFLOAT;

@@ -88,34 +88,24 @@ void main() {
     bool is_ground_splash = false;
 
     if (kind < 1.5) {
-        // 1: Rain — 3 physical layers (overdraw-budgeted for locked 120 FPS!):
+        // 1: Rain — 2 crisp physical layers (no milky mist curtains that wash out jungle contrast!):
         //    (a) 80% screen-space-clamped refractive 3D rain streaks (v_kind = 1.2)
-        //    (b)  5% sweeping Perlin-Worley rain-mist curtains (v_kind = 1.8)
-        //    (c) 15% ground-impact splash mist puffs right above floor_y (v_kind = 1.5)
-        if (rnd2.z > 0.95) {
-            v_kind = 1.8;
-            box = vec3(2400.0, 1150.0, 2400.0);
-            vel = vel * 0.55 + vec3(0.0, -95.0 - rnd2.x * 55.0, 0.0);
-            half_w = mix(110.0, 190.0, rnd2.y);
-            half_h = mix(65.0, 115.0, rnd2.x);
-            streak = false;
-            col = mix(vec3(0.72, 0.78, 0.84), vec3(0.86, 0.92, 0.98), rnd2.x);
-            base_a = mix(0.040, 0.085, rnd2.y) * (1.0 + p.wind_flash.w * 0.45);
-        } else if (rnd2.z > 0.80) {
+        //    (b) 20% ground-impact raindrop splash crowns right above floor_y (v_kind = 1.5)
+        if (rnd2.z > 0.80) {
             v_kind = 1.5;
             is_ground_splash = true;
-            box = vec3(1450.0, 150.0, 1450.0);
+            box = vec3(2400.0, 140.0, 2400.0);
             vel = vec3(0.0);
-            float life = fract(t * (2.8 + rnd2.x * 1.6) + rnd.z);
+            float life = fract(t * (3.1 + rnd2.x * 1.7) + rnd.z);
             float pop = sin(life * 3.14159265);
-            half_w = mix(4.5, 9.5, rnd2.y) * (0.45 + 0.75 * life);
-            half_h = half_w * 0.65;
+            half_w = mix(5.5, 11.5, rnd2.y) * (0.45 + 0.75 * life);
+            half_h = half_w * 0.78;
             streak = false;
-            col = vec3(0.84, 0.90, 0.96);
-            base_a = mix(0.20, 0.36, rnd2.x) * pop;
+            col = vec3(0.88, 0.93, 0.98);
+            base_a = mix(0.32, 0.56, rnd2.x) * pop;
         } else {
             v_kind = 1.2;
-            // Two depth bands: 60% dense near/mid-field rain core (12m box) + 20% distant storm curtain (22m box).
+            // Two depth bands: 60% dense near/mid-field rain core (12m box) + 25% distant storm curtain (22m box).
             bool near_band = (rnd2.z < 0.60);
             box = near_band ? vec3(1200.0, 950.0, 1200.0) : vec3(2200.0, 1300.0, 2200.0);
             vel += vec3(0.0, -1750.0 - rnd2.x * 480.0, 0.0);

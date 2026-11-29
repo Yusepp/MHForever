@@ -42,7 +42,7 @@ struct WaterFrameParams {
     uvec4 slots;          // x = water_bg_color_slot, y = water_bg_depth_slot, z = noise3d_slot, w = linear_sampler_idx
     uint ripple_count;
     float rain_intensity;
-    uint pad1;
+    float storm_night_mood;
     uint pad2;
     vec4 ripples[24];     // xy = world (x, z), z = age_sec, w = radius_cm
 };
@@ -120,13 +120,16 @@ vec2 eval_analytic_wave_slope(vec2 wxz, float t, float chop, float close_fade) {
     return clamp(slope, vec2(-0.28), vec2(0.28));
 }
 
-// Sebastien Lagarde-style procedural raindrop impact rings (pure ALU, 3 staggered world-space grids, 0 fetches).
-vec2 eval_rain_ripples(vec2 wxz, float t, float rain_int, out float crest) {
+// Sebastien Lagarde-style procedural raindrop impact rings (pure ALU, 4 staggered world-space grids, 0 fetches).
+vec2 eval_rain_ripples(vec2 wxz, float t, float rain_int, float close_w, out float crest) {
     vec2 s_acc = vec2(0.0);
     crest = 0.0;
-    const float cell_sizes[3] = float[3](46.0, 74.0, 112.0);
-    const float speeds[3] = float[3](1.55, 1.20, 0.92);
-    for (int layer = 0; layer < 3; ++layer) {
+    const float cell_sizes[4] = float[4](26.0, 44.0, 72.0, 110.0);
+    const float speeds[4] = float[4](1.85, 1.50, 1.18, 0.90);
+    const float weights[4] = float[4](0.95, 1.00, 0.88, 0.72);
+    for (int layer = 0; layer < 4; ++layer) {
+        float lw = (layer == 0) ? (weights[0] * close_w) : weights[layer];
+        if (lw < 0.01) continue;
         vec2 g = wxz / cell_sizes[layer] + vec2(float(layer) * 0.41, float(layer) * 0.67);
         vec2 id = floor(g);
         vec2 lv = fract(g);
@@ -138,14 +141,14 @@ vec2 eval_rain_ripples(vec2 wxz, float t, float rain_int, out float crest) {
         vec2 d = lv - center;
         float dist = length(d);
         float front = life * 0.44;
-        float fade = (1.0 - life) * (1.0 - life) * smoothstep(0.0, 0.06, life);
-        // Primary expanding ring crest (cos peaks at 1.0 right on the wavefront!) + trailing secondary ripple.
-        float ring_env = exp(-abs(dist - front) * 16.0) * fade;
-        float wave = cos((dist - front) * 34.0) * ring_env;
-        float slope_w = -sin((dist - front) * 34.0) * ring_env;
+        float fade = (1.0 - life) * (1.0 - life) * smoothstep(0.0, 0.05, life);
+        // Primary expanding ring crest + crisp trailing harmonic ripple.
+        float ring_env = exp(-abs(dist - front) * 19.0) * fade;
+        float wave = cos((dist - front) * 42.0) * ring_env;
+        float slope_w = -sin((dist - front) * 42.0) * ring_env;
         vec2 dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
-        s_acc += dir * (slope_w * 0.24 * rain_int);
-        crest += max(wave, 0.0) * 0.85 * rain_int;
+        s_acc += dir * (slope_w * 0.30 * rain_int * lw);
+        crest += max(wave, 0.0) * 1.15 * rain_int * lw;
     }
     return s_acc;
 }
@@ -283,12 +286,13 @@ void main() {
     }
 
     // Procedural raindrop impact rings on water & puddles when raining (world-locked, 120 Hz).
-    if (has_world && wf.rain_intensity > 0.01 && z_water < 2400.0) {
-        float rain_fade = (1.0 - smoothstep(900.0, 2400.0, z_water)) * wf.rain_intensity;
+    if (has_world && wf.rain_intensity > 0.01 && z_water < 4800.0) {
+        float rain_fade = (1.0 - smoothstep(2400.0, 4800.0, z_water)) * wf.rain_intensity;
+        float close_rain = 1.0 - smoothstep(1000.0, 2200.0, z_water);
         float rain_crest = 0.0;
-        vec2 rain_slope = eval_rain_ripples(wxz, t, rain_fade, rain_crest);
-        slope = clamp(slope + rain_slope, vec2(-0.28), vec2(0.28));
-        ripple_crest = clamp(ripple_crest + rain_crest, 0.0, 1.0);
+        vec2 rain_slope = eval_rain_ripples(wxz, t, rain_fade, close_rain, rain_crest);
+        slope = clamp(slope + rain_slope, vec2(-0.32), vec2(0.32));
+        ripple_crest = clamp(ripple_crest + rain_crest, 0.0, 1.25);
     }
 
     vec3 N_water = U;
@@ -376,13 +380,21 @@ void main() {
     }
 
     float reflection_weight = clamp(fresnel * ssr_conf, 0.0, 0.82);
-    vec3 water_lin = mix(orig_lin, ssr_col, reflection_weight);
-    // Crisp, glassy expanding footstep ripple ring highlight (SDR-safe, never washes out hunter reflection).
-    if (ripple_crest > 0.008) {
-        vec3 ring_col = mix(vec3(0.32, 0.36, 0.39), wf.sky_horizon.rgb * 0.90, 0.40);
-        water_lin += ring_col * (ripple_crest * 0.28);
+    // Night / stormy rain mood: mute bright daytime tropical turquoise into stormy slate-grey / muddy coastal tones.
+    vec3 base_water_lin = orig_lin;
+    if (wf.storm_night_mood > 0.01) {
+        float wluma = dot(base_water_lin, vec3(0.2126, 0.7152, 0.0722));
+        vec3 stormy = vec3(wluma) * vec3(0.68, 0.72, 0.71);
+        base_water_lin = mix(base_water_lin, stormy, wf.storm_night_mood * 0.92);
+        base_water_lin *= mix(1.0, 0.76, wf.storm_night_mood);
     }
-    vec3 out_srgb = (reflection_weight > 0.0 || ripple_crest > 0.008)
+    vec3 water_lin = mix(base_water_lin, ssr_col, reflection_weight);
+    // Crisp, glassy expanding footstep & raindrop ripple ring highlight (SDR-safe, readable even in dark night rain).
+    if (ripple_crest > 0.008) {
+        vec3 ring_col = mix(vec3(0.42, 0.46, 0.50), wf.sky_horizon.rgb * 1.10, 0.35);
+        water_lin += ring_col * (ripple_crest * 0.42);
+    }
+    vec3 out_srgb = (reflection_weight > 0.0 || ripple_crest > 0.008 || wf.storm_night_mood > 0.01)
                         ? linear_to_srgb(clamp(water_lin, vec3(0.0), vec3(1.0)))
                         : orig_c.rgb;
     if ((p.tex_func_bits & 0x80u) != 0u) {
@@ -418,8 +430,13 @@ void main() {
     // Smooth shoreline feathering via MHFU's vertex alpha: 0 at dry sand -> 1 across the water body.
     // On translucent puddles (shore_alpha ~0.3-0.6), Fresnel surface reflection & ripple crests sit on top of the
     // air-water interface, so boost alpha smoothly without ever creating a hard quad edge at dry shorelines.
+    // In stormy/night weather (e.g. Jungle Night ocean where va <= 0.53 exposes a bright tropical turquoise seabed),
+    // increase water turbidity smoothly across the water body so the murky stormy ocean covers the bright seabed!
     float water_presence = smoothstep(0.06, 0.30, shore_alpha);
     float out_alpha = mix(shore_alpha, 1.0, clamp(reflection_weight * 0.85 + ripple_crest * 0.65, 0.0, 1.0) * water_presence);
+    if (wf.storm_night_mood > 0.01) {
+        out_alpha = mix(out_alpha, 0.94, wf.storm_night_mood * 0.85 * water_presence);
+    }
     o_color = vec4(clamp(out_srgb, vec3(0.0), vec3(1.0)), out_alpha);
 
     uint a4 = uint(clamp(out_alpha, 0.0, 1.0) * 15.0 + 0.5);

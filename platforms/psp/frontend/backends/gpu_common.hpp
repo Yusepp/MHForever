@@ -110,13 +110,14 @@ struct LiveSettings {
         kVkEffectRayTracing     = 1u << 14,
         kVkEffectWaterReflections = 1u << 15,
         kVkEffectWeather        = 1u << 16,
+        kVkEffectCombatVfx      = 1u << 17,
         kVkEffectComputeMask    = kVkEffectAo | kVkEffectContactShadows | kVkEffectVolumetricFog |
                                   kVkEffectBloom | kVkEffectSsgi | kVkEffectSpecular |
                                   kVkEffectFxaa | kVkEffectVignette | kVkEffectSunShadows |
                                   kVkEffectDynamicLights | kVkEffectFroxelFog | kVkEffectRayTracing |
-                                  kVkEffectWaterReflections | kVkEffectWeather,
-        kVkEffectDefault        = 0x1BFFFu, // all ON except opt-in Ultra Ray Tracing
-        kVkEffectAll            = 0x1FFFFu,
+                                  kVkEffectWaterReflections | kVkEffectWeather | kVkEffectCombatVfx,
+        kVkEffectDefault        = 0x3BFFFu, // all ON except opt-in Ultra Ray Tracing
+        kVkEffectAll            = 0x3FFFFu,
     };
     std::atomic<bool> enhanced_lighting{false};
     std::atomic<std::uint32_t> vulkan_effects_mask{kVkEffectDefault};

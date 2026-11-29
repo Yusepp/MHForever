@@ -187,6 +187,8 @@ struct DrawSetup {
     bool is_skinned = false;
     bool is_additive_vfx = false;
     bool soft_billboard = false;
+    std::uint8_t fire_tile_code = 0;
+    float fire_uv_bounds[4]{0.0f, 0.0f, 1.0f, 1.0f}; // umin, vmin, inv_du, inv_dv
 };
 
 struct FrameSlice {
@@ -462,6 +464,7 @@ private:
     std::array<FrameSlice, kFramesInFlight> frames_{};
     int frame_slot_ = 0;
     std::uint64_t frame_number_ = 1;
+    float active_anim_phase_ = 0.0f;
     bool recording_ = false;
     bool in_render_pass_ = false;
     bool swapchain_dirty_ = false;
@@ -611,6 +614,8 @@ private:
     std::vector<SemanticPointLight> cur_vfx_lights_;
     std::vector<SemanticPointLight> last_vfx_lights_;
     float batch_world_sum_[3]{0.0f, 0.0f, 0.0f};
+    float batch_world_min_[3]{1e20f, 1e20f, 1e20f};
+    float batch_world_max_[3]{-1e20f, -1e20f, -1e20f};
     float batch_col_sum_[3]{0.0f, 0.0f, 0.0f};
     std::uint32_t batch_world_cnt_ = 0;
     float batch_skin_min_[3]{1e20f, 1e20f, 1e20f};
@@ -944,7 +949,7 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need
     if (pw == 0 || ph == 0) return false;
     if (hdr_color_.image == VK_NULL_HANDLE || hdr_color_.width != pw || hdr_color_.height != ph) {
         retire_image(hdr_color_);
-        if (!hdr_color_.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+        if (!hdr_color_.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT)) {
@@ -963,7 +968,7 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need
         if (!ensure_msaa_targets(pw, ph)) return false;
         if (msaa_hdr_color_.image == VK_NULL_HANDLE || msaa_hdr_color_.width != pw || msaa_hdr_color_.height != ph) {
             retire_image(msaa_hdr_color_);
-            if (!msaa_hdr_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+            if (!msaa_hdr_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
                                         VK_SAMPLE_COUNT_4_BIT)) {
                 return false;
@@ -1593,7 +1598,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     vk::DrawParams dp{};
     std::copy_n(setup.uv_xform, 4, dp.uv_xform);
     unpack_rgb(R(kTexEnvColor), dp.env_and_flags);
-    dp.env_and_flags[3] = static_cast<float>(frame_number_ % 30000u) * (1.0f / 30.0f);
+    dp.env_and_flags[3] = (static_cast<float>(frame_number_ % 30000u) + active_anim_phase_) * (1.0f / 30.0f);
     unpack_rgb(R(kFogColor), dp.fog_and_zmin);
     dp.fog_and_zmin[3] = static_cast<float>(minz);
     dp.target_size[0] = static_cast<float>(rt_w);
@@ -1621,7 +1626,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                               (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
                                LiveSettings::kVkEffectPbrMaterials) != 0u;
     dp.pbr_slots[3] = (!clear && !setup.through)
-                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u))
+                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u) |
+                             (static_cast<std::uint32_t>(setup.fire_tile_code & 3u) << 12u))
                           : 0u;
     if (wtrace_.highlight_cave_layer && wtrace_.game_area == 69u && !clear && !setup.through &&
         is_shown_target(setup.target) && setup.tex_data_hash == 0x9fb226a7u &&
@@ -1661,6 +1667,9 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
             dp.sun_dir_view[2] = sw[2];
         }
         dp.sun_dir_view[3] = lighting_.active_is_cave() ? 0.0f : 1.0f;
+    } else if (!clear && !setup.through && textured &&
+               static_cast<MaterialClass>(setup.material_id) == MaterialClass::Fire && setup.is_additive_vfx) {
+        std::copy_n(setup.fire_uv_bounds, 4, dp.sun_dir_view);
     }
     std::memcpy(pslice.ptr, &dp, sizeof(dp));
 
@@ -1713,7 +1722,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
 
     const auto mat_cls = static_cast<MaterialClass>(setup.material_id);
     const bool is_non_surface_mat = (mat_cls == MaterialClass::Fire || mat_cls == MaterialClass::WeatherSheet ||
-                                     mat_cls == MaterialClass::HazeIgnore);
+                                     mat_cls == MaterialClass::HazeIgnore || mat_cls == MaterialClass::WaterSparkle);
     const bool z_write = (R(kZWriteDisable) & 1u) == 0;
     // Every depth-writing 3D surface (terrain, sand, cliffs, trees, boats, characters — even when PSP has
     // alpha-blend enabled!) MUST write its own MaterialClass (0 for untagged terrain) so it cleanly overwrites
@@ -1729,7 +1738,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     pkey.mat_write = write_mat ? 1u : 0u;
     pkey.is_water = use_forward_water ? 1u : 0u;
     pkey.spec_proc_mat = (!use_forward_water && !clear && !setup.through && textured && want_pbr_mat &&
-                          (mat_cls == MaterialClass::Ice || mat_cls == MaterialClass::Fire ||
+                          (mat_cls == MaterialClass::Ice ||
+                           (mat_cls == MaterialClass::Fire && setup.is_additive_vfx) ||
                            mat_cls == MaterialClass::Lava))
                              ? 1u
                              : 0u;
@@ -1895,8 +1905,9 @@ void VkBackend::draw_batch() {
     const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
     const bool is_untex_rain_streak = !clear && lighting_.active_weather_is_rain() &&
                                       !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&
+                                      (((R(kBlendMode) >> 8u) & 0xFu) == 0u) &&
                                       (R(kZWriteDisable) & 1u) && is_shown_target(setup_.target) &&
-                                      (!setup_.through || batch_.size() >= 18u);
+                                      setup_.through && batch_.size() >= 24u;
     if (!clear && (mat_cls == MaterialClass::WeatherSheet || is_untex_rain_streak) &&
         want_vk_effect(LiveSettings::kVkEffectWeather)) {
         batch_.clear();
@@ -1954,10 +1965,37 @@ void VkBackend::draw_batch() {
             water_params_addr = main_water_params_addr_;
         }
     }
+    setup_.fire_tile_code = 0u;
+    setup_.fire_uv_bounds[0] = 0.0f;
+    setup_.fire_uv_bounds[1] = 0.0f;
+    setup_.fire_uv_bounds[2] = 1.0f;
+    setup_.fire_uv_bounds[3] = 1.0f;
+    if (mat_cls == MaterialClass::Fire && setup_.is_additive_vfx && !clear && !setup_.through && !batch_.empty()) {
+        float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f;
+        for (const GpuVertex &v : batch_) {
+            const float u = v.u * setup_.uv_xform[0] + setup_.uv_xform[2];
+            const float vv = v.v * setup_.uv_xform[1] + setup_.uv_xform[3];
+            umin = std::min(umin, u);
+            umax = std::max(umax, u);
+            vmin = std::min(vmin, vv);
+            vmax = std::max(vmax, vv);
+        }
+        const float du = std::max(umax - umin, 1e-4f);
+        const float dv = std::max(vmax - vmin, 1e-4f);
+        setup_.fire_uv_bounds[0] = umin;
+        setup_.fire_uv_bounds[1] = vmin;
+        setup_.fire_uv_bounds[2] = 1.0f / du;
+        setup_.fire_uv_bounds[3] = 1.0f / dv;
+        setup_.fire_tile_code = (du <= 0.32f && dv <= 0.32f) ? 2u : ((du <= 0.56f && dv <= 0.56f) ? 1u : 0u);
+    }
     // When 120+ Hz frame-gen is actively presenting interp_rt_, skip rasterizing the discarded 5th pass
     // (clear, 3D, AND HUD) into main_rt so the CPU display list overlaps 100% in parallel with the GPU!
+    // Also skip flat 2D crossed PSP flame quads when replaced by true 3D volumetric raymarched fire.
+    const bool replace_2d_fire = !clear && !setup_.through && is_shown_target(setup_.target) &&
+                                 mat_cls == MaterialClass::Fire && setup_.is_additive_vfx &&
+                                 want_vk_effect(LiveSettings::kVkEffectPbrMaterials);
     const bool skip_main_3d_draw =
-        main_rt_skipped && is_shown_target(setup_.target) && !setup_.self_sampled;
+        (main_rt_skipped && is_shown_target(setup_.target) && !setup_.self_sampled) || replace_2d_fire;
     if (!skip_main_3d_draw) {
         begin_target_pass(rt, use_main_msaa, use_main_hdr);
     } else {
@@ -2129,41 +2167,85 @@ void VkBackend::draw_batch() {
         // Require vivid chromatic VFX (fire, flames, lightning, elemental bursts) so neutral-white
         // water splashes and running dust puffs NEVER spawn strobing point lights at the hunter's feet!
         if (cmax > 0.34f && sat > 0.18f) {
-            const float intensity = std::clamp(0.30f + cmax * 0.28f + sat * 0.20f, 0.30f, 0.72f);
-            const float radius = 250.0f + std::min<float>(static_cast<float>(batch_world_cnt_) * 1.0f, 200.0f);
-            bool merged = false;
-            for (auto &ex : cur_vfx_lights_) {
-                const float dx = ex.world_pos[0] - cx;
-                const float dy = ex.world_pos[1] - cy;
-                const float dz = ex.world_pos[2] - cz;
-                if (dx * dx + dy * dy + dz * dz < 160.0f * 160.0f) {
-                    ex.world_pos[0] = 0.5f * (ex.world_pos[0] + cx);
-                    ex.world_pos[1] = 0.5f * (ex.world_pos[1] + cy);
-                    ex.world_pos[2] = 0.5f * (ex.world_pos[2] + cz);
-                    ex.color[0] = std::max(ex.color[0], cr);
-                    ex.color[1] = std::max(ex.color[1], cg);
-                    ex.color[2] = std::max(ex.color[2], cb);
-                    ex.intensity = std::min(1.30f, std::max(ex.intensity, intensity) + 0.08f);
-                    ex.radius = std::max(ex.radius, radius);
-                    merged = true;
-                    break;
-                }
+            // Exclude hunter-attached status/charge auras (Poison bubbles, Hammer charge, Demon Mode) from
+            // spawning dynamic point lights so they never flood the ground or air with a giant neon halo!
+            bool near_hunter = false;
+            if (cur_light_in_.fog_camera.has_hunter_feet) {
+                const float hx = cx - cur_light_in_.fog_camera.hunter_feet[0];
+                const float hz = cz - cur_light_in_.fog_camera.hunter_feet[2];
+                near_hunter = (hx * hx + hz * hz) < (145.0f * 145.0f);
             }
-            if (!merged) {
-                SemanticPointLight pl{};
-                pl.world_pos[0] = cx;
-                pl.world_pos[1] = cy;
-                pl.world_pos[2] = cz;
-                pl.radius = radius;
-                pl.color[0] = cr;
-                pl.color[1] = cg;
-                pl.color[2] = cb;
-                pl.intensity = intensity;
-                cur_vfx_lights_.push_back(pl);
+            if (!near_hunter) {
+                const float intensity = std::clamp(0.16f + cmax * 0.10f + sat * 0.06f, 0.16f, 0.32f);
+                const float radius = 95.0f + std::min<float>(static_cast<float>(batch_world_cnt_) * 0.45f, 60.0f);
+                const float max_merged = 0.40f;
+                bool merged = false;
+                for (auto &ex : cur_vfx_lights_) {
+                    const float dx = ex.world_pos[0] - cx;
+                    const float dy = ex.world_pos[1] - cy;
+                    const float dz = ex.world_pos[2] - cz;
+                    if (dx * dx + dy * dy + dz * dz < 140.0f * 140.0f) {
+                        ex.world_pos[0] = 0.5f * (ex.world_pos[0] + cx);
+                        ex.world_pos[1] = 0.5f * (ex.world_pos[1] + cy);
+                        ex.world_pos[2] = 0.5f * (ex.world_pos[2] + cz);
+                        ex.color[0] = std::max(ex.color[0], cr);
+                        ex.color[1] = std::max(ex.color[1], cg);
+                        ex.color[2] = std::max(ex.color[2], cb);
+                        ex.intensity = std::min(max_merged, std::max(ex.intensity, intensity) + 0.03f);
+                        ex.radius = std::max(ex.radius, radius);
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    SemanticPointLight pl{};
+                    pl.world_pos[0] = cx;
+                    pl.world_pos[1] = cy;
+                    pl.world_pos[2] = cz;
+                    pl.radius = radius;
+                    pl.color[0] = cr;
+                    pl.color[1] = cg;
+                    pl.color[2] = cb;
+                    pl.intensity = intensity;
+                    cur_vfx_lights_.push_back(pl);
+                }
             }
         }
     }
+    if (mat_cls == MaterialClass::Fire && setup_.is_additive_vfx && batch_world_cnt_ >= 6u &&
+        is_shown_target(setup_.target) && want_vk_effect(LiveSettings::kVkEffectPbrMaterials)) {
+        const float fx = 0.5f * (batch_world_min_[0] + batch_world_max_[0]);
+        const float fby = batch_world_min_[1];
+        const float fz = 0.5f * (batch_world_min_[2] + batch_world_max_[2]);
+        const float frad = std::clamp(0.5f * std::max(batch_world_max_[0] - batch_world_min_[0],
+                                                      batch_world_max_[2] - batch_world_min_[2]),
+                                      3.0f, 110.0f);
+        const float fhgt = std::clamp(batch_world_max_[1] - batch_world_min_[1], 6.0f, 200.0f);
+        bool merged = false;
+        for (std::uint32_t fi = 0u; fi < cur_light_in_.fire_volume_count; ++fi) {
+            auto &ex = cur_light_in_.fire_volumes[fi];
+            const float dx = ex.x - fx;
+            const float dz = ex.z - fz;
+            // Scale merge radius to the flame's own size so nearby tiny candles stay separate!
+            const float merge_r = std::min(30.0f, std::max(frad, ex.radius) * 0.85f);
+            const float merge_y = std::min(55.0f, std::max(fhgt, ex.height) * 0.90f);
+            if (dx * dx + dz * dz < merge_r * merge_r && std::fabs(ex.base_y - fby) < merge_y) {
+                ex.x = 0.5f * (ex.x + fx);
+                ex.z = 0.5f * (ex.z + fz);
+                ex.base_y = std::min(ex.base_y, fby);
+                ex.radius = std::max(ex.radius, frad);
+                ex.height = std::max(ex.height, fhgt);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && cur_light_in_.fire_volume_count < vk::LightingFrameInput::kMaxFireVolumes) {
+            cur_light_in_.fire_volumes[cur_light_in_.fire_volume_count++] = {fx, fby, fz, frad, fhgt};
+        }
+    }
     batch_world_sum_[0] = batch_world_sum_[1] = batch_world_sum_[2] = 0.0f;
+    batch_world_min_[0] = batch_world_min_[1] = batch_world_min_[2] = 1e20f;
+    batch_world_max_[0] = batch_world_max_[1] = batch_world_max_[2] = -1e20f;
     batch_col_sum_[0] = batch_col_sum_[1] = batch_col_sum_[2] = 0.0f;
     batch_world_cnt_ = 0u;
     if (setup_.is_skinned && batch_skin_cnt_ >= 6u && is_shown_target(setup_.target)) {
@@ -2372,6 +2454,27 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
             batch_world_sum_[0] += v.world[0];
             batch_world_sum_[1] += v.world[1];
             batch_world_sum_[2] += v.world[2];
+            // Convert GE world -> PSP eye -> true scene world space (matches fog_view / inv_view).
+            float wx = v.world[0], wy = v.world[1], wz = v.world[2];
+            if (live_ && live_->scene_camera.valid) {
+                const auto &vm = ge.view_matrix().m;
+                const float ex = vm[0] * wx + vm[3] * wy + vm[6] * wz + vm[9];
+                const float ey = vm[1] * wx + vm[4] * wy + vm[7] * wz + vm[10];
+                const float ez = vm[2] * wx + vm[5] * wy + vm[8] * wz + vm[11];
+                const auto &m = live_->scene_camera.world_to_eye;
+                const float dx = ex - m[12];
+                const float dy = ey - m[13];
+                const float dz = ez - m[14];
+                wx = m[0] * dx + m[1] * dy + m[2] * dz;
+                wy = m[4] * dx + m[5] * dy + m[6] * dz;
+                wz = m[8] * dx + m[9] * dy + m[10] * dz;
+            }
+            batch_world_min_[0] = std::min(batch_world_min_[0], wx);
+            batch_world_min_[1] = std::min(batch_world_min_[1], wy);
+            batch_world_min_[2] = std::min(batch_world_min_[2], wz);
+            batch_world_max_[0] = std::max(batch_world_max_[0], wx);
+            batch_world_max_[1] = std::max(batch_world_max_[1], wy);
+            batch_world_max_[2] = std::max(batch_world_max_[2], wz);
             batch_col_sum_[0] += std::clamp(v.r, 0.0f, 255.0f);
             batch_col_sum_[1] += std::clamp(v.g, 0.0f, 255.0f);
             batch_col_sum_[2] += std::clamp(v.b, 0.0f, 255.0f);
@@ -3558,7 +3661,7 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     ensure_recording();
     end_render_pass();
 
-    const VkFormat col_fmt = (use_hdr && hdr_color_.image != VK_NULL_HANDLE) ? VK_FORMAT_B10G11R11_UFLOAT_PACK32
+    const VkFormat col_fmt = (use_hdr && hdr_color_.image != VK_NULL_HANDLE) ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                                               : VK_FORMAT_R8G8B8A8_UNORM;
     // Half-res reflection snapshot & replay (4x lower fillrate/bandwidth, visually identical under water waves!).
     const std::uint32_t rw = std::max(1u, src_col.width / 2u);
@@ -3923,6 +4026,11 @@ void VkBackend::render_interpolated_subframe(float phase) {
     }
     SnapRawBuf &cur_old_buf = raw_ring_[raw_old_slot_];
     SnapRawBuf *cur_new_buf_ptr = (raw_new_slot_ >= 0) ? &raw_ring_[raw_new_slot_] : nullptr;
+    struct AnimPhaseScope {
+        float &dst;
+        explicit AnimPhaseScope(float &d, float v) : dst(d) { dst = v; }
+        ~AnimPhaseScope() { dst = 0.0f; }
+    } anim_phase_scope(active_anim_phase_, phase);
 
     ensure_recording();
     end_render_pass();
@@ -4554,9 +4662,14 @@ void VkBackend::render_interpolated_subframe(float phase) {
         const auto mat_cls = static_cast<MaterialClass>(rb.setup.material_id);
         const bool is_untex_rain_streak = !clear && lighting_.active_weather_is_rain() &&
                                           !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&
-                                          (R(kZWriteDisable) & 1u) && (!rb.setup.through || rb.v_count >= 18u);
+                                          (((R(kBlendMode) >> 8u) & 0xFu) == 0u) &&
+                                          (R(kZWriteDisable) & 1u) && rb.setup.through && rb.v_count >= 24u;
         if (!clear && (mat_cls == MaterialClass::WeatherSheet || is_untex_rain_streak) &&
             want_vk_effect(LiveSettings::kVkEffectWeather)) {
+            continue;
+        }
+        if (!clear && !rb.setup.through && mat_cls == MaterialClass::Fire && rb.setup.is_additive_vfx &&
+            want_vk_effect(LiveSettings::kVkEffectPbrMaterials)) {
             continue;
         }
         const std::uint32_t bm_raw = R(kBlendMode);
@@ -4706,10 +4819,10 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     }
     auto it = is_vram_addr ? targets_.find(off) : targets_.end();
     bool have_gpu_frame = (it != targets_.end() && it->second.color.image != VK_NULL_HANDLE && it->second.last_draw + 4 >= frame_number_);
+    const bool main_rt_was_skipped = (subframes_ > 1 && interp_can_blend_);
     if (have_gpu_frame) {
         RenderTarget &rt = it->second;
-        const bool main_rt_skipped = (subframes_ > 1 && interp_can_blend_);
-        if (frame_had_3d_ && !lit_3d_this_frame_ && !main_rt_skipped) {
+        if (frame_had_3d_ && !lit_3d_this_frame_ && !main_rt_was_skipped) {
             const bool had_hdr = main_hdr_started_;
             end_render_pass();
             std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
@@ -4879,6 +4992,13 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         // Monotonic forward motion: show t = 0.0 (older frame) now, then t = 1/N .. (N-1)/N in tick()!
         if (interp_can_blend_) {
             render_interpolated_subframe(0.0f);
+        } else if (main_rt_was_skipped && interp_rt_.color.bindless_slot != 0u) {
+            // main_rt was skipped during draw_batch() while frame-gen was active, so its pixels are stale
+            // from before the last cut (e.g. quest HUD before QUEST CLEAR/RETIRE). Hold the latest fresh
+            // interp_rt_ for this 1 transition frame; the next frame renders main_rt cleanly.
+            const float iuv_x = std::min(1.0f, 480.0f / static_cast<float>(std::max(interp_rt_.width, 1u)));
+            const float iuv_y = std::min(1.0f, 272.0f / static_cast<float>(std::max(interp_rt_.height, 1u)));
+            show_to_swapchain(interp_rt_.color.bindless_slot, iuv_x, iuv_y, true);
         } else {
             // If lighting on main_rt was skipped assuming frame-gen would present interp_rt_,
             // run it now before falling back to main_rt on a camera cut (prevents 1-frame unlit flash).

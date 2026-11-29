@@ -675,13 +675,45 @@ void on_combine_rate_done(Runtime &rt, Context &ctx) {
                                                         g_combo_books_from_box.load(std::memory_order_relaxed));
 }
 
+mhf::psp::CombatVfxKind equipped_weapon_vfx_kind(const psprecomp::GuestMemory &memory) noexcept {
+    if constexpr (region::mh_game_sys.has_value() && region::mh_blademaster_weapons.has_value()) {
+        const std::uint32_t gs = memory.load32(*region::mh_game_sys);
+        if (gs != 0u && memory.contains(gs + 0x4C0u, 4u)) {
+            const std::uint8_t wtype = memory.load8(gs + 0x4C1u);
+            const std::uint16_t wid = memory.load16(gs + 0x4C2u);
+            if (wtype == 5u && wid < 1150u) {
+                const std::uint32_t entry = *region::mh_blademaster_weapons + static_cast<std::uint32_t>(wid) * 24u;
+                if (memory.contains(entry, 24u)) {
+                    const std::uint8_t elem_id = memory.load8(entry + 0x0Eu);
+                    const std::uint8_t elem_val = memory.load8(entry + 0x0Fu);
+                    if (elem_val > 0u && elem_id >= 1u && elem_id <= 5u) {
+                        return static_cast<mhf::psp::CombatVfxKind>(elem_id);
+                    }
+                    const std::uint8_t stat_id = memory.load8(entry + 0x10u);
+                    const std::uint8_t stat_val = memory.load8(entry + 0x11u);
+                    if (stat_val > 0u && stat_id >= 1u && stat_id <= 3u) {
+                        return static_cast<mhf::psp::CombatVfxKind>(5u + stat_id);
+                    }
+                }
+            }
+        }
+    }
+    return mhf::psp::CombatVfxKind::Physical;
+}
+
+struct TimedCombatHit {
+    mhf::psp::SceneCombatHit hit{};
+    std::uint64_t birth_us = 0u;
+};
 std::vector<mhf::psp::SceneSnowImpact> g_pending_snow_impacts;
+std::vector<TimedCombatHit> g_pending_combat_hits;
+std::uint32_t g_combat_hit_seq = 0u;
 
 void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
     const std::uint64_t now = rt.now_us();
     g_damage_numbers.on_enemy_damage_hook(rt.memory(), ctx.gpr[kRegS5], ctx.gpr[kRegSp], now,
                                           g_damage_numbers_enabled.load(std::memory_order_relaxed));
-    // Always record a brief semantic hit-flash light for the Vulkan dynamic lighting pass.
+    // Always record a brief semantic hit-flash light & 120 Hz combat VFX burst for Vulkan.
     const std::uint32_t enemy_ptr = ctx.gpr[kRegS5];
     const std::uint32_t sp = ctx.gpr[kRegSp];
     const auto &mem = rt.memory();
@@ -696,13 +728,47 @@ void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
             std::memcpy(&wy, &ry, 4);
             std::memcpy(&wz, &rz, 4);
             if (std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz)) {
+                const auto elem_rgb = equipped_weapon_element_rgb(mem);
+                const auto vfx_kind = equipped_weapon_vfx_kind(mem);
+                const float strength = std::clamp(static_cast<float>(dmg) / 55.0f, 0.50f, 1.75f);
                 SemanticHitFlash hf{};
                 hf.world_pos = {wx, wy + 85.0f, wz};
-                hf.color = equipped_weapon_element_rgb(mem);
-                const float strength = std::clamp(static_cast<float>(dmg) / 60.0f, 0.45f, 1.6f);
+                hf.color = elem_rgb;
                 hf.radius = 280.0f + strength * 110.0f;
                 hf.peak_intensity = 0.95f + strength * 0.75f;
                 hf.birth_us = now;
+
+                // Compute spray direction away from hunter and offset impact slightly toward hunter's weapon reach.
+                float dx = 0.0f, dy = 0.25f, dz = 1.0f;
+                float hit_x = wx, hit_y = wy + 85.0f, hit_z = wz;
+                const auto ppos = g_monster_tracker.player_pos();
+                if (std::all_of(ppos.begin(), ppos.end(), [](float v) { return std::isfinite(v); })) {
+                    const float vx = wx - ppos[0];
+                    const float vz = wz - ppos[2];
+                    const float dlen = std::hypot(vx, vz);
+                    if (dlen > 1.0f) {
+                        dx = vx / dlen;
+                        dz = vz / dlen;
+                        const float pull = std::min(dlen * 0.35f, 45.0f);
+                        hit_x -= dx * pull;
+                        hit_z -= dz * pull;
+                    }
+                    hit_y = std::clamp(ppos[1] + 92.0f, wy + 35.0f, wy + 165.0f);
+                }
+                mhf::psp::SceneCombatHit chit{};
+                chit.x = hit_x;
+                chit.y = hit_y;
+                chit.z = hit_z;
+                chit.dir_x = dx;
+                chit.dir_y = dy;
+                chit.dir_z = dz;
+                chit.strength = strength;
+                chit.color[0] = elem_rgb[0];
+                chit.color[1] = elem_rgb[1];
+                chit.color[2] = elem_rgb[2];
+                chit.kind = vfx_kind;
+                chit.heavy_crit = (dmg >= 55);
+
                 std::lock_guard<std::mutex> lock(g_hit_flash_mutex);
                 if (g_hit_flashes.size() >= 12u) g_hit_flashes.erase(g_hit_flashes.begin());
                 g_hit_flashes.push_back(hf);
@@ -710,6 +776,11 @@ void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
                     const float imp_rad = std::clamp(44.0f + strength * 26.0f, 44.0f, 88.0f);
                     g_pending_snow_impacts.push_back({wx, wz, imp_rad, 1.0f});
                 }
+                if (g_pending_combat_hits.size() >= mhf::psp::SceneCamera::kMaxCombatHits) {
+                    g_pending_combat_hits.erase(g_pending_combat_hits.begin());
+                }
+                chit.seq = ++g_combat_hit_seq;
+                g_pending_combat_hits.push_back(TimedCombatHit{chit, now});
             }
         }
     }
@@ -1274,13 +1345,20 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
                     };
                 }
             }
-            // Drain melee hit-impact craters from on_enemy_damage_apply.
+            // Drain melee hit-impact craters & 120 Hz combat hit VFX bursts from on_enemy_damage_apply.
             std::lock_guard<std::mutex> lock(g_hit_flash_mutex);
             for (const auto &imp : g_pending_snow_impacts) {
                 if (pose.snow_impact_count >= mhf::psp::SceneCamera::kMaxSnowImpacts) break;
                 pose.snow_impacts[pose.snow_impact_count++] = imp;
             }
             g_pending_snow_impacts.clear();
+            std::erase_if(g_pending_combat_hits, [now](const TimedCombatHit &th) {
+                return now < th.birth_us || (now - th.birth_us) > 150'000u;
+            });
+            for (const auto &th : g_pending_combat_hits) {
+                if (pose.combat_hit_count >= mhf::psp::SceneCamera::kMaxCombatHits) break;
+                pose.combat_hits[pose.combat_hit_count++] = th.hit;
+            }
         }
         if (g_area_height_cache.initialized && g_area_height_cache.area == pose.ground_area &&
             g_area_height_cache.published) {

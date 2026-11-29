@@ -86,6 +86,51 @@ float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
+float hash21_rain(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise2_rain(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21_rain(i);
+    float b = hash21_rain(i + vec2(1.0, 0.0));
+    float c = hash21_rain(i + vec2(0.0, 1.0));
+    float d = hash21_rain(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Pure-ALU 3-layer world-locked Lagarde raindrop impact rings on wet flat floors (0 texture fetches).
+float eval_floor_rain_ripples(vec2 wxz, float t, float close_w) {
+    float crest = 0.0;
+    const float cells[3] = float[3](28.0, 50.0, 84.0);
+    const float speeds[3] = float[3](1.90, 1.42, 1.08);
+    const float weights[3] = float[3](0.95, 1.00, 0.78);
+    for (int layer = 0; layer < 3; ++layer) {
+        float lw = (layer == 0) ? (weights[0] * close_w) : weights[layer];
+        if (lw < 0.01) continue;
+        vec2 g = wxz / cells[layer] + vec2(float(layer) * 0.37, float(layer) * 0.61);
+        vec2 id = floor(g);
+        vec2 lv = fract(g);
+        vec3 h = fract(sin(vec3(dot(id, vec2(127.1, 311.7)),
+                                dot(id, vec2(269.5, 183.3)),
+                                dot(id, vec2(419.2, 371.9)))) * 43758.5453);
+        float life = fract(t * speeds[layer] + h.z);
+        vec2 center = vec2(0.22) + h.xy * 0.56;
+        float dist = length(lv - center);
+        float front = life * 0.42;
+        float fade = (1.0 - life) * (1.0 - life) * smoothstep(0.0, 0.05, life);
+        float ring = exp(-abs(dist - front) * 24.0) * fade;
+        // Thin crisp splash ring + tiny bright impact center dot right at touchdown (life < 0.14).
+        float impact = exp(-dist * dist * 95.0) * (1.0 - smoothstep(0.02, 0.14, life));
+        crest += (max(cos((dist - front) * 44.0), 0.0) * ring + impact * 0.85) * lw;
+    }
+    return clamp(crest, 0.0, 1.35);
+}
+
 // Step 4 physical material helpers (Snow glints, Ice/Metal GGX + OpenPBR F82-tint, EON rough diffuse).
 vec3 hash33(vec3 p) {
     p = fract(p * vec3(0.1031, 0.1030, 0.0973));
@@ -428,7 +473,7 @@ void main() {
                 vec3 ldir = to_l / dist;
                 float dn = dist / rad;
                 float t = clamp(1.0 - dn * dn, 0.0, 1.0);
-                float att = (t * t) / (1.0 + dn * dn * 2.4);
+                float att = (t * t) / (1.0 + dn * dn * 4.5);
                 // Smooth omnidirectional wrap diffuse (avoids exposing flat low-poly cave triangles!).
                 float wrap_ndotl = clamp((dot(N, ldir) + 0.45) / 1.45, 0.0, 1.0);
                 vec3 light_rad = pl.color_intensity.rgb * (pl.color_intensity.w * att * (0.45 + 0.55 * ao));
@@ -582,19 +627,39 @@ void main() {
             }
         }
 
-        // 3d. Step 5A: Rain surface wetness (subtle porous darkening + grazing sky sheen) & lightning flash lift.
+        // 3d. Step 5A: Storm/night coastal water mood, organic flat-floor wet puddles & raindrop splash rings,
+        //     and lightning flash lift.
         float rain_wetness = float(p.ext_slots.y & 0xFFu) / 255.0;
         float weather_flash = float((p.ext_slots.y >> 8u) & 0xFFu) / 255.0;
-        if (!is_cave && rain_wetness > 0.01 && mat_id != 1u && mat_id != 2u && mat_id != 8u && mat_id != 9u) {
-            float up_w = smoothstep(0.30, 0.82, dot(N, U));
-            float wet = rain_wetness * up_w;
-            if (wet > 0.005) {
-                col_lin *= mix(1.0, 0.74, wet);
-                float ndotv_w = max(dot(N, V), 0.02);
-                float wet_fres = pow(1.0 - ndotv_w, 3.2) * wet * (0.35 + 0.65 * ao);
-                vec3 H_wet = normalize(L + V);
-                float wet_spec = pow(clamp(dot(N, H_wet), 0.0, 1.0), 40.0) * wet * (0.40 + 0.60 * sun_vis);
-                col_lin += (shadow_tint_lin * 0.65 + vec3(0.14)) * (wet_fres * 0.85 + wet_spec * 0.42);
+        float storm_water_mood = float((p.ext_slots.y >> 16u) & 0xFFu) / 255.0;
+        if (!is_cave && mat_id == 1u && storm_water_mood > 0.01) {
+            float wluma = dot(col_lin, vec3(0.2126, 0.7152, 0.0722));
+            vec3 muddy_storm = vec3(wluma) * vec3(0.72, 0.74, 0.72);
+            float w_mask = storm_water_mood * 0.90 * smoothstep(0.08, 0.42, mat_alpha);
+            col_lin = mix(col_lin, muddy_storm, w_mask);
+            col_lin *= mix(1.0, 0.80, w_mask);
+        }
+        // Clean flat-floor raindrop puddles & concentric impact rings:
+        // Strictly gated to 100%-opaque horizontal outdoor floors (dot(N, U) > 0.86, mat_alpha > 0.94, mat_id == 0)
+        // so cave arches, cliff walls, foliage, and monsters NEVER get faceted sheen or contrast washout!
+        if (!is_cave && rain_wetness > 0.01 && mat_id == 0u && mat_alpha > 0.94 &&
+            p.env_time.w > 0.5 && z_eye < 3600.0) {
+            float flat_floor = smoothstep(0.86, 0.95, dot(N, U));
+            if (flat_floor > 0.01) {
+                float dist_fade = (1.0 - smoothstep(2000.0, 3600.0, z_eye)) * flat_floor * rain_wetness;
+                float close_w = 1.0 - smoothstep(950.0, 1900.0, z_eye);
+                vec3 P_w = (p.inv_view * vec4(P.x, -P.y, P.z, 1.0)).xyz;
+                // Organic patchy wet puddles on flat dirt/sand/mud/stone (darkens wet patches cleanly, no grey wash!).
+                float pn = vnoise2_rain(P_w.xz * 0.0029) * 0.65 + vnoise2_rain(P_w.xz * 0.0072 + vec2(11.3, 7.9)) * 0.35;
+                float puddle = smoothstep(0.42, 0.72, pn) * dist_fade;
+                col_lin *= mix(1.0, 0.74, puddle * 0.85);
+                // Crisp expanding raindrop splash rings shimmering across damp ground & puddles.
+                float ring = eval_floor_rain_ripples(P_w.xz, p.env_time.x, close_w);
+                if (ring > 0.01) {
+                    float vis = dist_fade * (0.38 + 0.62 * smoothstep(0.28, 0.68, pn)) * (0.45 + 0.55 * ao);
+                    vec3 ring_tint = shadow_tint_lin * 0.65 + vec3(0.22, 0.25, 0.28);
+                    col_lin += ring_tint * (ring * vis * 0.52);
+                }
             }
         }
         if (!is_cave && weather_flash > 0.01) {

@@ -102,6 +102,38 @@ struct alignas(16) WeatherParams {
 };
 static_assert(sizeof(WeatherParams) == 192);
 
+struct alignas(16) CombatVfxParams {
+    float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float proj_info[4]{};
+    float vz_and_size[4]{};
+    float time_and_count[4]{};   // x = elapsed_sec, y = float(hit_count), z = 0, w = 0
+    std::uint32_t slots[4]{};    // x = depth_slot, y = noise3d_slot, z = linear_sampler, w = 0
+    float hit_pos_age[8][4]{};   // xyz = world impact pos, w = age_sec
+    float hit_dir_str[8][4]{};   // xyz = spray dir, w = strength
+    float hit_col_kind[8][4]{};  // rgb = tint (sRGB), w = float(kind) + (heavy ? 16 : 0)
+};
+static_assert(sizeof(CombatVfxParams) == 512);
+
+struct alignas(16) VolFireParams {
+    float inv_view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float proj_info[4]{};
+    float vz_and_size[4]{};
+    float time_and_count[4]{};    // x = elapsed_sec (120 Hz), y = float(fire_count), z = 0, w = 0
+    std::uint32_t slots[4]{};     // x = depth_slot, y = noise3d_slot, z = linear_sampler, w = 0
+    float fire_pos_rad[16][4]{};  // xyz = world base center (cm), w = radius_xz (cm)
+    float fire_heights[4][4]{};   // 16 packed heights (cm)
+};
+static_assert(sizeof(VolFireParams) == 512);
+
+struct FireVolume {
+    float x = 0.0f;
+    float base_y = 0.0f;
+    float z = 0.0f;
+    float radius = 30.0f;
+    float height = 60.0f;
+};
+
 struct alignas(16) TaaComputeParams {
     float proj_info[4]{};       // x = 1/p00, y = 1/p11, z = p10, w = p14
     float vz_and_size[4]{};     // x = vz_scale, y = vz_center, z = scene_w, w = scene_h
@@ -152,6 +184,9 @@ struct LightingFrameInput {
     std::uint64_t frame_index = 0;
     FogActor fog_actors[FroxelFog::kMaxActors]{};
     std::uint32_t fog_actor_count = 0u;
+    static constexpr std::size_t kMaxFireVolumes = 16;
+    FireVolume fire_volumes[kMaxFireVolumes]{};
+    std::uint32_t fire_volume_count = 0u;
 };
 
 class LightingPipeline {
@@ -242,8 +277,8 @@ public:
     }
 
     // Number of LightingComputeParams structs needed per dispatch
-    // (11 lighting passes + 3 froxel passes + 2 slots for WaterSsrParams + 1 slot for 4x HiZComputeParams).
-    static constexpr std::size_t kParamSlotsPerDispatch = 18;
+    // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire).
+    static constexpr std::size_t kParamSlotsPerDispatch = 22;
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
@@ -310,6 +345,8 @@ private:
     VkPipeline water_ssr_pipe_ = VK_NULL_HANDLE;
     VkPipeline snow_deform_pipe_ = VK_NULL_HANDLE;
     VkPipeline weather_pipe_ = VK_NULL_HANDLE;
+    VkPipeline combat_vfx_pipe_ = VK_NULL_HANDLE;
+    VkPipeline vol_fire_pipe_ = VK_NULL_HANDLE;
 
     static constexpr std::uint32_t kSnowGridSize = 512u;
     static constexpr float kSnowWorldSize = 2400.0f; // 24m x 24m rolling snow heightfield (4.6875 cm/texel)
@@ -416,6 +453,14 @@ private:
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;
     bool active_is_cave_ = false;
     bool active_weather_is_rain_ = false;
+    struct ActiveCombatHit {
+        SceneCombatHit hit{};
+        float birth_sec = -100.0f;
+    };
+    std::array<ActiveCombatHit, SceneCamera::kMaxCombatHits> combat_hits_{};
+    std::size_t combat_hit_cursor_ = 0u;
+    std::uint32_t combat_hit_last_seq_ = 0u;
+    std::uint16_t combat_hit_area_ = 0u;
 
     // Smoothly interpolated mood state (prevents abrupt lighting pops on outdoor <-> cave transitions).
     struct SmoothedMood {
