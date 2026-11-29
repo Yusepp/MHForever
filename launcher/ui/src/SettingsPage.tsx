@@ -6,7 +6,7 @@ import { FdxOptions } from './FdxOptions';
 import { FucOptions } from './FucOptions';
 import { OnlineSettings } from './OnlineSettings';
 import { TexturePackSection } from './TexturePack';
-import { anisotropyLevels, frameRates, hudSizes, resolutions, songPlaces } from './format';
+import { anisotropyLevels, frameGenModes, frameRates, hudSizes, resolutions, songPlaces } from './format';
 import { setNavigationPaused } from './gamepad';
 import { keyGroups, keyLabel, reservedKeys } from './keys';
 import { anySourcePressed, assignSource, padGroups, padLabel, pressedSource, stickChoices } from './pad';
@@ -747,11 +747,42 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               />
             </div>
             <div className="srow">
-              <div className="slabel"><b>Frame rate</b><span>{s.fps === 30 ? 'Original frame rate.' : `${s.fps} fps with bone-interpolated frames.`}</span></div>
+              <div className="slabel">
+                <b>Frame generation</b>
+                <span>
+                  {(s.frameGen ?? 0) < 0
+                    ? 'Auto — continuous unlocked 3D interpolation on every display/GPU wakeup (30 Hz gameplay).'
+                    : (s.frameGen ?? 0) === 0
+                    ? 'Off — original 30 Hz frames only (no interpolated frames).'
+                    : `×${s.frameGen} — generates ${(s.frameGen ?? 2) - 1} additional interpolated 3D frame${(s.frameGen ?? 2) > 2 ? 's' : ''} per 30 Hz game tick (up to ${(s.frameGen ?? 2) * 30} fps).`}
+                </span>
+              </div>
               <Segmented
-                label="Frame rate"
+                label="Frame generation"
+                value={s.frameGen ?? 0}
+                options={frameGenModes.map((m) => ({
+                  value: m,
+                  label: m === 0 ? 'Off' : m < 0 ? 'Auto' : `×${m}`,
+                }))}
+                onSelect={(frameGen) => onChange({ frameGen })}
+              />
+            </div>
+            <div className="srow">
+              <div className="slabel">
+                <b>Frame rate limit</b>
+                <span>
+                  {s.fps === 0
+                    ? 'Uncapped — runs as fast as Frame generation and your VRR display / GPU allow.'
+                    : `Capped at ${s.fps} fps (host presentation limiter; gameplay stays at 30 Hz).`}
+                </span>
+              </div>
+              <Segmented
+                label="Frame rate limit"
                 value={s.fps}
-                options={frameRates.map((n) => ({ value: n, label: String(n) }))}
+                options={frameRates.map((n) => ({
+                  value: n,
+                  label: n === 0 ? 'Uncapped' : String(n),
+                }))}
                 onSelect={(fps) => onChange({ fps })}
               />
             </div>

@@ -1685,7 +1685,8 @@ int main(int argc, char **argv) {
     int render_scale = 4;  // --scale N: internal resolution = N x 480x272 (GPU renderer)
     bool fullscreen = false;
     bool smooth_textures = false;
-    int target_fps = 30; // --fps N: 30 (the game's own rate) or a multiple of it up to 180
+    int target_fps = 30; // --fps N: 0 = Uncapped/VRR, or 30..360 fps host presentation cap
+    int frame_gen = -2;  // --frame-gen M: -1 = Auto (unlocked 3D interp), 0 = Off, 2..6 = x2..x6 (-2 = derive from --fps)
     int hud_size = 100; // --hud-size N: the quest HUD's size in percent (enhancement)
     bool widescreen = false; // --widescreen: the 3D fills a window wider than the PSP's screen (enhancement)
     // The projected shadows (enhancement): --projected-shadows turns them on, --no-whole-map-shadows leaves only the hunter and
@@ -1735,7 +1736,14 @@ int main(int argc, char **argv) {
         else if (a == "--scale" && i + 1 < argc) render_scale = std::clamp(std::stoi(argv[++i]), 1, 10);
         else if (a == "--fullscreen") fullscreen = true;
         else if (a == "--smooth-textures") smooth_textures = true; // enhancement, off by default
-        else if (a == "--fps" && i + 1 < argc) target_fps = std::clamp(std::stoi(argv[++i]), 30, 180); // enhancement
+        else if (a == "--fps" && i + 1 < argc) {
+            const int v = std::stoi(argv[++i]);
+            target_fps = (v <= 0) ? 0 : std::clamp(v, 30, 360);
+        }
+        else if (a == "--frame-gen" && i + 1 < argc) {
+            const int v = std::stoi(argv[++i]);
+            frame_gen = (v < 0) ? -1 : (v <= 1 ? 0 : std::clamp(v, 2, 6));
+        }
         else if (a == "--hud-size" && i + 1 < argc) hud_size = std::clamp(std::stoi(argv[++i]), 50, 100); // enhancement
         else if (a == "--widescreen") widescreen = true; // enhancement, off by default
         else if (a == "--projected-shadows") projected_shadows = true; // enhancement, off by default
@@ -2098,6 +2106,7 @@ int main(int argc, char **argv) {
             frontend.set_enhanced_lighting(enhanced_lighting);
             frontend.set_vulkan_effects_mask(vulkan_effects_mask);
             frontend.set_aa_mode(aa_mode);
+            if (frame_gen != -2) frontend.set_frame_gen(frame_gen);
             // The horn's songs over the quest HUD, read from the game a few times a second (horn_songs.hpp). The
             // in-game menu turns them on and off, so they are read even while off.
             g_gathering.input_blocked = [&frontend] { return frontend.game_input_blocked(); };

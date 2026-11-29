@@ -582,7 +582,7 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     rp.out_slots[0] = hw;
     rp.out_slots[1] = hh;
     rp.out_slots[2] = depth_slot;
-    rp.out_slots[3] = static_cast<std::uint32_t>(in.frame_index & 0xFFFFu);
+    rp.out_slots[3] = static_cast<std::uint32_t>(((in.render_seq != 0u) ? in.render_seq : in.frame_index) & 0xFFFFu);
     rp.lights_bda = lights_bda;
     rp.light_count = light_count;
     rp.flags = (is_cave ? 1u : 0u) | (want_godrays ? 2u : 0u);

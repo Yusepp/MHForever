@@ -6476,9 +6476,9 @@ void GlBackend::apply_live_scale() {
 // The player changed the frame rate: from the next picture on, the game's flips are followed by the new number of
 // in-between pictures (or by none).
 void GlBackend::apply_live_fps() {
-    const int fps = live_->fps.exchange(0);
-    if (fps <= 0) return;
-    const int factor = std::clamp((fps + 15) / 30, 1, 6);
+    const int fps = live_->fps.exchange(-1);
+    if (fps < 0) return;
+    const int factor = fps == 0 ? 6 : std::clamp((fps + 15) / 30, 1, 6);
     if (factor == factor_) return;
     factor_ = factor;
     interpolate_ = factor > 1;

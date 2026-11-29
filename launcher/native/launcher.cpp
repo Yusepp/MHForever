@@ -160,7 +160,8 @@ Json default_settings() {
     s["wholeMapShadows"] = true;   // the scenery casts as well as the hunter and monsters
     s["shadowQuality"] = 0;        // 0 low, 1 medium, 2 high: the size of the shadow map
     s["shadowDarkness"] = 50;      // 0..100: 50 is each zone as tuned
-    s["fps"] = 30; // output rate: the game's own 30, or a multiple of it up to 180 (in-between pictures)
+    s["fps"] = 30; // host frame rate limit: 0 = Uncapped/VRR, or 30..360 fps cap
+    s["frameGen"] = 0; // 3D frame generation: 0 = Off, 2..6 = x2..x6, -1 = Auto (unlocked interpolation)
     s["hudSize"] = 100; // the quest HUD's size in percent, 50..100 in steps of 10
     s["widescreen"] = false; // the 3D fills a window wider than the PSP's screen (the in-game menu changes it too)
     s["trueWeaponValues"] = false; // menus show attack and element without the game's display multipliers
@@ -1110,6 +1111,7 @@ void Launcher::import_game_controls() {
                                                                     "analogCamera", "analogCameraTurnSpeed", "analogCameraTiltSpeed",
                                                                     "mouseCamera", "mouseCameraSpeed", "packMipmaps", "anisotropy",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality", "aaMode", "enhancedLighting",
+                                                                    "frameGen", "fps",
                                                                     "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi",
                                                                     "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
                                                                     "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx",
@@ -1186,8 +1188,13 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         if (partial[key].is_number()) s[key] = std::clamp(std::round(partial[key].as_number()), lo, hi);
     };
     num("scale", 1, 10); // whole multiples of the PSP's 480x272, as PPSSPP offers
-    if (partial["fps"].is_number()) { // whole multiples of the game's 30 fps, 30..180
-        s["fps"] = std::clamp(std::round(partial["fps"].as_number() / 30.0), 1.0, 6.0) * 30.0;
+    if (partial["fps"].is_number()) { // 0 = Uncapped/VRR, or 30..360 fps presentation limit
+        const double v = std::round(partial["fps"].as_number());
+        s["fps"] = (v <= 0.0) ? 0.0 : std::clamp(v, 30.0, 360.0);
+    }
+    if (partial["frameGen"].is_number()) { // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
+        const int v = static_cast<int>(std::round(partial["frameGen"].as_number()));
+        s["frameGen"] = (v < 0) ? -1 : (v <= 1 ? 0 : std::clamp(v, 2, 6));
     }
     num("musicVolume", 0, 100);
     num("sfxVolume", 0, 100);
@@ -1734,9 +1741,13 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--shadow-darkness");
         plan.args.push_back(num("shadowDarkness"));
     }
-    if (s["fps"].as_number() > 30) {
+    if (s["fps"].as_number() == 0.0 || s["fps"].as_number() > 30.0) {
         plan.args.push_back("--fps");
         plan.args.push_back(num("fps"));
+    }
+    if (s["frameGen"].is_number()) {
+        plan.args.push_back("--frame-gen");
+        plan.args.push_back(num("frameGen"));
     }
     // Always sent, so the game cannot fall back to defaults that differ from what the launcher shows.
     plan.args.push_back("--keymap");

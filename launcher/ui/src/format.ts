@@ -24,7 +24,8 @@ export function lastPlayed(unix: number | null): string {
   return new Date(unix * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
-export const frameRates = [30, 60, 90, 120, 150, 180];
+export const frameGenModes = [0, 2, 3, 4, 5, 6, -1] as const;
+export const frameRates = [0, 30, 60, 90, 120, 144, 165, 240] as const;
 // HUD size in percent, as the in-game menu offers it (platforms/psp/frontend/psp_frontend.cpp, kHudSizes).
 export const hudSizes = [100, 90, 80, 70, 60, 50];
 // Anisotropic filtering of texture packs, 1 being off (the launcher's anisotropy setting, the game's --anisotropy).

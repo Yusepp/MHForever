@@ -101,6 +101,7 @@ export interface Settings {
   texturePackEnabled?: boolean;
   texturePackSummary?: string;
   aaMode?: number;
+  frameGen?: number; // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
   projectedShadows?: boolean;
   wholeMapShadows?: boolean;
   shadowQuality?: number;

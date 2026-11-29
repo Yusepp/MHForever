@@ -43,6 +43,8 @@ DrawSummary summarize(const gpu::DrawInfo &call) {
     draw.count = call.count;
     draw.primitive = call.primitive;
     draw.target = call.target;
+    draw.actor_tag = call.actor_tag;
+    draw.skip_interp = call.skip_interp;
     draw.world = from_4x3(call.world);
     draw.view = from_4x3(call.view);
     draw.projection = call.projection;
@@ -55,7 +57,7 @@ DrawSummary summarize(const gpu::DrawInfo &call) {
 }
 
 void mark_eligible(std::vector<DrawSummary> &draws, std::uint32_t displayed) noexcept {
-    for (DrawSummary &draw : draws) draw.eligible = draw.perspective && draw.target == displayed;
+    for (DrawSummary &draw : draws) draw.eligible = draw.perspective && draw.target == displayed && !draw.skip_interp;
 }
 
 bool is_orthographic(const Matrix &projection) noexcept {
@@ -65,13 +67,17 @@ bool is_orthographic(const Matrix &projection) noexcept {
 
 namespace {
 
-std::uint64_t hash_key(std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d, std::uint32_t e,
-                       std::uint8_t primitive) noexcept {
+std::uint64_t hash_key(std::uint64_t actor_tag, std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d,
+                       std::uint32_t e, std::uint8_t primitive) noexcept {
     std::uint64_t hash = 1469598103934665603ull;
     const auto mix = [&](std::uint32_t value) {
         hash ^= value;
         hash *= 1099511628211ull;
     };
+    if (actor_tag != 0u) {
+        mix(static_cast<std::uint32_t>(actor_tag & 0xFFFFFFFFu));
+        mix(static_cast<std::uint32_t>(actor_tag >> 32u));
+    }
     for (const std::uint32_t value : {a, b, c, d, e, std::uint32_t{primitive}}) mix(value);
     return hash;
 }
@@ -80,7 +86,7 @@ std::uint64_t hash_key(std::uint32_t a, std::uint32_t b, std::uint32_t c, std::u
 
 std::uint64_t Matcher::hash_of(const DrawSummary &draw) noexcept {
     const Key k = key_of(draw);
-    return hash_key(k.vertex_address, k.index_address, k.vertex_type, k.texture_address, k.count, k.primitive);
+    return hash_key(k.actor_tag, k.vertex_address, k.index_address, k.vertex_type, k.texture_address, k.count, k.primitive);
 }
 
 std::array<float, 3> Matcher::eye_translation_of(const DrawSummary &draw) noexcept {
@@ -95,8 +101,8 @@ std::array<float, 3> Matcher::eye_translation_of(const DrawSummary &draw) noexce
 }
 
 Matcher::Key Matcher::key_of(const DrawSummary &draw) noexcept {
-    return Key{draw.vertex_address, draw.index_address, draw.vertex_type, draw.texture_address, draw.count,
-        static_cast<std::uint8_t>(draw.primitive)};
+    return Key{draw.actor_tag, draw.vertex_address, draw.index_address, draw.vertex_type, draw.texture_address,
+        draw.count, static_cast<std::uint8_t>(draw.primitive)};
 }
 
 const Matching &Matcher::match(
@@ -547,7 +553,102 @@ void Matcher::pair_nearest_instances(
     }
 }
 
+namespace {
+
+struct Quat {
+    float x, y, z, w;
+};
+
+bool decompose_trs_ortho(const Matrix &m, std::array<float, 3> &scale, Quat &q) noexcept {
+    const float sx = length3(m.data() + 0);
+    const float sy = length3(m.data() + 4);
+    const float sz = length3(m.data() + 8);
+    if (sx < 1e-6f || sy < 1e-6f || sz < 1e-6f) return false;
+    const float r00 = m[0] / sx, r10 = m[1] / sx, r20 = m[2] / sx;
+    const float r01 = m[4] / sy, r11 = m[5] / sy, r21 = m[6] / sy;
+    const float r02 = m[8] / sz, r12 = m[9] / sz, r22 = m[10] / sz;
+    // Require positive-determinant orthogonal rotation (no mirror or heavy shear).
+    const float dot01 = std::fabs(r00 * r01 + r10 * r11 + r20 * r21);
+    const float dot02 = std::fabs(r00 * r02 + r10 * r12 + r20 * r22);
+    const float dot12 = std::fabs(r01 * r02 + r11 * r12 + r21 * r22);
+    if (dot01 > 0.02f || dot02 > 0.02f || dot12 > 0.02f) return false;
+    const float det = r00 * (r11 * r22 - r12 * r21) - r01 * (r10 * r22 - r12 * r20) + r02 * (r10 * r21 - r11 * r20);
+    if (det < 0.95f) return false;
+
+    scale = {sx, sy, sz};
+    const float trace = r00 + r11 + r22;
+    if (trace > 0.0f) {
+        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        q = {(r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25f * s};
+    } else if (r00 > r11 && r00 > r22) {
+        const float s = std::sqrt(std::max(1.0f + r00 - r11 - r22, 1e-12f)) * 2.0f;
+        q = {0.25f * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s};
+    } else if (r11 > r22) {
+        const float s = std::sqrt(std::max(1.0f + r11 - r00 - r22, 1e-12f)) * 2.0f;
+        q = {(r01 + r10) / s, 0.25f * s, (r12 + r21) / s, (r02 - r20) / s};
+    } else {
+        const float s = std::sqrt(std::max(1.0f + r22 - r00 - r11, 1e-12f)) * 2.0f;
+        q = {(r02 + r20) / s, (r12 + r21) / s, 0.25f * s, (r10 - r01) / s};
+    }
+    const float inv_len = 1.0f / std::sqrt(std::max(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w, 1e-12f));
+    q.x *= inv_len;
+    q.y *= inv_len;
+    q.z *= inv_len;
+    q.w *= inv_len;
+    return true;
+}
+
+Quat slerp_shortest_arc(Quat a, Quat b, float t) noexcept {
+    // Antipodal sign-flip guard: ensure shortest path on the 4D unit hypersphere.
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0f) {
+        b = {-b.x, -b.y, -b.z, -b.w};
+        dot = -dot;
+    }
+    dot = std::clamp(dot, 0.0f, 1.0f);
+    Quat out{};
+    if (dot > 0.9995f) {
+        out = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t};
+    } else {
+        const float theta = std::acos(dot);
+        const float sin_theta = std::sin(theta);
+        const float w0 = std::sin((1.0f - t) * theta) / sin_theta;
+        const float w1 = std::sin(t * theta) / sin_theta;
+        out = {a.x * w0 + b.x * w1, a.y * w0 + b.y * w1, a.z * w0 + b.z * w1, a.w * w0 + b.w * w1};
+    }
+    const float inv_len = 1.0f / std::sqrt(std::max(out.x * out.x + out.y * out.y + out.z * out.z + out.w * out.w, 1e-12f));
+    return {out.x * inv_len, out.y * inv_len, out.z * inv_len, out.w * inv_len};
+}
+
+} // namespace
+
 Matrix blend_affine(const Matrix &a, const Matrix &b, float t) noexcept {
+    std::array<float, 3> sa{}, sb{};
+    Quat qa{}, qb{};
+    if (decompose_trs_ortho(a, sa, qa) && decompose_trs_ortho(b, sb, qb)) {
+        const Quat q = slerp_shortest_arc(qa, qb, t);
+        const float sx = sa[0] + (sb[0] - sa[0]) * t;
+        const float sy = sa[1] + (sb[1] - sa[1]) * t;
+        const float sz = sa[2] + (sb[2] - sa[2]) * t;
+        const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+        const float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+        const float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+        Matrix out{};
+        out[0] = (1.0f - 2.0f * (yy + zz)) * sx;
+        out[1] = (2.0f * (xy + wz)) * sx;
+        out[2] = (2.0f * (xz - wy)) * sx;
+        out[4] = (2.0f * (xy - wz)) * sy;
+        out[5] = (1.0f - 2.0f * (xx + zz)) * sy;
+        out[6] = (2.0f * (yz + wx)) * sy;
+        out[8] = (2.0f * (xz + wy)) * sz;
+        out[9] = (2.0f * (yz - wx)) * sz;
+        out[10] = (1.0f - 2.0f * (xx + yy)) * sz;
+        out[12] = a[12] + (b[12] - a[12]) * t;
+        out[13] = a[13] + (b[13] - a[13]) * t;
+        out[14] = a[14] + (b[14] - a[14]) * t;
+        out[15] = 1.0f;
+        return out;
+    }
     Matrix out = blend_linear(a, b, t);
     for (std::uint32_t column = 0; column < 3u; ++column) {
         float *axis = out.data() + column * 4u;

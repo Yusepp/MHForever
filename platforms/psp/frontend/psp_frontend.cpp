@@ -133,6 +133,8 @@ struct Frontend::Impl {
     int render_scale{4};
     bool smooth_textures{};
     int target_fps{30};
+    int frame_gen{0}; // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
+    bool frame_gen_known{};
     std::atomic<int> gpu_state{0};
     // System dialogs drawn over the game. Drawing one takes a few tens of milliseconds at 4x, so a worker thread
     // does it; the emulation thread only hands over the latest view.
@@ -473,6 +475,10 @@ bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int ren
     impl_->render_scale = render_scale;
     impl_->smooth_textures = smooth_textures;
     impl_->target_fps = target_fps;
+    if (!impl_->frame_gen_known) {
+        impl_->frame_gen = (target_fps <= 0) ? -1 : (target_fps <= 30 ? 0 : -1);
+    }
+    impl_->live.frame_gen.store(impl_->frame_gen, std::memory_order_relaxed);
     impl_->title = title;
     impl_->open = impl_->host.open(o);
     if (impl_->open && fullscreen && !hidden) impl_->host.toggle_fullscreen();
@@ -542,6 +548,13 @@ void Frontend::set_enhanced_lighting(bool on) {
 void Frontend::set_vulkan_effects_mask(std::uint32_t mask) {
     impl_->live.vulkan_effects_mask.store(mask & LiveSettings::kVkEffectAll, std::memory_order_relaxed);
     impl_->vulkan_lighting_known = true;
+}
+
+void Frontend::set_frame_gen(int mode) {
+    const int norm = (mode < 0) ? -1 : (mode <= 1 ? 0 : std::clamp(mode, 2, 6));
+    impl_->frame_gen = norm;
+    impl_->frame_gen_known = true;
+    impl_->live.frame_gen.store(norm, std::memory_order_relaxed);
 }
 
 void Frontend::set_aa_mode(int mode) {
@@ -922,7 +935,7 @@ void update_dialogs(Frontend::Impl &impl, Runtime &rt) {
 }
 
 enum MenuId {
-    kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
+    kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
     kVkPreset, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx
@@ -1012,7 +1025,8 @@ constexpr std::size_t kPadButtons = 12; // the pad actions before the stick
 constexpr std::string_view kStickChoices[] = {"left", "right", ""};
 
 constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
-constexpr int kFpsChoices[] = {30, 60, 90, 120, 150, 180}; // whole multiples of the game's 30 fps
+constexpr int kFrameGenChoices[] = {0, 2, 3, 4, 5, 6, -1}; // Off, x2..x6, Auto (unlocked)
+constexpr int kFpsChoices[] = {0, 30, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or host FPS cap
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
 
@@ -1256,15 +1270,29 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
     for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(std::to_string(n) + "x");
     scale.detail = std::to_string(480 * impl.render_scale) + " x " + std::to_string(272 * impl.render_scale);
-    overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate");
+    overlay::MenuItem fg = menu_item(Kind::Choice, kFrameGen, "Frame generation");
+    int fg_index = 0;
+    for (std::size_t i = 0; i < std::size(kFrameGenChoices); ++i) {
+        const int mode = kFrameGenChoices[i];
+        if (mode == 0) fg.options.push_back("Off");
+        else if (mode < 0) fg.options.push_back("Auto");
+        else fg.options.push_back("x" + std::to_string(mode));
+        if (mode == impl.frame_gen) fg_index = static_cast<int>(i);
+    }
+    fg.value = fg_index;
+    fg.detail = "3D interpolation multiplier (x2..x6) or Auto (continuous unlocked synthesis) while gameplay stays 30 Hz.";
+    overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate limit");
     int fps_index = 0;
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {
-        fps.options.push_back(std::to_string(kFpsChoices[i]) + " fps");
-        if (kFpsChoices[i] <= impl.target_fps) fps_index = static_cast<int>(i);
+        const int rate = kFpsChoices[i];
+        fps.options.push_back(rate == 0 ? "Uncapped" : (std::to_string(rate) + " fps"));
+        if (rate == impl.target_fps || (impl.target_fps > 0 && rate > 0 && rate <= impl.target_fps)) {
+            fps_index = static_cast<int>(i);
+        }
     }
     fps.value = fps_index;
-    fps.detail = "Frames above 30 fps are interpolated.";
-    overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fps,
+    fps.detail = "Host presentation FPS cap (or Uncapped for VRR / full speed).";
+    overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fg, fps,
                                       menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
                                       menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},
                            "Changes apply immediately.", {}};
@@ -1458,6 +1486,10 @@ void save_controls(const Frontend::Impl &impl) {
             out << "option.wholeMapShadows=" << (impl.live.shadow_whole_map ? "true" : "false") << "\n";
             out << "option.shadowQuality=" << impl.live.shadow_quality.load() << "\n";
             out << "option.shadowDarkness=" << static_cast<int>(impl.live.shadow_strength * 100.0f + 0.5f) << "\n";
+        }
+        if (impl.frame_gen_known) {
+            out << "option.frameGen=" << impl.frame_gen << "\n";
+            out << "option.fps=" << impl.target_fps << "\n";
         }
         if (impl.vulkan_lighting_known) {
             static constexpr std::string_view kVkEffectNames[] = {
@@ -1967,9 +1999,16 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.pad.stick = std::string(kStickChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kStickChoices)) - 1)]);
             apply_bindings(impl);
             break;
+        case kFrameGen:
+            impl.frame_gen = kFrameGenChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kFrameGenChoices)) - 1)];
+            impl.frame_gen_known = true;
+            impl.live.frame_gen.store(impl.frame_gen, std::memory_order_relaxed);
+            save_controls(impl);
+            break;
         case kFps:
             impl.target_fps = kFpsChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kFpsChoices)) - 1)];
-            impl.live.fps = impl.target_fps;
+            impl.live.fps.store(impl.target_fps, std::memory_order_relaxed);
+            save_controls(impl);
             break;
         default: break;
         }

@@ -162,7 +162,8 @@ struct LightingFrameInput {
     float psp_fog_intensity = 0.0f; // live PSP fog density at mid-range (0 = clear area, 1 = dense/surging fog)
     bool has_psp_fog = false;
     float translucent_fog_signal = 0.0f;
-    std::uint64_t frame_index = 0;
+    std::uint64_t frame_index = 0; // Authoritative 30 Hz sim_tick_id (fluid, snow, hit spawns, exposure)
+    std::uint64_t render_seq = 0;  // Per-present monotonic render_seq_id (RT blue-noise seed, temporal passes)
     FogActor fog_actors[FroxelFog::kMaxActors]{};
     std::uint32_t fog_actor_count = 0u;
     static constexpr std::size_t kMaxFireVolumes = 16;

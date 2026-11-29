@@ -3,9 +3,11 @@
 // matrix stays put and the camera is inside every world matrix.
 
 #include "frame_matching.hpp"
+#include "frame_pacer.hpp"
 
 #include "check.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <vector>
 
@@ -245,6 +247,111 @@ int main() {
         Matrix grown = newer;
         for (int k = 0; k < 3; ++k) grown[k] *= 1.2f;
         MHF_CHECK(!rigid_between(older, grown, own));
+    }
+
+    // RT64-style ActorTag matching: identical meshes with distinct actor tags match deterministically even when
+    // drawn in swapped order and far apart; SkipAll excludes a draw from blending cleanly.
+    {
+        Matcher matcher;
+        std::vector<DrawSummary> a, b;
+        DrawSummary d1 = draw(0x08900000u, at(0.0f, 0.0f, -100.0f), identity());
+        d1.actor_tag = 0x1001ull;
+        d1.key_hash = Matcher::hash_of(d1);
+        DrawSummary d2 = draw(0x08900000u, at(50.0f, 0.0f, -100.0f), identity());
+        d2.actor_tag = 0x1002ull;
+        d2.key_hash = Matcher::hash_of(d2);
+        DrawSummary d3 = draw(0x08910000u, at(10.0f, 0.0f, -100.0f), identity());
+        d3.skip_interp = true;
+        a = {d1, d2, d3};
+        // Swap draw order in frame B and move slightly.
+        DrawSummary b2 = draw(0x08900000u, at(52.0f, 0.0f, -100.0f), identity());
+        b2.actor_tag = 0x1002ull;
+        b2.key_hash = Matcher::hash_of(b2);
+        DrawSummary b1 = draw(0x08900000u, at(2.0f, 0.0f, -100.0f), identity());
+        b1.actor_tag = 0x1001ull;
+        b1.key_hash = Matcher::hash_of(b1);
+        DrawSummary b3 = draw(0x08910000u, at(200.0f, 0.0f, -100.0f), identity());
+        b3.skip_interp = true;
+        b = {b2, b1, b3};
+        mark_eligible(a, 0x88000u);
+        mark_eligible(b, 0x88000u);
+        MHF_CHECK(a[0].eligible && a[1].eligible && !a[2].eligible);
+        const Matching &m = matcher.match(a, b, CutThresholds{});
+        MHF_CHECK(m.cut == nullptr);
+        MHF_CHECK(m.newer_of[0] == 1 && m.newer_of[1] == 0 && m.newer_of[2] == Matching::kNoPartner);
+    }
+
+    // TRS + Shortest-Arc Quaternion SLERP in blend_affine: a 120-degree rotation at t=0.5 lands at exactly 60 degrees
+    // with orthonormal basis columns (zero linear-blend shrinkage or shear).
+    {
+        const Matrix a = camera(0.0f, 0.0f, 0.0f);
+        const Matrix b = camera(120.0f, 10.0f, -20.0f);
+        const Matrix mid = blend_affine(a, b, 0.5f);
+        MHF_CHECK(std::fabs(rotation_angle_degrees(a, mid) - 60.0f) < 0.05f);
+        MHF_CHECK(std::fabs(rotation_angle_degrees(mid, b) - 60.0f) < 0.05f);
+        MHF_CHECK(std::fabs(mid[12] - 0.5f * (a[12] + b[12])) < 1e-4f &&
+                  std::fabs(mid[14] - 0.5f * (a[14] + b[14])) < 1e-4f);
+        // Basis orthogonality check (column 0 dot column 2 == 0).
+        const float dot02 = mid[0] * mid[8] + mid[1] * mid[9] + mid[2] * mid[10];
+        MHF_CHECK(std::fabs(dot02) < 1e-4f);
+    }
+
+    // FramePacer: arbitrary non-30-multiple FPS (45/144/Uncapped), continuous monotonic alpha, 3-clock separation,
+    // pause freeze, and stall immunity (10 sim ticks advance cleanly while GPU is stalled).
+    {
+        using Clock = FramePacer::Clock;
+        const auto t0 = Clock::time_point{std::chrono::seconds(100)};
+        FramePacer pacer(144);
+        MHF_CHECK(pacer.decoupled() && !pacer.uncapped() && pacer.target_fps() == 144);
+        pacer.on_sim_tick(t0, true);
+        MHF_CHECK(pacer.sim_tick_id() == 1u);
+
+        // Two fresh distinct phases within one 33.3 ms gameplay tick.
+        const auto t1 = t0 + std::chrono::milliseconds(8);
+        const auto t2 = t0 + std::chrono::milliseconds(17);
+        const float a1 = pacer.compute_alpha(t1);
+        MHF_CHECK(a1 > 0.2f && a1 < 0.3f);
+        const FrameClocks c1 = pacer.clocks_at(t1);
+        pacer.on_present(t1, a1);
+        const float a2 = pacer.compute_alpha(t2);
+        MHF_CHECK(a2 > a1 && a2 < 0.6f);
+        const FrameClocks c2 = pacer.clocks_at(t2);
+        MHF_CHECK(c2.sim_tick_id == c1.sim_tick_id && c2.render_seq_id == c1.render_seq_id + 1u);
+        MHF_CHECK(c2.visual_time_sec > c1.visual_time_sec);
+        pacer.on_present(t2, a2);
+        MHF_CHECK(pacer.presents_in_tick() == 2u);
+
+        // Monotonic alpha guard: backward jitter never reverses animation phase.
+        MHF_CHECK(pacer.compute_alpha(t1) >= a2);
+
+        // Pause freezes visual_time_sec.
+        const FrameClocks cp = pacer.clocks_at(t2 + std::chrono::milliseconds(10), true);
+        MHF_CHECK(std::fabs(cp.visual_time_sec - c2.visual_time_sec) < 1e-9);
+
+        // Stall immunity: 10 sim ticks complete while GPU is stalled (gpu_slot_ready == false).
+        pacer.set_target_fps(0); // Uncapped
+        MHF_CHECK(pacer.uncapped() && pacer.decoupled());
+        for (int k = 1; k <= 10; ++k) {
+            const auto tk = t0 + std::chrono::microseconds(k * 33367LL);
+            pacer.on_sim_tick(tk, true);
+            MHF_CHECK(!pacer.should_present(tk, true, false, false));
+            MHF_CHECK(!pacer.should_present(tk, true, true, true)); // guest GE work preempts present
+        }
+        MHF_CHECK(pacer.sim_tick_id() == 11u);
+        // Once GPU recovers and GE is idle, uncapped immediately wants to present.
+        const auto trec = t0 + std::chrono::microseconds(10 * 33367LL + 5000LL);
+        MHF_CHECK(pacer.should_present(trec, true, true, false));
+
+        // Independent frame_gen (x2) + fps_limit (Uncapped): emits at most 2 frames per 30 Hz tick.
+        pacer.set_frame_gen(2);
+        pacer.set_fps_limit(0);
+        MHF_CHECK(pacer.decoupled() && !pacer.uncapped() && pacer.frame_gen() == 2 && pacer.fps_limit() == 0);
+        const auto tx0 = t0 + std::chrono::seconds(2);
+        pacer.on_sim_tick(tx0, true);
+        pacer.on_present(tx0, 0.0f);
+        MHF_CHECK(pacer.next_wakeup(tx0 + std::chrono::milliseconds(17), true, true).has_value());
+        pacer.on_present(tx0 + std::chrono::milliseconds(17), 0.5f);
+        MHF_CHECK(!pacer.next_wakeup(tx0 + std::chrono::milliseconds(25), true, true).has_value());
     }
 
     return mhf::test::finish("frame_matching");
