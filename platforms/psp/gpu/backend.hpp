@@ -28,6 +28,8 @@ struct DrawInfo {
     std::uint8_t primitive{};
     bool through{}; // 2D: screen coordinates, no matrices
     bool clear{};   // clear mode
+    bool skip_interp{}; // RT64-style SkipAll flag: snap cleanly on cuts, teleports, or spawns
+    std::uint64_t actor_tag{}; // Optional deterministic object/actor ID (0 = heuristic matching)
     std::uint32_t target{}; // the framebuffer drawn into (its offset in VRAM)
     std::array<float, 12> world{}, view{};
     std::array<float, 16> projection{};

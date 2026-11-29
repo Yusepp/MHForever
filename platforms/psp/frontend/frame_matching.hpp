@@ -28,6 +28,7 @@ struct DrawSummary {
     std::uint32_t vertex_address{}, index_address{}, vertex_type{}, texture_address{}, count{};
     std::uint8_t primitive{};
     std::uint32_t target{}; // the framebuffer drawn into
+    std::uint64_t actor_tag{}; // Optional RT64-style deterministic actor/object tag (0 = heuristic fallback)
     std::uint64_t key_hash{};
     std::array<float, 3> eye_translation{}; // the translation of view times world
     // The sum of the world positions of the draw's 3D triangles' points, and how many: where its geometry is. Instances
@@ -40,6 +41,7 @@ struct DrawSummary {
     // draws, clears and render-to-texture passes are shown as the frame drew them.
     bool eligible{};
     bool skinned{};
+    bool skip_interp{}; // RT64-style SkipAll: never interpolate this draw across frames
     Matrix world{}, view{}, projection{};
 };
 
@@ -112,6 +114,7 @@ public:
 
 private:
     struct Key {
+        std::uint64_t actor_tag;
         std::uint32_t vertex_address, index_address, vertex_type, texture_address, count;
         std::uint8_t primitive;
         bool operator==(const Key &) const = default;
