@@ -1056,6 +1056,23 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
     return rt;
 }
 
+// Separate dynamic rendering instances need an explicit dependency even
+// when their attachment layouts stay the same.
+static void sync_rendering_attachments(VkCommandBuffer cmd) {
+    constexpr auto stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    constexpr auto writes = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    constexpr auto reads = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    const VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+                                   stages, writes, stages, reads | writes};
+    const VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr,
+                                      VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dependency);
+}
+
 void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr) {
     ensure_recording();
     if (use_msaa && !ensure_msaa_targets(rt.color.width, rt.color.height, !use_hdr)) {
@@ -1179,6 +1196,7 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
     ri.pColorAttachments = color_atts.data();
     ri.pDepthAttachment = &depth_att;
 
+    sync_rendering_attachments(frames_[frame_slot_].cmd);
     vkCmdBeginRendering(frames_[frame_slot_].cmd, &ri);
     main_pass_state_.reset();
     VkDescriptorSet set0 = descriptors_.set();
@@ -4521,6 +4539,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
 
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {pw, ph}}, 1, 0,
                        pass_hdr ? 2u : 1u, color_atts.data(), &depth_att, nullptr};
+    sync_rendering_attachments(f.cmd);
     vkCmdBeginRendering(f.cmd, &ri);
 
     // Upload 2D/flat vertices once for this subframe.
@@ -4719,6 +4738,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
             color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            sync_rendering_attachments(f.cmd);
             vkCmdBeginRendering(f.cmd, &ri);
             vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
             vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
@@ -4735,6 +4755,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
                 color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                sync_rendering_attachments(f.cmd);
                 vkCmdBeginRendering(f.cmd, &ri);
                 vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
                 vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
@@ -4799,6 +4820,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
                     color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                     depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    sync_rendering_attachments(f.cmd);
                     vkCmdBeginRendering(f.cmd, &ri);
                     vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
                     vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
