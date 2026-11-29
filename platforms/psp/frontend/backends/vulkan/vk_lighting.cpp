@@ -120,7 +120,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &storage_layout_) != VK_SUCCESS) return false;
 
-    constexpr std::uint32_t kTotalSets = 19u + static_cast<std::uint32_t>(kSceneSetCount);
+    constexpr std::uint32_t kTotalSets = 13u + static_cast<std::uint32_t>(kSceneSetCount);
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kTotalSets, 1, &ps};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &storage_pool_) != VK_SUCCESS) return false;
@@ -137,20 +137,14 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     bloom_blur_set_ = sets[4];
     ssgi_set_ = sets[5];
     ssgi_blur_set_ = sets[6];
-    flash_set_ = sets[7];
-    lit_tmp_set_ = sets[8];
-    exposure_set_ = sets[9];
-    taa_hist_sets_[0] = sets[10];
-    taa_hist_sets_[1] = sets[11];
-    hiz_sets_[0] = sets[12];
-    hiz_sets_[1] = sets[13];
-    hiz_sets_[2] = sets[14];
-    hiz_sets_[3] = sets[15];
-    water_ssr_set_ = sets[16];
-    snow_sets_[0] = sets[17];
-    snow_sets_[1] = sets[18];
+    lit_tmp_set_ = sets[7];
+    exposure_set_ = sets[8];
+    taa_hist_sets_[0] = sets[9];
+    taa_hist_sets_[1] = sets[10];
+    snow_sets_[0] = sets[11];
+    snow_sets_[1] = sets[12];
     for (std::size_t i = 0; i < kSceneSetCount; ++i) {
-        scene_sets_[i] = sets[19 + i];
+        scene_sets_[i] = sets[13 + i];
     }
     scene_set_cursor_ = 0;
 
@@ -236,7 +230,6 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     bloom_pipe_ = make_pipe(shaders::kBloomExtractCompSpv);
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
     glow_blur_pipe_ = make_pipe(shaders::kGlowBlurCompSpv);
-    flash_pipe_ = make_pipe(shaders::kEmissiveFlashCompSpv);
     comp_pipe_ = make_pipe_layout(shaders::kLightingCompositeCompSpv, comp_pipe_layout_, nullptr);
     const std::uint32_t inplace_val = 1u;
     const VkSpecializationMapEntry inplace_entry{0, 0, sizeof(std::uint32_t)};
@@ -245,8 +238,6 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     exposure_pipe_ = make_pipe(shaders::kExposureCompSpv);
     fxaa_pipe_ = make_pipe(shaders::kFxaaPrehudCompSpv);
     taa_pipe_ = make_pipe(shaders::kTaaResolveCompSpv);
-    hiz_pipe_ = make_pipe(shaders::kHiZGenCompSpv);
-    water_ssr_pipe_ = make_pipe_layout(shaders::kWaterSsrCompSpv, comp_pipe_layout_, nullptr);
     snow_deform_pipe_ = make_pipe(shaders::kSnowDeformCompSpv);
 
     // Stateless Toroidal 3D Weather Volume graphics pipeline (pre-HUD, alpha-blended onto RGBA8).
@@ -482,14 +473,11 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     gtao_tex_.destroy(ctx, desc);
     gtao_blur_tex_.destroy(ctx, desc);
-    for (auto &ht : hiz_tex_) ht.destroy(ctx, desc);
-    water_ssr_tex_.destroy(ctx, desc);
     vol_tex_.destroy(ctx, desc);
     bloom_tex_.destroy(ctx, desc);
     bloom_blur_tex_.destroy(ctx, desc);
     ssgi_tex_.destroy(ctx, desc);
     ssgi_blur_tex_.destroy(ctx, desc);
-    flash_tex_.destroy(ctx, desc);
     lit_tmp_tex_.destroy(ctx, desc);
     exposure_tex_.destroy(ctx, desc);
     noise3d_tex_.destroy(ctx, desc);
@@ -518,14 +506,11 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(bloom_pipe_);
     kill_pipe(ssgi_pipe_);
     kill_pipe(glow_blur_pipe_);
-    kill_pipe(flash_pipe_);
     kill_pipe(comp_pipe_);
     kill_pipe(comp_inplace_pipe_);
     kill_pipe(exposure_pipe_);
     kill_pipe(fxaa_pipe_);
     kill_pipe(taa_pipe_);
-    kill_pipe(hiz_pipe_);
-    kill_pipe(water_ssr_pipe_);
     kill_pipe(snow_deform_pipe_);
     kill_pipe(weather_pipe_);
     kill_pipe(combat_vfx_pipe_);
@@ -715,8 +700,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         needs_recreate(gtao_tex_, hw, hh) || needs_recreate(gtao_blur_tex_, hw, hh) ||
         needs_recreate(vol_tex_, qw, qh) || needs_recreate(bloom_tex_, qw, qh) ||
         needs_recreate(bloom_blur_tex_, qw, qh) || needs_recreate(ssgi_tex_, qw, qh) ||
-        needs_recreate(ssgi_blur_tex_, qw, qh) || needs_recreate(flash_tex_, 4u, 2u) ||
-        needs_recreate(lit_tmp_tex_, full_w, full_h) || needs_recreate(exposure_tex_, 1u, 1u);
+        needs_recreate(ssgi_blur_tex_, qw, qh) || needs_recreate(exposure_tex_, 1u, 1u);
     if (!any_recreate) return true;
 
     ctx.wait_idle();
@@ -739,8 +723,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | extra_usage;
+        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | extra_usage;
         VmaAllocationCreateInfo vaci{};
         vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         if (vmaCreateImage(ctx.allocator, &ici, &vaci, &t.image, &t.alloc, nullptr) != VK_SUCCESS) return false;
@@ -763,26 +746,57 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         return t.slot != 0;
     };
 
-    const std::uint32_t ew = std::max(qw / 2u, 1u);
-    const std::uint32_t eh = std::max(qh / 2u, 1u);
-    const std::uint32_t sw = std::max(ew / 2u, 1u);
-    const std::uint32_t sh = std::max(eh / 2u, 1u);
-
     return make_target(gtao_tex_, hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_set_) &&
            make_target(gtao_blur_tex_, hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_blur_set_) &&
-           make_target(hiz_tex_[0], hw, hh, VK_FORMAT_R32_SFLOAT, hiz_sets_[0]) &&
-           make_target(hiz_tex_[1], qw, qh, VK_FORMAT_R32_SFLOAT, hiz_sets_[1]) &&
-           make_target(hiz_tex_[2], ew, eh, VK_FORMAT_R32_SFLOAT, hiz_sets_[2]) &&
-           make_target(hiz_tex_[3], sw, sh, VK_FORMAT_R32_SFLOAT, hiz_sets_[3]) &&
-           make_target(water_ssr_tex_, hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, water_ssr_set_) &&
            make_target(vol_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, vol_set_) &&
            make_target(bloom_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_set_) &&
            make_target(bloom_blur_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_blur_set_) &&
            make_target(ssgi_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_set_) &&
            make_target(ssgi_blur_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_blur_set_) &&
-           make_target(flash_tex_, 4u, 2u, VK_FORMAT_R16G16B16A16_SFLOAT, flash_set_) &&
-           make_target(lit_tmp_tex_, full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM, lit_tmp_set_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
            make_target(exposure_tex_, 1u, 1u, VK_FORMAT_R16_SFLOAT, exposure_set_);
+}
+
+bool LightingPipeline::ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc,
+                                      std::uint32_t full_w, std::uint32_t full_h) {
+    if (lit_tmp_tex_.image != VK_NULL_HANDLE && lit_tmp_tex_.w == full_w && lit_tmp_tex_.h == full_h) {
+        return true;
+    }
+    ctx.wait_idle();
+    lit_tmp_tex_.destroy(ctx, desc);
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {full_w, full_h, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VmaAllocationCreateInfo vaci{};
+    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &lit_tmp_tex_.image, &lit_tmp_tex_.alloc, nullptr) != VK_SUCCESS) {
+        return false;
+    }
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = lit_tmp_tex_.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx.device, &ivci, nullptr, &lit_tmp_tex_.view) != VK_SUCCESS) {
+        lit_tmp_tex_.destroy(ctx, desc);
+        return false;
+    }
+    lit_tmp_tex_.w = full_w;
+    lit_tmp_tex_.h = full_h;
+    lit_tmp_tex_.slot = desc.allocate_texture(ctx, lit_tmp_tex_.view);
+    VkDescriptorImageInfo dii{VK_NULL_HANDLE, lit_tmp_tex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lit_tmp_set_, 0, 0, 1,
+                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
+    vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
+    return lit_tmp_tex_.slot != 0;
 }
 
 bool LightingPipeline::ensure_taa_targets(const Context &ctx, BindlessDescriptors &desc,
@@ -1443,11 +1457,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                                  (mask & LiveSettings::kVkEffectRayTracing) != 0u;
     const bool need_bloom_src  = want_bloom;
     const bool use_hdr_src     = (hdr_input_slot != 0u);
-    // Forward water replacement pass (ge_draw_water.frag) now handles immutable SSR, refraction,
-    // Beer-Lambert absorption, caustics, and contact foam directly during water geometry rasterization.
-    const bool run_water_ssr   = false;
     (void)want_water;
     (void)has_water_draws;
+    (void)soft_depth_slot;
+    if (want_fxaa && !ensure_lit_tmp(ctx, desc, scene_w, scene_h)) return false;
     const std::uint32_t src_color_slot = use_hdr_src ? hdr_input_slot : scene_color_slot;
 
     // Update analytic interactive water ripple ring buffer from area-space wake actors (0 VRAM, continuous at 120/180 Hz).
@@ -1615,9 +1628,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassGtaoDenoise] = base; slots[kPassGtaoDenoise].aux_slots[2] = gtao_blur_tex_.w;  slots[kPassGtaoDenoise].aux_slots[3] = gtao_blur_tex_.h;
     slots[kPassBloomBlur]   = base; slots[kPassBloomBlur].aux_slots[0]   = bloom_tex_.slot;   slots[kPassBloomBlur].aux_slots[2]   = bloom_blur_tex_.w; slots[kPassBloomBlur].aux_slots[3] = bloom_blur_tex_.h;
     slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.w;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.h;
-    slots[kPassFlash]       = base; slots[kPassFlash].aux_slots[0]       = bloom_tex_.slot;   slots[kPassFlash].aux_slots[2]       = 4u;                slots[kPassFlash].aux_slots[3]     = 2u;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
-    slots[kPassFxaa]        = base; slots[kPassFxaa].aux_slots[0]        = lit_tmp_tex_.slot; slots[kPassFxaa].aux_slots[2]        = scene_w;           slots[kPassFxaa].aux_slots[3]      = scene_h;
+    if (want_fxaa) {
+        slots[kPassFxaa] = base; slots[kPassFxaa].aux_slots[0] = lit_tmp_tex_.slot; slots[kPassFxaa].aux_slots[2] = scene_w; slots[kPassFxaa].aux_slots[3] = scene_h;
+    }
     slots[kPassExposure]    = base; slots[kPassExposure].aux_slots[2]    = 1u;                slots[kPassExposure].aux_slots[3]    = 1u;
 
     // Batch image layout transitions into one vkCmdPipelineBarrier2 per stage boundary.
@@ -1807,84 +1821,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (want_bloom)     queue_to_read(bloom_blur_tex_.image);
     if (want_ssgi) {
         queue_to_read(ssgi_blur_tex_.image);
-    }
-
-    // Step 3: 4-mip Min-Z Hi-Z Pyramid + Half-Res Water SSR + Semantic Sky/Canopy Fallback
-    //         (runs ONLY when water draws were rendered this frame; 0.00ms in dry areas!).
-    if (run_water_ssr) {
-        auto *hiz_cpu = reinterpret_cast<HiZComputeParams *>(&slots[16]);
-        const VkDeviceAddress hiz_bda = params_bda + 16u * sizeof(LightingComputeParams);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_pipe_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &bindless_set, 0, nullptr);
-        std::uint32_t prev_slot = scene_depth_slot;
-        for (int m = 0; m < 4; ++m) {
-            queue_to_general(hiz_tex_[static_cast<std::size_t>(m)].image);
-            flush_barriers();
-            hiz_cpu[m].info[0] = prev_slot;
-            hiz_cpu[m].info[1] = hiz_tex_[static_cast<std::size_t>(m)].w;
-            hiz_cpu[m].info[2] = hiz_tex_[static_cast<std::size_t>(m)].h;
-            hiz_cpu[m].info[3] = 0u;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 1, 1,
-                                    &hiz_sets_[static_cast<std::size_t>(m)], 0, nullptr);
-            const VkDeviceAddress addr = hiz_bda + static_cast<std::size_t>(m) * sizeof(HiZComputeParams);
-            vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(addr), &addr);
-            vkCmdDispatch(cmd, (hiz_tex_[static_cast<std::size_t>(m)].w + 7u) / 8u,
-                          (hiz_tex_[static_cast<std::size_t>(m)].h + 7u) / 8u, 1u);
-            queue_to_read(hiz_tex_[static_cast<std::size_t>(m)].image);
-            prev_slot = hiz_tex_[static_cast<std::size_t>(m)].slot;
-        }
-        queue_to_general(water_ssr_tex_.image);
-        flush_barriers();
-
-        WaterSsrParams wp{};
-        std::memcpy(wp.proj_info, base.proj_info, sizeof(wp.proj_info));
-        wp.vz_and_size[0] = base.vz_and_size[0];
-        wp.vz_and_size[1] = base.vz_and_size[1];
-        wp.vz_and_size[2] = static_cast<float>(water_ssr_tex_.w);
-        wp.vz_and_size[3] = static_cast<float>(water_ssr_tex_.h);
-        std::memcpy(wp.inv_view, base.inv_view, sizeof(wp.inv_view));
-        std::memcpy(wp.sun_dir_view, base.sun_dir_view, sizeof(wp.sun_dir_view));
-        wp.world_up_view[0] = base.world_up_view[0];
-        wp.world_up_view[1] = base.world_up_view[1];
-        wp.world_up_view[2] = base.world_up_view[2];
-        wp.world_up_view[3] = elapsed_sec;
-        auto srgb_to_lin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
-        wp.fog_color[0] = srgb_to_lin(base.fog_color[0]);
-        wp.fog_color[1] = srgb_to_lin(base.fog_color[1]);
-        wp.fog_color[2] = srgb_to_lin(base.fog_color[2]);
-        wp.fog_color[3] = static_cast<float>(base.ext_slots[2]);
-        wp.slots0[0] = src_color_slot;
-        wp.slots0[1] = scene_depth_slot;
-        wp.slots0[2] = noise3d_tex_.slot;
-        wp.slots0[3] = base.aux_slots[1];
-        wp.hiz_slots[0] = hiz_tex_[0].slot;
-        wp.hiz_slots[1] = hiz_tex_[1].slot;
-        wp.hiz_slots[2] = hiz_tex_[2].slot;
-        wp.hiz_slots[3] = hiz_tex_[3].slot;
-        wp.extra_slots[0] = rt_shadow_slot;
-        wp.extra_slots[1] = need_gtao_pass ? gtao_blur_tex_.slot : 0u;
-        wp.extra_slots[2] = static_cast<std::uint32_t>(kMaxRipples);
-        wp.extra_slots[3] = use_hdr_src ? 1u : 0u;
-        for (std::size_t i = 0; i < kMaxRipples; ++i) {
-            wp.ripples[i][0] = ripples_[i].x;
-            wp.ripples[i][1] = ripples_[i].z;
-            wp.ripples[i][2] = elapsed_sec - ripples_[i].birth_sec;
-            wp.ripples[i][3] = ripples_[i].radius;
-        }
-        std::memcpy(&slots[14], &wp, sizeof(wp));
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, water_ssr_pipe_);
-        const std::array<VkDescriptorSet, 4> wsets = {
-            bindless_set, water_ssr_set_, froxel_.fallback_sample_set(), mat_set
-        };
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 4, wsets.data(), 0, nullptr);
-        const VkDeviceAddress waddr = params_bda + 14u * sizeof(LightingComputeParams);
-        vkCmdPushConstants(cmd, comp_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(waddr), &waddr);
-        vkCmdDispatch(cmd, (water_ssr_tex_.w + 7u) / 8u, (water_ssr_tex_.h + 7u) / 8u, 1u);
-        queue_to_read(water_ssr_tex_.image);
-
-        slots[kPassComposite].ext_slots[1] = water_ssr_tex_.slot;
-        slots[kPassComposite].phase1_slots[0] = soft_depth_slot;
     }
 
     // Interactive Deformable Snow Heightfield (512x512 R16F, 24m x 24m, stepped once per 30 Hz game frame):
@@ -2357,7 +2293,7 @@ bool LightingPipeline::dispatch_fxaa_only(VkCommandBuffer cmd, const Context &ct
                                           std::uint32_t scene_w, std::uint32_t scene_h,
                                           void *params_cpu_ptr, VkDeviceAddress params_bda) {
     if (!ready() || !params_cpu_ptr || params_bda == 0) return false;
-    if (!ensure_targets(ctx, desc, scene_w, scene_h)) return false;
+    if (!ensure_lit_tmp(ctx, desc, scene_w, scene_h)) return false;
 
     VkDescriptorSet scene_set = get_or_bind_scene_set(ctx, scene_color_view);
 

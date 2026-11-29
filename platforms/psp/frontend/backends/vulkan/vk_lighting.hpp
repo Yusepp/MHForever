@@ -146,25 +146,6 @@ struct alignas(16) TaaComputeParams {
 };
 static_assert(sizeof(TaaComputeParams) == 128);
 
-struct alignas(16) HiZComputeParams {
-    std::uint32_t info[4]{}; // x = src_slot, y = dst_w, z = dst_h, w = 0
-};
-static_assert(sizeof(HiZComputeParams) == 16);
-
-struct alignas(16) WaterSsrParams {
-    float proj_info[4]{};
-    float vz_and_size[4]{};
-    float inv_view[16]{};
-    float sun_dir_view[4]{};
-    float world_up_view[4]{};
-    float fog_color[4]{};
-    std::uint32_t slots0[4]{};      // x = color_slot, y = depth_slot, z = noise3d_slot, w = linear_sampler
-    std::uint32_t hiz_slots[4]{};   // x..w = mip0..mip3
-    std::uint32_t extra_slots[4]{}; // x = rt_shadow_slot, y = gtao_slot, z = ripple_count, w = flags (bit0 = hdr)
-    float ripples[24][4]{};         // x = world_x, y = world_z, z = age_sec, w = radius_cm
-};
-static_assert(sizeof(WaterSsrParams) == 576);
-
 struct LightingFrameInput {
     SceneCamera fog_camera{};
     static constexpr std::size_t kMaxViewLights = 64;
@@ -198,7 +179,7 @@ public:
         return gtao_pipe_ != VK_NULL_HANDLE && gtao_denoise_pipe_ != VK_NULL_HANDLE &&
                vol_pipe_ != VK_NULL_HANDLE && bloom_pipe_ != VK_NULL_HANDLE &&
                ssgi_pipe_ != VK_NULL_HANDLE && glow_blur_pipe_ != VK_NULL_HANDLE &&
-               flash_pipe_ != VK_NULL_HANDLE && comp_pipe_ != VK_NULL_HANDLE &&
+               comp_pipe_ != VK_NULL_HANDLE &&
                comp_inplace_pipe_ != VK_NULL_HANDLE && exposure_pipe_ != VK_NULL_HANDLE &&
                fxaa_pipe_ != VK_NULL_HANDLE && taa_pipe_ != VK_NULL_HANDLE;
     }
@@ -282,6 +263,7 @@ public:
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
+    bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_taa_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
@@ -310,12 +292,9 @@ private:
     VkDescriptorSet bloom_blur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_blur_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet flash_set_ = VK_NULL_HANDLE;
     VkDescriptorSet lit_tmp_set_ = VK_NULL_HANDLE;
     VkDescriptorSet exposure_set_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> taa_hist_sets_{};
-    std::array<VkDescriptorSet, 4> hiz_sets_{};
-    VkDescriptorSet water_ssr_set_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> snow_sets_{};
     std::array<VkDescriptorSet, kSceneSetCount> scene_sets_{};
     std::array<VkImageView, kSceneSetCount> scene_set_views_{};
@@ -335,14 +314,11 @@ private:
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
     VkPipeline glow_blur_pipe_ = VK_NULL_HANDLE;
-    VkPipeline flash_pipe_ = VK_NULL_HANDLE;
     VkPipeline comp_pipe_ = VK_NULL_HANDLE;
     VkPipeline comp_inplace_pipe_ = VK_NULL_HANDLE;
     VkPipeline exposure_pipe_ = VK_NULL_HANDLE;
     VkPipeline fxaa_pipe_ = VK_NULL_HANDLE;
     VkPipeline taa_pipe_ = VK_NULL_HANDLE;
-    VkPipeline hiz_pipe_ = VK_NULL_HANDLE;
-    VkPipeline water_ssr_pipe_ = VK_NULL_HANDLE;
     VkPipeline snow_deform_pipe_ = VK_NULL_HANDLE;
     VkPipeline weather_pipe_ = VK_NULL_HANDLE;
     VkPipeline combat_vfx_pipe_ = VK_NULL_HANDLE;
@@ -362,15 +338,12 @@ private:
 
     Target2D gtao_tex_;       // half-res RGBA8 (ao, nx, ny, contact_shadow)
     Target2D gtao_blur_tex_;  // half-res RGBA8 (denoised ao, crisp nx, ny, denoised contact_shadow)
-    std::array<Target2D, 4> hiz_tex_{}; // 4-mip Min-Z pyramid (half, quarter, eighth, sixteenth R32F)
-    Target2D water_ssr_tex_;  // half-res RGBA16F (water reflection rgb + hit confidence a)
     Target2D vol_tex_;        // quarter-res RGBA16F (in_scatter.rgb, transmittance)
     Target2D bloom_tex_;      // quarter-res RGBA16F (Karis-extracted emissive bloom.rgb)
     Target2D bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
     Target2D ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
     Target2D ssgi_blur_tex_;  // quarter-res RGBA16F (Kawase-smoothed indirect bounce.rgb)
-    Target2D flash_tex_;      // 4x2 RGBA16F (coarse dynamic emissive flash light-field)
-    Target2D lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA input)
+    Target2D lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA input; lazily allocated)
     Target2D exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
     Target2D noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
     VkBuffer noise3d_stage_buf_ = VK_NULL_HANDLE;
