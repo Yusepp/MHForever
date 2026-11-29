@@ -339,11 +339,13 @@ void main() {
                 float sample_d = texelFetch(u_textures[bg_dep_slot], sample_ip, 0).r;
                 float scene_z = linear_eye_z(wf, sample_d);
                 float delta = eye_z - scene_z;
-                float tolerance = max(48.0, step_len * 3.4);
-                if (sample_d < 0.99998 && delta > 0.0 && delta < tolerance) {
+                float coarse_tol = max(32.0, step_len * 2.5);
+                if (sample_d < 0.99998 && delta > 0.0 && delta < coarse_tol) {
                     float lo = prev_t;
                     float hi = ray_t;
-                    for (int j = 0; j < 4; ++j) {
+                    float best_delta = delta;
+                    float best_eye_z = eye_z;
+                    for (int j = 0; j < 5; ++j) {
                         float mid = (lo + hi) * 0.5;
                         vec3 qmid = P + ray * mid;
                         float mid_z = -qmid.z;
@@ -351,26 +353,36 @@ void main() {
                         ivec2 mid_ip = clamp(ivec2(mid_uv * bg_vp), ivec2(0), bg_max);
                         float mid_d = texelFetch(u_textures[bg_dep_slot], mid_ip, 0).r;
                         float mid_scene_z = (mid_d < 0.99998) ? linear_eye_z(wf, mid_d) : 1e9;
-                        if (mid_d < 0.99998 && mid_z > mid_scene_z) {
+                        float mid_delta = mid_z - mid_scene_z;
+                        if (mid_d < 0.99998 && mid_delta > 0.0 && mid_delta < coarse_tol) {
                             hi = mid;
                             sample_uv = mid_uv;
                             sample_ip = mid_ip;
                             scene_z = mid_scene_z;
-                            delta = mid_z - scene_z;
+                            best_delta = mid_delta;
+                            best_eye_z = mid_z;
                         } else {
                             lo = mid;
                         }
                     }
+                    // After 5 binary-search steps (hi - lo = step_len / 32), true surface hits converge
+                    // to a tiny residual depth error, whereas rays passing behind a foreground silhouette
+                    // (monster/character bottom edge or puddle rock rim) stay stuck at a large depth cliff.
+                    // Rejecting non-converged silhouette hits eliminates vertical curtain/filament streaks.
+                    float post_tol = max(6.0, min(step_len * 0.45, 18.0 + best_eye_z * 0.010));
                     vec2 sample_ndc = ((vec2(sample_ip) + 0.5) / bg_vp) * 2.0 - 1.0;
                     vec3 scene_p = vec3(sample_ndc * inv_proj * scene_z, -scene_z);
                     float above_water = dot(scene_p - P, U);
-                    if (above_water > 0.0 && delta < tolerance) {
+                    if (above_water > 0.0 && best_delta < post_tol) {
                         vec2 edge = smoothstep(vec2(0.0), vec2(0.05), sample_uv) *
                                     (1.0 - smoothstep(vec2(0.95), vec2(1.0), sample_uv));
+                        float min_h = cutout_puddle ? 8.0 : 2.0;
                         ssr_conf = edge.x * edge.y * (1.0 - smoothstep(12000.0, 18000.0, z_water)) *
-                                   smoothstep(0.0, 2.0, above_water) *
-                                   (1.0 - smoothstep(tolerance * 0.78, tolerance, delta));
-                        ssr_col = srgb_to_linear(texelFetch(u_textures[bg_col_slot], sample_ip, 0).rgb);
+                                   smoothstep(0.0, min_h, above_water) *
+                                   (1.0 - smoothstep(post_tol * 0.55, post_tol, best_delta));
+                        vec2 bg_uv = clamp(sample_uv * bg_vp, vec2(0.5), bg_vp - vec2(0.5)) /
+                                     vec2(max(bg_sz, ivec2(1)));
+                        ssr_col = srgb_to_linear(texture(sampler2D(u_textures[bg_col_slot], u_samplers[wf.slots.w]), bg_uv).rgb);
                         break;
                     }
                 }
