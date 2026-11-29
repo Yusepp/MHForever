@@ -41,10 +41,11 @@ namespace {
 using namespace gpu_common;
 
 constexpr int kFramesInFlight = 2;
-constexpr std::size_t kVertexRingBytes = 32u * 1024u * 1024u;
-constexpr std::size_t kParamsRingBytes = 8u * 1024u * 1024u;
-constexpr std::size_t kStagingRingBytes = 32u * 1024u * 1024u;
+constexpr std::size_t kVertexRingBytes = 16u * 1024u * 1024u;
+constexpr std::size_t kParamsRingBytes = 4u * 1024u * 1024u;
+constexpr std::size_t kStagingRingBytes = 16u * 1024u * 1024u;
 constexpr std::size_t kMaxCachedTextures = 8192u;
+constexpr std::size_t kMaxPackCacheEntries = 32768u;
 
 VkBlendFactor psp_blend_factor(std::uint32_t f, bool is_src, std::uint32_t fix, bool &uses_constant) noexcept {
     switch (f) {
@@ -248,7 +249,7 @@ private:
         constexpr std::uint32_t kNonFxaaMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
         return (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & kNonFxaaMask) != 0u;
     }
-    bool ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph);
+    bool ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color = true);
     bool ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa);
     static void get_taa_jitter(std::uint64_t idx, float &jx, float &jy) noexcept {
         static constexpr float kHalton23[8][2] = {
@@ -574,7 +575,7 @@ private:
 
     // Clean HUD-free internal-res killcam capture + async VRAM readback (fixes black quest-end killcam and
     // upgrades it to full internal resolution without HUD baked in, supporting both full-frame and tiled/striped draws).
-    static constexpr std::size_t kKillcamSlots = 12;
+    static constexpr std::size_t kKillcamSlots = 4;
     struct KillcamSlot {
         VkImageResource image;
         std::vector<std::uint32_t> thumb; // 480x272 RGBA8 reference for full-frame or sub-tile matching
@@ -929,20 +930,25 @@ void VkBackend::end_render_pass() {
     active_target_addr_ = UINT32_MAX;
 }
 
-bool VkBackend::ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph) {
+bool VkBackend::ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color) {
     if (!ctx_.caps.msaa_4x || pw == 0 || ph == 0) return false;
-    if (msaa_color_.image != VK_NULL_HANDLE && msaa_color_.width == pw && msaa_color_.height == ph &&
-        msaa_depth_.image != VK_NULL_HANDLE && msaa_depth_.width == pw && msaa_depth_.height == ph) {
-        return true;
+    if (msaa_depth_.image == VK_NULL_HANDLE || msaa_depth_.width != pw || msaa_depth_.height != ph) {
+        retire_image(msaa_depth_);
+        if (!msaa_depth_.create(ctx_, nullptr, pw, ph, VK_FORMAT_D32_SFLOAT,
+                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, 1,
+                                VK_SAMPLE_COUNT_4_BIT)) {
+            return false;
+        }
     }
-    retire_image(msaa_color_);
-    retire_image(msaa_depth_);
-    return msaa_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
-                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                              VK_SAMPLE_COUNT_4_BIT) &&
-           msaa_depth_.create(ctx_, nullptr, pw, ph, VK_FORMAT_D32_SFLOAT,
-                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, 1,
-                              VK_SAMPLE_COUNT_4_BIT);
+    if (need_color && (msaa_color_.image == VK_NULL_HANDLE || msaa_color_.width != pw || msaa_color_.height != ph)) {
+        retire_image(msaa_color_);
+        if (!msaa_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                                VK_SAMPLE_COUNT_4_BIT)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa) {
@@ -965,7 +971,7 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need
         }
     }
     if (need_msaa) {
-        if (!ensure_msaa_targets(pw, ph)) return false;
+        if (!ensure_msaa_targets(pw, ph, false)) return false;
         if (msaa_hdr_color_.image == VK_NULL_HANDLE || msaa_hdr_color_.width != pw || msaa_hdr_color_.height != ph) {
             retire_image(msaa_hdr_color_);
             if (!msaa_hdr_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -1054,7 +1060,7 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
 
 void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr) {
     ensure_recording();
-    if (use_msaa && !ensure_msaa_targets(rt.color.width, rt.color.height)) {
+    if (use_msaa && !ensure_msaa_targets(rt.color.width, rt.color.height, !use_hdr)) {
         use_msaa = false;
     }
     if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height, use_msaa)) {
@@ -1468,8 +1474,10 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                         entry.linear_override = (pfilter == textures::Filter::Linear);
                         entry.pending = pending;
                         entry.last_try_frame = frame_number_;
-                        pack_cache_[h] = entry;
-                        pit = pack_cache_.find(h);
+                        if (pack_cache_.size() >= kMaxPackCacheEntries) {
+                            pack_cache_.clear();
+                        }
+                        pit = pack_cache_.insert_or_assign(h, entry).first;
                     }
                     if (pit != pack_cache_.end() && pit->second.slot != 0) {
                         pack_slot = pit->second.slot;
@@ -3569,8 +3577,18 @@ void VkBackend::apply_live_scale() {
         retire_image(msaa_depth_);
         retire_image(hdr_color_);
         retire_image(msaa_hdr_color_);
+        retire_image(mat_id_);
+        retire_image(msaa_mat_id_);
         retire_image(killcam_clean_);
         retire_image(killcam_staging_);
+        retire_image(killcam_pinned_.image);
+        killcam_pinned_.valid = false;
+        killcam_pinned_.thumb.clear();
+        for (auto &ks : killcam_slots_) {
+            retire_image(ks.image);
+            ks.valid = false;
+            ks.thumb.clear();
+        }
         lighting_.reset_taa_history();
         lighting_.reset_exposure();
         taa_have_prev_ = false;
@@ -4244,8 +4262,9 @@ void VkBackend::render_interpolated_subframe(float phase) {
 
     // 3. Render interpolated 3D + 2D batches into interp_rt_ via Dynamic Rendering.
     const int aa = effective_aa_mode();
-    bool pass_msaa = (aa == LiveSettings::kAaMsaa4x) && ensure_msaa_targets(pw, ph);
-    bool pass_hdr = want_enhanced_3d_hdr() && ensure_hdr_targets(pw, ph, pass_msaa);
+    const bool want_hdr = want_enhanced_3d_hdr();
+    bool pass_msaa = (aa == LiveSettings::kAaMsaa4x) && ensure_msaa_targets(pw, ph, !want_hdr);
+    bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph, pass_msaa);
     const bool use_taa = (aa == LiveSettings::kAaTaa);
 
     float taa_jitter_ndc[2]{0.0f, 0.0f};

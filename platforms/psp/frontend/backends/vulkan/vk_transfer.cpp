@@ -31,7 +31,7 @@ bool PackStreamer::init(const Context &ctx, const std::string &pack_folder, cons
     }
     if (!pack_ && !builtin_pack_) return true;
 
-    loader_ = std::make_unique<textures::Loader>(2, 512u << 20, ctx.caps.bc_compression);
+    loader_ = std::make_unique<textures::Loader>(2, 128u << 20, ctx.caps.bc_compression);
     return true;
 }
 

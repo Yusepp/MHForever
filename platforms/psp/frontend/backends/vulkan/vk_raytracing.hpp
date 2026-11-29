@@ -41,7 +41,7 @@ static_assert(sizeof(RtShadowParams) == 144);
 
 class RayTracedShadows {
 public:
-    static constexpr int kRingSlots = 3; // matches VkBackend::kFramesInFlight
+    static constexpr int kRingSlots = 2; // matches VkBackend::kFramesInFlight
 
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
@@ -130,7 +130,7 @@ private:
     GpuBuf inst_buf_[kRingSlots]{};
     GpuBuf scratch_buf_[kRingSlots]{};
     bool tlas_valid_[kRingSlots]{};
-    bool rt_desc_dirty_[kRingSlots]{true, true, true};
+    bool rt_desc_dirty_[kRingSlots]{true, true};
     int last_slot_ = 0;
 
     VkImage out_img_ = VK_NULL_HANDLE;
