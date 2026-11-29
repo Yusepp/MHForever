@@ -135,6 +135,7 @@ private:
         std::uint64_t timeline;
     };
     std::vector<RetiredScratch> retired_scratch_;
+    VkDeviceSize scratch_alignment_ = 1;
     GpuBuf scratch_buf_[kRingSlots]{};
     bool tlas_valid_[kRingSlots]{};
     bool rt_desc_dirty_[kRingSlots]{true, true};

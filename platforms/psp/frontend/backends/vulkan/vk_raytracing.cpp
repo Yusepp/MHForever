@@ -69,6 +69,14 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
         return false;
     }
 
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props{};
+    as_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 props{};
+    props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props.pNext = &as_props;
+    vkGetPhysicalDeviceProperties2(ctx.physical_device, &props);
+    scratch_alignment_ = as_props.minAccelerationStructureScratchOffsetAlignment;
+
     // Set 1: binding 0 = TLAS, binding 1 = R8_UNORM storage image.
     VkDescriptorSetLayoutBinding bindings[2]{};
     bindings[0].binding = 0;
@@ -241,10 +249,10 @@ bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasS
         slot.device_addr = vkGetAccelerationStructureDeviceAddressKHR(ctx.device, &adai);
     }
 
-    if (!ensure_scratch(ctx, scratch, std::max<VkDeviceSize>(sizes.buildScratchSize + 256u, 4u * 1024u * 1024u))) {
+    if (!ensure_scratch(ctx, scratch, std::max<VkDeviceSize>(sizes.buildScratchSize + scratch_alignment_ - 1u, 4u * 1024u * 1024u))) {
         return false;
     }
-    const VkDeviceAddress aligned_scratch = (scratch.addr + 255u) & ~VkDeviceAddress(255u);
+    const VkDeviceAddress aligned_scratch = (scratch.addr + scratch_alignment_ - 1u) & ~(scratch_alignment_ - 1u);
     bgi.dstAccelerationStructure = slot.as;
     bgi.scratchData.deviceAddress = aligned_scratch;
 
@@ -451,11 +459,11 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
         rt_desc_dirty_[fs] = true;
     }
 
-    if (!ensure_scratch(ctx, scratch_buf_[fs], tsizes.buildScratchSize + 256u)) {
+    if (!ensure_scratch(ctx, scratch_buf_[fs], tsizes.buildScratchSize + scratch_alignment_ - 1u)) {
         return false;
     }
     tbgi.dstAccelerationStructure = tlas_[fs];
-    tbgi.scratchData.deviceAddress = (scratch_buf_[fs].addr + 255u) & ~VkDeviceAddress(255u);
+    tbgi.scratchData.deviceAddress = (scratch_buf_[fs].addr + scratch_alignment_ - 1u) & ~(scratch_alignment_ - 1u);
 
     VkAccelerationStructureBuildRangeInfoKHR trange{icount, 0u, 0u, 0u};
     const VkAccelerationStructureBuildRangeInfoKHR *ptrange = &trange;
