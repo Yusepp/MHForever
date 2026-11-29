@@ -1,4 +1,5 @@
 #include "vk_lighting.hpp"
+#include "vk_pipelines.hpp"
 #include "vk_shaders_spv.hpp"
 
 #include <algorithm>
@@ -34,9 +35,9 @@ constexpr BiomePreset kBiomePresets[] = {
     // SnowyPeak (high slopes Areas 6-8 & Peak)
     {{0.68f, 0.80f, 0.98f}, 0.56f, {0.82f, 0.89f, 0.98f}, 0.00046f, {0.92f, 0.97f, 1.00f}, 0.24f,
      0.85f, 0.24f, 0.17f, 0.14f, {0.84f, 0.91f, 1.00f}, 0.11f, 0.19f, 44.0f, 0.54f, 0.16f, 0.04f},
-    // IceCave (Snowy Mountains Areas 3-5)
-    {{0.62f, 0.78f, 0.96f}, 0.68f, {0.34f, 0.46f, 0.58f}, 0.00034f, {0.78f, 0.92f, 1.00f}, 0.00f,
-     0.76f, 0.32f, 0.12f, 0.09f, {0.46f, 0.66f, 0.82f}, 0.10f, 0.22f, 48.0f, 0.36f, 0.38f, 0.06f},
+    // IceCave (Snowy Mountains Areas 3-5) — restrained key/hemi so low-poly cave trim never facets
+    {{0.62f, 0.78f, 0.96f}, 0.64f, {0.34f, 0.46f, 0.58f}, 0.00034f, {0.78f, 0.92f, 1.00f}, 0.00f,
+     0.76f, 0.32f, 0.12f, 0.03f, {0.46f, 0.66f, 0.82f}, 0.04f, 0.18f, 44.0f, 0.30f, 0.34f, 0.06f},
     // CozyIndoor (Pokke Hall, House, Kitchen)
     {{0.76f, 0.70f, 0.66f}, 0.68f, {0.32f, 0.26f, 0.22f}, 0.00022f, {1.00f, 0.84f, 0.62f}, 0.00f,
      0.75f, 0.30f, 0.09f, 0.08f, {0.56f, 0.38f, 0.22f}, 0.09f, 0.13f, 32.0f, 0.34f, 0.36f, 0.05f},
@@ -119,7 +120,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &storage_layout_) != VK_SUCCESS) return false;
 
-    constexpr std::uint32_t kTotalSets = 12u + static_cast<std::uint32_t>(kSceneSetCount);
+    constexpr std::uint32_t kTotalSets = 19u + static_cast<std::uint32_t>(kSceneSetCount);
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kTotalSets, 1, &ps};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &storage_pool_) != VK_SUCCESS) return false;
@@ -141,8 +142,15 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     exposure_set_ = sets[9];
     taa_hist_sets_[0] = sets[10];
     taa_hist_sets_[1] = sets[11];
+    hiz_sets_[0] = sets[12];
+    hiz_sets_[1] = sets[13];
+    hiz_sets_[2] = sets[14];
+    hiz_sets_[3] = sets[15];
+    water_ssr_set_ = sets[16];
+    snow_sets_[0] = sets[17];
+    snow_sets_[1] = sets[18];
     for (std::size_t i = 0; i < kSceneSetCount; ++i) {
-        scene_sets_[i] = sets[12 + i];
+        scene_sets_[i] = sets[19 + i];
     }
     scene_set_cursor_ = 0;
 
@@ -151,10 +159,61 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, pipe_sets.data(), 1, &pcr};
     if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) return false;
 
-    // Initialize True 3D Froxel Volumetric Fog (160x90x64 RGBA16F) and build 3-set composite layout (Set 2 = sampler3D).
+    // Initialize True 3D Froxel Volumetric Fog (160x90x64 RGBA16F) and Set 3 (R8_UINT MaterialClass).
     if (!froxel_.init(ctx, bindless_layout)) return false;
-    std::array<VkDescriptorSetLayout, 3> comp_sets = {bindless_layout, storage_layout_, froxel_.sample_set_layout()};
-    VkPipelineLayoutCreateInfo cplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 3, comp_sets.data(), 1, &pcr};
+
+    {
+        VkDescriptorSetLayoutBinding mb{};
+        mb.binding = 0;
+        mb.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        mb.descriptorCount = 1;
+        mb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo mdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &mb};
+        if (vkCreateDescriptorSetLayout(ctx.device, &mdsl, nullptr, &mat_set_layout_) != VK_SUCCESS) return false;
+
+        VkDescriptorPoolSize mps{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, static_cast<std::uint32_t>(kMatSetCount)};
+        VkDescriptorPoolCreateInfo mdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
+                                         static_cast<std::uint32_t>(kMatSetCount), 1, &mps};
+        if (vkCreateDescriptorPool(ctx.device, &mdpci, nullptr, &mat_pool_) != VK_SUCCESS) return false;
+
+        std::array<VkDescriptorSetLayout, kMatSetCount> mdsls{};
+        mdsls.fill(mat_set_layout_);
+        VkDescriptorSetAllocateInfo mdsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, mat_pool_,
+                                          static_cast<std::uint32_t>(kMatSetCount), mdsls.data()};
+        if (vkAllocateDescriptorSets(ctx.device, &mdsai, mat_sets_.data()) != VK_SUCCESS) return false;
+        mat_set_views_.fill(VK_NULL_HANDLE);
+        mat_set_cursor_ = 0;
+
+        // 1x1 R8_UINT fallback texture (cleared to MaterialClass::Unknown = 0) when HDR/MRT is inactive.
+        VkImageCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        fci.imageType = VK_IMAGE_TYPE_2D;
+        fci.format = VK_FORMAT_R8_UINT;
+        fci.extent = {1u, 1u, 1u};
+        fci.mipLevels = 1u;
+        fci.arrayLayers = 1u;
+        fci.samples = VK_SAMPLE_COUNT_1_BIT;
+        fci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        fci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VmaAllocationCreateInfo fvaci{};
+        fvaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateImage(ctx.allocator, &fci, &fvaci, &fallback_mat_tex_.image, &fallback_mat_tex_.alloc, nullptr) != VK_SUCCESS) {
+            return false;
+        }
+        VkImageViewCreateInfo fvci{};
+        fvci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        fvci.image = fallback_mat_tex_.image;
+        fvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        fvci.format = VK_FORMAT_R8_UINT;
+        fvci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(ctx.device, &fvci, nullptr, &fallback_mat_tex_.view) != VK_SUCCESS) return false;
+        fallback_mat_tex_.w = 1u;
+        fallback_mat_tex_.h = 1u;
+        fallback_mat_cleared_ = false;
+    }
+
+    std::array<VkDescriptorSetLayout, 4> comp_sets = {bindless_layout, storage_layout_, froxel_.sample_set_layout(), mat_set_layout_};
+    VkPipelineLayoutCreateInfo cplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 4, comp_sets.data(), 1, &pcr};
     if (vkCreatePipelineLayout(ctx.device, &cplci, nullptr, &comp_pipe_layout_) != VK_SUCCESS) return false;
 
     auto make_pipe_layout = [&](const auto &spv, VkPipelineLayout layout, const VkSpecializationInfo *spec) -> VkPipeline {
@@ -186,6 +245,186 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     exposure_pipe_ = make_pipe(shaders::kExposureCompSpv);
     fxaa_pipe_ = make_pipe(shaders::kFxaaPrehudCompSpv);
     taa_pipe_ = make_pipe(shaders::kTaaResolveCompSpv);
+    hiz_pipe_ = make_pipe(shaders::kHiZGenCompSpv);
+    water_ssr_pipe_ = make_pipe_layout(shaders::kWaterSsrCompSpv, comp_pipe_layout_, nullptr);
+    snow_deform_pipe_ = make_pipe(shaders::kSnowDeformCompSpv);
+
+    // Stateless Toroidal 3D Weather Volume graphics pipeline (pre-HUD, alpha-blended onto RGBA8).
+    {
+        VkPushConstantRange wpcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkDeviceAddress)};
+        VkPipelineLayoutCreateInfo wplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bindless_layout, 1, &wpcr};
+        if (vkCreatePipelineLayout(ctx.device, &wplci, nullptr, &weather_layout_) == VK_SUCCESS) {
+            VkShaderModule vs = ctx.create_shader_module(shaders::kWeatherVertSpv);
+            VkShaderModule fs = ctx.create_shader_module(shaders::kWeatherFragSpv);
+            if (vs != VK_NULL_HANDLE && fs != VK_NULL_HANDLE) {
+                VkPipelineShaderStageCreateInfo stages[2]{};
+                stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+                stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr};
+                VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+                VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+                ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+                vp.viewportCount = 1;
+                vp.scissorCount = 1;
+                VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+                rs.polygonMode = VK_POLYGON_MODE_FILL;
+                rs.cullMode = VK_CULL_MODE_NONE;
+                rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+                rs.lineWidth = 1.0f;
+                VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+                ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+                VkPipelineColorBlendAttachmentState cba{};
+                cba.blendEnable = VK_TRUE;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cba.colorBlendOp = VK_BLEND_OP_ADD;
+                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.alphaBlendOp = VK_BLEND_OP_ADD;
+                cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+                cb.attachmentCount = 1;
+                cb.pAttachments = &cba;
+                const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+                VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dyn.dynamicStateCount = 2;
+                dyn.pDynamicStates = dyn_states;
+                const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+                rci.colorAttachmentCount = 1;
+                rci.pColorAttachmentFormats = &color_fmt;
+                VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                gpci.pNext = &rci;
+                gpci.stageCount = 2;
+                gpci.pStages = stages;
+                gpci.pVertexInputState = &vi;
+                gpci.pInputAssemblyState = &ia;
+                gpci.pViewportState = &vp;
+                gpci.pRasterizationState = &rs;
+                gpci.pMultisampleState = &ms;
+                gpci.pColorBlendState = &cb;
+                gpci.pDynamicState = &dyn;
+                gpci.layout = weather_layout_;
+                vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &weather_pipe_);
+            }
+            if (vs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, vs, nullptr);
+            if (fs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, fs, nullptr);
+
+            // Step 5B: 120 Hz Analytic Ballistic Combat Hit VFX pipeline (reuses weather_layout_).
+            VkShaderModule cvs = ctx.create_shader_module(shaders::kCombatVfxVertSpv);
+            VkShaderModule cfs = ctx.create_shader_module(shaders::kCombatVfxFragSpv);
+            if (cvs != VK_NULL_HANDLE && cfs != VK_NULL_HANDLE) {
+                VkPipelineShaderStageCreateInfo stages[2]{};
+                stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, cvs, "main", nullptr};
+                stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, cfs, "main", nullptr};
+                VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+                VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+                ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+                vp.viewportCount = 1;
+                vp.scissorCount = 1;
+                VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+                rs.polygonMode = VK_POLYGON_MODE_FILL;
+                rs.cullMode = VK_CULL_MODE_NONE;
+                rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+                rs.lineWidth = 1.0f;
+                VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+                ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+                VkPipelineColorBlendAttachmentState cba{};
+                cba.blendEnable = VK_TRUE;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cba.colorBlendOp = VK_BLEND_OP_ADD;
+                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.alphaBlendOp = VK_BLEND_OP_ADD;
+                cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+                cb.attachmentCount = 1;
+                cb.pAttachments = &cba;
+                const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+                VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dyn.dynamicStateCount = 2;
+                dyn.pDynamicStates = dyn_states;
+                const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+                rci.colorAttachmentCount = 1;
+                rci.pColorAttachmentFormats = &color_fmt;
+                VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                gpci.pNext = &rci;
+                gpci.stageCount = 2;
+                gpci.pStages = stages;
+                gpci.pVertexInputState = &vi;
+                gpci.pInputAssemblyState = &ia;
+                gpci.pViewportState = &vp;
+                gpci.pRasterizationState = &rs;
+                gpci.pMultisampleState = &ms;
+                gpci.pColorBlendState = &cb;
+                gpci.pDynamicState = &dyn;
+                gpci.layout = weather_layout_;
+                vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &combat_vfx_pipe_);
+            }
+            if (cvs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cvs, nullptr);
+            if (cfs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cfs, nullptr);
+
+            // True 3D World-Space Volumetric Raymarched Fire pipeline (back-face culled cube, premultiplied alpha).
+            VkShaderModule fvs = ctx.create_shader_module(shaders::kVolFireVertSpv);
+            VkShaderModule ffs = ctx.create_shader_module(shaders::kVolFireFragSpv);
+            if (fvs != VK_NULL_HANDLE && ffs != VK_NULL_HANDLE) {
+                VkPipelineShaderStageCreateInfo stages[2]{};
+                stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, fvs, "main", nullptr};
+                stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ffs, "main", nullptr};
+                VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+                VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+                ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+                vp.viewportCount = 1;
+                vp.scissorCount = 1;
+                VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+                rs.polygonMode = VK_POLYGON_MODE_FILL;
+                rs.cullMode = VK_CULL_MODE_FRONT_BIT; // Draw back faces so each pixel is shaded once even inside box!
+                rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+                rs.lineWidth = 1.0f;
+                VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+                ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+                VkPipelineColorBlendAttachmentState cba{};
+                cba.blendEnable = VK_TRUE;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE; // premultiplied emission-absorption
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cba.colorBlendOp = VK_BLEND_OP_ADD;
+                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.alphaBlendOp = VK_BLEND_OP_ADD;
+                cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+                cb.attachmentCount = 1;
+                cb.pAttachments = &cba;
+                const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+                VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dyn.dynamicStateCount = 2;
+                dyn.pDynamicStates = dyn_states;
+                const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+                rci.colorAttachmentCount = 1;
+                rci.pColorAttachmentFormats = &color_fmt;
+                VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                gpci.pNext = &rci;
+                gpci.stageCount = 2;
+                gpci.pStages = stages;
+                gpci.pVertexInputState = &vi;
+                gpci.pInputAssemblyState = &ia;
+                gpci.pViewportState = &vp;
+                gpci.pRasterizationState = &rs;
+                gpci.pMultisampleState = &ms;
+                gpci.pColorBlendState = &cb;
+                gpci.pDynamicState = &dyn;
+                gpci.layout = weather_layout_;
+                vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &vol_fire_pipe_);
+            }
+            if (fvs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, fvs, nullptr);
+            if (ffs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, ffs, nullptr);
+        }
+    }
 
     // Build fast zone & biome lookup tables from LiveSettings (supports MHFU zones + graceful MHF1 fallback).
     if (live && !live->shadow_zone_names.empty()) {
@@ -214,6 +453,9 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 zones_[i].sun_darkness = it->second[1];
                 zones_[i].sun_turn = it->second[2];
             }
+            if (i < live->shadow_zone_mist_profiles.size()) {
+                zones_[i].mist = live->shadow_zone_mist_profiles[i];
+            }
         }
         tex_to_zone_.reserve(live->shadow_zone_textures.size());
         for (const auto &[h32, zidx] : live->shadow_zone_textures) {
@@ -221,7 +463,14 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 tex_to_zone_[h32] = zidx;
             }
         }
-        if (!tex_to_zone_.empty()) {
+        tex_to_mat_.reserve(live->material_registry.size());
+        for (const auto &e : live->material_registry) {
+            if (e.mat == MaterialClass::Unknown) continue;
+            tex_to_mat_[MatKey{e.data_hash, e.clut_hash}].push_back(MatEntry{e.zone_hint, e.mat});
+        }
+        const char *dump_env = std::getenv("MHF_VK_DUMP_MAT_KEYS");
+        const bool want_dump = (dump_env != nullptr && dump_env[0] == '1');
+        if (!tex_to_zone_.empty() || !tex_to_mat_.empty() || want_dump) {
             zone_keys_ = textures::Pack::keys_only();
         }
     }
@@ -233,6 +482,8 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     gtao_tex_.destroy(ctx, desc);
     gtao_blur_tex_.destroy(ctx, desc);
+    for (auto &ht : hiz_tex_) ht.destroy(ctx, desc);
+    water_ssr_tex_.destroy(ctx, desc);
     vol_tex_.destroy(ctx, desc);
     bloom_tex_.destroy(ctx, desc);
     bloom_blur_tex_.destroy(ctx, desc);
@@ -252,6 +503,9 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     taa_hist_[0].destroy(ctx, desc);
     taa_hist_[1].destroy(ctx, desc);
     taa_hist_valid_ = false;
+    snow_tex_[0].destroy(ctx, desc);
+    snow_tex_[1].destroy(ctx, desc);
+    snow_valid_ = false;
     auto kill_pipe = [&](VkPipeline &p) {
         if (p != VK_NULL_HANDLE) {
             vkDestroyPipeline(ctx.device, p, nullptr);
@@ -270,7 +524,17 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(exposure_pipe_);
     kill_pipe(fxaa_pipe_);
     kill_pipe(taa_pipe_);
+    kill_pipe(hiz_pipe_);
+    kill_pipe(water_ssr_pipe_);
+    kill_pipe(snow_deform_pipe_);
+    kill_pipe(weather_pipe_);
+    kill_pipe(combat_vfx_pipe_);
+    kill_pipe(vol_fire_pipe_);
     scene_set_views_.fill(VK_NULL_HANDLE);
+    if (weather_layout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(ctx.device, weather_layout_, nullptr);
+        weather_layout_ = VK_NULL_HANDLE;
+    }
     if (comp_pipe_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx.device, comp_pipe_layout_, nullptr);
         comp_pipe_layout_ = VK_NULL_HANDLE;
@@ -284,32 +548,124 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         vkDestroyDescriptorPool(ctx.device, storage_pool_, nullptr);
         storage_pool_ = VK_NULL_HANDLE;
     }
+    fallback_mat_tex_.destroy(ctx, desc);
+    fallback_mat_cleared_ = false;
+    mat_set_views_.fill(VK_NULL_HANDLE);
+    if (mat_pool_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(ctx.device, mat_pool_, nullptr);
+        mat_pool_ = VK_NULL_HANDLE;
+    }
+    if (mat_set_layout_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(ctx.device, mat_set_layout_, nullptr);
+        mat_set_layout_ = VK_NULL_HANDLE;
+    }
     if (storage_layout_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(ctx.device, storage_layout_, nullptr);
         storage_layout_ = VK_NULL_HANDLE;
     }
 }
 
-void LightingPipeline::note_texture(std::uint64_t content_hash, const textures::TextureFacts &facts,
-                                    const textures::MemoryReader &reader) {
-    if (tex_to_zone_.empty() || !zone_keys_) return;
-    int zone = -1;
-    if (const auto cit = content_hash_to_zone_.find(content_hash); cit != content_hash_to_zone_.end()) {
-        zone = cit->second;
+void LightingPipeline::ensure_fallback_mat(VkCommandBuffer cmd) {
+    if (fallback_mat_cleared_ || fallback_mat_tex_.image == VK_NULL_HANDLE) return;
+    VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    Context::cmd_transition_image(cmd, fallback_mat_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkClearColorValue ccv{};
+    ccv.uint32[0] = 0u;
+    vkCmdClearColorImage(cmd, fallback_mat_tex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &ccv, 1, &rng);
+    Context::cmd_transition_image(cmd, fallback_mat_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    fallback_mat_cleared_ = true;
+}
+
+VkDescriptorSet LightingPipeline::get_or_bind_mat_set(const Context &ctx, VkImageView mat_id_view) {
+    VkImageView v = (mat_id_view != VK_NULL_HANDLE) ? mat_id_view : fallback_mat_tex_.view;
+    for (std::size_t i = 0; i < kMatSetCount; ++i) {
+        if (mat_set_views_[i] == v) return mat_sets_[i];
+    }
+    const std::size_t idx = mat_set_cursor_;
+    mat_set_cursor_ = (mat_set_cursor_ + 1u) % kMatSetCount;
+    mat_set_views_[idx] = v;
+    VkDescriptorImageInfo ii{VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mat_sets_[idx], 0, 0, 1,
+                           VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, nullptr, nullptr};
+    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+    return mat_sets_[idx];
+}
+
+MaterialClass LightingPipeline::note_texture(std::uint64_t content_hash, const textures::TextureFacts &facts,
+                                             const textures::MemoryReader &reader, bool is_blended,
+                                             std::uint32_t *out_data_hash, std::uint32_t *out_clut_hash) {
+    if (!zone_keys_) return MaterialClass::Unknown;
+    CachedTexSem sem{};
+    if (const auto cit = content_hash_sem_.find(content_hash); cit != content_hash_sem_.end()) {
+        sem = cit->second;
     } else {
         textures::Key key{};
         std::uint32_t cw = facts.width, ch = facts.height;
         if (zone_keys_->key_of(facts, reader, key, cw, ch)) {
+            sem.has_key = true;
+            sem.data_hash = key.data;
+            sem.clut_hash = static_cast<std::uint32_t>(key.cache & 0xFFFFFFFFull);
             if (const auto zit = tex_to_zone_.find(key.data); zit != tex_to_zone_.end()) {
-                zone = zit->second;
+                sem.zone = zit->second;
             }
         }
-        if (content_hash_to_zone_.size() > 16384u) content_hash_to_zone_.clear();
-        content_hash_to_zone_.emplace(content_hash, zone);
+        if (content_hash_sem_.size() > 16384u) content_hash_sem_.clear();
+        content_hash_sem_.emplace(content_hash, sem);
     }
-    if (zone >= 0 && static_cast<std::size_t>(zone) < zone_votes_.size()) {
-        ++zone_votes_[static_cast<std::size_t>(zone)];
+    if (sem.has_key) {
+        if (out_data_hash) *out_data_hash = sem.data_hash;
+        if (out_clut_hash) *out_clut_hash = sem.clut_hash;
     }
+    if (sem.zone >= 0 && static_cast<std::size_t>(sem.zone) < zone_votes_.size()) {
+        ++zone_votes_[static_cast<std::size_t>(sem.zone)];
+    }
+
+    MaterialClass mat = MaterialClass::Unknown;
+    if (sem.has_key && !tex_to_mat_.empty()) {
+        auto resolve_bucket = [&](const std::vector<MatEntry> &entries) -> MaterialClass {
+            MaterialClass fallback = MaterialClass::Unknown;
+            for (const auto &e : entries) {
+                if (e.zone_hint >= 0 && e.zone_hint == active_zone_) return e.mat;
+                if (e.zone_hint < 0) fallback = e.mat;
+            }
+            return fallback;
+        };
+        if (sem.clut_hash != 0u) {
+            if (const auto it = tex_to_mat_.find(MatKey{sem.data_hash, sem.clut_hash}); it != tex_to_mat_.end()) {
+                mat = resolve_bucket(it->second);
+            }
+        }
+        if (mat == MaterialClass::Unknown) {
+            if (const auto it = tex_to_mat_.find(MatKey{sem.data_hash, 0u}); it != tex_to_mat_.end()) {
+                mat = resolve_bucket(it->second);
+            }
+        }
+    }
+
+    static const bool s_dump_mat = [] {
+        const char *v = std::getenv("MHF_VK_DUMP_MAT_KEYS");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (s_dump_mat && sem.has_key) {
+        const std::uint64_t log_k = (static_cast<std::uint64_t>(sem.clut_hash) << 32u) | sem.data_hash;
+        if (logged_mat_keys_.emplace(log_k, 1u).second) {
+            const char *zname = (live_ && active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < live_->shadow_zone_names.size())
+                                    ? live_->shadow_zone_names[active_zone_].c_str()
+                                    : "unknown";
+            std::fprintf(stderr,
+                         "[vk][mat-key] zone=%d(%s) data=0x%08x clut=0x%08x %ux%u blended=%u mat=%u\n",
+                         active_zone_, zname, sem.data_hash, sem.clut_hash,
+                         static_cast<unsigned>(facts.width), static_cast<unsigned>(facts.height),
+                         is_blended ? 1u : 0u, static_cast<unsigned>(mat));
+        }
+    }
+    return mat;
 }
 
 void LightingPipeline::end_frame_zone_vote() noexcept {
@@ -370,7 +726,8 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         exposure_reset_ = true;
     }
 
-    auto make_target = [&](Target2D &t, std::uint32_t w, std::uint32_t h, VkFormat fmt, VkDescriptorSet dset) -> bool {
+    auto make_target = [&](Target2D &t, std::uint32_t w, std::uint32_t h, VkFormat fmt, VkDescriptorSet dset,
+                           VkImageUsageFlags extra_usage = 0) -> bool {
         if (t.image != VK_NULL_HANDLE && t.w == w && t.h == h) return true;
         t.destroy(ctx, desc);
         VkImageCreateInfo ici{};
@@ -383,7 +740,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
         ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | extra_usage;
         VmaAllocationCreateInfo vaci{};
         vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         if (vmaCreateImage(ctx.allocator, &ici, &vaci, &t.image, &t.alloc, nullptr) != VK_SUCCESS) return false;
@@ -406,15 +763,25 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         return t.slot != 0;
     };
 
+    const std::uint32_t ew = std::max(qw / 2u, 1u);
+    const std::uint32_t eh = std::max(qh / 2u, 1u);
+    const std::uint32_t sw = std::max(ew / 2u, 1u);
+    const std::uint32_t sh = std::max(eh / 2u, 1u);
+
     return make_target(gtao_tex_, hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_set_) &&
            make_target(gtao_blur_tex_, hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_blur_set_) &&
+           make_target(hiz_tex_[0], hw, hh, VK_FORMAT_R32_SFLOAT, hiz_sets_[0]) &&
+           make_target(hiz_tex_[1], qw, qh, VK_FORMAT_R32_SFLOAT, hiz_sets_[1]) &&
+           make_target(hiz_tex_[2], ew, eh, VK_FORMAT_R32_SFLOAT, hiz_sets_[2]) &&
+           make_target(hiz_tex_[3], sw, sh, VK_FORMAT_R32_SFLOAT, hiz_sets_[3]) &&
+           make_target(water_ssr_tex_, hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, water_ssr_set_) &&
            make_target(vol_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, vol_set_) &&
            make_target(bloom_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_set_) &&
            make_target(bloom_blur_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_blur_set_) &&
            make_target(ssgi_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_set_) &&
            make_target(ssgi_blur_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_blur_set_) &&
            make_target(flash_tex_, 4u, 2u, VK_FORMAT_R16G16B16A16_SFLOAT, flash_set_) &&
-           make_target(lit_tmp_tex_, full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM, lit_tmp_set_) &&
+           make_target(lit_tmp_tex_, full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM, lit_tmp_set_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
            make_target(exposure_tex_, 1u, 1u, VK_FORMAT_R16_SFLOAT, exposure_set_);
 }
 
@@ -464,6 +831,48 @@ bool LightingPipeline::ensure_taa_targets(const Context &ctx, BindlessDescriptor
     return true;
 }
 
+bool LightingPipeline::ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc) {
+    if (snow_tex_[0].image != VK_NULL_HANDLE && snow_tex_[1].image != VK_NULL_HANDLE) return true;
+    ctx.wait_idle();
+    snow_valid_ = false;
+    snow_idx_ = 0;
+    for (int i = 0; i < 2; ++i) {
+        Target2D &t = snow_tex_[static_cast<std::size_t>(i)];
+        t.destroy(ctx, desc);
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R16_SFLOAT;
+        ici.extent = {kSnowGridSize, kSnowGridSize, 1u};
+        ici.mipLevels = 1u;
+        ici.arrayLayers = 1u;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VmaAllocationCreateInfo vaci{};
+        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateImage(ctx.allocator, &ici, &vaci, &t.image, &t.alloc, nullptr) != VK_SUCCESS) return false;
+
+        VkImageViewCreateInfo ivci{};
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = t.image;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = VK_FORMAT_R16_SFLOAT;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(ctx.device, &ivci, nullptr, &t.view) != VK_SUCCESS) return false;
+
+        t.w = kSnowGridSize;
+        t.h = kSnowGridSize;
+        t.slot = desc.allocate_texture(ctx, t.view);
+        VkDescriptorImageInfo dii{VK_NULL_HANDLE, t.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, snow_sets_[static_cast<std::size_t>(i)],
+                                 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
+        vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
+        if (t.slot == 0) return false;
+    }
+    return true;
+}
+
 VkDescriptorSet LightingPipeline::get_or_bind_scene_set(const Context &ctx, VkImageView scene_color_view) {
     for (std::size_t i = 0; i < kSceneSetCount; ++i) {
         if (scene_set_views_[i] == scene_color_view) {
@@ -479,6 +888,237 @@ VkDescriptorSet LightingPipeline::get_or_bind_scene_set(const Context &ctx, VkIm
                               VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sii, nullptr, nullptr};
     vkUpdateDescriptorSets(ctx.device, 1, &swds, 0, nullptr);
     return scene_set;
+}
+
+void LightingPipeline::fill_water_frame_params(WaterFrameParams &out, const LightingFrameInput &in,
+                                               const float *view_mat, float vp_w, float vp_h, float elapsed_sec,
+                                               std::uint32_t bg_color_slot, std::uint32_t bg_depth_slot) const noexcept {
+    out = WaterFrameParams{};
+    out.proj_info[0] = 1.0f / std::max(std::fabs(in.proj[0]), 1e-4f);
+    out.proj_info[1] = 1.0f / std::max(std::fabs(in.proj[5]), 1e-4f);
+    out.proj_info[2] = in.proj[10];
+    out.proj_info[3] = in.proj[14];
+    out.vz_and_size[0] = in.vz_scale;
+    out.vz_and_size[1] = in.vz_center;
+    out.vz_and_size[2] = std::max(vp_w, 1.0f);
+    out.vz_and_size[3] = std::max(vp_h, 1.0f);
+
+    // Prefer exact area-space camera from game host (world-locked across camera movement!), falling back to view_mat.
+    const float *vm = in.fog_camera.valid ? in.fog_camera.world_to_eye.data() : view_mat;
+    if (vm != nullptr) {
+        out.inv_view[0]  = vm[0]; out.inv_view[1]  = vm[4]; out.inv_view[2]  = vm[8];  out.inv_view[3]  = 0.0f;
+        out.inv_view[4]  = vm[1]; out.inv_view[5]  = vm[5]; out.inv_view[6]  = vm[9];  out.inv_view[7]  = 0.0f;
+        out.inv_view[8]  = vm[2]; out.inv_view[9]  = vm[6]; out.inv_view[10] = vm[10]; out.inv_view[11] = 0.0f;
+        const float tx = vm[12], ty = vm[13], tz = vm[14];
+        out.inv_view[12] = -(vm[0] * tx + vm[1] * ty + vm[2] * tz);
+        out.inv_view[13] = -(vm[4] * tx + vm[5] * ty + vm[6] * tz);
+        out.inv_view[14] = -(vm[8] * tx + vm[9] * ty + vm[10] * tz);
+        out.inv_view[15] = 1.0f;
+        // World-up (0, 1, 0) in screen view space (+Y down).
+        const float ux = vm[4], uy = -vm[5], uz = vm[6];
+        const float ulen = std::sqrt(ux * ux + uy * uy + uz * uz);
+        if (ulen > 1e-4f) {
+            out.world_up_view[0] = ux / ulen;
+            out.world_up_view[1] = uy / ulen;
+            out.world_up_view[2] = uz / ulen;
+        }
+        out.world_up_view[3] = 1.0f;
+    } else if (in.has_view_rot) {
+        const float *r = in.view_rot;
+        const float ux = r[1], uy = -r[4], uz = r[7];
+        const float ulen = std::sqrt(ux * ux + uy * uy + uz * uz);
+        if (ulen > 1e-4f) {
+            out.world_up_view[0] = ux / ulen;
+            out.world_up_view[1] = uy / ulen;
+            out.world_up_view[2] = uz / ulen;
+        }
+        out.world_up_view[3] = 0.0f;
+    }
+
+    float sw[3]{0.34f, 0.78f, 0.52f};
+    resolve_sun_dir_world(in, sw);
+    if (vm != nullptr) {
+        const float sx = vm[0] * sw[0] + vm[4] * sw[1] + vm[8] * sw[2];
+        const float sy = -(vm[1] * sw[0] + vm[5] * sw[1] + vm[9] * sw[2]);
+        const float sz = vm[2] * sw[0] + vm[6] * sw[1] + vm[10] * sw[2];
+        const float sl = std::sqrt(sx * sx + sy * sy + sz * sz);
+        if (sl > 1e-4f) {
+            out.sun_dir_view[0] = sx / sl;
+            out.sun_dir_view[1] = sy / sl;
+            out.sun_dir_view[2] = sz / sl;
+        }
+    } else if (in.has_view_rot) {
+        const float *r = in.view_rot;
+        const float sx = r[0] * sw[0] + r[1] * sw[1] + r[2] * sw[2];
+        const float sy = -(r[3] * sw[0] + r[4] * sw[1] + r[5] * sw[2]);
+        const float sz = r[6] * sw[0] + r[7] * sw[1] + r[8] * sw[2];
+        const float sl = std::sqrt(sx * sx + sy * sy + sz * sz);
+        if (sl > 1e-4f) {
+            out.sun_dir_view[0] = sx / sl;
+            out.sun_dir_view[1] = sy / sl;
+            out.sun_dir_view[2] = sz / sl;
+        }
+    }
+    out.sun_dir_view[3] = active_is_cave_ ? 1.0f : 0.0f;
+
+    // Area-aware / biome-calibrated linear SDR water optics (respecting MHFU's authentic per-map art style):
+    //   sky_zenith.rgb  = subtle zenith sky reflection tint      | sky_zenith.w  = elapsed_sec
+    //   sky_horizon.rgb = subtle horizon reflection tint         | sky_horizon.w = max_fresnel (restrained!)
+    //   deep_col.rgb    = deep-water scatter accent (blended w/ orig) | deep_col.w = wave_chop (0.3..0.9)
+    //   sigma_abs.rgb   = Beer-Lambert extinction (1/cm)         | sigma_abs.w   = caustic_foam_pack (caustic_str)
+    auto set_biome = [&](float zr, float zg, float zb,
+                         float hr, float hg, float hb, float max_fresnel,
+                         float dr, float dg, float db, float wave_chop,
+                         float sr, float sg, float sb, float caustic_str) {
+        out.sky_zenith[0] = zr;  out.sky_zenith[1] = zg;  out.sky_zenith[2] = zb;
+        out.sky_horizon[0] = hr; out.sky_horizon[1] = hg; out.sky_horizon[2] = hb;
+        out.sky_horizon[3] = max_fresnel;
+        out.deep_col[0] = dr;    out.deep_col[1] = dg;    out.deep_col[2] = db;
+        out.deep_col[3] = wave_chop;
+        out.sigma_abs[0] = sr;   out.sigma_abs[1] = sg;   out.sigma_abs[2] = sb;
+        out.sigma_abs[3] = caustic_str;
+    };
+    switch (active_biome_) {
+    case BiomeKind::Jungle:
+        // Jungle: vibrant tropical emerald-turquoise ocean, lively coastal swell, crisp shallow sand caustics.
+        set_biome(0.14f, 0.38f, 0.56f,  0.34f, 0.52f, 0.56f, 0.44f,
+                  0.015f, 0.14f, 0.14f, 0.82f,
+                  0.014f, 0.0045f, 0.0048f, 0.34f);
+        break;
+    case BiomeKind::Swamp:
+        // Swamp: eerie dark murky marsh-olive water, calm still ripples, high turbidity, muted overcast reflection, zero caustics.
+        set_biome(0.16f, 0.19f, 0.18f,  0.24f, 0.27f, 0.25f, 0.38f,
+                  0.032f, 0.048f, 0.032f, 0.32f,
+                  0.024f, 0.018f, 0.026f, 0.00f);
+        break;
+    case BiomeKind::SnowyPeak:
+    case BiomeKind::PokkeVillage:
+        // Pokke Farm / Pokke Village / Snowy Mtns: crisp alpine lake & mossy stream, glassy mountain/pier reflections.
+        set_biome(0.18f, 0.34f, 0.52f,  0.40f, 0.48f, 0.56f, 0.48f,
+                  0.025f, 0.095f, 0.125f, 0.52f,
+                  0.014f, 0.0075f, 0.0060f, 0.20f);
+        break;
+    case BiomeKind::ForestHills:
+    case BiomeKind::GreatForest:
+        // Forest & Hills / Great Forest: clear woodland river, mossy-teal shadows, dappled canopy reflection.
+        set_biome(0.16f, 0.32f, 0.44f,  0.32f, 0.44f, 0.46f, 0.44f,
+                  0.020f, 0.095f, 0.090f, 0.62f,
+                  0.014f, 0.0065f, 0.0070f, 0.24f);
+        break;
+    case BiomeKind::Desert:
+    case BiomeKind::DesertSandstorm:
+        // Desert Oasis: warm sunlit turquoise-amber shallows, bright sky reflection.
+        set_biome(0.20f, 0.38f, 0.56f,  0.48f, 0.50f, 0.48f, 0.46f,
+                  0.030f, 0.120f, 0.130f, 0.58f,
+                  0.012f, 0.0060f, 0.0055f, 0.30f);
+        break;
+    case BiomeKind::DarkCave:
+    case BiomeKind::IceCave:
+    case BiomeKind::Volcano:
+        // Subterranean cave pools: dark still glossy water, minimal reflection, zero sun glints.
+        set_biome(0.04f, 0.06f, 0.08f,  0.07f, 0.09f, 0.11f, 0.28f,
+                  0.015f, 0.032f, 0.042f, 0.26f,
+                  0.020f, 0.014f, 0.012f, 0.00f);
+        break;
+    default:
+        set_biome(0.18f, 0.34f, 0.52f,  0.38f, 0.48f, 0.54f, 0.44f,
+                  0.025f, 0.100f, 0.125f, 0.60f,
+                  0.013f, 0.0065f, 0.0055f, 0.22f);
+        break;
+    }
+    out.sky_zenith[3] = elapsed_sec;
+
+    out.slots[0] = bg_color_slot;
+    out.slots[1] = bg_depth_slot;
+    out.slots[2] = noise3d_tex_.slot;
+    out.slots[3] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
+
+    out.ripple_count = static_cast<std::uint32_t>(kMaxRipples);
+    WeatherKind wk = WeatherKind::None;
+    float w_int = 0.0f, w_flash = 0.0f;
+    resolve_active_weather(in, wk, w_int, w_flash);
+    out.rain_intensity = (wk == WeatherKind::Rain) ? w_int : 0.0f;
+
+    // Night & storm water mood adaptation: desaturate & darken bright tropical daytime water (e.g. Jungle Night/Rain)
+    // into moody stormy slate-grey/muddy coastal tones matching the overcast sky.
+    float night_factor = 0.0f;
+    if (in.has_psp_fog && !active_is_cave_) {
+        const float psp_luma = in.psp_fog_rgb[0] * 0.2126f + in.psp_fog_rgb[1] * 0.7152f + in.psp_fog_rgb[2] * 0.0722f;
+        night_factor = std::clamp((0.32f - psp_luma) / 0.22f, 0.0f, 1.0f);
+    }
+    const float mood = std::clamp(std::max(night_factor * 0.95f, out.rain_intensity * 0.92f), 0.0f, 1.0f);
+    out.storm_night_mood = mood;
+    if (mood > 0.01f && !active_is_cave_) {
+        auto mute_rgb = [&](float rgb[4], float target_r, float target_g, float target_b, float amt) {
+            rgb[0] += (target_r - rgb[0]) * amt;
+            rgb[1] += (target_g - rgb[1]) * amt;
+            rgb[2] += (target_b - rgb[2]) * amt;
+        };
+        mute_rgb(out.sky_zenith,  0.06f, 0.07f, 0.08f, mood * 0.88f);
+        mute_rgb(out.sky_horizon, 0.13f, 0.14f, 0.15f, mood * 0.86f);
+        mute_rgb(out.deep_col,    0.022f, 0.028f, 0.028f, mood * 0.88f);
+    }
+    for (std::size_t i = 0; i < kMaxRipples; ++i) {
+        out.ripples[i][0] = ripples_[i].x;
+        out.ripples[i][1] = ripples_[i].z;
+        out.ripples[i][2] = elapsed_sec - ripples_[i].birth_sec;
+        out.ripples[i][3] = ripples_[i].radius;
+    }
+}
+
+void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, WeatherKind &out_kind,
+                                              float &out_intensity, float &out_flash) const noexcept {
+    out_kind = WeatherKind::None;
+    out_intensity = 0.0f;
+    out_flash = 0.0f;
+    const std::uint32_t mask = live_ ? live_->vulkan_effects_mask.load(std::memory_order_relaxed) : LiveSettings::kVkEffectAll;
+    if ((mask & LiveSettings::kVkEffectWeather) == 0u) return;
+    if (active_is_cave_ && active_biome_ != BiomeKind::Volcano) return;
+
+    out_flash = std::clamp(in.fog_camera.weather_flash, 0.0f, 1.0f);
+    if (in.fog_camera.weather_kind != WeatherKind::None && in.fog_camera.weather_intensity > 0.01f) {
+        out_kind = in.fog_camera.weather_kind;
+        out_intensity = std::clamp(in.fog_camera.weather_intensity, 0.0f, 1.0f);
+        return;
+    }
+
+    switch (active_biome_) {
+    case BiomeKind::Jungle:
+    case BiomeKind::Swamp:
+    case BiomeKind::ForestHills:
+    case BiomeKind::GreatForest:
+    case BiomeKind::FortressSiege:
+    case BiomeKind::Tower:
+        // Deterministic MHFU stage rain trigger: StageBase::effect_mode == 1u ramps weather intensity via effect13.
+        if (in.fog_camera.stage_effect_mode == 1u) {
+            out_kind = WeatherKind::Rain;
+            const float w = std::max(0.0f, in.fog_camera.ground_mist_weather);
+            out_intensity = std::clamp(0.68f + w * 0.55f, 0.68f, 1.00f);
+        }
+        break;
+    case BiomeKind::SnowyPeak:
+        out_kind = WeatherKind::Blizzard;
+        out_intensity = 0.78f;
+        break;
+    case BiomeKind::PokkeVillage:
+        out_kind = WeatherKind::Snow;
+        out_intensity = 0.42f;
+        break;
+    case BiomeKind::Desert:
+        out_kind = WeatherKind::Sandstorm;
+        out_intensity = 0.36f;
+        break;
+    case BiomeKind::DesertSandstorm:
+        out_kind = WeatherKind::Sandstorm;
+        out_intensity = 0.82f;
+        break;
+    case BiomeKind::Volcano:
+        out_kind = WeatherKind::Embers;
+        out_intensity = 0.58f;
+        break;
+    default:
+        break;
+    }
 }
 
 void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept {
@@ -761,14 +1401,17 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                                 bool run_fxaa, std::uint32_t hdr_input_slot, std::uint32_t gbuf_normal_slot,
                                 VkDeviceAddress lights_bda, std::uint32_t light_count,
                                 std::uint32_t shadow_map_slot, const float *shadow_from_view,
-                                std::uint32_t rt_shadow_slot, const float *view_mat, float elapsed_sec) {
+                                std::uint32_t rt_shadow_slot, const float *view_mat, float elapsed_sec,
+                                VkImageView mat_id_view, std::uint32_t soft_depth_slot, bool has_water_draws) {
     if (!ready() || !params_cpu_ptr || params_bda == 0 || scene_depth_slot == 0 || scene_color_slot == 0) return false;
     if (!ensure_targets(ctx, desc, scene_w, scene_h)) return false;
     ensure_noise3d(cmd, ctx, desc);
+    ensure_fallback_mat(cmd);
     froxel_.ensure_fallback(cmd);
     if (exposure_reset_) froxel_.reset_history();
 
     VkDescriptorSet scene_set = get_or_bind_scene_set(ctx, scene_color_view);
+    VkDescriptorSet mat_set = get_or_bind_mat_set(ctx, mat_id_view);
 
     const std::uint32_t mask = live_ ? live_->vulkan_effects_mask.load(std::memory_order_relaxed) : LiveSettings::kVkEffectAll;
     const bool want_ao      = (mask & LiveSettings::kVkEffectAo) != 0u;
@@ -780,14 +1423,47 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool want_fxaa    = run_fxaa;
     const bool want_vig     = (mask & LiveSettings::kVkEffectVignette) != 0u;
     const bool want_froxel  = (mask & LiveSettings::kVkEffectFroxelFog) != 0u;
+    const bool want_water   = (mask & LiveSettings::kVkEffectWaterReflections) != 0u;
+    const bool want_pbr     = (mask & LiveSettings::kVkEffectPbrMaterials) != 0u;
 
-    const bool need_gtao_pass  = want_ao || want_contact || want_spec || want_ssgi ||
+    const bool need_gtao_pass  = want_ao || want_contact || want_spec || want_ssgi || want_pbr ||
                                  (mask & LiveSettings::kVkEffectSunShadows) != 0u ||
                                  (mask & LiveSettings::kVkEffectDynamicLights) != 0u ||
                                  (mask & LiveSettings::kVkEffectRayTracing) != 0u;
     const bool need_bloom_src  = want_bloom;
     const bool use_hdr_src     = (hdr_input_slot != 0u);
+    // Forward water replacement pass (ge_draw_water.frag) now handles immutable SSR, refraction,
+    // Beer-Lambert absorption, caustics, and contact foam directly during water geometry rasterization.
+    const bool run_water_ssr   = false;
+    (void)want_water;
+    (void)has_water_draws;
     const std::uint32_t src_color_slot = use_hdr_src ? hdr_input_slot : scene_color_slot;
+
+    // Update analytic interactive water ripple ring buffer from area-space wake actors (0 VRAM, continuous at 120/180 Hz).
+    if (in.fog_camera.ground_area != ripple_area_) {
+        ripple_area_ = in.fog_camera.ground_area;
+        for (auto &r : ripples_) r.birth_sec = -100.0f;
+        for (auto &pa : prev_ripple_actors_) pa.valid = false;
+    }
+    if (in.fog_camera.wake_actor_count > 0u) {
+        const std::uint32_t n_act = std::min<std::uint32_t>(in.fog_camera.wake_actor_count,
+                                                            static_cast<std::uint32_t>(SceneCamera::kMaxWakeActors));
+        for (std::uint32_t i = 0u; i < n_act; ++i) {
+            const auto &wa = in.fog_camera.wake_actors[i];
+            auto &pa = prev_ripple_actors_[i];
+            if (!pa.valid) {
+                pa = {wa.x, wa.z, true};
+            } else {
+                const float dx = wa.x - pa.x;
+                const float dz = wa.z - pa.z;
+                if (dx * dx + dz * dz >= 26.0f * 26.0f) {
+                    ripples_[ripple_cursor_] = RippleRing{wa.x, wa.z, elapsed_sec, wa.radius};
+                    ripple_cursor_ = (ripple_cursor_ + 1u) % kMaxRipples;
+                    pa = {wa.x, wa.z, true};
+                }
+            }
+        }
+    }
 
     LightingComputeParams base{};
     fill_biome_params(base, in);
@@ -802,8 +1478,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         base.spec_contact[0] = 0.0f;
         base.spec_contact[3] = 0.0f;
     }
+    static const bool s_debug_mat = [] {
+        const char *v = std::getenv("MHF_VK_DEBUG_MAT");
+        return v != nullptr && v[0] == '1';
+    }();
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) | (want_fxaa ? 4u : 0u) |
-                        (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u);
+                        (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
+                        (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);
     base.tex_slots[0] = src_color_slot;
@@ -881,7 +1562,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             vstr = std::max(vstr, 1.10f * response);
         }
         const float weather = in.fog_camera.ground_mist_weather;
-        if (active_biome_ == BiomeKind::Swamp && weather >= 0.0f) {
+        if (weather >= 0.0f) {
             base.phase1_slots[3] = 1u + static_cast<std::uint32_t>(std::round(weather * 1024.0f));
         }
         base.env_time[2] = vstr;
@@ -890,6 +1571,23 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         base.env_time[0] = elapsed_sec;
         base.env_time[3] = 0.0f;
     }
+
+    // Per-zone GroundMistProfile (populated from host shadow_zone_mist_profiles table; game-agnostic).
+    GroundMistProfile active_mist{};
+    if (active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < zones_.size()) {
+        active_mist = zones_[active_zone_].mist;
+    } else if (active_biome_ == BiomeKind::Swamp && base.env_time[2] > 0.14f) {
+        active_mist.enabled = true;
+        active_mist.ground_mist_only = true;
+    }
+    base.mist_shape[0] = active_mist.base_height_cm;
+    base.mist_shape[1] = active_mist.surge_height_cm;
+    base.mist_shape[2] = active_mist.base_density;
+    base.mist_shape[3] = active_mist.surge_density;
+    base.mist_tint[0]  = active_mist.tint[0];
+    base.mist_tint[1]  = active_mist.tint[1];
+    base.mist_tint[2]  = active_mist.tint[2];
+    base.mist_tint[3]  = active_mist.enabled ? 1.0f : 0.0f;
 
     const bool use_3d_froxel = want_vol && want_froxel && froxel_.ready() && (fog_view != nullptr);
     const bool run_2d_vol    = want_vol && !use_3d_froxel;
@@ -986,23 +1684,55 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         constexpr std::size_t kSlotFroxelInteg  = 12u;
         constexpr std::size_t kSlotFroxelFluid  = 13u;
         float ground_info[4]{};
-        const bool has_hunter = in.fog_camera.has_hunter_feet && active_biome_ == BiomeKind::Swamp;
-        const auto &feet = in.fog_camera.hunter_feet;
-        const FogActor hunter{feet[0], feet[1], feet[2], 68.0f};
-        froxel_dispatched = froxel_.dispatch(
-            cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
-            fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index, active_biome_ == BiomeKind::Swamp,
-            has_hunter ? in.fog_camera.ground_area : 0u,
-            noise3d_tex_.slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
-            (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
-            lights_bda, base.light_count,
-            has_hunter ? &hunter : in.fog_actors, has_hunter ? 1u : in.fog_actor_count,
-            &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
-            &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
-            &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
-            ground_info);
+        float hf_info[4]{};
+        std::array<FogActor, FroxelFog::kMaxActors> wake_buf{};
+        std::uint32_t wake_count = 0u;
+        if (in.fog_camera.wake_actor_count > 0u) {
+            const std::uint32_t n = std::min<std::uint32_t>(in.fog_camera.wake_actor_count,
+                                                            static_cast<std::uint32_t>(FroxelFog::kMaxActors));
+            for (std::uint32_t i = 0u; i < n; ++i) {
+                const auto &wa = in.fog_camera.wake_actors[i];
+                wake_buf[wake_count++] = FogActor{wa.x, wa.foot_y, wa.z, wa.radius};
+            }
+        } else if (in.fog_camera.has_hunter_feet) {
+            const auto &feet = in.fog_camera.hunter_feet;
+            wake_buf[wake_count++] = FogActor{feet[0], feet[1], feet[2], 68.0f};
+        }
+        const bool use_host_actors = (wake_count > 0u);
+        // Step the 160x90x64 3D froxel volume at 60 Hz (even subframes) and sample at full 120 Hz:
+        // froxel_inject.comp already temporally reprojects across 7 frames -> 2x lower 3D compute cost, zero visual loss!
+        const bool step_froxel = !froxel_has_valid_ || ((froxel_subframe_idx_ & 1u) == 0u);
+        ++froxel_subframe_idx_;
+        if (step_froxel) {
+            froxel_dispatched = froxel_.dispatch(
+                cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
+                fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index,
+                active_mist.enabled && active_mist.ground_mist_only,
+                in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
+                active_mist.wind_x, active_mist.wind_z,
+                in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
+                noise3d_tex_.slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
+                (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
+                lights_bda, base.light_count,
+                use_host_actors ? wake_buf.data() : in.fog_actors,
+                use_host_actors ? wake_count : in.fog_actor_count,
+                &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
+                &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
+                &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
+                ground_info, hf_info);
+            if (froxel_dispatched) {
+                froxel_has_valid_ = true;
+                std::memcpy(froxel_last_ground_info_, ground_info, sizeof(ground_info));
+                std::memcpy(froxel_last_hf_info_, hf_info, sizeof(hf_info));
+            }
+        } else {
+            froxel_dispatched = true;
+            std::memcpy(ground_info, froxel_last_ground_info_, sizeof(ground_info));
+            std::memcpy(hf_info, froxel_last_hf_info_, sizeof(hf_info));
+        }
         if (froxel_dispatched) {
             std::memcpy(slots[kPassComposite].ground_fog_info, ground_info, sizeof(ground_info));
+            std::memcpy(slots[kPassComposite].ground_hf_info, hf_info, sizeof(hf_info));
             static std::uint64_t s_last_fog_log = ~0ull;
             static const bool s_log_fog = [] {
                 const char *v = std::getenv("MHF_VK_PROFILE");
@@ -1011,11 +1741,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             if (s_log_fog && (in.frame_index != s_last_fog_log) && ((in.frame_index % 60u) == 0u)) {
                 s_last_fog_log = in.frame_index;
                 std::fprintf(stderr,
-                             "[vk][fog] biome=%u live_fog=%.2f psp_rgb=(%.2f,%.2f,%.2f) vstr=%.2f translucent=%.2f weather=%.2f actors=%u cam=(%.0f,%.0f,%.0f) floor_y=%.1f\n",
-                             static_cast<unsigned>(active_biome_),
+                             "[vk][fog] zone=%d biome=%u mist=%u live_fog=%.2f vstr=%.2f weather=%.2f actors=%u hf=%u cam=(%.0f,%.0f,%.0f) floor_y=%.1f\n",
+                             active_zone_, static_cast<unsigned>(active_biome_), active_mist.enabled ? 1u : 0u,
                              in.has_psp_fog ? in.psp_fog_intensity : -1.0f,
-                             in.psp_fog_rgb[0], in.psp_fog_rgb[1], in.psp_fog_rgb[2],
-                             base.env_time[2], in.translucent_fog_signal, in.fog_camera.ground_mist_weather, in.fog_actor_count,
+                             base.env_time[2], in.fog_camera.ground_mist_weather,
+                             use_host_actors ? wake_count : in.fog_actor_count,
+                             hf_info[3] > 1.0f ? 1u : 0u,
                              base.inv_view[12], base.inv_view[13], base.inv_view[14], ground_info[1]);
             }
         }
@@ -1067,11 +1798,491 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         queue_to_read(ssgi_blur_tex_.image);
     }
 
+    // Step 3: 4-mip Min-Z Hi-Z Pyramid + Half-Res Water SSR + Semantic Sky/Canopy Fallback
+    //         (runs ONLY when water draws were rendered this frame; 0.00ms in dry areas!).
+    if (run_water_ssr) {
+        auto *hiz_cpu = reinterpret_cast<HiZComputeParams *>(&slots[16]);
+        const VkDeviceAddress hiz_bda = params_bda + 16u * sizeof(LightingComputeParams);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiz_pipe_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &bindless_set, 0, nullptr);
+        std::uint32_t prev_slot = scene_depth_slot;
+        for (int m = 0; m < 4; ++m) {
+            queue_to_general(hiz_tex_[static_cast<std::size_t>(m)].image);
+            flush_barriers();
+            hiz_cpu[m].info[0] = prev_slot;
+            hiz_cpu[m].info[1] = hiz_tex_[static_cast<std::size_t>(m)].w;
+            hiz_cpu[m].info[2] = hiz_tex_[static_cast<std::size_t>(m)].h;
+            hiz_cpu[m].info[3] = 0u;
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 1, 1,
+                                    &hiz_sets_[static_cast<std::size_t>(m)], 0, nullptr);
+            const VkDeviceAddress addr = hiz_bda + static_cast<std::size_t>(m) * sizeof(HiZComputeParams);
+            vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(addr), &addr);
+            vkCmdDispatch(cmd, (hiz_tex_[static_cast<std::size_t>(m)].w + 7u) / 8u,
+                          (hiz_tex_[static_cast<std::size_t>(m)].h + 7u) / 8u, 1u);
+            queue_to_read(hiz_tex_[static_cast<std::size_t>(m)].image);
+            prev_slot = hiz_tex_[static_cast<std::size_t>(m)].slot;
+        }
+        queue_to_general(water_ssr_tex_.image);
+        flush_barriers();
+
+        WaterSsrParams wp{};
+        std::memcpy(wp.proj_info, base.proj_info, sizeof(wp.proj_info));
+        wp.vz_and_size[0] = base.vz_and_size[0];
+        wp.vz_and_size[1] = base.vz_and_size[1];
+        wp.vz_and_size[2] = static_cast<float>(water_ssr_tex_.w);
+        wp.vz_and_size[3] = static_cast<float>(water_ssr_tex_.h);
+        std::memcpy(wp.inv_view, base.inv_view, sizeof(wp.inv_view));
+        std::memcpy(wp.sun_dir_view, base.sun_dir_view, sizeof(wp.sun_dir_view));
+        wp.world_up_view[0] = base.world_up_view[0];
+        wp.world_up_view[1] = base.world_up_view[1];
+        wp.world_up_view[2] = base.world_up_view[2];
+        wp.world_up_view[3] = elapsed_sec;
+        auto srgb_to_lin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
+        wp.fog_color[0] = srgb_to_lin(base.fog_color[0]);
+        wp.fog_color[1] = srgb_to_lin(base.fog_color[1]);
+        wp.fog_color[2] = srgb_to_lin(base.fog_color[2]);
+        wp.fog_color[3] = static_cast<float>(base.ext_slots[2]);
+        wp.slots0[0] = src_color_slot;
+        wp.slots0[1] = scene_depth_slot;
+        wp.slots0[2] = noise3d_tex_.slot;
+        wp.slots0[3] = base.aux_slots[1];
+        wp.hiz_slots[0] = hiz_tex_[0].slot;
+        wp.hiz_slots[1] = hiz_tex_[1].slot;
+        wp.hiz_slots[2] = hiz_tex_[2].slot;
+        wp.hiz_slots[3] = hiz_tex_[3].slot;
+        wp.extra_slots[0] = rt_shadow_slot;
+        wp.extra_slots[1] = need_gtao_pass ? gtao_blur_tex_.slot : 0u;
+        wp.extra_slots[2] = static_cast<std::uint32_t>(kMaxRipples);
+        wp.extra_slots[3] = use_hdr_src ? 1u : 0u;
+        for (std::size_t i = 0; i < kMaxRipples; ++i) {
+            wp.ripples[i][0] = ripples_[i].x;
+            wp.ripples[i][1] = ripples_[i].z;
+            wp.ripples[i][2] = elapsed_sec - ripples_[i].birth_sec;
+            wp.ripples[i][3] = ripples_[i].radius;
+        }
+        std::memcpy(&slots[14], &wp, sizeof(wp));
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, water_ssr_pipe_);
+        const std::array<VkDescriptorSet, 4> wsets = {
+            bindless_set, water_ssr_set_, froxel_.fallback_sample_set(), mat_set
+        };
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 4, wsets.data(), 0, nullptr);
+        const VkDeviceAddress waddr = params_bda + 14u * sizeof(LightingComputeParams);
+        vkCmdPushConstants(cmd, comp_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(waddr), &waddr);
+        vkCmdDispatch(cmd, (water_ssr_tex_.w + 7u) / 8u, (water_ssr_tex_.h + 7u) / 8u, 1u);
+        queue_to_read(water_ssr_tex_.image);
+
+        slots[kPassComposite].ext_slots[1] = water_ssr_tex_.slot;
+        slots[kPassComposite].phase1_slots[0] = soft_depth_slot;
+    }
+
+    // Interactive Deformable Snow Heightfield (512x512 R16F, 24m x 24m, stepped once per 30 Hz game frame):
+    // Active in snow biomes (PokkeVillage / SnowyPeak) when PBR Materials are enabled.
+    const bool snow_biome = (active_biome_ == BiomeKind::PokkeVillage || active_biome_ == BiomeKind::SnowyPeak);
+    if (want_pbr && snow_biome && snow_deform_pipe_ != VK_NULL_HANDLE &&
+        in.fog_camera.wake_actor_count > 0u && ensure_snow_targets(ctx, desc)) {
+        const auto &hunter = in.fog_camera.wake_actors[0];
+        const bool area_changed = (!snow_valid_ || in.fog_camera.ground_area != snow_area_);
+        const bool new_game_frame = (in.frame_index != snow_last_frame_);
+        if (area_changed || new_game_frame) {
+            constexpr float kCellCm = kSnowWorldSize / static_cast<float>(kSnowGridSize);
+            const float want_ox = std::floor((hunter.x - kSnowWorldSize * 0.5f) / kCellCm) * kCellCm;
+            const float want_oz = std::floor((hunter.z - kSnowWorldSize * 0.5f) / kCellCm) * kCellCm;
+            std::int32_t shift_tx = 0, shift_tz = 0;
+            bool do_reset = area_changed;
+            if (!do_reset) {
+                shift_tx = static_cast<std::int32_t>(std::lround((want_ox - snow_origin_x_) / kCellCm));
+                shift_tz = static_cast<std::int32_t>(std::lround((want_oz - snow_origin_z_) / kCellCm));
+                if (std::abs(shift_tx) >= static_cast<std::int32_t>(kSnowGridSize) ||
+                    std::abs(shift_tz) >= static_cast<std::int32_t>(kSnowGridSize)) {
+                    do_reset = true;
+                }
+            }
+            if (do_reset) {
+                snow_area_ = in.fog_camera.ground_area;
+                snow_stride_accum_ = 0.0f;
+                for (auto &pa : snow_prev_actors_) pa.valid = false;
+            }
+            snow_origin_x_ = want_ox;
+            snow_origin_z_ = want_oz;
+
+            SnowDeformParams sp{};
+            sp.grid_info[0] = snow_origin_x_;
+            sp.grid_info[1] = snow_origin_z_;
+            sp.grid_info[2] = kSnowWorldSize;
+            sp.grid_info[3] = 0.9992f; // ~40s gentle wind-fill healing at 30 Hz
+            sp.shift_and_flags[0] = shift_tx;
+            sp.shift_and_flags[1] = shift_tz;
+            sp.shift_and_flags[2] = static_cast<std::int32_t>(snow_tex_[static_cast<std::size_t>(snow_idx_)].slot);
+            sp.shift_and_flags[3] = do_reset ? 1 : 0;
+            sp.counts[1] = kSnowGridSize;
+
+            std::uint32_t n_stamps = 0u;
+            auto push_stamp = [&](float wx, float wz, float rad, float depth, float dx, float dz, float len, bool boot) {
+                if (n_stamps >= 16u) return;
+                sp.stamp_pos_rad[n_stamps][0] = wx;
+                sp.stamp_pos_rad[n_stamps][1] = wz;
+                sp.stamp_pos_rad[n_stamps][2] = rad;
+                sp.stamp_pos_rad[n_stamps][3] = depth;
+                sp.stamp_dir_kind[n_stamps][0] = dx;
+                sp.stamp_dir_kind[n_stamps][1] = dz;
+                sp.stamp_dir_kind[n_stamps][2] = len;
+                sp.stamp_dir_kind[n_stamps][3] = boot ? 1.0f : 0.0f;
+                ++n_stamps;
+            };
+
+            // Explicit heavy ground impacts (weapon slams, melee hits, monster landings).
+            const std::uint32_t n_imp = std::min<std::uint32_t>(
+                in.fog_camera.snow_impact_count, static_cast<std::uint32_t>(SceneCamera::kMaxSnowImpacts));
+            for (std::uint32_t k = 0u; k < n_imp; ++k) {
+                const auto &imp = in.fog_camera.snow_impacts[k];
+                push_stamp(imp.x, imp.z, std::clamp(imp.radius, 24.0f, 110.0f),
+                           std::clamp(imp.depth, 0.5f, 1.0f), 0.0f, 1.0f, imp.radius, false);
+            }
+
+            const std::uint32_t n_act = std::min<std::uint32_t>(in.fog_camera.wake_actor_count,
+                                                                static_cast<std::uint32_t>(SceneCamera::kMaxWakeActors));
+            for (std::uint32_t i = 0u; i < n_act; ++i) {
+                const auto &wa = in.fog_camera.wake_actors[i];
+                auto &pa = snow_prev_actors_[i];
+                if (!pa.valid) {
+                    pa = {wa.x, wa.z, true};
+                    if (i == 0u) {
+                        // Stamp standing pair of boots right under hunter on entry.
+                        push_stamp(wa.x - 14.0f, wa.z, 13.5f, 0.90f, 0.0f, 1.0f, 28.0f, true);
+                        push_stamp(wa.x + 14.0f, wa.z, 13.5f, 0.90f, 0.0f, 1.0f, 28.0f, true);
+                    }
+                    continue;
+                }
+                const float ddx = wa.x - pa.x;
+                const float ddz = wa.z - pa.z;
+                const float dist = std::sqrt(ddx * ddx + ddz * ddz);
+                if (dist > 450.0f) {
+                    pa = {wa.x, wa.z, true};
+                    continue;
+                }
+                if (i == 0u) {
+                    const bool is_rolling = in.fog_camera.hunter_rolling || (dist >= 19.5f);
+                    if (is_rolling && dist >= 4.0f) {
+                        // Evade roll / superman dive: carve a wide, deep plowed body-roll snow trough!
+                        const float mx = 0.5f * (pa.x + wa.x);
+                        const float mz = 0.5f * (pa.z + wa.z);
+                        push_stamp(mx, mz, 38.0f, 0.98f, 0.0f, 1.0f, 38.0f, false);
+                        push_stamp(wa.x, wa.z, 40.0f, 1.00f, 0.0f, 1.0f, 40.0f, false);
+                        snow_stride_accum_ = 0.0f;
+                        pa = {wa.x, wa.z, true};
+                    } else if (dist >= 4.0f) {
+                        // Hunter walking/running: alternating left/right oriented boot prints + continuous trail.
+                        const float fx = ddx / dist;
+                        const float fz = ddz / dist;
+                        const float rx = -fz;
+                        const float rz = fx;
+                        snow_stride_accum_ += dist;
+                        if (snow_stride_accum_ >= 44.0f) {
+                            snow_stride_accum_ = std::fmod(snow_stride_accum_, 44.0f);
+                            snow_boot_left_ = !snow_boot_left_;
+                            const float side = snow_boot_left_ ? -14.0f : 14.0f;
+                            push_stamp(wa.x + rx * side, wa.z + rz * side, 14.5f, 0.96f, fx, fz, 30.0f, true);
+                        } else {
+                            push_stamp(wa.x, wa.z, 21.0f, 0.66f, fx, fz, 22.0f, false);
+                        }
+                        pa = {wa.x, wa.z, true};
+                    }
+                } else if (dist >= 6.0f) {
+                    // Small & large monsters: snow tracks / plowed boss trenches scaled by actor radius.
+                    const float mrad = std::clamp(wa.radius * 0.45f, 18.0f, 92.0f);
+                    const float mdep = (wa.radius >= 120.0f) ? 1.00f : 0.88f;
+                    const float mx = 0.5f * (pa.x + wa.x);
+                    const float mz = 0.5f * (pa.z + wa.z);
+                    push_stamp(mx, mz, mrad, mdep * 0.92f, 0.0f, 1.0f, mrad, false);
+                    push_stamp(wa.x, wa.z, mrad, mdep, 0.0f, 1.0f, mrad, false);
+                    pa = {wa.x, wa.z, true};
+                }
+            }
+            sp.counts[0] = n_stamps;
+
+            const int dst = 1 - snow_idx_;
+            queue_to_general(snow_tex_[static_cast<std::size_t>(dst)].image);
+            flush_barriers();
+
+            static_assert(sizeof(SnowDeformParams) <= 2u * sizeof(LightingComputeParams));
+            std::memcpy(&slots[14], &sp, sizeof(sp));
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, snow_deform_pipe_);
+            const std::array<VkDescriptorSet, 2> ssets = {bindless_set, snow_sets_[static_cast<std::size_t>(dst)]};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, ssets.data(), 0, nullptr);
+            const VkDeviceAddress saddr = params_bda + 14u * sizeof(LightingComputeParams);
+            vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(saddr), &saddr);
+            vkCmdDispatch(cmd, (kSnowGridSize + 7u) / 8u, (kSnowGridSize + 7u) / 8u, 1u);
+            queue_to_read(snow_tex_[static_cast<std::size_t>(dst)].image);
+
+            snow_idx_ = dst;
+            snow_valid_ = true;
+            snow_last_frame_ = in.frame_index;
+        }
+        if (snow_valid_) {
+            slots[kPassComposite].lights_pad = snow_tex_[static_cast<std::size_t>(snow_idx_)].slot;
+            slots[kPassComposite].snow_grid_info[0] = snow_origin_x_;
+            slots[kPassComposite].snow_grid_info[1] = snow_origin_z_;
+            slots[kPassComposite].snow_grid_info[2] = kSnowWorldSize;
+            slots[kPassComposite].snow_grid_info[3] = 1.0f;
+        }
+    }
+
+    WeatherKind active_weather = WeatherKind::None;
+    float weather_intensity = 0.0f;
+    float weather_flash = 0.0f;
+    resolve_active_weather(in, active_weather, weather_intensity, weather_flash);
+    active_weather_is_rain_ = (active_weather == WeatherKind::Rain && weather_intensity > 0.01f);
+    const float rain_wetness = (active_weather == WeatherKind::Rain) ? weather_intensity : 0.0f;
+    float night_water_factor = 0.0f;
+    if (in.has_psp_fog && !active_is_cave_) {
+        const float psp_luma = in.psp_fog_rgb[0] * 0.2126f + in.psp_fog_rgb[1] * 0.7152f + in.psp_fog_rgb[2] * 0.0722f;
+        night_water_factor = std::clamp((0.32f - psp_luma) / 0.22f, 0.0f, 1.0f);
+    }
+    const float storm_water_mood =
+        std::clamp(std::max(night_water_factor * 0.95f, rain_wetness * 0.92f), 0.0f, 1.0f);
+    const std::uint32_t weather_pack =
+        (static_cast<std::uint32_t>(std::lround(std::clamp(rain_wetness, 0.0f, 1.0f) * 255.0f)) & 0xFFu) |
+        ((static_cast<std::uint32_t>(std::lround(std::clamp(weather_flash, 0.0f, 1.0f) * 255.0f)) & 0xFFu) << 8u) |
+        ((static_cast<std::uint32_t>(std::lround(storm_water_mood * 255.0f)) & 0xFFu) << 16u);
+    slots[kPassComposite].ext_slots[1] = weather_pack;
+
+    const bool run_weather_pass = (active_weather != WeatherKind::None) && (weather_intensity > 0.01f) &&
+                                  (fog_view != nullptr) && (weather_pipe_ != VK_NULL_HANDLE);
+    {
+        static std::uint64_t s_last_wlog = ~0ull;
+        static const bool s_log_w = [] {
+            const char *v = std::getenv("MHF_VK_PROFILE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (s_log_w && (in.frame_index != s_last_wlog) && ((in.frame_index % 60u) == 0u)) {
+            s_last_wlog = in.frame_index;
+            std::fprintf(stderr,
+                         "[vk][weather] mask_on=%u biome=%u cave=%u emode=%u kind=%u int=%.2f fog_view=%u run=%u fires=%u\n",
+                         (mask & LiveSettings::kVkEffectWeather) ? 1u : 0u,
+                         static_cast<unsigned>(active_biome_), active_is_cave_ ? 1u : 0u,
+                         in.fog_camera.stage_effect_mode, static_cast<unsigned>(active_weather),
+                         weather_intensity, fog_view != nullptr ? 1u : 0u, run_weather_pass ? 1u : 0u,
+                         in.fire_volume_count);
+        }
+    }
+    // Ingest new semantic combat hit events once per 30 Hz game frame (animates at full 120 Hz over 0.45s!).
+    const bool want_combat_vfx = (mask & LiveSettings::kVkEffectCombatVfx) != 0u;
+    if (in.fog_camera.ground_area != combat_hit_area_) {
+        combat_hit_area_ = in.fog_camera.ground_area;
+        for (auto &ch : combat_hits_) ch.birth_sec = -100.0f;
+    }
+    const std::uint32_t n_hits = std::min<std::uint32_t>(
+        in.fog_camera.combat_hit_count, static_cast<std::uint32_t>(SceneCamera::kMaxCombatHits));
+    if (n_hits > 0u) {
+        static const bool s_log_cvfx = [] {
+            const char *v = std::getenv("MHF_VK_PROFILE");
+            return v != nullptr && v[0] == '1';
+        }();
+        for (std::uint32_t i = 0u; i < n_hits; ++i) {
+            const auto &h = in.fog_camera.combat_hits[i];
+            if (h.seq == 0u || h.seq <= combat_hit_last_seq_) continue;
+            combat_hit_last_seq_ = h.seq;
+            combat_hits_[combat_hit_cursor_] = ActiveCombatHit{h, elapsed_sec};
+            combat_hit_cursor_ = (combat_hit_cursor_ + 1u) % combat_hits_.size();
+            if (s_log_cvfx) {
+                std::fprintf(stderr,
+                             "[vk][combat-vfx] hit seq=%u mask_on=%u kind=%u heavy=%u str=%.2f pos=(%.0f,%.0f,%.0f) dir=(%.2f,%.2f,%.2f) fog_view=%u pipe=%u\n",
+                             h.seq, want_combat_vfx ? 1u : 0u, static_cast<unsigned>(h.kind),
+                             h.heavy_crit ? 1u : 0u, h.strength, h.x, h.y, h.z,
+                             h.dir_x, h.dir_y, h.dir_z,
+                             fog_view != nullptr ? 1u : 0u, combat_vfx_pipe_ != VK_NULL_HANDLE ? 1u : 0u);
+            }
+        }
+    }
+    CombatVfxParams cvp{};
+    std::uint32_t active_hit_count = 0u;
+    if (want_combat_vfx && fog_view != nullptr && combat_vfx_pipe_ != VK_NULL_HANDLE) {
+        for (const auto &ch : combat_hits_) {
+            const float age = elapsed_sec - ch.birth_sec;
+            if (age < 0.0f || age > 0.45f) continue;
+            if (active_hit_count >= 8u) break;
+            cvp.hit_pos_age[active_hit_count][0] = ch.hit.x;
+            cvp.hit_pos_age[active_hit_count][1] = ch.hit.y;
+            cvp.hit_pos_age[active_hit_count][2] = ch.hit.z;
+            cvp.hit_pos_age[active_hit_count][3] = age;
+            cvp.hit_dir_str[active_hit_count][0] = ch.hit.dir_x;
+            cvp.hit_dir_str[active_hit_count][1] = ch.hit.dir_y;
+            cvp.hit_dir_str[active_hit_count][2] = ch.hit.dir_z;
+            cvp.hit_dir_str[active_hit_count][3] = ch.hit.strength;
+            cvp.hit_col_kind[active_hit_count][0] = ch.hit.color[0];
+            cvp.hit_col_kind[active_hit_count][1] = ch.hit.color[1];
+            cvp.hit_col_kind[active_hit_count][2] = ch.hit.color[2];
+            cvp.hit_col_kind[active_hit_count][3] =
+                static_cast<float>(static_cast<std::uint32_t>(ch.hit.kind)) + (ch.hit.heavy_crit ? 16.0f : 0.0f);
+            ++active_hit_count;
+        }
+    }
+    const bool run_combat_pass = (active_hit_count > 0u);
+    const std::uint32_t vol_fire_count =
+        (want_pbr && fog_view != nullptr && vol_fire_pipe_ != VK_NULL_HANDLE)
+            ? std::min<std::uint32_t>(in.fire_volume_count, static_cast<std::uint32_t>(LightingFrameInput::kMaxFireVolumes))
+            : 0u;
+    const bool run_vol_fire_pass = (vol_fire_count > 0u);
+    const bool run_overlay_vfx = run_vol_fire_pass || run_weather_pass || run_combat_pass;
+
+    auto run_weather = [&](VkImage target_img, VkImageView target_view, VkImageLayout post_layout,
+                           VkPipelineStageFlags2 post_stage, VkAccessFlags2 post_access) {
+        std::uint32_t inst_count = 0u;
+        constexpr std::size_t kSlotWeather = 17u;
+        constexpr std::size_t kSlotCombatVfx = 18u;
+        constexpr std::size_t kSlotVolFire = 20u;
+        if (run_vol_fire_pass) {
+            VolFireParams vfp{};
+            std::memcpy(vfp.inv_view, base.inv_view, sizeof(vfp.inv_view));
+            std::memcpy(vfp.view, fog_view, sizeof(vfp.view));
+            std::memcpy(vfp.proj_info, base.proj_info, sizeof(vfp.proj_info));
+            std::memcpy(vfp.vz_and_size, base.vz_and_size, sizeof(vfp.vz_and_size));
+            vfp.time_and_count[0] = elapsed_sec;
+            vfp.time_and_count[1] = static_cast<float>(vol_fire_count);
+            vfp.slots[0] = scene_depth_slot;
+            vfp.slots[1] = noise3d_tex_.slot;
+            vfp.slots[2] = base.aux_slots[1];
+            for (std::uint32_t fi = 0u; fi < vol_fire_count; ++fi) {
+                const auto &fv = in.fire_volumes[fi];
+                vfp.fire_pos_rad[fi][0] = fv.x;
+                vfp.fire_pos_rad[fi][1] = fv.base_y;
+                vfp.fire_pos_rad[fi][2] = fv.z;
+                vfp.fire_pos_rad[fi][3] = fv.radius;
+                vfp.fire_heights[fi >> 2u][fi & 3u] = fv.height;
+            }
+            static_assert(sizeof(VolFireParams) <= 2 * sizeof(LightingComputeParams));
+            std::memcpy(&slots[kSlotVolFire], &vfp, sizeof(vfp));
+        }
+        if (run_weather_pass) {
+            WeatherParams wp{};
+            std::memcpy(wp.view, fog_view, sizeof(wp.view));
+            wp.cam_pos_time[0] = base.inv_view[12];
+            wp.cam_pos_time[1] = base.inv_view[13];
+            wp.cam_pos_time[2] = base.inv_view[14];
+            wp.cam_pos_time[3] = elapsed_sec;
+            wp.cam_right_kind[0] = base.inv_view[0];
+            wp.cam_right_kind[1] = base.inv_view[1];
+            wp.cam_right_kind[2] = base.inv_view[2];
+            wp.cam_right_kind[3] = static_cast<float>(static_cast<std::uint32_t>(active_weather));
+            wp.cam_up_intensity[0] = base.inv_view[4];
+            wp.cam_up_intensity[1] = base.inv_view[5];
+            wp.cam_up_intensity[2] = base.inv_view[6];
+            wp.cam_up_intensity[3] = weather_intensity;
+            inst_count = 2048u;
+            switch (active_weather) {
+            case WeatherKind::Rain:
+                wp.wind_flash[0] = -320.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 180.0f;
+                wp.tint_and_floor[0] = 0.80f; wp.tint_and_floor[1] = 0.88f; wp.tint_and_floor[2] = 0.98f;
+                inst_count = 2560u;
+                break;
+            case WeatherKind::Snow:
+                wp.wind_flash[0] = -45.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 30.0f;
+                wp.tint_and_floor[0] = 0.94f; wp.tint_and_floor[1] = 0.97f; wp.tint_and_floor[2] = 1.00f;
+                inst_count = 2048u;
+                break;
+            case WeatherKind::Blizzard:
+                wp.wind_flash[0] = -340.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 190.0f;
+                wp.tint_and_floor[0] = 0.92f; wp.tint_and_floor[1] = 0.96f; wp.tint_and_floor[2] = 1.00f;
+                inst_count = 3200u;
+                break;
+            case WeatherKind::Sandstorm:
+                wp.wind_flash[0] = -520.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 260.0f;
+                wp.tint_and_floor[0] = 0.86f; wp.tint_and_floor[1] = 0.72f; wp.tint_and_floor[2] = 0.48f;
+                inst_count = 2400u;
+                break;
+            case WeatherKind::Embers:
+                wp.wind_flash[0] = -45.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 35.0f;
+                wp.tint_and_floor[0] = 1.00f; wp.tint_and_floor[1] = 0.58f; wp.tint_and_floor[2] = 0.20f;
+                inst_count = 1024u;
+                break;
+            default:
+                inst_count = 0u;
+                break;
+            }
+            wp.wind_flash[3] = weather_flash;
+            std::memcpy(wp.proj_info, base.proj_info, sizeof(wp.proj_info));
+            std::memcpy(wp.vz_and_size, base.vz_and_size, sizeof(wp.vz_and_size));
+            wp.tint_and_floor[3] = in.fog_camera.has_hunter_feet
+                ? (in.fog_camera.hunter_feet[1] - 80.0f)
+                : (base.inv_view[13] - 650.0f);
+            wp.slots[0] = scene_depth_slot;
+            wp.slots[1] = noise3d_tex_.slot;
+            wp.slots[2] = base.aux_slots[1];
+            wp.slots[3] = inst_count;
+
+            static_assert(sizeof(WeatherParams) <= sizeof(LightingComputeParams));
+            std::memcpy(&slots[kSlotWeather], &wp, sizeof(wp));
+        }
+        if (run_combat_pass) {
+            std::memcpy(cvp.view, fog_view, sizeof(cvp.view));
+            std::memcpy(cvp.proj_info, base.proj_info, sizeof(cvp.proj_info));
+            std::memcpy(cvp.vz_and_size, base.vz_and_size, sizeof(cvp.vz_and_size));
+            cvp.time_and_count[0] = elapsed_sec;
+            cvp.time_and_count[1] = static_cast<float>(active_hit_count);
+            cvp.slots[0] = scene_depth_slot;
+            cvp.slots[1] = noise3d_tex_.slot;
+            cvp.slots[2] = base.aux_slots[1];
+            static_assert(sizeof(CombatVfxParams) <= 2u * sizeof(LightingComputeParams));
+            std::memcpy(&slots[kSlotCombatVfx], &cvp, sizeof(cvp));
+        }
+
+        Context::cmd_transition_image(cmd, target_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+
+        VkRenderingAttachmentInfo color_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color_att.imageView = target_view;
+        color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {scene_w, scene_h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &color_att;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, weather_layout_, 0, 1, &bindless_set, 0, nullptr);
+        VkViewport vp{0.0f, 0.0f, static_cast<float>(scene_w), static_cast<float>(scene_h), 0.0f, 1.0f};
+        VkRect2D sc{{0, 0}, {scene_w, scene_h}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        if (run_vol_fire_pass) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vol_fire_pipe_);
+            const VkDeviceAddress faddr = params_bda + kSlotVolFire * sizeof(LightingComputeParams);
+            vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(faddr), &faddr);
+            vkCmdDraw(cmd, 36u, vol_fire_count, 0u, 0u);
+        }
+        if (run_weather_pass && inst_count > 0u) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, weather_pipe_);
+            const VkDeviceAddress waddr = params_bda + kSlotWeather * sizeof(LightingComputeParams);
+            vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(waddr), &waddr);
+            vkCmdDraw(cmd, 6u, inst_count, 0u, 0u);
+        }
+        if (run_combat_pass) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, combat_vfx_pipe_);
+            const VkDeviceAddress caddr = params_bda + kSlotCombatVfx * sizeof(LightingComputeParams);
+            vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(caddr), &caddr);
+            vkCmdDraw(cmd, 6u, active_hit_count * 48u, 0u, 0u);
+        }
+        vkCmdEndRendering(cmd);
+
+        Context::cmd_transition_image(cmd, target_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, post_layout,
+                                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                      post_stage, post_access);
+    };
+
     auto run_comp = [&](VkPipeline pipe, VkDescriptorSet out_set) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         const VkDescriptorSet froxel_set = froxel_dispatched ? froxel_.sample_set() : froxel_.fallback_sample_set();
-        const std::array<VkDescriptorSet, 3> sets = {bindless_set, out_set, froxel_set};
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 3, sets.data(), 0, nullptr);
+        const std::array<VkDescriptorSet, 4> sets = {bindless_set, out_set, froxel_set, mat_set};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 4, sets.data(), 0, nullptr);
         const VkDeviceAddress addr = params_bda + kPassComposite * sizeof(LightingComputeParams);
         vkCmdPushConstants(cmd, comp_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(addr), &addr);
         vkCmdDispatch(cmd, (scene_w + 7u) / 8u, (scene_h + 7u) / 8u, 1u);
@@ -1082,8 +2293,15 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         // Stage 3: Unified full-res composite reading src_color_slot + 3D froxel volume -> writing lit_tmp_tex_.
         run_comp(comp_pipe_, lit_tmp_set_);
 
+        // Stage 3b: Toroidal 3D Weather Volume & 120 Hz Combat Hit VFX (pre-FXAA).
+        if (run_overlay_vfx) {
+            run_weather(lit_tmp_tex_.image, lit_tmp_tex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        } else {
+            queue_to_read(lit_tmp_tex_.image);
+        }
+
         // Stage 4: Pre-HUD Edge Anti-Aliasing (FXAA 3.11) -> scene_color.
-        queue_to_read(lit_tmp_tex_.image);
         push_barrier(scene_color,
                      use_hdr_src ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                      VK_IMAGE_LAYOUT_GENERAL,
@@ -1098,6 +2316,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                      0, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
         run_comp(comp_pipe_, scene_set);
+        if (run_overlay_vfx) {
+            run_weather(scene_color, scene_color_view, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+        }
     } else {
         // FXAA off, LDR input: composite in place directly on scene_color!
         push_barrier(scene_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -1105,6 +2330,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
         run_comp(comp_inplace_pipe_, scene_set);
+        if (run_overlay_vfx) {
+            run_weather(scene_color, scene_color_view, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+        }
     }
     return true;
 }

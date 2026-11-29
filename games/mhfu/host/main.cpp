@@ -63,6 +63,7 @@
 #include "overlay/painter.hpp"
 #include "psp_frontend.hpp"
 #include "shadow_textures.hpp"
+#include "material_hashes.inc"
 #include "sharpness.hpp"
 #endif
 #include <cstdlib>
@@ -674,11 +675,45 @@ void on_combine_rate_done(Runtime &rt, Context &ctx) {
                                                         g_combo_books_from_box.load(std::memory_order_relaxed));
 }
 
+mhf::psp::CombatVfxKind equipped_weapon_vfx_kind(const psprecomp::GuestMemory &memory) noexcept {
+    if constexpr (region::mh_game_sys.has_value() && region::mh_blademaster_weapons.has_value()) {
+        const std::uint32_t gs = memory.load32(*region::mh_game_sys);
+        if (gs != 0u && memory.contains(gs + 0x4C0u, 4u)) {
+            const std::uint8_t wtype = memory.load8(gs + 0x4C1u);
+            const std::uint16_t wid = memory.load16(gs + 0x4C2u);
+            if (wtype == 5u && wid < 1150u) {
+                const std::uint32_t entry = *region::mh_blademaster_weapons + static_cast<std::uint32_t>(wid) * 24u;
+                if (memory.contains(entry, 24u)) {
+                    const std::uint8_t elem_id = memory.load8(entry + 0x0Eu);
+                    const std::uint8_t elem_val = memory.load8(entry + 0x0Fu);
+                    if (elem_val > 0u && elem_id >= 1u && elem_id <= 5u) {
+                        return static_cast<mhf::psp::CombatVfxKind>(elem_id);
+                    }
+                    const std::uint8_t stat_id = memory.load8(entry + 0x10u);
+                    const std::uint8_t stat_val = memory.load8(entry + 0x11u);
+                    if (stat_val > 0u && stat_id >= 1u && stat_id <= 3u) {
+                        return static_cast<mhf::psp::CombatVfxKind>(5u + stat_id);
+                    }
+                }
+            }
+        }
+    }
+    return mhf::psp::CombatVfxKind::Physical;
+}
+
+struct TimedCombatHit {
+    mhf::psp::SceneCombatHit hit{};
+    std::uint64_t birth_us = 0u;
+};
+std::vector<mhf::psp::SceneSnowImpact> g_pending_snow_impacts;
+std::vector<TimedCombatHit> g_pending_combat_hits;
+std::uint32_t g_combat_hit_seq = 0u;
+
 void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
     const std::uint64_t now = rt.now_us();
     g_damage_numbers.on_enemy_damage_hook(rt.memory(), ctx.gpr[kRegS5], ctx.gpr[kRegSp], now,
                                           g_damage_numbers_enabled.load(std::memory_order_relaxed));
-    // Always record a brief semantic hit-flash light for the Vulkan dynamic lighting pass.
+    // Always record a brief semantic hit-flash light & 120 Hz combat VFX burst for Vulkan.
     const std::uint32_t enemy_ptr = ctx.gpr[kRegS5];
     const std::uint32_t sp = ctx.gpr[kRegSp];
     const auto &mem = rt.memory();
@@ -693,16 +728,59 @@ void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
             std::memcpy(&wy, &ry, 4);
             std::memcpy(&wz, &rz, 4);
             if (std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz)) {
+                const auto elem_rgb = equipped_weapon_element_rgb(mem);
+                const auto vfx_kind = equipped_weapon_vfx_kind(mem);
+                const float strength = std::clamp(static_cast<float>(dmg) / 55.0f, 0.50f, 1.75f);
                 SemanticHitFlash hf{};
                 hf.world_pos = {wx, wy + 85.0f, wz};
-                hf.color = equipped_weapon_element_rgb(mem);
-                const float strength = std::clamp(static_cast<float>(dmg) / 60.0f, 0.45f, 1.6f);
+                hf.color = elem_rgb;
                 hf.radius = 280.0f + strength * 110.0f;
                 hf.peak_intensity = 0.95f + strength * 0.75f;
                 hf.birth_us = now;
+
+                // Compute spray direction away from hunter and offset impact slightly toward hunter's weapon reach.
+                float dx = 0.0f, dy = 0.25f, dz = 1.0f;
+                float hit_x = wx, hit_y = wy + 85.0f, hit_z = wz;
+                const auto ppos = g_monster_tracker.player_pos();
+                if (std::all_of(ppos.begin(), ppos.end(), [](float v) { return std::isfinite(v); })) {
+                    const float vx = wx - ppos[0];
+                    const float vz = wz - ppos[2];
+                    const float dlen = std::hypot(vx, vz);
+                    if (dlen > 1.0f) {
+                        dx = vx / dlen;
+                        dz = vz / dlen;
+                        const float pull = std::min(dlen * 0.35f, 45.0f);
+                        hit_x -= dx * pull;
+                        hit_z -= dz * pull;
+                    }
+                    hit_y = std::clamp(ppos[1] + 92.0f, wy + 35.0f, wy + 165.0f);
+                }
+                mhf::psp::SceneCombatHit chit{};
+                chit.x = hit_x;
+                chit.y = hit_y;
+                chit.z = hit_z;
+                chit.dir_x = dx;
+                chit.dir_y = dy;
+                chit.dir_z = dz;
+                chit.strength = strength;
+                chit.color[0] = elem_rgb[0];
+                chit.color[1] = elem_rgb[1];
+                chit.color[2] = elem_rgb[2];
+                chit.kind = vfx_kind;
+                chit.heavy_crit = (dmg >= 55);
+
                 std::lock_guard<std::mutex> lock(g_hit_flash_mutex);
                 if (g_hit_flashes.size() >= 12u) g_hit_flashes.erase(g_hit_flashes.begin());
                 g_hit_flashes.push_back(hf);
+                if (g_pending_snow_impacts.size() < mhf::psp::SceneCamera::kMaxSnowImpacts) {
+                    const float imp_rad = std::clamp(44.0f + strength * 26.0f, 44.0f, 88.0f);
+                    g_pending_snow_impacts.push_back({wx, wz, imp_rad, 1.0f});
+                }
+                if (g_pending_combat_hits.size() >= mhf::psp::SceneCamera::kMaxCombatHits) {
+                    g_pending_combat_hits.erase(g_pending_combat_hits.begin());
+                }
+                chit.seq = ++g_combat_hit_seq;
+                g_pending_combat_hits.push_back(TimedCombatHit{chit, now});
             }
         }
     }
@@ -913,36 +991,51 @@ void trace_swamp_effect(Runtime &rt, const Context &ctx, unsigned effect) {
                  static_cast<unsigned long long>(rt.now_us() / 1000u), effect, object, flags, state, phase, value);
 }
 
-constexpr std::uint16_t kSwampWeatherArea = 71u;
 float g_swamp_whitening = 0.0f;
+std::uint16_t g_swamp_whitening_area = 0u;
 std::uint64_t g_swamp_whitening_sample_us = 0;
 
 void on_swamp_effect13_update(Runtime &rt, Context &ctx) {
     trace_swamp_effect(rt, ctx, 13u);
-    if (!g_monster_tracker.in_active_quest() || g_monster_tracker.player_area() != kSwampWeatherArea) return;
+    if (!g_monster_tracker.in_active_quest()) return;
+    const auto area = g_monster_tracker.player_area();
+    if (area == 0u) return;
     const auto effect = ctx.gpr[4];
     auto &memory = rt.memory();
     if (effect == 0 || !memory.contains(effect + 0x64u, 4)) return;
     const float ramp = std::bit_cast<float>(memory.load32(effect + 0x64u));
-    if (!std::isfinite(ramp) || ramp < 0.0f || ramp > 0.41f) return;
+    if (!std::isfinite(ramp) || ramp < 0.0f || ramp > 0.45f) return;
     g_swamp_whitening = std::min(ramp / 0.4f, 1.0f);
+    g_swamp_whitening_area = area;
     g_swamp_whitening_sample_us = rt.now_us();
 }
 void on_swamp_effect19_update(Runtime &rt, Context &ctx) { trace_swamp_effect(rt, ctx, 19u); }
 
+std::uint32_t g_stage_effect_mode = 0u;
+std::uint32_t g_stage_flash_word = 0u;
+std::uint16_t g_stage_weather_area = 0u;
+std::uint64_t g_stage_weather_sample_us = 0u;
+
 void on_stage_fog_draw(Runtime &rt, Context &ctx) {
+    if (!g_monster_tracker.in_active_quest()) return;
+    const auto stage = ctx.gpr[4];
+    auto &memory = rt.memory();
+    if (stage == 0 || !memory.contains(stage, 0x454u)) return;
+    const std::uint32_t flash_word = memory.load32(stage + 0x3a0);
+    const std::uint32_t effect_mode = memory.load32(stage + 0x444);
+    g_stage_effect_mode = effect_mode;
+    g_stage_flash_word = flash_word;
+    g_stage_weather_area = g_monster_tracker.player_area();
+    g_stage_weather_sample_us = rt.now_us();
+
     static const bool profile = [] {
         const char *value = std::getenv("MHF_VK_PROFILE");
         return value != nullptr && value[0] == '1';
     }();
-    if (!profile || !g_monster_tracker.in_active_quest()) return;
-    const auto stage = ctx.gpr[4];
-    auto &memory = rt.memory();
-    if (stage == 0 || !memory.contains(stage, 0x454u)) return;
-    const std::array state{stage, static_cast<std::uint32_t>(g_monster_tracker.player_area()),
+    if (!profile) return;
+    const std::array state{stage, static_cast<std::uint32_t>(g_stage_weather_area),
                            memory.load32(stage + 0x448), memory.load32(stage + 0x44c),
-                           memory.load32(stage + 0x450), memory.load32(stage + 0x3a0),
-                           memory.load32(stage + 0x444)};
+                           memory.load32(stage + 0x450), flash_word, effect_mode};
     static std::array<std::uint32_t, 7> previous{};
     if (state == previous) return;
     previous = state;
@@ -953,10 +1046,96 @@ void on_stage_fog_draw(Runtime &rt, Context &ctx) {
                  state[5] & 0xffffu, state[5] >> 16u, state[6]);
 }
 
+// World-locked per-area 64x64 cached terrain heightfield probed progressively via HitManager::GetGroundHit().
+// Once a cell (gx, gz) is probed, its ground height is locked for the duration of the area so mist conforms
+// to real slopes/banks while NEVER rising or falling as the hunter walks uphill!
+struct AreaHeightCache {
+    static constexpr std::uint32_t kN = mhf::psp::GroundHeightField::kSize;
+    static constexpr float kCellCm = 150.0f; // 64 * 150 = 9600 cm (96m x 96m)
+    std::uint16_t area = 0u;
+    float origin_x = 0.0f;
+    float origin_z = 0.0f;
+    float basin_y = 0.0f;
+    std::uint32_t revision = 0u;
+    bool initialized = false;
+    std::array<float, kN * kN> heights{};
+    std::array<std::uint8_t, kN * kN> state{}; // 0=unprobed, 1=valid, 2=invalid/void
+    std::shared_ptr<const std::array<float, kN * kN>> published;
+
+    void reset(std::uint16_t new_area, float cx, float cz, float base_y) {
+        area = new_area;
+        origin_x = std::floor((cx - 0.5f * kCellCm * static_cast<float>(kN)) / kCellCm) * kCellCm;
+        origin_z = std::floor((cz - 0.5f * kCellCm * static_cast<float>(kN)) / kCellCm) * kCellCm;
+        basin_y = base_y;
+        heights.fill(mhf::psp::GroundHeightField::kInvalidHeight);
+        state.fill(0u);
+        ++revision;
+        published = std::make_shared<const std::array<float, kN * kN>>(heights);
+        initialized = true;
+    }
+
+    void clear() {
+        area = 0u;
+        initialized = false;
+        published.reset();
+    }
+};
+AreaHeightCache g_area_height_cache;
+
+#if MHF_MHFU_FUC
+void trace_water_contact(Runtime &rt, std::uint16_t area, const std::array<float, 3> &point, float ground) {
+    static const bool enabled = [] {
+        const char *value = std::getenv("MHF_TRACE_WATER_CONTACT");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled) return;
+
+    // FUComplete ObjBase::pl_flag_ck at 0x08865C80 reads this word for low flags.
+    constexpr std::uint32_t kActorFlags = 0x288u;
+    constexpr std::uint32_t kInWater = 0x20u;
+    const auto player = g_monster_tracker.player_address();
+    auto &memory = rt.memory();
+    if (player == 0u || !memory.contains(player + kActorFlags, 4u)) return;
+
+    // game_task's hunter collision call to game_sub:09C39588 passes these output fields.
+    constexpr std::uint32_t kContactRecord = 0x290u;
+    constexpr std::uint32_t kSurfaceHeight = 0x2A0u;
+    constexpr std::uint32_t kGroundHeight = 0x2CCu;
+    if (!memory.contains(player + kGroundHeight, 4u)) return;
+
+    const auto contact = memory.load32(player + kContactRecord);
+    const auto surface_y = std::bit_cast<float>(memory.load32(player + kSurfaceHeight));
+    const auto ground_y = std::bit_cast<float>(memory.load32(player + kGroundHeight));
+    const auto flags = memory.load32(player + kActorFlags);
+    const bool in_water = (flags & kInWater) != 0;
+    static std::uint16_t previous_area = 0;
+    static bool previous_in_water = false;
+    static std::uint32_t previous_contact = 0;
+    static std::uint64_t last_us = 0;
+    const auto now = rt.now_us();
+    if (area == previous_area && in_water == previous_in_water && contact == previous_contact &&
+        now >= last_us && now - last_us < 500'000u) {
+        return;
+    }
+    previous_area = area;
+    previous_in_water = in_water;
+    previous_contact = contact;
+    last_us = now;
+    std::fprintf(stderr, "[mhfu][water-contact] ms=%llu area=%u in_water=%u flags=%08x "
+                         "pos=(%.1f,%.1f,%.1f) probe_ground=%.1f contact=%08x ground=%.1f surface=%.1f\n",
+                 static_cast<unsigned long long>(now / 1000u), static_cast<unsigned>(area),
+                 in_water ? 1u : 0u, flags, point[0], point[1], point[2], ground, contact, ground_y, surface_y);
+}
+#endif
+
+
 void sample_mist_ground(Runtime &rt, const Context &ctx) {
     g_mist_ground.reset();
     const auto area = g_monster_tracker.player_area();
-    if (!g_monster_tracker.in_active_quest() || area == 0) return;
+    if (!g_monster_tracker.in_active_quest() || area == 0) {
+        g_area_height_cache.clear();
+        return;
+    }
 
     auto &memory = rt.memory();
     static const bool profile = [] {
@@ -977,16 +1156,21 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
     if (!scratch) scratch = rt.allocate_kernel_block("mist-ground-query", 32);
     if (!scratch) return;
     const auto aligned = (*scratch + 15u) & ~15u;
-    memory.store32(aligned, std::bit_cast<std::uint32_t>(point[0]));
-    memory.store32(aligned + 4, std::bit_cast<std::uint32_t>(point[1] + 40.0f));
-    memory.store32(aligned + 8, std::bit_cast<std::uint32_t>(point[2]));
-    memory.store32(aligned + 12, std::bit_cast<std::uint32_t>(1.0f));
 
-    auto query = ctx;
-    query.gpr[4] = manager;
-    query.gpr[5] = aligned;
-    rt.call(query, *region::mh_ground_height_query);
-    const float ground = query.fpr[0];
+    auto probe_ground = [&](float wx, float wy_start, float wz) -> float {
+        memory.store32(aligned, std::bit_cast<std::uint32_t>(wx));
+        memory.store32(aligned + 4, std::bit_cast<std::uint32_t>(wy_start));
+        memory.store32(aligned + 8, std::bit_cast<std::uint32_t>(wz));
+        memory.store32(aligned + 12, std::bit_cast<std::uint32_t>(1.0f));
+        auto query = ctx;
+        query.gpr[4] = manager;
+        query.gpr[5] = aligned;
+        rt.call(query, *region::mh_ground_height_query);
+        return query.fpr[0];
+    };
+
+    const float ground = probe_ground(point[0], point[1] + 40.0f, point[2]);
+    trace_water_contact(rt, area, point, ground);
     if (!std::isfinite(ground) || std::fabs(ground - point[1]) > 120.0f) return;
     if (profile) {
         static unsigned samples = 0;
@@ -996,6 +1180,49 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
     }
     point[1] = ground;
     g_mist_ground = MistGroundSample{point, area};
+
+    // Progressive amortized 64x64 XZ heightfield probing (up to 20 uncached cells per 30 Hz frame).
+    if (!g_area_height_cache.initialized || g_area_height_cache.area != area) {
+        g_area_height_cache.reset(area, point[0], point[2], ground);
+    }
+    const int hx = static_cast<int>(std::floor((point[0] - g_area_height_cache.origin_x) / AreaHeightCache::kCellCm));
+    const int hz = static_cast<int>(std::floor((point[2] - g_area_height_cache.origin_z) / AreaHeightCache::kCellCm));
+    constexpr int kMaxProbesPerFrame = 20;
+    constexpr int kProbeRadius = 18; // 18 * 1.5m = 27m radius around hunter
+    const float probe_top_y = std::max(point[1], g_area_height_cache.basin_y) + 340.0f;
+    int probed = 0;
+    bool dirty = false;
+    for (int r = 0; r <= kProbeRadius && probed < kMaxProbesPerFrame; ++r) {
+        for (int dz = -r; dz <= r && probed < kMaxProbesPerFrame; ++dz) {
+            for (int dx = -r; dx <= r && probed < kMaxProbesPerFrame; ++dx) {
+                if (r > 0 && std::abs(dx) != r && std::abs(dz) != r) continue;
+                const int gx = hx + dx;
+                const int gz = hz + dz;
+                if (gx < 0 || gx >= static_cast<int>(AreaHeightCache::kN) ||
+                    gz < 0 || gz >= static_cast<int>(AreaHeightCache::kN)) {
+                    continue;
+                }
+                const std::size_t idx = static_cast<std::size_t>(gz) * AreaHeightCache::kN + static_cast<std::size_t>(gx);
+                if (g_area_height_cache.state[idx] != 0u) continue;
+                const float wx = g_area_height_cache.origin_x + (static_cast<float>(gx) + 0.5f) * AreaHeightCache::kCellCm;
+                const float wz = g_area_height_cache.origin_z + (static_cast<float>(gz) + 0.5f) * AreaHeightCache::kCellCm;
+                const float h = probe_ground(wx, probe_top_y, wz);
+                if (std::isfinite(h) && std::fabs(h - g_area_height_cache.basin_y) <= 550.0f) {
+                    g_area_height_cache.heights[idx] = h;
+                    g_area_height_cache.state[idx] = 1u;
+                    dirty = true;
+                } else {
+                    g_area_height_cache.state[idx] = 2u;
+                }
+                ++probed;
+            }
+        }
+    }
+    if (dirty) {
+        ++g_area_height_cache.revision;
+        g_area_height_cache.published = std::make_shared<const std::array<float, AreaHeightCache::kN * AreaHeightCache::kN>>(
+            g_area_height_cache.heights);
+    }
 #else
     (void)ctx;
 #endif
@@ -1033,12 +1260,23 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
         pose.hunter_feet = g_monster_tracker.player_pos();
         pose.ground_area = g_monster_tracker.player_area();
         const auto now = rt.now_us();
-        if (pose.ground_area == kSwampWeatherArea && g_swamp_whitening_sample_us != 0 &&
+        if (g_swamp_whitening_area == pose.ground_area && g_swamp_whitening_sample_us != 0 &&
             now >= g_swamp_whitening_sample_us && now - g_swamp_whitening_sample_us < 250'000u) {
             pose.ground_mist_weather = g_swamp_whitening;
         } else {
             g_swamp_whitening_sample_us = 0;
-            if (pose.ground_area == kSwampWeatherArea) pose.ground_mist_weather = 0.0f;
+            g_swamp_whitening_area = 0u;
+        }
+        if (g_stage_weather_area == pose.ground_area && g_stage_weather_sample_us != 0 &&
+            now >= g_stage_weather_sample_us && now - g_stage_weather_sample_us < 500'000u) {
+            pose.stage_effect_mode = g_stage_effect_mode;
+            const std::uint32_t flash_val = g_stage_flash_word & 0xFFFFu;
+            if (flash_val > 0u) {
+                pose.weather_flash = std::clamp(static_cast<float>(flash_val) / 255.0f, 0.0f, 1.0f);
+                // Active stage lightning flash -> storm rain active.
+                pose.weather_kind = mhf::psp::WeatherKind::Rain;
+                pose.weather_intensity = 0.85f;
+            }
         }
         if (g_mist_ground && g_mist_ground->area == g_monster_tracker.player_area()) {
             const auto &sample = g_mist_ground->point;
@@ -1048,6 +1286,90 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
         }
         pose.has_hunter_feet = std::all_of(pose.hunter_feet.begin(), pose.hunter_feet.end(),
                                            [](float value) { return std::isfinite(value); });
+        // Populate area-space wake actors: hunter (slot 0) + active large AND small monsters in the same area!
+        if (pose.has_hunter_feet) {
+            pose.wake_actors[pose.wake_actor_count++] = {
+                pose.hunter_feet[0], pose.hunter_feet[1], pose.hunter_feet[2], 74.0f
+            };
+        }
+        for (const auto &mon : g_monster_tracker.large_monsters()) {
+            if (pose.wake_actor_count >= mhf::psp::SceneCamera::kMaxWakeActors) break;
+            if (mon.area != pose.ground_area || mon.hp <= 0) continue;
+            if (!std::all_of(mon.pos.begin(), mon.pos.end(), [](float v) { return std::isfinite(v); })) continue;
+            const float rad = (mon.max_hp > 3500) ? 195.0f : 145.0f;
+            pose.wake_actors[pose.wake_actor_count++] = {mon.pos[0], mon.pos[1], mon.pos[2], rad};
+        }
+        for (const auto &mon : g_monster_tracker.small_monsters()) {
+            if (pose.wake_actor_count >= mhf::psp::SceneCamera::kMaxWakeActors) break;
+            if (mon.area != pose.ground_area || mon.hp <= 0) continue;
+            if (!std::all_of(mon.pos.begin(), mon.pos.end(), [](float v) { return std::isfinite(v); })) continue;
+            const float rad = (mon.max_hp > 180) ? 95.0f : 65.0f;
+            pose.wake_actors[pose.wake_actor_count++] = {mon.pos[0], mon.pos[1], mon.pos[2], rad};
+        }
+        // Detect hunter evade roll (X) and melee ground-slam attacks (Triangle / Circle) in active quests.
+        {
+            static std::uint32_t s_prev_btns = 0u;
+            static std::uint64_t s_roll_until_us = 0u;
+            static std::uint64_t s_attack_impact_us = 0u;
+            static std::uint64_t s_last_attack_us = 0u;
+            const std::uint32_t btns = mhf::psp::controller_state(rt).buttons;
+            const std::uint32_t pressed = btns & ~s_prev_btns;
+            s_prev_btns = btns;
+            constexpr std::uint32_t kBtnCross = 0x4000u;
+            constexpr std::uint32_t kBtnTriangle = 0x1000u;
+            constexpr std::uint32_t kBtnCircle = 0x2000u;
+            if ((pressed & kBtnCross) != 0u) {
+                s_roll_until_us = now + 460'000u;
+            }
+            pose.hunter_rolling = (now < s_roll_until_us);
+            if ((pressed & (kBtnTriangle | kBtnCircle)) != 0u && now >= s_last_attack_us + 520'000u) {
+                s_attack_impact_us = now + 260'000u;
+                s_last_attack_us = now;
+            }
+            if (s_attack_impact_us != 0u && now >= s_attack_impact_us && pose.has_hunter_feet) {
+                s_attack_impact_us = 0u;
+                float fx = 0.0f, fz = 1.0f;
+                const std::uint32_t player = g_monster_tracker.player_address();
+                if (player != 0u && rt.memory().contains(player + kPlayerAimYaw, 2u)) {
+                    const float yaw = static_cast<float>(rt.memory().load16(player + kPlayerAimYaw)) *
+                                      (6.2831853f / 65536.0f);
+                    fx = std::sin(yaw);
+                    fz = std::cos(yaw);
+                }
+                if (pose.snow_impact_count < mhf::psp::SceneCamera::kMaxSnowImpacts) {
+                    pose.snow_impacts[pose.snow_impact_count++] = {
+                        pose.hunter_feet[0] + fx * 85.0f,
+                        pose.hunter_feet[2] + fz * 85.0f,
+                        52.0f,
+                        1.0f
+                    };
+                }
+            }
+            // Drain melee hit-impact craters & 120 Hz combat hit VFX bursts from on_enemy_damage_apply.
+            std::lock_guard<std::mutex> lock(g_hit_flash_mutex);
+            for (const auto &imp : g_pending_snow_impacts) {
+                if (pose.snow_impact_count >= mhf::psp::SceneCamera::kMaxSnowImpacts) break;
+                pose.snow_impacts[pose.snow_impact_count++] = imp;
+            }
+            g_pending_snow_impacts.clear();
+            std::erase_if(g_pending_combat_hits, [now](const TimedCombatHit &th) {
+                return now < th.birth_us || (now - th.birth_us) > 150'000u;
+            });
+            for (const auto &th : g_pending_combat_hits) {
+                if (pose.combat_hit_count >= mhf::psp::SceneCamera::kMaxCombatHits) break;
+                pose.combat_hits[pose.combat_hit_count++] = th.hit;
+            }
+        }
+        if (g_area_height_cache.initialized && g_area_height_cache.area == pose.ground_area &&
+            g_area_height_cache.published) {
+            pose.heightfield.origin_x = g_area_height_cache.origin_x;
+            pose.heightfield.origin_z = g_area_height_cache.origin_z;
+            pose.heightfield.cell_size = AreaHeightCache::kCellCm;
+            pose.heightfield.revision = g_area_height_cache.revision;
+            pose.heightfield.area = g_area_height_cache.area;
+            pose.heightfield.valid = true;
+            pose.heightfield.heights = g_area_height_cache.published;
+        }
     }
     frontend.set_scene_camera(pose);
 }
@@ -1369,7 +1691,7 @@ int main(int argc, char **argv) {
     // The projected shadows (enhancement): --projected-shadows turns them on, --no-whole-map-shadows leaves only the hunter and
     // monsters casting, --shadow-quality 0..2 (low by default), --shadow-darkness 0..100 (50: as each zone was tuned).
     bool projected_shadows = false, whole_map_shadows = true, enhanced_lighting = false;
-    std::uint32_t vulkan_effects_mask = 0x3FFFu;
+    std::uint32_t vulkan_effects_mask = 0xBFFFu;
     int aa_mode = 1; // 0=Off, 1=FXAA, 2=MSAA 4x, 3=TAA
     int shadow_quality = 0, shadow_darkness = 50;
     bool true_weapon_values = false; // --true-weapon-values: menus show attack and element without display multipliers
@@ -1420,7 +1742,7 @@ int main(int argc, char **argv) {
         else if (a == "--enhanced-lighting") enhanced_lighting = true;
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;
         else if (a == "--vulkan-effects-mask" && i + 1 < argc)
-            vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & 0x7FFFu;
+            vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & 0xFFFFu;
         else if (a == "--aa-mode" && i + 1 < argc)
             aa_mode = std::clamp(std::stoi(argv[++i]), 0, 3);
         else if (a == "--no-whole-map-shadows") whole_map_shadows = false;
@@ -1766,6 +2088,8 @@ int main(int argc, char **argv) {
             frontend.set_shadow_zone_suns(shadow_zone_suns());
             frontend.set_shadow_zones({std::begin(kShadowZoneNames), std::end(kShadowZoneNames)}, shadow_zone_textures());
             frontend.set_shadow_zone_biomes(shadow_zone_biomes());
+            frontend.set_shadow_zone_mist_profiles(shadow_zone_mist_profiles());
+            frontend.set_material_registry(mhf::mhfu::material_registry_entries());
             frontend.set_hud(hud_size);
             frontend.set_widescreen(widescreen);
             const char *shadow_env = std::getenv("MHF_SHADOW"); // MHF_SHADOW=1 turns them on as --projected-shadows does

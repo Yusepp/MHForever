@@ -20,6 +20,8 @@ layout(set = 0, binding = 1) uniform sampler u_samplers[];
 layout(set = 1, binding = 0, rgba8) uniform image2D u_lit_out;
 layout(set = 2, binding = 0) uniform sampler3D u_froxel_vol;
 layout(set = 2, binding = 1) uniform sampler2D u_ground_fluid;
+layout(set = 2, binding = 2) uniform sampler2D u_ground_height;
+layout(set = 3, binding = 0) uniform utexture2D u_mat_id;
 
 layout(constant_id = 0) const uint kSpecInPlace = 0u;
 
@@ -56,6 +58,10 @@ struct LightingParams {
     mat4 inv_view;         // column-major: PSP view (+Y up) -> world space (cm)
     vec4 env_time;         // x = elapsed_sec, y = cam_world_y, z = vapor_strength, w = has_inv_view
     vec4 ground_fog_info;  // x = fluid_origin_x, y = ground_floor_y, z = fluid_origin_z, w = fluid_world_size
+    vec4 mist_shape;       // x = base_h_cm, y = surge_h_cm, z = base_dens, w = surge_dens
+    vec4 mist_tint;        // rgb = multiplicative mist tint, w = mist_enabled (1.0 or 0.0)
+    vec4 ground_hf_info;   // x = hf_origin_x, y = hf_origin_z, z = hf_cell_size, w = hf_grid_n (64.0 or 0.0)
+    vec4 snow_grid_info;   // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -78,6 +84,96 @@ vec3 multi_bounce_ao(float ao, vec3 albedo) {
 
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float hash21_rain(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise2_rain(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21_rain(i);
+    float b = hash21_rain(i + vec2(1.0, 0.0));
+    float c = hash21_rain(i + vec2(0.0, 1.0));
+    float d = hash21_rain(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Pure-ALU 3-layer world-locked Lagarde raindrop impact rings on wet flat floors (0 texture fetches).
+float eval_floor_rain_ripples(vec2 wxz, float t, float close_w) {
+    float crest = 0.0;
+    const float cells[3] = float[3](28.0, 50.0, 84.0);
+    const float speeds[3] = float[3](1.90, 1.42, 1.08);
+    const float weights[3] = float[3](0.95, 1.00, 0.78);
+    for (int layer = 0; layer < 3; ++layer) {
+        float lw = (layer == 0) ? (weights[0] * close_w) : weights[layer];
+        if (lw < 0.01) continue;
+        vec2 g = wxz / cells[layer] + vec2(float(layer) * 0.37, float(layer) * 0.61);
+        vec2 id = floor(g);
+        vec2 lv = fract(g);
+        vec3 h = fract(sin(vec3(dot(id, vec2(127.1, 311.7)),
+                                dot(id, vec2(269.5, 183.3)),
+                                dot(id, vec2(419.2, 371.9)))) * 43758.5453);
+        float life = fract(t * speeds[layer] + h.z);
+        vec2 center = vec2(0.22) + h.xy * 0.56;
+        float dist = length(lv - center);
+        float front = life * 0.42;
+        float fade = (1.0 - life) * (1.0 - life) * smoothstep(0.0, 0.05, life);
+        float ring = exp(-abs(dist - front) * 24.0) * fade;
+        // Thin crisp splash ring + tiny bright impact center dot right at touchdown (life < 0.14).
+        float impact = exp(-dist * dist * 95.0) * (1.0 - smoothstep(0.02, 0.14, life));
+        crest += (max(cos((dist - front) * 44.0), 0.0) * ring + impact * 0.85) * lw;
+    }
+    return clamp(crest, 0.0, 1.35);
+}
+
+// Step 4 physical material helpers (Snow glints, Ice/Metal GGX + OpenPBR F82-tint, EON rough diffuse).
+vec3 hash33(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+float ggx_d(float ndoth, float rough) {
+    float a = rough * rough;
+    float a2 = a * a;
+    float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * d * d + 1e-5);
+}
+
+float smith_g(float ndotl, float ndotv, float rough) {
+    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    float gl = ndotl / (ndotl * (1.0 - k) + k);
+    float gv = ndotv / (ndotv * (1.0 - k) + k);
+    return gl * gv;
+}
+
+// OpenPBR (2024) F82-tint generalized Schlick conductor Fresnel (exact closed form at mu_bar = 1/7).
+vec3 fresnel_f82_tint(float cos_theta, vec3 f0, vec3 f82_tint) {
+    float mu = clamp(cos_theta, 0.0, 1.0);
+    float t = 1.0 - mu;
+    float t2 = t * t;
+    float t5 = t2 * t2 * t;
+    float t6 = t5 * t;
+    vec3 f_schlick = f0 + (vec3(1.0) - f0) * t5;
+    vec3 b = (f0 + (vec3(1.0) - f0) * 0.463125) * (vec3(1.0) - f82_tint) / 0.056709;
+    return clamp(f_schlick - b * mu * t6, vec3(0.0), vec3(1.0));
+}
+
+// Energy-Preserving Oren-Nayar (EON, Portsmouth/Kutz/Hill 2024-2025) ratio relative to Lambert diffuse.
+float eon_diffuse_ratio(float ndotl, float ndotv, float ldotv, float rough) {
+    float s = ldotv - ndotl * ndotv;
+    float t = (s > 0.0) ? max(ndotl, ndotv) : 1.0;
+    float A = 1.0 / (1.0 + 0.287793 * rough);
+    float B = rough * A;
+    float f_ss = A + B * (s / max(t, 0.05));
+    // Analytical multi-scattering compensation prevents dark grazing rings on rough wood/stone.
+    float e_comp = 1.0 + 0.14 * rough * rough * (1.0 - 0.5 * (ndotl + ndotv));
+    return clamp(f_ss * e_comp, 0.84, 1.16);
 }
 
 float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
@@ -107,6 +203,30 @@ vec3 linear_to_srgb(vec3 c) {
     vec3 s2 = sqrt(s1);
     vec3 s3 = sqrt(s2);
     return clamp(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * a, vec3(0.0), vec3(1.0));
+}
+
+float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info) {
+    if (hf_info.w < 1.5) return basin_y;
+    int n = int(hf_info.w);
+    vec2 cell = (wxz - hf_info.xy) / hf_info.z - vec2(0.5);
+    ivec2 i0 = ivec2(floor(cell));
+    vec2 f = fract(cell);
+    if (i0.x < -1 || i0.y < -1 || i0.x >= n || i0.y >= n) return basin_y;
+    ivec2 c00 = clamp(i0,                ivec2(0), ivec2(n - 1));
+    ivec2 c10 = clamp(i0 + ivec2(1, 0),  ivec2(0), ivec2(n - 1));
+    ivec2 c01 = clamp(i0 + ivec2(0, 1),  ivec2(0), ivec2(n - 1));
+    ivec2 c11 = clamp(i0 + ivec2(1, 1),  ivec2(0), ivec2(n - 1));
+    float h00 = texelFetch(u_ground_height, c00, 0).r;
+    float h10 = texelFetch(u_ground_height, c10, 0).r;
+    float h01 = texelFetch(u_ground_height, c01, 0).r;
+    float h11 = texelFetch(u_ground_height, c11, 0).r;
+    float w00 = (h00 > -8000.0) ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
+    float w10 = (h10 > -8000.0) ? f.x * (1.0 - f.y) : 0.0;
+    float w01 = (h01 > -8000.0) ? (1.0 - f.x) * f.y : 0.0;
+    float w11 = (h11 > -8000.0) ? f.x * f.y : 0.0;
+    float wsum = w00 + w10 + w01 + w11;
+    if (wsum < 0.001) return basin_y;
+    return (h00 * w00 + h10 * w10 + h01 * w01 + h11 * w11) / wsum;
 }
 
 float linear_eye_z(LightingParams p, float d) {
@@ -280,35 +400,69 @@ void main() {
                 sun_shadow = mix(1.0, lit * 0.25, border_fade);
             }
         }
+        // Fetch categorical MaterialClass (low 4 bits) + surface opacity (high 4 bits) from R8_UINT MRT.
+        ivec2 mat_max = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
+        uint mat_raw = texelFetch(u_mat_id, clamp(ip, ivec2(0), mat_max), 0).r;
+        uint mat_id = mat_raw & 0xFu;
+        float mat_alpha = float(mat_raw >> 4u) / 15.0;
+
+        // Filament-style Material-Aware AO: decouple indirect diffuse AO from direct sunlight/contact shadows
+        // and prevent SSAO from muddying water, snow, foliage, or emissives.
+        float ao_mat = ao;
+        float contact_mat = contact;
+        if (mat_id == 8u || mat_id == 9u || mat_id == 10u || mat_id == 11u) {
+            ao_mat = 1.0;
+            contact_mat = 1.0;
+        } else if (mat_id == 1u || mat_id == 2u) {
+            // Forward water pass already computes physical Fresnel, Beer-Lambert transmission, and contact foam;
+            // keep SSAO / contact shadows off water so the surface never gets muddied.
+            ao_mat = 1.0;
+            contact_mat = 1.0;
+        } else if (mat_id == 3u) {
+            ao_mat = mix(1.0, ao, 0.55);
+        } else if (mat_id == 7u) {
+            ao_mat = mix(1.0, ao, 0.65);
+        }
+
         vec3 shadow_tint_lin = srgb_to_linear_hdr(p.shadow_tint.rgb);
-        float ao_shaped = is_cave ? pow(ao, 1.25) : ao;
+        float ao_shaped = (bid == 3u) ? pow(ao_mat, 0.85) : (is_cave ? pow(ao_mat, 1.25) : ao_mat);
         vec3 mb_ao = multi_bounce_ao(ao_shaped, albedo_est);
         vec3 tinted_ao = mix(shadow_tint_lin * (is_cave ? 0.60 : 0.90), vec3(1.0), mb_ao);
-        vec3 tinted_cs = mix(shadow_tint_lin * 0.62, vec3(1.0), contact);
-        vec3 tinted_sun_sh = mix(shadow_tint_lin * 0.54, vec3(1.0), sun_shadow);
+        // Bright alpine snow receives strong cool sky-dome bounce even in cliff shadows;
+        // never crush shadowed snow into muddy dark grey.
+        vec3 cs_floor = (mat_id == 3u) ? (shadow_tint_lin * 0.80 + vec3(0.06, 0.09, 0.14)) : (shadow_tint_lin * 0.62);
+        vec3 sun_floor = (mat_id == 3u) ? (shadow_tint_lin * 0.78 + vec3(0.08, 0.12, 0.18)) : (shadow_tint_lin * 0.54);
+        vec3 tinted_cs = mix(cs_floor, vec3(1.0), contact_mat);
+        vec3 tinted_sun_sh = mix(sun_floor, vec3(1.0), sun_shadow);
         col_lin *= tinted_ao * tinted_cs * tinted_sun_sh;
 
         // 2. World-up Hemisphere Ambient Bounce (soft, never highlights individual flat polygons).
         if (p.ground_bounce.a > 0.001) {
             float up_dot = clamp(dot(N, U), -1.0, 1.0);
+            // In Ice Caves, wrap hemisphere softly so low-poly wall/floor trim triangles never facet.
+            if (bid == 3u) up_dot *= 0.35;
             float sky_w = max(up_dot, 0.0);
             float gnd_w = max(-up_dot, 0.0);
             vec3 ground_lin = srgb_to_linear_hdr(p.ground_bounce.rgb);
             vec3 hemi = shadow_tint_lin * (sky_w * (is_cave ? 0.22 : 0.38)) + ground_lin * (gnd_w * 0.80);
-            col_lin += col_lin * hemi * (p.ground_bounce.a * (0.40 + 0.60 * ao));
+            col_lin += col_lin * hemi * (p.ground_bounce.a * (0.40 + 0.60 * ao_mat));
         }
 
-        // 3. Gentle outdoor sun key (no global fake specular/fresnel sheen on grass, dirt, rock, or wood!).
+        // 3. Gentle outdoor sun key (decoupled from indirect SSAO, gated by direct contact & sun visibility).
         float ndotl = clamp(dot(N, L), 0.0, 1.0);
-        float sun_vis = ao * min(contact, sun_shadow);
-        float key_boost = 1.0 + (ndotl - 0.35) * p.bloom_rim.w * sun_vis * (is_cave ? 0.45 : 1.0);
+        float sun_vis = min(contact_mat, sun_shadow);
+        float cave_key_scale = (bid == 3u) ? 0.15 : (is_cave ? 0.45 : 1.0);
+        float key_boost = 1.0 + (ndotl - 0.35) * p.bloom_rim.w * sun_vis * cave_key_scale;
         col_lin *= clamp(key_boost, 0.88, 1.14);
 
         // 3b. World-space Tiled Dynamic Point Lights (highlight-preserving soft-add: never blows out bright snow,
         // while vividly lighting dark caves, night quests, torches, fireballs, and elemental combat hits!).
+        bool want_pbr_mat = ((p.ext_slots.w & 256u) != 0u);
+        vec3 dyn_spec_accum = vec3(0.0);
         if (p.light_count > 0u) {
             uint n_lights = min(s_tile_count, 32u);
             vec3 dyn_accum = vec3(0.0);
+            float ndotv_pl = max(dot(N, V), 0.02);
             for (uint i = 0u; i < n_lights; ++i) {
                 ViewPointLight pl = p.lights.items[s_tile_lights[i]];
                 vec3 to_l = pl.pos_radius.xyz - P;
@@ -319,11 +473,23 @@ void main() {
                 vec3 ldir = to_l / dist;
                 float dn = dist / rad;
                 float t = clamp(1.0 - dn * dn, 0.0, 1.0);
-                float att = (t * t) / (1.0 + dn * dn * 2.4);
+                float att = (t * t) / (1.0 + dn * dn * 4.5);
                 // Smooth omnidirectional wrap diffuse (avoids exposing flat low-poly cave triangles!).
                 float wrap_ndotl = clamp((dot(N, ldir) + 0.45) / 1.45, 0.0, 1.0);
                 vec3 light_rad = pl.color_intensity.rgb * (pl.color_intensity.w * att * (0.45 + 0.55 * ao));
                 dyn_accum += light_rad * albedo_est * wrap_ndotl;
+                if (want_pbr_mat && (mat_id == 4u || mat_id == 5u)) {
+                    float pl_ndotl = clamp(dot(N, ldir), 0.0, 1.0);
+                    if (pl_ndotl > 0.001) {
+                        vec3 pl_h = normalize(ldir + V);
+                        float pl_ndoth = clamp(dot(N, pl_h), 0.0, 1.0);
+                        float pl_rough = (mat_id == 4u) ? 0.18 : 0.28;
+                        float pl_D = ggx_d(pl_ndoth, pl_rough);
+                        float pl_G = smith_g(pl_ndotl, ndotv_pl, pl_rough);
+                        float pl_spec = min((pl_D * pl_G) / max(4.0 * pl_ndotl * ndotv_pl, 0.08), 3.5);
+                        dyn_spec_accum += light_rad * (pl_spec * pl_ndotl * 0.35);
+                    }
+                }
             }
             // Apply RT point-light shadow (real shadows from campfires, torches, fireballs & cave walls!)
             // and soft-compress stacked point lights so point-blank impacts never flood SDR.
@@ -331,6 +497,173 @@ void main() {
             dyn_accum = dyn_accum / (vec3(1.0) + dyn_accum * 0.85);
             vec3 headroom = clamp(vec3(1.0) - col_lin * 0.72, vec3(0.16), vec3(1.0));
             col_lin += dyn_accum * headroom;
+            dyn_spec_accum *= pt_shadow;
+        }
+
+        // 3c. Step 4: Deterministic Physical Material Shading (Snow, Ice, Metal, Wood, Foliage)
+        //     Gated strictly by MaterialClass (u_mat_id) and PBR Materials toggle (ext_slots.w & 256u).
+        bool is_snow_surface = (mat_id == 3u) || (bid == 2u && !is_cave && mat_id == 0u && abs(dot(N, U)) > 0.65);
+        if (want_pbr_mat && (is_snow_surface || (mat_id >= 4u && mat_id <= 7u))) {
+            float ndotv = max(dot(N, V), 0.02);
+            vec3 H = normalize(L + V);
+            float ndoth = clamp(dot(N, H), 0.0, 1.0);
+            float vdoth = clamp(dot(V, H), 0.0, 1.0);
+            vec3 ground_lin = srgb_to_linear_hdr(p.ground_bounce.rgb);
+
+            if (is_snow_surface) {
+                vec3 P_w = (p.env_time.w > 0.5)
+                    ? (p.inv_view * vec4(P.x, -P.y, P.z, 1.0)).xyz
+                    : P;
+
+                // Interactive Deformable Snow & Footprints (Iceborne / Horizon / RDR2-inspired):
+                // Fast-path: 1 fetch on untouched snow (skipping 6-step POM + 4-tap normal gradient on 98% of pixels!).
+                float snow_dep = 0.0;
+                if (p.lights_pad != 0u && p.snow_grid_info.w > 0.5 && p.env_time.w > 0.5 &&
+                    z_eye < 1600.0 && abs(dot(N, U)) > 0.45) {
+                    uint snow_slot = p.lights_pad;
+                    uint lsamp = p.aux_slots.y;
+                    float snow_wsize = p.snow_grid_info.z;
+                    vec2 suv0 = (P_w.xz - p.snow_grid_info.xy) / snow_wsize;
+                    vec2 sedge = min(suv0, 1.0 - suv0);
+                    float in_snow = smoothstep(0.01, 0.07, min(sedge.x, sedge.y));
+                    if (in_snow > 0.001) {
+                        float h_cur = texture(sampler2D(u_textures[snow_slot], u_samplers[lsamp]), suv0).r;
+                        if (abs(h_cur) > 0.002) {
+                            vec3 cam_w = p.inv_view[3].xyz;
+                            vec3 view_w = normalize(P_w - cam_w);
+                            // 6-step POM ray-march into the 24m x 24m rolling snow heightfield (depth scale ~22 cm).
+                            vec2 pom_dir = (view_w.xz / max(abs(view_w.y), 0.35)) * (22.0 / snow_wsize);
+                            pom_dir = clamp(pom_dir, vec2(-0.035), vec2(0.035));
+                            vec2 suv = suv0;
+                            float ray_h = 0.50;
+                            float step_h = 1.50 / 6.0;
+                            vec2 step_uv = pom_dir / 6.0;
+                            vec2 cur_uv = suv0 - pom_dir * 0.25;
+                            for (int s = 0; s < 6; ++s) {
+                                float hs = texture(sampler2D(u_textures[snow_slot], u_samplers[lsamp]), cur_uv).r;
+                                if (ray_h <= hs) {
+                                    suv = cur_uv;
+                                    h_cur = hs;
+                                    break;
+                                }
+                                ray_h -= step_h;
+                                cur_uv += step_uv;
+                                h_cur = hs;
+                                suv = cur_uv;
+                            }
+                            // Central-difference heightfield gradient -> tilted snow wall & rim normal.
+                            float tx = 1.35 / 512.0;
+                            float hL = texture(sampler2D(u_textures[snow_slot], u_samplers[lsamp]), suv + vec2(-tx, 0.0)).r;
+                            float hR = texture(sampler2D(u_textures[snow_slot], u_samplers[lsamp]), suv + vec2( tx, 0.0)).r;
+                            float hD = texture(sampler2D(u_textures[snow_slot], u_samplers[lsamp]), suv + vec2(0.0, -tx)).r;
+                            float hU = texture(sampler2D(u_textures[snow_slot], u_samplers[lsamp]), suv + vec2(0.0,  tx)).r;
+                            vec3 slope_w = normalize(vec3((hL - hR) * 3.2, 1.0, (hD - hU) * 3.2));
+                            // Transform world-space snow normal into view space (+Y down) via transpose(mat3(inv_view)).
+                            vec3 n_psp = transpose(mat3(p.inv_view)) * slope_w;
+                            vec3 N_snow = normalize(vec3(n_psp.x, -n_psp.y, n_psp.z));
+                            float ndotl_s = clamp(dot(N_snow, L), 0.0, 1.0);
+                            float slope_shade = clamp((ndotl_s + 0.20) / max(ndotl + 0.20, 0.20), 0.48, 1.36);
+                            float deform_w = clamp((abs(h_cur) + abs(hL - hR) + abs(hD - hU)) * 3.2, 0.0, 1.0) * in_snow;
+
+                            // Cool compressed-snow blue shadow inside depressions + crisp sunlit highlight on pushed rims.
+                            snow_dep = clamp(-h_cur, 0.0, 1.0) * in_snow;
+                            float snow_rim = clamp(h_cur, 0.0, 0.55) * in_snow;
+                            vec3 cavity_tint = mix(vec3(1.0), vec3(0.34, 0.48, 0.72), snow_dep * 0.82);
+                            col_lin *= mix(vec3(1.0), cavity_tint * slope_shade, deform_w);
+                            col_lin += vec3(0.16, 0.18, 0.21) * (snow_rim * (0.45 + 0.55 * sun_vis));
+                        }
+                    }
+                }
+
+                // Snow: single crisp millimeter-scale diamond glint layer (SDR-safe, fast ALU) + alpine shadow wrap.
+                if (!is_cave && sun_vis > 0.12 && z_eye < 1400.0) {
+                    vec3 cell0 = floor(P_w * 1.75);
+                    vec3 r0 = hash33(cell0) * 2.0 - 1.0;
+                    vec3 n_micro0 = normalize(N + r0 * 0.52);
+                    float g0 = pow(clamp(dot(n_micro0, H), 0.0, 1.0), 160.0);
+                    float sparkle = smoothstep(0.58, 0.96, g0);
+                    float dist_aa = smoothstep(1400.0, 220.0, z_eye) * smoothstep(0.14, 0.42, ndotv);
+                    float glint = sparkle * dist_aa * sun_vis * smoothstep(0.12, 0.42, ndotl) * (1.0 - snow_dep * 0.7);
+                    col_lin += vec3(0.94, 0.98, 1.06) * (glint * 0.36);
+                }
+                // Cool sky-blue shadow wrap keeps shadowed snow crisp and alpine instead of flat grey.
+                col_lin += shadow_tint_lin * albedo_est * ((1.0 - sun_vis) * (is_cave ? 0.02 : 0.05));
+            } else if (mat_id == 4u) {
+                // Ice: forward multi-layer parallax glacial shader in ge_draw.frag handles internal depth,
+                // absorption, and Fresnel sheen; add only tiled dynamic point-light specular here.
+                col_lin += dyn_spec_accum * vec3(0.75, 0.90, 1.0) * 0.65;
+            } else if (mat_id == 5u) {
+                // Metal: OpenPBR F82-tint conductor Fresnel + GGX specular + dual-hemisphere analytical env reflection.
+                // Retains 76% diffuse so baked PSP textures stay rich and readable even in dark caves.
+                vec3 f0 = clamp(albedo_est, vec3(0.18), vec3(0.96));
+                vec3 f82_tint = vec3(0.88);
+                float metal_rough = 0.28;
+                float D = ggx_d(ndoth, metal_rough);
+                float G = smith_g(ndotl, ndotv, metal_rough);
+                vec3 F_sun = fresnel_f82_tint(vdoth, f0, f82_tint);
+                vec3 spec_sun = min((D * G * F_sun) / max(4.0 * ndotl * ndotv, 0.08), vec3(1.85)) * ndotl * sun_vis;
+
+                vec3 R = reflect(-V, N);
+                float r_up = smoothstep(-0.25, 0.55, dot(R, U));
+                vec3 env_col = mix(ground_lin * 0.55 + vec3(0.06), shadow_tint_lin * 1.15 + vec3(0.20), r_up);
+                vec3 F_env = fresnel_f82_tint(ndotv, f0, f82_tint);
+                vec3 env_refl = env_col * F_env * (ao_mat * (is_cave ? 0.30 : 0.46));
+
+                col_lin = col_lin * 0.76 + spec_sun * (is_cave ? 0.28 : 0.68) + env_refl + dyn_spec_accum * f0;
+            } else if (mat_id == 6u) {
+                // Wood: Energy-Preserving Oren-Nayar (EON) matte diffuse modulation, zero plastic specularity.
+                float ldotv = dot(L, V);
+                float eon_r = eon_diffuse_ratio(ndotl, ndotv, ldotv, 0.85);
+                col_lin *= mix(1.0, eon_r, 0.65);
+            } else if (mat_id == 7u) {
+                // Foliage: Barré-Brisebois & Bouchard (GDC 2011) thin-leaf backlit translucency, sun-shadow gated.
+                if (!is_cave && sun_vis > 0.02) {
+                    vec3 h_trans = normalize(L + N * 0.35);
+                    float backlit = pow(clamp(dot(V, -h_trans), 0.0, 1.0), 3.0);
+                    float wrap_t = clamp((dot(-N, L) + 0.45) / 1.45, 0.0, 1.0);
+                    vec3 leaf_tint = albedo_est * vec3(1.12, 1.24, 0.52);
+                    col_lin += leaf_tint * ((backlit * 0.34 + wrap_t * 0.09) * sun_vis);
+                }
+            }
+        }
+
+        // 3d. Step 5A: Storm/night coastal water mood, organic flat-floor wet puddles & raindrop splash rings,
+        //     and lightning flash lift.
+        float rain_wetness = float(p.ext_slots.y & 0xFFu) / 255.0;
+        float weather_flash = float((p.ext_slots.y >> 8u) & 0xFFu) / 255.0;
+        float storm_water_mood = float((p.ext_slots.y >> 16u) & 0xFFu) / 255.0;
+        if (!is_cave && mat_id == 1u && storm_water_mood > 0.01) {
+            float wluma = dot(col_lin, vec3(0.2126, 0.7152, 0.0722));
+            vec3 muddy_storm = vec3(wluma) * vec3(0.72, 0.74, 0.72);
+            float w_mask = storm_water_mood * 0.90 * smoothstep(0.08, 0.42, mat_alpha);
+            col_lin = mix(col_lin, muddy_storm, w_mask);
+            col_lin *= mix(1.0, 0.80, w_mask);
+        }
+        // Clean flat-floor raindrop puddles & concentric impact rings:
+        // Strictly gated to 100%-opaque horizontal outdoor floors (dot(N, U) > 0.86, mat_alpha > 0.94, mat_id == 0)
+        // so cave arches, cliff walls, foliage, and monsters NEVER get faceted sheen or contrast washout!
+        if (!is_cave && rain_wetness > 0.01 && mat_id == 0u && mat_alpha > 0.94 &&
+            p.env_time.w > 0.5 && z_eye < 3600.0) {
+            float flat_floor = smoothstep(0.86, 0.95, dot(N, U));
+            if (flat_floor > 0.01) {
+                float dist_fade = (1.0 - smoothstep(2000.0, 3600.0, z_eye)) * flat_floor * rain_wetness;
+                float close_w = 1.0 - smoothstep(950.0, 1900.0, z_eye);
+                vec3 P_w = (p.inv_view * vec4(P.x, -P.y, P.z, 1.0)).xyz;
+                // Organic patchy wet puddles on flat dirt/sand/mud/stone (darkens wet patches cleanly, no grey wash!).
+                float pn = vnoise2_rain(P_w.xz * 0.0029) * 0.65 + vnoise2_rain(P_w.xz * 0.0072 + vec2(11.3, 7.9)) * 0.35;
+                float puddle = smoothstep(0.42, 0.72, pn) * dist_fade;
+                col_lin *= mix(1.0, 0.74, puddle * 0.85);
+                // Crisp expanding raindrop splash rings shimmering across damp ground & puddles.
+                float ring = eval_floor_rain_ripples(P_w.xz, p.env_time.x, close_w);
+                if (ring > 0.01) {
+                    float vis = dist_fade * (0.38 + 0.62 * smoothstep(0.28, 0.68, pn)) * (0.45 + 0.55 * ao);
+                    vec3 ring_tint = shadow_tint_lin * 0.65 + vec3(0.22, 0.25, 0.28);
+                    col_lin += ring_tint * (ring * vis * 0.52);
+                }
+            }
+        }
+        if (!is_cave && weather_flash > 0.01) {
+            col_lin += (albedo_est * 0.22 + vec3(0.04)) * vec3(0.84, 0.92, 1.0) * (weather_flash * (0.35 + 0.65 * ao));
         }
 
         // 4. Quarter-res SSGI-lite Colored Bounce (coarse 4x2 screen-space flash smear removed in favor of
@@ -341,119 +674,40 @@ void main() {
                                                    uv).rgb);
             col_lin += ssgi * (0.30 + 0.70 * albedo_est) * (p.world_up_view.w * (0.45 + 0.55 * ao));
         }
-
-        // 4b. Fast Water & Wet-Surface Screen-Space Reflections (reflects hunter, monsters, fireballs & trees!).
-        // Restricted to truly flat horizontal water/puddle pixels in water-bearing biomes (early-outs on 85%+ of screen!).
-        if (!is_cave && z_eye < 1100.0 && (bid == 11u || bid == 10u || bid == 8u || bid == 9u || bid == 6u)) {
-            float flat_up = smoothstep(0.955, 0.992, dot(N, U));
-            if (flat_up > 0.05) {
-                vec3 cs = clamp(scene.rgb, vec3(0.0), vec3(1.0));
-                float sluma = dot(cs, vec3(0.2126, 0.7152, 0.0722));
-                float smax = max(cs.r, max(cs.g, cs.b));
-                float smin = min(cs.r, min(cs.g, cs.b));
-                float ssat = smax > 1e-4 ? (smax - smin) / smax : 0.0;
-                float blue_ratio = cs.b / max(cs.r, 0.02);
-                float wet_mask = 0.0;
-                if (bid == 11u) {
-                    // Swamp shallow water puddles: cool/neutral gray-blue sheen, excludes dry brown mud & foliage.
-                    wet_mask = flat_up * smoothstep(0.11, 0.23, sluma) *
-                               (1.0 - smoothstep(0.15, 0.30, ssat)) *
-                               smoothstep(0.94, 1.04, blue_ratio);
-                } else {
-                    // Jungle, Forest & Hills, Great Forest, Desert oasis rivers/streams: cool blue/teal water.
-                    wet_mask = flat_up * smoothstep(0.08, 0.20, sluma) *
-                               smoothstep(1.04, 1.18, blue_ratio);
-                }
-                if (wet_mask > 0.08) {
-                    // Subtle living water ripple normal perturbation.
-                    float t_rip = p.sun_screen.w * 0.14;
-                    vec3 N_rip = normalize(N + vec3(sin(uv.x * 160.0 + t_rip) * 0.014,
-                                                    cos(uv.y * 120.0 - t_rip * 0.8) * 0.014, 0.0));
-                    vec3 R = reflect(-V, N_rip);
-                    // Only trace reflections heading upward/away from the water plane.
-                    if (dot(R, U) > -0.05) {
-                        float p00 = 1.0 / max(abs(p.proj_info.x), 1e-5);
-                        float p11 = 1.0 / max(abs(p.proj_info.y), 1e-5);
-                        float j = ign(vec2(ip));
-                        float dist_t = 12.0 + j * 14.0;
-                        float step_sz = 18.0;
-                        vec3 hit_col = vec3(0.0);
-                        float hit_w = 0.0;
-                        for (int s = 0; s < 14; ++s) {
-                            vec3 Q = P + R * dist_t;
-                            float qz = -Q.z;
-                            if (qz <= 2.0) break;
-                            vec2 q_ndc = vec2(Q.x * p00, Q.y * p11) / qz;
-                            vec2 q_uv = q_ndc * 0.5 + 0.5;
-                            if (q_uv.x < 0.01 || q_uv.x > 0.99 || q_uv.y < 0.01 || q_uv.y > 0.99) break;
-                            ivec2 qip = clamp(ivec2(q_uv * p.vz_and_size.zw), ivec2(0), full_max);
-                            float qd = texelFetch(u_textures[dslot], qip, 0).r;
-                            if (qd < 0.99992 && qd > 0.00001) {
-                                float scene_z = linear_eye_z(p, qd);
-                                float dz = qz - scene_z;
-                                float thick = 16.0 + step_sz * 1.35;
-                                if (dz > 2.0 && dz < thick && scene_z < z_eye + 40.0) {
-                                    vec3 rcol = (kSpecInPlace != 0u)
-                                                    ? imageLoad(u_lit_out, qip).rgb
-                                                    : texelFetch(u_textures[p.tex_slots.x], qip, 0).rgb;
-                                    hit_col = srgb_to_linear_hdr(rcol);
-                                    float edge_fade = smoothstep(0.01, 0.10, q_uv.x) * smoothstep(0.99, 0.90, q_uv.x) *
-                                                      smoothstep(0.01, 0.12, q_uv.y) * smoothstep(0.99, 0.88, q_uv.y);
-                                    float dist_fade = 1.0 - smoothstep(260.0, 750.0, dist_t);
-                                    hit_w = edge_fade * dist_fade;
-                                    break;
-                                }
-                            }
-                            dist_t += step_sz;
-                            step_sz *= 1.18;
-                        }
-                        if (hit_w > 0.01) {
-                            float ndotv = clamp(dot(N, V), 0.0, 1.0);
-                            float fresnel = 0.10 + 0.42 * pow(1.0 - ndotv, 3.5);
-                            float refl_str = clamp(wet_mask * hit_w * fresnel, 0.0, 0.48);
-                            col_lin = mix(col_lin, hit_col, refl_str);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // 5a. True 2D GPU Navier-Stokes Stacked World-Space Ground-Mist Shells
     //     (Stam Stable Fluids + Harris Jacobi + Fedkiw Vorticity Confinement + Selle MacCormack + Bridson Curl-Noise):
-    //     - Intersects the camera ray with 8 FIXED world-space horizontal planes (Y_k = zone_floor_y + h_k).
+    //     - Intersects the camera ray with 8 FIXED world-space shells draped over the cached 64x64 XZ terrain heightfield.
     //     - Driven DIRECTLY by the 256x256 incompressible Navier-Stokes smoke density (fl.b) & vorticity (fl.a)!
     //     - Fur-shell heightfield slicing: denser piled-up vortex ridges billow higher into the upper shells,
-    //       while parted walk-through trails open cleanly down to the mud and curl into Karman vortices!
-    if ((p.ext_slots.w & 32u) != 0u && p.env_time.w > 0.5 && p.ground_fog_info.w > 1.0 && p.env_time.z > 0.14) {
+    //       while parted walk-through trails open cleanly down to the ground and curl into Karman vortices!
+    if ((p.ext_slots.w & 32u) != 0u && p.env_time.w > 0.5 && p.ground_fog_info.w > 1.0 && p.mist_tint.w > 0.5) {
         vec2 ndc_g = uv * 2.0 - 1.0;
         vec3 ray_psp = normalize(vec3(ndc_g.x * p.proj_info.x, -ndc_g.y * p.proj_info.y, -1.0));
         vec3 cam_w = p.inv_view[3].xyz;
         vec3 ray_w = normalize(mat3(p.inv_view) * ray_psp);
         float max_t = is_sky ? 5200.0 : (z_eye / max(-ray_psp.z, 0.05));
 
-        float floor_y = p.ground_fog_info.y;
+        float basin_y = p.ground_fog_info.y;
         float fog_int = clamp(p.env_time.z, 0.0, 1.40);
         float surge = smoothstep(0.48, 1.05, fog_int);
-        bool swamp = p.ext_slots.z == 11u;
-        if (swamp && p.phase1_slots.w != 0u) {
+        if (p.phase1_slots.w != 0u) {
             surge = float(p.phase1_slots.w - 1u) / 1024.0;
         }
-        float max_h_cm = swamp ? mix(20.0, 75.0, surge)
-                               : mix(56.0, 108.0, clamp(fog_int * 0.85, 0.0, 1.0));
-        float dens_scale = swamp ? mix(0.12, 0.32, surge)
-                                 : mix(0.24, 0.44, clamp(fog_int * 0.85, 0.0, 1.0));
+        float max_h_cm   = mix(p.mist_shape.x, p.mist_shape.y, surge);
+        float dens_scale = mix(p.mist_shape.z, p.mist_shape.w, surge);
 
-        if (abs(ray_w.y) > 0.008) {
+        if (abs(ray_w.y) > 0.008 && max_h_cm > 1.0 && dens_scale > 0.005) {
             vec2 orig_xz = p.ground_fog_info.xz;
             float inv_wsize = 1.0 / p.ground_fog_info.w;
             float t_wind = p.env_time.x * 0.020;
 
-            vec3 fog_lin = srgb_to_linear_hdr(p.fog_color.rgb);
-            vec3 scat_lin = srgb_to_linear_hdr(p.scatter_color.rgb);
+            vec3 fog_lin = srgb_to_linear_hdr(p.fog_color.rgb) * p.mist_tint.rgb;
+            vec3 scat_lin = srgb_to_linear_hdr(p.scatter_color.rgb) * p.mist_tint.rgb;
             vec3 mist_shadow = fog_lin * 0.55;
-            vec3 mist_crest  = mix(fog_lin * 1.95 + vec3(0.16, 0.20, 0.24),
-                                   fog_lin * 2.40 + vec3(0.28, 0.32, 0.36), surge);
+            vec3 mist_crest  = mix(fog_lin * 1.95 + vec3(0.16, 0.20, 0.24) * p.mist_tint.rgb,
+                                   fog_lin * 2.40 + vec3(0.28, 0.32, 0.36) * p.mist_tint.rgb, surge);
 
             float rt_sun = 1.0;
             if (p.shadow_info.z != 0u && !is_cave) {
@@ -462,8 +716,29 @@ void main() {
             uint nslot = p.shadow_info.w;
             uint lsamp = p.aux_slots.y;
 
+            // Resolve world-locked terrain floor via 2-step fixed-point lookup into the cached 64x64 heightfield.
+            float floor_y = basin_y;
+            float cliff_fade = 1.0;
+            if (p.ground_hf_info.w > 1.5) {
+                float t0 = (basin_y - cam_w.y) / ray_w.y;
+                if (t0 > 20.0 && t0 < 4800.0) {
+                    vec2 xz0 = (cam_w + ray_w * min(t0, max_t)).xz;
+                    float hy0 = sample_ground_height(xz0, basin_y, p.ground_hf_info);
+                    float t1 = (hy0 - cam_w.y) / ray_w.y;
+                    if (t1 > 20.0 && t1 < 4800.0) {
+                        vec2 xz1 = (cam_w + ray_w * min(t1, max_t)).xz;
+                        floor_y = sample_ground_height(xz1, basin_y, p.ground_hf_info);
+                    } else {
+                        floor_y = hy0;
+                    }
+                    // Pool naturally in low basins & gentle slopes; fade off dry high cliffs (> 1.4m..2.9m above basin).
+                    cliff_fade = 1.0 - smoothstep(140.0, 290.0, floor_y - basin_y);
+                }
+            }
+            dens_scale *= cliff_fade;
+
             // Vary the crest gently across the basin using a stationary world-space sample.
-            if (swamp && nslot != 0u) {
+            if (nslot != 0u && dens_scale > 0.005) {
                 float floor_t = (floor_y - cam_w.y) / ray_w.y;
                 if (floor_t > 28.0 && floor_t < 4800.0) {
                     vec2 floor_xz = (cam_w + ray_w * floor_t).xz;
@@ -476,7 +751,7 @@ void main() {
             vec3 g_scatter = vec3(0.0);
             float g_trans = 1.0;
 
-            for (int pi = kPlanes - 1; pi >= 0; --pi) {
+            for (int pi = kPlanes - 1; pi >= 0 && dens_scale > 0.005; --pi) {
                 float lf = (float(pi) + 0.5) / float(kPlanes);
                 float plane_y = floor_y + 6.0 + lf * max_h_cm;
                 float t_k = (plane_y - cam_w.y) / ray_w.y;
@@ -615,7 +890,26 @@ void main() {
         }
     }
 
-    // 11. Triangular IGN debanding before RGBA8 store.
+    // 11. Optional MHF_VK_DEBUG_MAT=1 categorical MaterialClass audit overlay.
+    if ((p.ext_slots.w & 64u) != 0u) {
+        ivec2 dm_max = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
+        uint dm = texelFetch(u_mat_id, clamp(ip, ivec2(0), dm_max), 0).r & 0xFu;
+        vec3 dbg = vec3(0.35);
+        if (dm == 1u)       dbg = vec3(0.10, 0.45, 1.00); // Water (blue)
+        else if (dm == 2u)  dbg = vec3(0.10, 0.90, 0.95); // ShallowWater (cyan)
+        else if (dm == 3u)  dbg = vec3(0.95, 0.98, 1.00); // Snow (white)
+        else if (dm == 4u)  dbg = vec3(0.55, 0.85, 1.00); // Ice (light blue)
+        else if (dm == 5u)  dbg = vec3(0.85, 0.82, 0.35); // Metal (gold)
+        else if (dm == 6u)  dbg = vec3(0.65, 0.40, 0.20); // Wood (brown)
+        else if (dm == 7u)  dbg = vec3(0.20, 0.85, 0.25); // Foliage (green)
+        else if (dm == 8u)  dbg = vec3(1.00, 0.45, 0.05); // Fire (orange)
+        else if (dm == 9u)  dbg = vec3(1.00, 0.10, 0.10); // Lava (red)
+        else if (dm == 10u) dbg = vec3(0.85, 0.20, 0.90); // WeatherSheet (magenta)
+        else if (dm == 11u) dbg = vec3(0.60, 0.60, 0.80); // HazeIgnore (slate)
+        col = mix(col, dbg, dm != 0u ? 0.65 : 0.15);
+    }
+
+    // 12. Triangular IGN debanding before RGBA8 store.
     float dither = (ign(vec2(ip)) + ign(vec2(ip) + vec2(17.0, 31.0)) - 1.0) / 255.0;
     col = clamp(col + vec3(dither), vec3(0.0), vec3(1.0));
     imageStore(u_lit_out, ip, vec4(col, scene.a));

@@ -1,6 +1,7 @@
 #include "psp_frontend.hpp"
 
 #include "dialog_overlay.hpp"
+#include <SDL3/SDL_keyboard.h>
 #include "backends/opengl/gl_backend.hpp"
 #include "backends/vulkan/vk_backend.hpp"
 #include "game_overlay_policy.hpp"
@@ -79,6 +80,7 @@ struct Frontend::Impl {
     int overlay_pixel_w{1920}, overlay_pixel_h{1088};    // the size the menu and the dialogs are shown at (dialog_mutex)
     std::atomic<bool> menu_open{false};
     bool menu_confirming_quit{};
+    bool snap_key_down{false};
     std::unique_ptr<overlay::MenuRenderer> menu_layouter; // the mouse needs to know where everything is drawn
     bool menu_requested{};
     bool guide_down{};
@@ -503,6 +505,14 @@ void Frontend::set_shadow_zone_biomes(std::vector<std::pair<std::uint8_t, bool>>
     impl_->live.shadow_zone_biomes = std::move(biomes);
 }
 
+void Frontend::set_shadow_zone_mist_profiles(std::vector<GroundMistProfile> profiles) {
+    impl_->live.shadow_zone_mist_profiles = std::move(profiles);
+}
+
+void Frontend::set_material_registry(std::vector<MaterialRegistryEntry> entries) {
+    impl_->live.material_registry = std::move(entries);
+}
+
 void Frontend::set_hud(int size) { impl_->live.hud_size = std::clamp(size, 50, 100); }
 
 void Frontend::set_widescreen(bool on) {
@@ -911,7 +921,7 @@ enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
     kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
-    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing
+    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
 constexpr int kFriendBase = 4000; // the Online tab's friend rows: kFriendBase + an index into Impl::friends
@@ -1368,6 +1378,9 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
             vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Atmosphere & effects"));
             add_toggle(kVkVolumetricFog, "Volumetric fog & shafts", "Biome height fog, outdoor sun shafts, and cave doorway rays.", (mask & LiveSettings::kVkEffectVolumetricFog) != 0u);
             add_toggle(kVkFroxelFog, "3D froxel volumetrics", "3D frustum fog grid with shadow-occluded shafts and firelight mist glow.", (mask & LiveSettings::kVkEffectFroxelFog) != 0u);
+            add_toggle(kVkWaterReflections, "Water waves & reflections", "World-locked ripples, Beer-Lambert depth tint, and Hi-Z water reflections.", (mask & LiveSettings::kVkEffectWaterReflections) != 0u);
+            add_toggle(kVkWeather, "3D weather & rain ripples", "Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen.", (mask & LiveSettings::kVkEffectWeather) != 0u);
+            add_toggle(kVkCombatVfx, "3D combat hit VFX", "120 Hz blood arcs, crit slash flares, and elemental hit bursts.", (mask & LiveSettings::kVkEffectCombatVfx) != 0u);
             add_toggle(kVkBloom, "Emissive bloom & shimmer", "Selective glow on fire, lava, and lightning with rising heat haze.", (mask & LiveSettings::kVkEffectBloom) != 0u);
             add_toggle(kVkSoftParticles, "Soft 3D particles", "Depth-softened smoke, snow, fire, and monster breath.", (mask & LiveSettings::kVkEffectSoftParticles) != 0u);
             vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Post-processing"));
@@ -1421,6 +1434,7 @@ void save_controls(const Frontend::Impl &impl) {
                 "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi",
                 "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
                 "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing",
+                "vkWaterReflections", "vkWeather", "vkCombatVfx",
             };
             const std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             out << "option.aaMode=" << impl.live.aa_mode.load(std::memory_order_relaxed) << "\n";
@@ -1834,7 +1848,10 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         case kVkDynamicLights:
         case kVkPbrMaterials:
         case kVkFroxelFog:
-        case kVkRayTracing: {
+        case kVkRayTracing:
+        case kVkWaterReflections:
+        case kVkWeather:
+        case kVkCombatVfx: {
             const std::uint32_t bit = 1u << static_cast<unsigned>(e.id - kVkAo);
             std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             if (e.value != 0) m |= bit;
@@ -2368,7 +2385,16 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                     state.buttons = (state.buttons & ~impl->game_button_clear.load(std::memory_order_relaxed)) |
                                     impl->game_button_force.load(std::memory_order_relaxed);
                 }
+                const bool *kb = SDL_GetKeyboardState(nullptr);
+                const bool f10_now = kb && kb[SDL_SCANCODE_F10];
+                if (f10_now && !impl->snap_key_down) {
+                    request_input_tape_snap(*runtime);
+                }
+                impl->snap_key_down = f10_now;
                 set_controller_state(*runtime, suppressed ? idle : state);
+                if (const std::uint64_t snap_id = take_input_tape_snap_request(*runtime); snap_id != 0u) {
+                    impl->live.snap_request_frame.store(snap_id, std::memory_order_relaxed);
+                }
                 update_dialogs(*impl, *runtime);
                 watch_friends(*impl, *runtime);
                 show_songs(*impl, *runtime);

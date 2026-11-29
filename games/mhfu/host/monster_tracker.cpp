@@ -71,13 +71,16 @@ void MonsterTracker::clear() noexcept {
     quest_start_applied_ = false;
     in_active_quest_ = false;
     capturable_in_area_ = false;
+    player_address_ = 0u;
     player_area_ = 0u;
     player_pos_ = {};
     monsters_.clear();
+    small_monsters_.clear();
 }
 
 void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_tracker, bool capturable_indicator) {
     monsters_.clear();
+    small_monsters_.clear();
     capturable_in_area_ = false;
     in_active_quest_ = false;
 
@@ -111,10 +114,12 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
         quest_start_applied_ = false;
     }
 
+    player_address_ = 0u;
     const std::uint8_t slot = memory.load8(game_sys + kGameSysPlayerSlot);
     if (slot < 6u) {
         const std::uint32_t player = memory.load32(player_mgr + kPlayerManagerPlayers + static_cast<std::uint32_t>(slot) * 4u);
         if (player != 0u && memory.contains(player + kPlayerPos, 12u) && memory.contains(player + kPlayerArea, 2u)) {
+            player_address_ = player;
             player_pos_ = {
                 std::bit_cast<float>(memory.load32(player + kPlayerPos + 0u)),
                 std::bit_cast<float>(memory.load32(player + kPlayerPos + 4u)),
@@ -132,14 +137,13 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
         if ((memory.load32(enemy + kEnemyFlags) & 1u) == 0u) continue;
 
         const std::uint8_t species = memory.load8(enemy + kEnemySpeciesId);
-        if (!is_large_species(memory, *symbols_.enemy_species_table, species)) continue;
+        const bool is_large = is_large_species(memory, *symbols_.enemy_species_table, species);
 
         const auto hp = static_cast<std::int16_t>(memory.load16(enemy + kEnemyCurrentHp));
         const auto max_hp = static_cast<std::int16_t>(memory.load16(enemy + kEnemyMaxHp));
         const std::uint16_t area = memory.load16(enemy + kEnemyArea);
         if (hp <= 0 || max_hp <= 0) continue;
 
-        const bool capturable = !is_non_capturable_species(species) && (static_cast<int>(hp) * 100 <= static_cast<int>(max_hp) * 25);
         TrackedMonster m;
         m.address = enemy;
         m.species_id = species;
@@ -151,6 +155,11 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
             std::bit_cast<float>(memory.load32(enemy + kEnemyPos + 4u)),
             std::bit_cast<float>(memory.load32(enemy + kEnemyPos + 8u)),
         };
+        if (!is_large) {
+            small_monsters_.push_back(m);
+            continue;
+        }
+        const bool capturable = !is_non_capturable_species(species) && (static_cast<int>(hp) * 100 <= static_cast<int>(max_hp) * 25);
         m.capturable = capturable;
         monsters_.push_back(m);
 

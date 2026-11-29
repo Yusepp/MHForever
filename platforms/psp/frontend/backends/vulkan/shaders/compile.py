@@ -20,6 +20,7 @@ SHADERS = [
     ("kBlurFragSpv", "blur.frag"),
     ("kGeDrawVertSpv", "ge_draw.vert"),
     ("kGeDrawFragSpv", "ge_draw.frag"),
+    ("kGeDrawWaterFragSpv", "ge_draw_water.frag"),
     ("kShadowMapVertSpv", "shadow_map.vert"),
     ("kShadowMapFragSpv", "shadow_map.frag"),
     ("kSunShadowVertSpv", "sun_shadow.vert"),
@@ -45,6 +46,15 @@ SHADERS = [
     ("kExposureCompSpv", "exposure.comp"),
     ("kFxaaPrehudCompSpv", "fxaa_prehud.comp"),
     ("kTaaResolveCompSpv", "taa_resolve.comp"),
+    ("kHiZGenCompSpv", "hiz_gen.comp"),
+    ("kWaterSsrCompSpv", "water_ssr.comp"),
+    ("kSnowDeformCompSpv", "snow_deform.comp"),
+    ("kWeatherVertSpv", "weather.vert"),
+    ("kWeatherFragSpv", "weather.frag"),
+    ("kCombatVfxVertSpv", "combat_vfx.vert"),
+    ("kCombatVfxFragSpv", "combat_vfx.frag"),
+    ("kVolFireVertSpv", "vol_fire.vert"),
+    ("kVolFireFragSpv", "vol_fire.frag"),
 ]
 
 

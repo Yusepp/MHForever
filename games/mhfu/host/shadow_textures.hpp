@@ -344,3 +344,44 @@ inline std::vector<std::pair<std::uint8_t, bool>> shadow_zone_biomes() {
     }
     return out;
 }
+
+// Per-zone ground-mist profiles aligned with kShadowZoneNames.
+inline std::vector<mhf::psp::GroundMistProfile> shadow_zone_mist_profiles() {
+    auto classify = [](std::string_view name) -> mhf::psp::GroundMistProfile {
+        mhf::psp::GroundMistProfile p{};
+
+        // Regular Swamp marsh basins ONLY (Areas 4, 5, 6).
+        // Area 8 (dense vegetation), caves (3, 7, 9), dry hills (BC, 1, 2), and all other maps stay OFF.
+        if (name.find("hunting/swamp/") != std::string_view::npos) {
+            if (name.ends_with("/area6")) {
+                p.enabled = true; p.ground_mist_only = true;
+                p.base_height_cm = 20.0f; p.surge_height_cm = 75.0f;
+                p.base_density = 0.13f;   p.surge_density = 0.34f;
+                p.wind_x = 0.85f; p.wind_z = 0.45f;
+                p.tint[0] = 0.94f; p.tint[1] = 0.98f; p.tint[2] = 1.05f;
+            } else if (name.ends_with("/area5")) {
+                p.enabled = true; p.ground_mist_only = true;
+                p.base_height_cm = 24.0f; p.surge_height_cm = 72.0f;
+                p.base_density = 0.15f;   p.surge_density = 0.34f;
+                p.wind_x = 0.70f; p.wind_z = 0.55f;
+                p.tint[0] = 0.90f; p.tint[1] = 0.94f; p.tint[2] = 1.08f;
+            } else if (name.ends_with("/area4")) {
+                p.enabled = true; p.ground_mist_only = true;
+                p.base_height_cm = 21.0f; p.surge_height_cm = 70.0f;
+                p.base_density = 0.13f;   p.surge_density = 0.32f;
+                p.wind_x = 0.80f; p.wind_z = 0.40f;
+                p.tint[0] = 0.95f; p.tint[1] = 0.98f; p.tint[2] = 1.04f;
+            }
+            return p;
+        }
+
+        return p;
+    };
+
+    std::vector<mhf::psp::GroundMistProfile> out;
+    out.reserve(std::size(kShadowZoneNames));
+    for (const char *z : kShadowZoneNames) {
+        out.push_back(classify(std::string_view(z)));
+    }
+    return out;
+}

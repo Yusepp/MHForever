@@ -50,7 +50,7 @@ vec3 soft_threshold(vec3 c, float thresh) {
     float soft = clamp(eff_luma - thresh + knee, 0.0, 2.0 * knee);
     soft = (soft * soft) / (4.0 * knee + 1e-5);
     float contrib = max(eff_luma - thresh, soft) / max(eff_luma, 1e-4);
-    return c * (contrib * (0.75 + 0.85 * sat));
+    return c * (contrib * (0.62 + 0.50 * sat));
 }
 
 // Karis luminance weight suppresses single-pixel firefly aliasing on tiny torch flames & sparks.

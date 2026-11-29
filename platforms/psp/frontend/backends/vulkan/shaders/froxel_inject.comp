@@ -193,18 +193,18 @@ void main() {
         in_scatter += p.scatter_color.rgb * (sun_vis * self_lit * phase * p.scatter_color.a * sigma_t * 2.2);
     }
 
-    // Dynamic world-space point lights (campfires, torches, Kut-Ku fireballs) glowing inside the 3D mist!
+    // Dynamic world-space point lights (campfires, torches, Kut-Ku fireballs) glowing subtly inside the 3D mist!
     uint n_lights = min(p.rt_and_flags.z, 16u);
     for (uint li = 0u; li < n_lights; ++li) {
         ViewPointLight pl = p.lights.items[li];
         vec3 to_l = pl.pos_radius.xyz - P_view_ydown;
         float d2 = dot(to_l, to_l);
-        float rad = pl.pos_radius.w * 1.35;
+        float rad = pl.pos_radius.w * 0.72;
         if (d2 >= rad * rad) continue;
         float dn = sqrt(d2) / rad;
         float w = (1.0 - dn * dn);
-        float att = (w * w) / (1.0 + dn * dn * 2.2);
-        in_scatter += pl.color_intensity.rgb * (pl.color_intensity.w * att * max(sigma_t, 0.00022) * 2.4);
+        float att = (w * w) / (1.0 + dn * dn * 5.0);
+        in_scatter += pl.color_intensity.rgb * (pl.color_intensity.w * att * max(sigma_t, 0.00006) * 0.85);
     }
 
     vec4 curr_val = vec4(in_scatter, sigma_t);
