@@ -36,31 +36,62 @@ public:
 
     static constexpr int kNativeFps = 30;
     static constexpr int kUncappedFps = 0;
+    static constexpr int kFrameGenOff = 0;
+    static constexpr int kFrameGenAuto = -1; // Continuous unlocked 3D interpolation
     static constexpr long long kDefaultTickUs = 33367; // 29.97 Hz (2 PSP VBlanks)
     static constexpr long long kMinTickUs = 16000;
     static constexpr long long kMaxTickUs = 50000;
 
-    explicit FramePacer(int target_fps = kNativeFps) noexcept { set_target_fps(target_fps); }
+    explicit FramePacer(int target_fps = kNativeFps, int frame_gen = -2) noexcept {
+        if (frame_gen == -2) {
+            set_target_fps(target_fps);
+        } else {
+            set_frame_gen(frame_gen);
+            set_fps_limit(target_fps);
+        }
+    }
 
+    // Legacy combined setter (maps fps=0 -> Auto+Uncapped, fps=30 -> Off+30, fps>30 -> Auto+fps).
     void set_target_fps(int fps) noexcept {
         if (fps <= 0) {
-            target_fps_ = kUncappedFps;
-            target_period_ = Duration::zero();
+            set_frame_gen(kFrameGenAuto);
+            set_fps_limit(kUncappedFps);
         } else if (fps <= kNativeFps) {
-            target_fps_ = kNativeFps;
-            target_period_ = Duration::zero();
+            set_frame_gen(kFrameGenOff);
+            set_fps_limit(kNativeFps);
         } else {
-            target_fps_ = std::clamp(fps, 31, 360);
-            target_period_ = std::chrono::microseconds(1'000'000LL / target_fps_);
+            set_frame_gen(kFrameGenAuto);
+            set_fps_limit(fps);
+        }
+    }
+
+    // Frame generation mode: 0 = Off, 2..6 = x2..x6 (1..5 additional interpolated frames per tick), -1 = Auto (unlocked).
+    void set_frame_gen(int mode) noexcept {
+        if (mode < 0) frame_gen_ = kFrameGenAuto;
+        else if (mode <= 1) frame_gen_ = kFrameGenOff;
+        else frame_gen_ = std::clamp(mode, 2, 6);
+        next_present_at_ = TimePoint{};
+    }
+
+    // Independent host FPS cap: 0 = Uncapped (VRR / full speed), 30..360 = host presentation cap.
+    void set_fps_limit(int fps) noexcept {
+        if (fps <= 0) {
+            fps_limit_ = kUncappedFps;
+            limit_period_ = Duration::zero();
+        } else {
+            fps_limit_ = std::clamp(fps, kNativeFps, 360);
+            limit_period_ = std::chrono::microseconds(1'000'000LL / fps_limit_);
         }
         next_present_at_ = TimePoint{};
     }
 
-    [[nodiscard]] int target_fps() const noexcept { return target_fps_; }
+    [[nodiscard]] int frame_gen() const noexcept { return frame_gen_; }
+    [[nodiscard]] int fps_limit() const noexcept { return fps_limit_; }
+    [[nodiscard]] int target_fps() const noexcept { return fps_limit_; }
 
-    // True when decoupled host synthesis (arbitrary FPS or Uncapped) is enabled.
-    [[nodiscard]] bool decoupled() const noexcept { return target_fps_ == kUncappedFps || target_fps_ > kNativeFps; }
-    [[nodiscard]] bool uncapped() const noexcept { return target_fps_ == kUncappedFps; }
+    // True when 3D frame generation (x2..x6 or Auto) is enabled.
+    [[nodiscard]] bool decoupled() const noexcept { return frame_gen_ != kFrameGenOff; }
+    [[nodiscard]] bool uncapped() const noexcept { return frame_gen_ == kFrameGenAuto && fps_limit_ == kUncappedFps; }
 
     // Called once per authoritative 30 Hz guest flip (after GE decode publishes SceneSnapshot).
     // Updates the EMA-smoothed guest tick period and resets the per-tick monotonic alpha floor.
@@ -126,19 +157,22 @@ public:
         ++render_seq_id_;
         ++presents_in_tick_;
         last_present_at_ = now;
-        if (target_fps_ > kNativeFps) {
-            if (next_present_at_.time_since_epoch().count() == 0 || now > next_present_at_ + target_period_ * 2) {
-                next_present_at_ = now + target_period_;
+        const Duration pace_period = effective_period();
+        if (pace_period > Duration::zero()) {
+            if (next_present_at_.time_since_epoch().count() == 0 || now > next_present_at_ + pace_period * 2) {
+                next_present_at_ = now + pace_period;
             } else {
-                next_present_at_ += target_period_;
+                next_present_at_ += pace_period;
             }
         }
     }
 
     // Returns when the GE/render worker should next wake to synthesize a frame, or std::nullopt if
-    // decoupled synthesis is inactive or no blendable scene is available.
+    // frame generation is off, its per-tick budget is complete, or no blendable scene is available.
     [[nodiscard]] std::optional<TimePoint> next_wakeup(TimePoint now, bool active, bool gpu_slot_ready) const noexcept {
         if (!active || !decoupled() || !blendable_ || !has_tick_time_) return std::nullopt;
+        // For fixed multiplier modes (x2..x6), stop once the requested count for this 30 Hz tick is emitted.
+        if (frame_gen_ >= 2 && presents_in_tick_ >= static_cast<std::uint32_t>(frame_gen_)) return std::nullopt;
         // Stop synthesizing extra frames once we've already presented the endpoint (alpha >= 0.999)
         // for this sim tick — prevents wasting GPU power presenting identical duplicates during a guest pause.
         if (presents_in_tick_ > 0u && last_alpha_ >= 0.999f) return std::nullopt;
@@ -146,7 +180,7 @@ public:
             // Brief backoff while GPU finishes an in-flight frame; guest GE work still wakes immediately!
             return now + std::chrono::microseconds(500);
         }
-        if (uncapped()) {
+        if (effective_period() == Duration::zero()) {
             return now;
         }
         if (next_present_at_.time_since_epoch().count() == 0) {
@@ -179,8 +213,20 @@ public:
     }
 
 private:
-    int target_fps_{kNativeFps};
-    Duration target_period_{Duration::zero()};
+    [[nodiscard]] Duration effective_period() const noexcept {
+        Duration mult_period = Duration::zero();
+        if (frame_gen_ >= 2) {
+            mult_period = std::chrono::microseconds(tick_period_us_ / frame_gen_);
+        }
+        if (limit_period_ > Duration::zero()) {
+            return std::max(mult_period, limit_period_);
+        }
+        return mult_period;
+    }
+
+    int frame_gen_{kFrameGenOff};
+    int fps_limit_{kNativeFps};
+    Duration limit_period_{Duration::zero()};
     TimePoint tick_time_{};
     TimePoint last_present_at_{};
     TimePoint next_present_at_{};

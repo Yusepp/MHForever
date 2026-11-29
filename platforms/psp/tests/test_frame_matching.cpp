@@ -341,6 +341,17 @@ int main() {
         // Once GPU recovers and GE is idle, uncapped immediately wants to present.
         const auto trec = t0 + std::chrono::microseconds(10 * 33367LL + 5000LL);
         MHF_CHECK(pacer.should_present(trec, true, true, false));
+
+        // Independent frame_gen (x2) + fps_limit (Uncapped): emits at most 2 frames per 30 Hz tick.
+        pacer.set_frame_gen(2);
+        pacer.set_fps_limit(0);
+        MHF_CHECK(pacer.decoupled() && !pacer.uncapped() && pacer.frame_gen() == 2 && pacer.fps_limit() == 0);
+        const auto tx0 = t0 + std::chrono::seconds(2);
+        pacer.on_sim_tick(tx0, true);
+        pacer.on_present(tx0, 0.0f);
+        MHF_CHECK(pacer.next_wakeup(tx0 + std::chrono::milliseconds(17), true, true).has_value());
+        pacer.on_present(tx0 + std::chrono::milliseconds(17), 0.5f);
+        MHF_CHECK(!pacer.next_wakeup(tx0 + std::chrono::milliseconds(25), true, true).has_value());
     }
 
     return mhf::test::finish("frame_matching");

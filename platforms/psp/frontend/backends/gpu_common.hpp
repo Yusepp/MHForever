@@ -38,9 +38,11 @@ struct OverlayImage {
 struct LiveSettings {
     std::atomic<bool> smooth_textures{false};
     // Requests for the drawing thread, taken at the start of the next picture:
-    // scale (0 = none, 1..10) and fps (-1 = none, 0 = Uncapped/VRR, 30..360 = target fps).
+    // scale (0 = none, 1..10), fps (-1 = none, 0 = Uncapped/VRR, 30..360 = FPS cap),
+    // and frame_gen (-2 = none, -1 = Auto unlocked, 0 = Off, 2..6 = x2..x6 multiplier).
     std::atomic<int> scale{0};
     std::atomic<int> fps{-1};
+    std::atomic<int> frame_gen{-2};
     // Texture pack (frontend/texture_pack.hpp): drawn or not while the game runs; and, set before the backend is made,
     // the pack's folder (empty: none, or MHF_TEXTURE_PACK) and the release it is drawn for ("ULES01213").
     std::atomic<bool> texture_pack{true};

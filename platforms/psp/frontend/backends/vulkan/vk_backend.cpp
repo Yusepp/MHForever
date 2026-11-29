@@ -790,7 +790,13 @@ bool VkBackend::init() {
     }
 
     batch_.reserve(65536);
-    pacer_.set_target_fps(target_fps_);
+    const int init_fg = live_->frame_gen.exchange(-2, std::memory_order_relaxed);
+    if (init_fg != -2) {
+        pacer_.set_frame_gen(init_fg);
+        pacer_.set_fps_limit(target_fps_);
+    } else {
+        pacer_.set_target_fps(target_fps_);
+    }
     if (const char *stall_env = std::getenv("MHF_TEST_RENDER_STALL_MS")) {
         test_render_stall_ms_ = std::clamp(std::atoi(stall_env), 0, 2000);
     }
@@ -798,15 +804,13 @@ bool VkBackend::init() {
         pace_trace_ = (pt[0] == '1');
     }
     pace_window_start_ = std::chrono::steady_clock::now();
-    if (pacer_.uncapped()) {
-        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, target Uncapped (decoupled VRR pacing)\n",
-                     480 * scale_, 272 * scale_);
-    } else if (pacer_.decoupled()) {
-        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, target %d fps (decoupled pacing)\n",
-                     480 * scale_, 272 * scale_, pacer_.target_fps());
+    const char *fg_label = pacer_.frame_gen() < 0 ? "Auto" : (pacer_.frame_gen() == 0 ? "Off" : "Fixed");
+    if (pacer_.fps_limit() == 0) {
+        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s(%d), fps-limit=Uncapped\n",
+                     480 * scale_, 272 * scale_, fg_label, pacer_.frame_gen());
     } else {
-        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, target 30 fps (native)\n",
-                     480 * scale_, 272 * scale_);
+        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s(%d), fps-limit=%d\n",
+                     480 * scale_, 272 * scale_, fg_label, pacer_.frame_gen(), pacer_.fps_limit());
     }
     return true;
 }
@@ -3651,10 +3655,19 @@ void VkBackend::apply_live_scale() {
 }
 
 void VkBackend::apply_live_fps() {
-    const int req = live_->fps.exchange(-1, std::memory_order_relaxed);
-    if (req == 0 || (req >= 30 && req <= 360)) {
-        target_fps_ = req;
-        pacer_.set_target_fps(req);
+    bool changed = false;
+    const int fg_req = live_->frame_gen.exchange(-2, std::memory_order_relaxed);
+    if (fg_req != -2) {
+        pacer_.set_frame_gen(fg_req);
+        changed = true;
+    }
+    const int fps_req = live_->fps.exchange(-1, std::memory_order_relaxed);
+    if (fps_req == 0 || (fps_req >= 30 && fps_req <= 360)) {
+        target_fps_ = fps_req;
+        pacer_.set_fps_limit(fps_req);
+        changed = true;
+    }
+    if (changed) {
         if (!pacer_.decoupled()) {
             reset_interp_state();
         }
