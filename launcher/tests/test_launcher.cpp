@@ -177,18 +177,22 @@ int main(int argc, char **argv) {
         partial["scale"] = 11;
         partial["musicVolume"] = -5;
         partial["fullscreen"] = true;
-        partial["fps"] = 100; // snaps to a multiple of 30
+        partial["fps"] = 100; // arbitrary decoupled target fps (30..360, or 0 for Uncapped)
         l.set_settings(partial);
         l.set_pseudonym("Rathalos\x01Slayer");
         s = l.state();
         CHECK(s["settings"]["scale"].as_number() == 10);
         CHECK(s["settings"]["musicVolume"].as_number() == 0);
         CHECK(s["settings"]["fullscreen"].as_bool());
-        CHECK(s["settings"]["fps"].as_number() == 90);
+        CHECK(s["settings"]["fps"].as_number() == 100);
         Json fast;
         fast["fps"] = 500;
         l.set_settings(fast);
-        CHECK(l.state()["settings"]["fps"].as_number() == 180);
+        CHECK(l.state()["settings"]["fps"].as_number() == 360);
+        Json uncapped;
+        uncapped["fps"] = 0;
+        l.set_settings(uncapped);
+        CHECK(l.state()["settings"]["fps"].as_number() == 0);
         Json slow;
         slow["fps"] = 5;
         l.set_settings(slow);

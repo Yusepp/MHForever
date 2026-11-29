@@ -747,11 +747,20 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               />
             </div>
             <div className="srow">
-              <div className="slabel"><b>Frame rate</b><span>{s.fps === 30 ? 'Original frame rate.' : `${s.fps} fps with bone-interpolated frames.`}</span></div>
+              <div className="slabel">
+                <b>Frame rate</b>
+                <span>
+                  {s.fps === 0
+                    ? 'Unlocked host / VRR refresh rate with 30 Hz authoritative gameplay.'
+                    : s.fps === 30
+                    ? 'Original 30 fps frame rate.'
+                    : `${s.fps} fps decoupled presentation with 30 Hz authoritative gameplay.`}
+                </span>
+              </div>
               <Segmented
                 label="Frame rate"
                 value={s.fps}
-                options={frameRates.map((n) => ({ value: n, label: String(n) }))}
+                options={frameRates.map((n) => ({ value: n, label: n === 0 ? 'Uncapped' : String(n) }))}
                 onSelect={(fps) => onChange({ fps })}
               />
             </div>

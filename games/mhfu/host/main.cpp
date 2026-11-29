@@ -1735,7 +1735,10 @@ int main(int argc, char **argv) {
         else if (a == "--scale" && i + 1 < argc) render_scale = std::clamp(std::stoi(argv[++i]), 1, 10);
         else if (a == "--fullscreen") fullscreen = true;
         else if (a == "--smooth-textures") smooth_textures = true; // enhancement, off by default
-        else if (a == "--fps" && i + 1 < argc) target_fps = std::clamp(std::stoi(argv[++i]), 30, 180); // enhancement
+        else if (a == "--fps" && i + 1 < argc) {
+            const int v = std::stoi(argv[++i]);
+            target_fps = (v <= 0) ? 0 : std::clamp(v, 30, 360);
+        }
         else if (a == "--hud-size" && i + 1 < argc) hud_size = std::clamp(std::stoi(argv[++i]), 50, 100); // enhancement
         else if (a == "--widescreen") widescreen = true; // enhancement, off by default
         else if (a == "--projected-shadows") projected_shadows = true; // enhancement, off by default

@@ -1186,8 +1186,9 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         if (partial[key].is_number()) s[key] = std::clamp(std::round(partial[key].as_number()), lo, hi);
     };
     num("scale", 1, 10); // whole multiples of the PSP's 480x272, as PPSSPP offers
-    if (partial["fps"].is_number()) { // whole multiples of the game's 30 fps, 30..180
-        s["fps"] = std::clamp(std::round(partial["fps"].as_number() / 30.0), 1.0, 6.0) * 30.0;
+    if (partial["fps"].is_number()) { // 0 = Uncapped/VRR, or 30..360 fps decoupled presentation
+        const double v = std::round(partial["fps"].as_number());
+        s["fps"] = (v <= 0.0) ? 0.0 : std::clamp(v, 30.0, 360.0);
     }
     num("musicVolume", 0, 100);
     num("sfxVolume", 0, 100);
@@ -1734,7 +1735,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--shadow-darkness");
         plan.args.push_back(num("shadowDarkness"));
     }
-    if (s["fps"].as_number() > 30) {
+    if (s["fps"].as_number() == 0.0 || s["fps"].as_number() > 30.0) {
         plan.args.push_back("--fps");
         plan.args.push_back(num("fps"));
     }

@@ -1012,7 +1012,7 @@ constexpr std::size_t kPadButtons = 12; // the pad actions before the stick
 constexpr std::string_view kStickChoices[] = {"left", "right", ""};
 
 constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
-constexpr int kFpsChoices[] = {30, 60, 90, 120, 150, 180}; // whole multiples of the game's 30 fps
+constexpr int kFpsChoices[] = {30, 60, 90, 120, 144, 0}; // 0 = Uncapped/VRR decoupled presentation
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
 
@@ -1259,11 +1259,13 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate");
     int fps_index = 0;
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {
-        fps.options.push_back(std::to_string(kFpsChoices[i]) + " fps");
-        if (kFpsChoices[i] <= impl.target_fps) fps_index = static_cast<int>(i);
+        fps.options.push_back(kFpsChoices[i] == 0 ? "Uncapped" : (std::to_string(kFpsChoices[i]) + " fps"));
+        if (kFpsChoices[i] == impl.target_fps || (impl.target_fps > 0 && kFpsChoices[i] > 0 && kFpsChoices[i] <= impl.target_fps)) {
+            fps_index = static_cast<int>(i);
+        }
     }
     fps.value = fps_index;
-    fps.detail = "Frames above 30 fps are interpolated.";
+    fps.detail = "Decoupled presentation above 30 fps or Uncapped (VRR) while gameplay stays at 30 Hz.";
     overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fps,
                                       menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
                                       menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},
