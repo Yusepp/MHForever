@@ -1063,6 +1063,7 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
         use_hdr = false;
     }
     if (in_render_pass_ && active_target_addr_ == rt.address && active_pass_msaa_ == use_msaa &&
+        if (use_msaa) use_msaa = ensure_msaa_targets(rt.color.width, rt.color.height, true);
         active_pass_hdr_ == use_hdr) {
         return;
     }
@@ -4251,6 +4252,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
                                  0.0f, 1.0f, 0.0f, 0.0f,
                                  0.0f, 0.0f, 1.0f, 0.0f};
     bool taa_valid_reproj = false;
+    if (want_hdr && !pass_hdr && pass_msaa) pass_msaa = ensure_msaa_targets(pw, ph, true);
     if (use_taa) {
         float jx = 0.0f, jy = 0.0f;
         get_taa_jitter(taa_sample_idx_++, jx, jy);
