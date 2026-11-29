@@ -177,9 +177,10 @@ private:
     VolTex fallback_fluid_{};
     VolTex heightfield_tex_{}; // 64x64 R32F world-locked terrain collision heightfield
     VolTex fallback_hf_{};
-    VkBuffer hf_stage_buf_ = VK_NULL_HANDLE;
-    VmaAllocation hf_stage_alloc_ = VK_NULL_HANDLE;
-    void *hf_stage_mapped_ = nullptr;
+    VkBuffer hf_stage_buf_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VmaAllocation hf_stage_alloc_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    void *hf_stage_mapped_[2]{nullptr, nullptr};
+    std::uint32_t hf_stage_idx_ = 0u;
     std::uint32_t uploaded_hf_rev_ = 0u;
     std::uint16_t uploaded_hf_area_ = 0u;
 

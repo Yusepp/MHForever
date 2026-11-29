@@ -169,7 +169,7 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         layout_ = VK_NULL_HANDLE;
     }
     if (depth_slot_ != 0u) {
-        desc.free_texture(depth_slot_, UINT64_MAX);
+        desc.free_texture(depth_slot_, 0u);
         depth_slot_ = 0u;
     }
     if (depth_view_ != VK_NULL_HANDLE) {

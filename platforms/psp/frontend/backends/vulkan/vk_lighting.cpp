@@ -1324,9 +1324,20 @@ bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, B
     VmaAllocationCreateInfo bvaci{};
     bvaci.usage = VMA_MEMORY_USAGE_AUTO;
     bvaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    bvaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VmaAllocationInfo binfo{};
+    if (noise3d_stage_buf_ != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(ctx.allocator, noise3d_stage_buf_, noise3d_stage_alloc_);
+        noise3d_stage_buf_ = VK_NULL_HANDLE;
+        noise3d_stage_alloc_ = VK_NULL_HANDLE;
+    }
     if (vmaCreateBuffer(ctx.allocator, &bci, &bvaci, &noise3d_stage_buf_, &noise3d_stage_alloc_, &binfo) != VK_SUCCESS ||
         !binfo.pMappedData) {
+        if (noise3d_stage_buf_ != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(ctx.allocator, noise3d_stage_buf_, noise3d_stage_alloc_);
+            noise3d_stage_buf_ = VK_NULL_HANDLE;
+            noise3d_stage_alloc_ = VK_NULL_HANDLE;
+        }
         return false;
     }
     auto *dst = static_cast<std::uint8_t *>(binfo.pMappedData);

@@ -2455,13 +2455,14 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
             batch_world_sum_[1] += v.world[1];
             batch_world_sum_[2] += v.world[2];
             // Convert GE world -> PSP eye -> true scene world space (matches fog_view / inv_view).
+            // Use cur_light_in_.fog_camera (safely snapshotted under semantic_mutex in draw_started()).
             float wx = v.world[0], wy = v.world[1], wz = v.world[2];
-            if (live_ && live_->scene_camera.valid) {
+            if (cur_light_in_.fog_camera.valid) {
                 const auto &vm = ge.view_matrix().m;
                 const float ex = vm[0] * wx + vm[3] * wy + vm[6] * wz + vm[9];
                 const float ey = vm[1] * wx + vm[4] * wy + vm[7] * wz + vm[10];
                 const float ez = vm[2] * wx + vm[5] * wy + vm[8] * wz + vm[11];
-                const auto &m = live_->scene_camera.world_to_eye;
+                const auto &m = cur_light_in_.fog_camera.world_to_eye;
                 const float dx = ex - m[12];
                 const float dy = ey - m[13];
                 const float dz = ez - m[14];
@@ -3288,6 +3289,7 @@ void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w
         put32be(png, crc32(body.data(), body.size()));
     };
 
+    vmaInvalidateAllocation(ctx_.allocator, stage_alloc, 0, VK_WHOLE_SIZE);
     const auto *rgba = static_cast<const std::uint8_t *>(stage_info.pMappedData);
     std::vector<std::uint8_t> raw;
     raw.reserve(static_cast<std::size_t>(h) * (static_cast<std::size_t>(w) * 3u + 1u));
@@ -3607,6 +3609,7 @@ bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVer
         VmaAllocationCreateInfo vaci{};
         vaci.usage = VMA_MEMORY_USAGE_AUTO;
         vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         VmaAllocationInfo rinfo{};
         if (vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &dst.buf, &dst.alloc, &rinfo) != VK_SUCCESS) {
             dst = SnapRawBuf{};

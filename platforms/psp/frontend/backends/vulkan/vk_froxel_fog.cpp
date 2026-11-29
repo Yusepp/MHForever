@@ -119,20 +119,24 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
         return false;
     }
 
-    // 16 KB host-mapped staging buffer for 64x64 R32F terrain heightfield uploads (copied only when revision changes).
+    // Double-buffered 16 KB host-mapped staging buffers for 64x64 R32F terrain heightfield uploads
+    // so consecutive frames-in-flight never overwrite an in-flight DMA copy.
     constexpr VkDeviceSize kHfBytes = static_cast<VkDeviceSize>(GroundHeightField::kSize) * GroundHeightField::kSize * sizeof(float);
     VkBufferCreateInfo hbci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kHfBytes,
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
     VmaAllocationCreateInfo hvaci{};
     hvaci.usage = VMA_MEMORY_USAGE_AUTO;
     hvaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VmaAllocationInfo hinfo{};
-    if (vmaCreateBuffer(ctx.allocator, &hbci, &hvaci, &hf_stage_buf_, &hf_stage_alloc_, &hinfo) != VK_SUCCESS ||
-        !hinfo.pMappedData) {
-        shutdown(ctx);
-        return false;
+    hvaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (int i = 0; i < 2; ++i) {
+        VmaAllocationInfo hinfo{};
+        if (vmaCreateBuffer(ctx.allocator, &hbci, &hvaci, &hf_stage_buf_[i], &hf_stage_alloc_[i], &hinfo) != VK_SUCCESS ||
+            !hinfo.pMappedData) {
+            shutdown(ctx);
+            return false;
+        }
+        hf_stage_mapped_[i] = hinfo.pMappedData;
     }
-    hf_stage_mapped_ = hinfo.pMappedData;
 
     // Layout 1: 1 storage image + 1 combined sampler (froxel inject/integrate, fluid advect, fluid jacobi).
     VkDescriptorSetLayoutBinding wb[2]{};
@@ -305,7 +309,11 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     vort_div_pipe_  = make_pipe(shaders::kFluidVortDivCompSpv,    vort_div_pipe_layout_);
     jacobi_pipe_    = make_pipe(shaders::kFluidJacobiCompSpv,     jacobi_pipe_layout_);
     project_pipe_   = make_pipe(shaders::kFluidProjectCompSpv,    project_pipe_layout_);
-    return ready();
+    if (!ready()) {
+        shutdown(ctx);
+        return false;
+    }
+    return true;
 }
 
 void FroxelFog::shutdown(const Context &ctx) {
@@ -320,12 +328,15 @@ void FroxelFog::shutdown(const Context &ctx) {
     if (sampler3d_ != VK_NULL_HANDLE) { vkDestroySampler(ctx.device, sampler3d_, nullptr); sampler3d_ = VK_NULL_HANDLE; }
     if (sampler2d_ != VK_NULL_HANDLE) { vkDestroySampler(ctx.device, sampler2d_, nullptr); sampler2d_ = VK_NULL_HANDLE; }
     if (sampler_nearest_ != VK_NULL_HANDLE) { vkDestroySampler(ctx.device, sampler_nearest_, nullptr); sampler_nearest_ = VK_NULL_HANDLE; }
-    if (hf_stage_buf_ != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx.allocator, hf_stage_buf_, hf_stage_alloc_);
-        hf_stage_buf_ = VK_NULL_HANDLE;
-        hf_stage_alloc_ = VK_NULL_HANDLE;
-        hf_stage_mapped_ = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        if (hf_stage_buf_[i] != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(ctx.allocator, hf_stage_buf_[i], hf_stage_alloc_[i]);
+            hf_stage_buf_[i] = VK_NULL_HANDLE;
+            hf_stage_alloc_[i] = VK_NULL_HANDLE;
+            hf_stage_mapped_[i] = nullptr;
+        }
     }
+    hf_stage_idx_ = 0u;
     scatter_vol_[0].destroy(ctx); scatter_vol_[1].destroy(ctx);
     integ_vol_.destroy(ctx); fallback_vol_.destroy(ctx);
     fluid_state_[0].destroy(ctx); fluid_state_[1].destroy(ctx);
@@ -614,9 +625,11 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         out_hf_info[3] = 0.0f;
     }
     if (heightfield && heightfield->valid && heightfield->heights &&
-        heightfield_tex_.image != VK_NULL_HANDLE && hf_stage_mapped_ != nullptr) {
+        heightfield_tex_.image != VK_NULL_HANDLE && hf_stage_mapped_[0] != nullptr) {
         if (heightfield->revision != uploaded_hf_rev_ || heightfield->area != uploaded_hf_area_) {
-            std::memcpy(hf_stage_mapped_, heightfield->heights->data(),
+            const std::uint32_t sidx = hf_stage_idx_;
+            hf_stage_idx_ = (hf_stage_idx_ + 1u) & 1u;
+            std::memcpy(hf_stage_mapped_[sidx], heightfield->heights->data(),
                         heightfield->heights->size() * sizeof(float));
             Context::cmd_transition_image(cmd, heightfield_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                           heightfield_tex_.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -625,7 +638,7 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.imageExtent = {GroundHeightField::kSize, GroundHeightField::kSize, 1u};
-            vkCmdCopyBufferToImage(cmd, hf_stage_buf_, heightfield_tex_.image,
+            vkCmdCopyBufferToImage(cmd, hf_stage_buf_[sidx], heightfield_tex_.image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             Context::cmd_transition_image(cmd, heightfield_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

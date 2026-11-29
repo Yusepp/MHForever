@@ -136,7 +136,7 @@ void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     if (rt_set_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(ctx.device, rt_set_layout_, nullptr); rt_set_layout_ = VK_NULL_HANDLE; }
     active_static_slot_ = -1;
     reset_zone_cache();
-    if (out_slot_ != 0u) { desc.free_texture(out_slot_, UINT64_MAX); out_slot_ = 0u; }
+    if (out_slot_ != 0u) { desc.free_texture(out_slot_, 0u); out_slot_ = 0u; }
     if (out_view_ != VK_NULL_HANDLE) { vkDestroyImageView(ctx.device, out_view_, nullptr); out_view_ = VK_NULL_HANDLE; }
     if (out_img_ != VK_NULL_HANDLE) { vmaDestroyImage(ctx.allocator, out_img_, out_alloc_); out_img_ = VK_NULL_HANDLE; out_alloc_ = VK_NULL_HANDLE; }
     out_w_ = out_h_ = 0u;
@@ -156,6 +156,7 @@ bool RayTracedShadows::ensure_buf(const Context &ctx, GpuBuf &b, VkDeviceSize ne
     vaci.usage = host_visible ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if (host_visible) {
         vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
     VmaAllocationInfo info{};
     if (vmaCreateBuffer(ctx.allocator, &bci, &vaci, &b.buf, &b.alloc, &info) != VK_SUCCESS) return false;
@@ -441,7 +442,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
 bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh) {
     if (out_img_ != VK_NULL_HANDLE && out_w_ == hw && out_h_ == hh) return true;
     ctx.wait_idle();
-    if (out_slot_ != 0u) { desc.free_texture(out_slot_, UINT64_MAX); out_slot_ = 0u; }
+    if (out_slot_ != 0u) { desc.free_texture(out_slot_, 0u); out_slot_ = 0u; }
     if (out_view_ != VK_NULL_HANDLE) { vkDestroyImageView(ctx.device, out_view_, nullptr); out_view_ = VK_NULL_HANDLE; }
     if (out_img_ != VK_NULL_HANDLE) { vmaDestroyImage(ctx.allocator, out_img_, out_alloc_); out_img_ = VK_NULL_HANDLE; out_alloc_ = VK_NULL_HANDLE; }
 

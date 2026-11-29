@@ -138,6 +138,7 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
     VmaAllocationCreateInfo sb_aci{};
     sb_aci.usage = VMA_MEMORY_USAGE_AUTO;
     sb_aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    sb_aci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkBuffer staging = VK_NULL_HANDLE;
     VmaAllocation staging_alloc = VK_NULL_HANDLE;
     VmaAllocationInfo sinfo{};

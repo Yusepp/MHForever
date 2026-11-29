@@ -231,6 +231,10 @@ void BindlessDescriptors::update_texture(const Context &ctx, std::uint32_t slot,
 
 void BindlessDescriptors::free_texture(std::uint32_t slot, std::uint64_t retire_value) {
     if (slot == 0u) return;
+    if (retire_value == 0u) {
+        free_slots_.push_back(slot);
+        return;
+    }
     pending_frees_.push_back({slot, retire_value});
 }
 

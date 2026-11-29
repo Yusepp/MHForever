@@ -10,7 +10,10 @@ bool GpuInterpolator::init(const Context &ctx) {
     if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &layout_) != VK_SUCCESS) return false;
 
     VkShaderModule mod = ctx.create_shader_module(shaders::kPlaceV2CompSpv);
-    if (!mod) return false;
+    if (!mod) {
+        shutdown(ctx);
+        return false;
+    }
 
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -18,7 +21,10 @@ bool GpuInterpolator::init(const Context &ctx) {
     cpci.layout = layout_;
     const VkResult r = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &pipe_);
     vkDestroyShaderModule(ctx.device, mod, nullptr);
-    if (r != VK_SUCCESS) return false;
+    if (r != VK_SUCCESS) {
+        shutdown(ctx);
+        return false;
+    }
 
     // Double-buffered 2x output vertex capacity (one per frame-in-flight) so consecutive 120/180 Hz
     // subframes never overwrite each other's vertex stream and can overlap asynchronously on the GPU.
