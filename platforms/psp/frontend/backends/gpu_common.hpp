@@ -37,10 +37,10 @@ struct OverlayImage {
 // What the player can change while the game runs (read by the drawing thread).
 struct LiveSettings {
     std::atomic<bool> smooth_textures{false};
-    // Requests for the drawing thread, taken at the start of the next picture (0 = none): the internal resolution
-    // multiplier (1..10) and the output rate in fps (a multiple of 30 up to 180).
+    // Requests for the drawing thread, taken at the start of the next picture:
+    // scale (0 = none, 1..10) and fps (-1 = none, 0 = Uncapped/VRR, 30..360 = target fps).
     std::atomic<int> scale{0};
-    std::atomic<int> fps{0};
+    std::atomic<int> fps{-1};
     // Texture pack (frontend/texture_pack.hpp): drawn or not while the game runs; and, set before the backend is made,
     // the pack's folder (empty: none, or MHF_TEXTURE_PACK) and the release it is drawn for ("ULES01213").
     std::atomic<bool> texture_pack{true};
