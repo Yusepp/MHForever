@@ -550,6 +550,12 @@ void Frontend::set_vulkan_effects_mask(std::uint32_t mask) {
     impl_->vulkan_lighting_known = true;
 }
 
+void Frontend::set_fsr(int mode, int quality) {
+    impl_->live.fsr_mode.store(std::clamp(mode, 0, 3), std::memory_order_relaxed);
+    impl_->live.fsr_quality.store(std::clamp(quality, 0, 5), std::memory_order_relaxed);
+    impl_->vulkan_lighting_known = true;
+}
+
 void Frontend::set_frame_gen(int mode) {
     const int norm = (mode < 0) ? -1 : (mode <= 1 ? 0 : std::clamp(mode, 2, 6));
     impl_->frame_gen = norm;
@@ -937,7 +943,7 @@ void update_dialogs(Frontend::Impl &impl, Runtime &rt) {
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
-    kVkPreset, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
+    kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
@@ -1412,6 +1418,26 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         if (preset_val == 4) preset_item.options.push_back("Custom");
         preset_item.detail = kPresetDetails[preset_val];
         vk_tab.items.push_back(std::move(preset_item));
+        const bool fsr_loaded = impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed);
+        const bool fsr4_ok = impl.live.fsr4_supported.load(std::memory_order_relaxed);
+        const int fsr_mode = std::clamp(impl.live.fsr_mode.load(std::memory_order_relaxed), 0, 3);
+        const int fsr_qual = std::clamp(impl.live.fsr_quality.load(std::memory_order_relaxed), 0, 5);
+        overlay::MenuItem fsr_item = menu_item(Kind::Choice, kVkFsrMode, "AMD FSR upscaling", fsr_loaded ? fsr_mode : 0);
+        if (fsr_loaded) {
+            fsr_item.options = {"Off", fsr4_ok ? "Auto (FSR 4 / 3.1)" : "Auto (FSR 3.1)",
+                                fsr4_ok ? "FSR 4.1.2 Lite" : "FSR 4 Lite (N/A)", "FSR 3.1.6"};
+            fsr_item.detail = "Temporal ML/analytical upscaler (3D at render res, 2D HUD at display res).";
+        } else {
+            fsr_item.options = {"Off (no plugin)"};
+            fsr_item.detail = "Place amd_fidelityfx_loader_vk.dll + upscaler_vk.dll (and libffx_vk_linux.so on Linux) in plugins/fsr/.";
+        }
+        vk_tab.items.push_back(std::move(fsr_item));
+        if (fsr_loaded && fsr_mode != 0) {
+            overlay::MenuItem fq_item = menu_item(Kind::Choice, kVkFsrQuality, "FSR quality", fsr_qual);
+            fq_item.options = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Perf"};
+            fq_item.detail = "Internal 3D render scale before FSR upscaling to display resolution.";
+            vk_tab.items.push_back(std::move(fq_item));
+        }
         overlay::MenuItem aa_item = menu_item(Kind::Choice, kVkAaMode, "Anti-aliasing", aa_mode);
         aa_item.options = {"Off", "FXAA", msaa_ok ? "MSAA 4x" : "MSAA 4x (N/A)", "TAA"};
         aa_item.detail = (aa_mode == 2 && !msaa_ok)
@@ -1500,6 +1526,8 @@ void save_controls(const Frontend::Impl &impl) {
             };
             const std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             out << "option.aaMode=" << impl.live.aa_mode.load(std::memory_order_relaxed) << "\n";
+            out << "option.fsrMode=" << impl.live.fsr_mode.load(std::memory_order_relaxed) << "\n";
+            out << "option.fsrQuality=" << impl.live.fsr_quality.load(std::memory_order_relaxed) << "\n";
             out << "option.enhancedLighting=" << (impl.live.enhanced_lighting ? "true" : "false") << "\n";
             for (unsigned bit = 0u; bit < std::size(kVkEffectNames); ++bit) {
                 out << "option." << kVkEffectNames[bit] << "=" << ((m & (1u << bit)) ? "true" : "false") << "\n";
@@ -1911,6 +1939,19 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             refresh_menu(impl);
             break;
         }
+        case kVkFsrMode:
+            if (impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed)) {
+                impl.live.fsr_mode.store(std::clamp(e.value, 0, 3), std::memory_order_relaxed);
+                impl.vulkan_lighting_known = true;
+                save_controls(impl);
+                refresh_menu(impl);
+            }
+            break;
+        case kVkFsrQuality:
+            impl.live.fsr_quality.store(std::clamp(e.value, 0, 5), std::memory_order_relaxed);
+            impl.vulkan_lighting_known = true;
+            save_controls(impl);
+            break;
         case kVkEnhancedLighting:
             impl.live.enhanced_lighting.store(e.value != 0, std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;

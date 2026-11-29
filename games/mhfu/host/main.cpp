@@ -1693,6 +1693,7 @@ int main(int argc, char **argv) {
     // monsters casting, --shadow-quality 0..2 (low by default), --shadow-darkness 0..100 (50: as each zone was tuned).
     bool projected_shadows = false, whole_map_shadows = true, enhanced_lighting = false;
     std::uint32_t vulkan_effects_mask = 0x3BFFFu;
+    int fsr_mode = 0, fsr_quality = 2;
     int aa_mode = 1; // 0=Off, 1=FXAA, 2=MSAA 4x, 3=TAA
     int shadow_quality = 0, shadow_darkness = 50;
     bool true_weapon_values = false; // --true-weapon-values: menus show attack and element without display multipliers
@@ -1751,6 +1752,10 @@ int main(int argc, char **argv) {
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;
         else if (a == "--vulkan-effects-mask" && i + 1 < argc)
             vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & 0x3FFFFu;
+        else if (a == "--fsr-mode" && i + 1 < argc)
+            fsr_mode = std::clamp(std::stoi(argv[++i]), 0, 3);
+        else if (a == "--fsr-quality" && i + 1 < argc)
+            fsr_quality = std::clamp(std::stoi(argv[++i]), 0, 5);
         else if (a == "--aa-mode" && i + 1 < argc)
             aa_mode = std::clamp(std::stoi(argv[++i]), 0, 3);
         else if (a == "--no-whole-map-shadows") whole_map_shadows = false;
@@ -2106,6 +2111,7 @@ int main(int argc, char **argv) {
             frontend.set_enhanced_lighting(enhanced_lighting);
             frontend.set_vulkan_effects_mask(vulkan_effects_mask);
             frontend.set_aa_mode(aa_mode);
+            frontend.set_fsr(fsr_mode, fsr_quality);
             if (frame_gen != -2) frontend.set_frame_gen(frame_gen);
             // The horn's songs over the quest HUD, read from the game a few times a second (horn_songs.hpp). The
             // in-game menu turns them on and off, so they are read even while off.

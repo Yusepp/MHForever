@@ -133,6 +133,14 @@ struct LiveSettings {
     std::atomic<int> aa_mode{kAaFxaa};
     std::atomic<bool> msaa_4x_supported{false};
     std::atomic<bool> ray_query_supported{false};
+    // AMD FSR Vulkan upscaling (changed live in-game from the Graphics tab or via launcher/CLI):
+    // fsr_mode:    0 = None (Native), 1 = Auto (FSR 4.1.2 / 3.1.6), 2 = FSR 4.1.2 Lite, 3 = FSR 3.1.6.
+    // fsr_quality: 0 = Native AA (1.0x), 1 = Ultra Quality (1.3x), 2 = Quality (1.5x),
+    //              3 = Balanced (1.7x), 4 = Performance (2.0x), 5 = Ultra Performance (3.0x).
+    std::atomic<int> fsr_mode{0};
+    std::atomic<int> fsr_quality{2};
+    std::atomic<bool> fsr_plugin_loaded{false};
+    std::atomic<bool> fsr4_supported{false};
     // Developer/testing aid: non-zero PSP frame number requests a full-resolution Vulkan PNG snapshot.
     std::atomic<std::uint64_t> snap_request_frame{0};
     // Optional game-supplied world-space dynamic lights (updated from the host poll, read by Vulkan).

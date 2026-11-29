@@ -828,7 +828,7 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
         <>
           {isVulkan && (
             <motion.div className="glass section" {...rise(0.03)}>
-              <h3>Quality Preset & Anti-Aliasing</h3>
+              <h3>Quality Preset, Upscaling & Anti-Aliasing</h3>
               <div className="srow">
                 <div className="slabel">
                   <b>Graphics quality preset</b>
@@ -847,6 +847,52 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                   hidePill={preset === 'custom'}
                 />
               </div>
+              <div className="srow">
+                <div className="slabel">
+                  <b>AMD FSR upscaling</b>
+                  <span>
+                    {(s.fsrMode ?? 0) === 0
+                      ? 'Off — native internal resolution.'
+                      : (s.fsrMode ?? 0) === 1
+                      ? 'Auto — FSR 4.1.2 on RDNA 2/3/3.5/4, FSR 3.1.6 on NVIDIA/Intel/other GPUs (requires optional plugins/fsr/ DLLs).'
+                      : (s.fsrMode ?? 0) === 2
+                      ? 'FSR 4.1.2 Lite — ML temporal upscaler tuned for AMD APUs (Radeon 890M / Z2 / Strix).'
+                      : 'FSR 3.1.6 — analytical temporal upscaler & AA for all Vulkan 1.3+ GPUs.'}
+                  </span>
+                </div>
+                <Segmented
+                  label="AMD FSR upscaling"
+                  value={s.fsrMode ?? 0}
+                  options={[
+                    { value: 0, label: 'Off' },
+                    { value: 1, label: 'Auto' },
+                    { value: 2, label: 'FSR 4 Lite' },
+                    { value: 3, label: 'FSR 3.1' },
+                  ]}
+                  onSelect={(fsrMode) => onChange({ fsrMode })}
+                />
+              </div>
+              {(s.fsrMode ?? 0) !== 0 && (
+                <div className="srow">
+                  <div className="slabel">
+                    <b>FSR quality preset</b>
+                    <span>Controls internal 3D render scale before upscaling to display resolution (2D HUD always renders at native resolution).</span>
+                  </div>
+                  <Segmented
+                    label="FSR quality preset"
+                    value={s.fsrQuality ?? 2}
+                    options={[
+                      { value: 0, label: 'Native AA' },
+                      { value: 1, label: 'Ultra Q' },
+                      { value: 2, label: 'Quality' },
+                      { value: 3, label: 'Balanced' },
+                      { value: 4, label: 'Perf' },
+                      { value: 5, label: 'Ultra P' },
+                    ]}
+                    onSelect={(fsrQuality) => onChange({ fsrQuality })}
+                  />
+                </div>
+              )}
               <div className="srow">
                 <div className="slabel">
                   <b>Anti-aliasing</b>

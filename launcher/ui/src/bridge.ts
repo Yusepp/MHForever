@@ -125,6 +125,8 @@ export interface Settings {
   vkWaterReflections?: boolean;
   vkWeather?: boolean;
   vkCombatVfx?: boolean;
+  fsrMode?: number;    // 0 = Off (Native), 1 = Auto (FSR 4 / 3.1), 2 = FSR 4.1.2 Lite, 3 = FSR 3.1.6
+  fsrQuality?: number; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
   // This copy's text font: MHForever's copy of a font file the player chose, and its file name (missing: the default,
   // Liberation Sans with the HD text).
   textFont?: string;

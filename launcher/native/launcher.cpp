@@ -152,6 +152,8 @@ Json default_settings() {
     s["vkWaterReflections"] = true;
     s["vkWeather"] = true;
     s["vkCombatVfx"] = true;
+    s["fsrMode"] = 0;    // 0 = Off (Native), 1 = Auto (FSR 4 / 3.1), 2 = FSR 4.1.2 Lite, 3 = FSR 3.1.6
+    s["fsrQuality"] = 2; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
     s["fullscreen"] = false;
     s["smoothTextures"] = false;
     s["packMipmaps"] = false; // texture packs: mip levels made for images that ship none (softer far away, no shimmer)
@@ -1115,6 +1117,7 @@ void Launcher::import_game_controls() {
                                                                     "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi",
                                                                     "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
                                                                     "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx",
+                                                                    "fsrMode", "fsrQuality",
                                                                     "shadowDarkness", "widescreen"};
                 const std::string setting = name == "horn-songs" ? "hornSongs" : name == "hud-size" ? "hudSize" : name.substr(7);
                 if (setting != "hornSongs" && setting != "hudSize" && std::ranges::find(kGameOptions, setting) == std::end(kGameOptions)) continue;
@@ -1226,6 +1229,8 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         if (partial[key].is_bool()) s[key] = partial[key];
     }
     num("fucCamera", 1, 5);
+    num("fsrMode", 0, 3);
+    num("fsrQuality", 0, 5);
     num("fdxDosBonus", 0, 2);
     num("fdxFov", 0, 255);
     num("fdxCamera", 1, 5);
@@ -1731,6 +1736,14 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
             plan.args.push_back("--vulkan-effects-mask");
             plan.args.push_back(std::to_string(vk_mask));
         }
+    }
+    if (s["fsrMode"].is_number() && s["fsrMode"].as_number() != 0) {
+        plan.args.push_back("--fsr-mode");
+        plan.args.push_back(num("fsrMode"));
+    }
+    if (s["fsrQuality"].is_number() && s["fsrQuality"].as_number() != 2) {
+        plan.args.push_back("--fsr-quality");
+        plan.args.push_back(num("fsrQuality"));
     }
     if (!s["wholeMapShadows"].as_bool(true)) plan.args.push_back("--no-whole-map-shadows");
     if (s["shadowQuality"].is_number() && s["shadowQuality"].as_number() != 0) {

@@ -40,6 +40,8 @@ struct Capabilities {
     bool independent_blend = false;
     bool storage_image_ext_formats = false;
     bool b10g11r11_storage = false;
+    bool fsr4_features = false;
+    bool cooperative_matrix = false;
     std::string device_name;
     std::uint32_t vendor_id = 0;
     std::uint32_t device_id = 0;

@@ -19,6 +19,7 @@
 #include "vk_shadows.hpp"
 #include "vk_swapchain.hpp"
 #include "vk_transfer.hpp"
+#include "vk_upscaler.hpp"
 
 #include "ge.hpp"
 
@@ -288,7 +289,10 @@ private:
                        bool taa_reset = false, const float *curr_jitter_uv = nullptr,
                        bool use_hdr = false,
                        const vk::ViewPointLight *view_lights = nullptr, std::uint32_t view_light_count = 0,
-                       const interpolation::Matrix *view_mat = nullptr);
+                       const interpolation::Matrix *view_mat = nullptr, bool force_skip_aa = false);
+    bool run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
+                              std::uint32_t disp_w, std::uint32_t disp_h, float scene_phase,
+                              float jx, float jy, bool reset_history);
     void render_sun_shadow_pass(const interpolation::Matrix &view_mat, const vk::LightingFrameInput &light_in,
                                 const std::vector<vk::ShadowVertex> &verts,
                                 const std::vector<vk::ShadowBatch> &batches);
@@ -450,6 +454,14 @@ private:
     vk::SunShadowMap sun_shadows_;
     vk::RayTracedShadows rt_shadows_;
     vk::GpuInterpolator interpolator_;
+    vk::VkUpscaler upscaler_;
+    VkImageResource fsr_out_color_;
+    VkImageResource fsr_out_depth_;
+    std::uint32_t fsr_jitter_idx_ = 0;
+    float active_jitter_ndc_[2]{0.0f, 0.0f};
+    float active_lod_bias_ = 0.0f;
+    float fsr_prev_phase_ = 0.0f;
+    bool fsr_need_reset_ = true;
     std::vector<vk::ShadowVertex> cur_shadow_verts_;
     std::vector<vk::ShadowBatch> cur_shadow_batches_;
     std::vector<vk::RtVertex> cur_rt_static_verts_;
@@ -769,6 +781,20 @@ bool VkBackend::init() {
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
     rt_shadows_.init(ctx_, descriptors_.layout());
     interpolator_.init(ctx_);
+    // Initialize AMD FSR 4.1.2 / Lite / 3.1.6 upscaler from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
+    upscaler_.set_mode(static_cast<vk::UpscalerMode>(std::clamp(live_->fsr_mode.load(std::memory_order_relaxed), 0, 3)));
+    upscaler_.set_quality(
+        static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5)));
+    const bool fsr_loaded = upscaler_.init(ctx_, descriptors_.layout());
+    const bool fsr4_ok = fsr_loaded && ctx_.caps.fsr4_features && ctx_.caps.vendor_id == 0x1002u;
+    live_->fsr_plugin_loaded.store(fsr_loaded, std::memory_order_relaxed);
+    live_->fsr4_supported.store(fsr4_ok, std::memory_order_relaxed);
+    if (!fsr_loaded) {
+        live_->fsr_mode.store(0, std::memory_order_relaxed);
+    } else {
+        live_->fsr_mode.store(static_cast<int>(upscaler_.mode()), std::memory_order_relaxed);
+        live_->fsr_quality.store(static_cast<int>(upscaler_.quality()), std::memory_order_relaxed);
+    }
 
     for (int i = 0; i < kFramesInFlight; ++i) {
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
@@ -858,6 +884,8 @@ void VkBackend::shutdown() {
     }
     interp_rt_.color.destroy_immediate(ctx_, &descriptors_);
     interp_rt_.depth.destroy_immediate(ctx_, &descriptors_);
+    fsr_out_color_.destroy_immediate(ctx_, &descriptors_);
+    fsr_out_depth_.destroy_immediate(ctx_, &descriptors_);
     auto destroy_snap_buf = [&](SnapRawBuf &sb) {
         if (sb.buf != VK_NULL_HANDLE) {
             vmaDestroyBuffer(ctx_.allocator, sb.buf, sb.alloc);
@@ -873,6 +901,7 @@ void VkBackend::shutdown() {
     sun_shadows_.shutdown(ctx_, descriptors_);
     lighting_.shutdown(ctx_, descriptors_);
     interpolator_.shutdown(ctx_);
+    upscaler_.shutdown(ctx_);
 
     collect_retired(UINT64_MAX);
 
@@ -3912,7 +3941,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                               const float *taa_prev_from_curr, bool taa_valid_reproj,
                               bool taa_reset, const float *curr_jitter_uv, bool use_hdr,
                               const vk::ViewPointLight *view_lights, std::uint32_t view_light_count,
-                              const interpolation::Matrix *view_mat) {
+                              const interpolation::Matrix *view_mat, bool force_skip_aa) {
     if (!lighting_.ready()) return;
     if (rt.color.image == VK_NULL_HANDLE || rt.depth.image == VK_NULL_HANDLE ||
         rt.color.bindless_slot == 0 || rt.depth.bindless_slot == 0) return;
@@ -3940,14 +3969,18 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     const bool want_lighting = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
                                !lighting_.active_is_ice_cave() &&
                                ((mask & kNonFxaaLightingMask) != 0u);
-    const bool want_fxaa = (aa == LiveSettings::kAaFxaa);
-    const bool want_taa = (aa == LiveSettings::kAaTaa);
+    const bool want_fxaa = !force_skip_aa && (aa == LiveSettings::kAaFxaa);
+    const bool want_taa = !force_skip_aa && (aa == LiveSettings::kAaTaa);
     if (!want_lighting && !want_fxaa && !want_taa) return;
 
     ScopedTimer prof_scope(prof_.enabled, prof_.light_ns);
 
-    const std::uint32_t w = std::min(480u, rt.width) * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t h = std::min(272u, rt.height) * static_cast<std::uint32_t>(scale_);
+    const std::uint32_t w = (rt.width > 480u && rt.color.width == rt.width * static_cast<std::uint32_t>(scale_))
+                                ? (480u * static_cast<std::uint32_t>(scale_))
+                                : rt.color.width;
+    const std::uint32_t h = (rt.height > 272u && rt.color.height == rt.height * static_cast<std::uint32_t>(scale_))
+                                ? (272u * static_cast<std::uint32_t>(scale_))
+                                : rt.color.height;
     if (w < 64u || h < 64u) return;
 
     ensure_recording();
@@ -4061,6 +4094,122 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
         }
     }
 }
+
+    bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
+                                         std::uint32_t disp_w, std::uint32_t disp_h, float scene_phase,
+                                         float jx, float jy, bool reset_history) {
+        if (!upscaler_.ensure_context(ctx_, render_w, render_h, disp_w, disp_h)) return false;
+
+        if (fsr_out_color_.image == VK_NULL_HANDLE || fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
+            retire_image(fsr_out_color_);
+            retire_image(fsr_out_depth_);
+            if (!fsr_out_color_.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
+                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                           VK_IMAGE_USAGE_STORAGE_BIT,
+                                       VK_IMAGE_ASPECT_COLOR_BIT) ||
+                !fsr_out_depth_.create(ctx_, nullptr, disp_w, disp_h, VK_FORMAT_D32_SFLOAT,
+                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)) {
+                return false;
+            }
+        }
+
+        FrameSlice &f = frames_[frame_slot_];
+        transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+        auto mv_slice = f.params.allocate(sizeof(vk::MotionVectorParams), 16);
+        if (!mv_slice.ptr) return false;
+
+        const auto &pr = last_light_in_.proj;
+        const float p00 = std::fabs(pr[0]) > 1e-5f ? pr[0] : 1.35f;
+        const float p11 = std::fabs(pr[5]) > 1e-5f ? pr[5] : 2.40f;
+        vk::MotionVectorParams mvp{};
+        mvp.proj_info[0] = 1.0f / p00;
+        mvp.proj_info[1] = 1.0f / p11;
+        mvp.proj_info[2] = pr[10];
+        mvp.proj_info[3] = pr[14];
+        mvp.vz_and_size[0] = last_light_in_.vz_scale;
+        mvp.vz_and_size[1] = last_light_in_.vz_center;
+        mvp.vz_and_size[2] = static_cast<float>(render_w);
+        mvp.vz_and_size[3] = static_cast<float>(render_h);
+        mvp.jitter_proj[0] = jx * 2.0f / static_cast<float>(render_w);
+        mvp.jitter_proj[1] = jy * 2.0f / static_cast<float>(render_h);
+        mvp.jitter_proj[2] = p00;
+        mvp.jitter_proj[3] = p11;
+        mvp.slots[0] = rt.depth.bindless_slot;
+        mvp.slots[1] = render_w;
+        mvp.slots[2] = render_h;
+
+        bool valid_mv = false;
+        if (!reset_history) {
+            const float dt_phase = (scene_phase > 0.0f)
+                                       ? (fsr_prev_phase_ - scene_phase)
+                                       : -(1.0f - fsr_prev_phase_);
+            const interpolation::RigidMotion &cm =
+                (scene_phase <= 0.0f && has_prev_cam_ && prev_cam_motion_.valid) ? prev_cam_motion_ : last_cam_motion_;
+            if (cm.valid) {
+                const interpolation::Matrix prev_from_curr = interpolation::rigid_at(cm, dt_phase);
+                mvp.row0[0] = prev_from_curr[0]; mvp.row0[1] = prev_from_curr[4]; mvp.row0[2] = prev_from_curr[8];  mvp.row0[3] = prev_from_curr[12];
+                mvp.row1[0] = prev_from_curr[1]; mvp.row1[1] = prev_from_curr[5]; mvp.row1[2] = prev_from_curr[9];  mvp.row1[3] = prev_from_curr[13];
+                mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
+                valid_mv = true;
+            }
+        }
+        mvp.slots[3] = valid_mv ? 1u : 0u;
+
+        if (!upscaler_.dispatch_motion_vectors(f.cmd, ctx_, descriptors_.set(), mvp, mv_slice.ptr, mv_slice.address)) {
+            return false;
+        }
+
+        transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+        const float fov_y = 2.0f * std::atan(1.0f / std::max(std::fabs(p11), 0.1f));
+        const float a_p = pr[10];
+        const float b_p = pr[14];
+        float z_near = 1.0f, z_far = 10000.0f;
+        if (std::fabs(a_p - 1.0f) > 1e-4f && std::fabs(a_p + 1.0f) > 1e-4f && std::fabs(b_p) > 1e-4f) {
+            const float n_cand = std::fabs(b_p / (a_p - 1.0f));
+            const float f_cand = std::fabs(b_p / (a_p + 1.0f));
+            if (n_cand > 0.01f && f_cand > n_cand + 1.0f && f_cand < 1e7f) {
+                z_near = n_cand;
+                z_far = f_cand;
+            }
+        }
+        const float sub_ms = (pacer_.fps_limit() > 0) ? (1000.0f / static_cast<float>(pacer_.fps_limit())) : 8.333f;
+
+        vk::UpscalerDispatchInput uin{};
+        uin.cmd = f.cmd;
+        uin.color = rt.color.image;
+        uin.color_format = VK_FORMAT_R8G8B8A8_UNORM;
+        uin.depth = rt.depth.image;
+        uin.depth_format = VK_FORMAT_D32_SFLOAT;
+        uin.motion_vectors = upscaler_.mv_image();
+        uin.motion_format = VK_FORMAT_R16G16_SFLOAT;
+        uin.output = fsr_out_color_.image;
+        uin.output_format = VK_FORMAT_R8G8B8A8_UNORM;
+        uin.render_w = render_w;
+        uin.render_h = render_h;
+        uin.display_w = disp_w;
+        uin.display_h = disp_h;
+        uin.jitter_x = jx;
+        uin.jitter_y = jy;
+        uin.mv_scale_x = static_cast<float>(render_w);
+        uin.mv_scale_y = static_cast<float>(render_h);
+        uin.frame_time_ms = sub_ms;
+        uin.camera_near = z_near;
+        uin.camera_far = z_far;
+        uin.camera_fov_y_rad = fov_y;
+        uin.sharpness = upscaler_.sharpness();
+        uin.enable_sharpening = upscaler_.sharpness() > 0.01f;
+        uin.reset = reset_history;
+
+        if (!upscaler_.dispatch(uin)) return false;
+        fsr_out_color_.layout = VK_IMAGE_LAYOUT_GENERAL;
+        return true;
+    }
 
 void VkBackend::prepare_interp_draws() {
     const std::size_t ndraws = blend_older_.summaries.size();
@@ -4178,8 +4327,44 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     ensure_recording();
     end_render_pass();
 
-    const std::uint32_t pw = blend_older_.width * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t ph = blend_older_.height * static_cast<std::uint32_t>(scale_);
+    // Sync live in-game FSR mode & quality changes immediately.
+    if (upscaler_.library_loaded()) {
+        const auto want_mode =
+            static_cast<vk::UpscalerMode>(std::clamp(live_->fsr_mode.load(std::memory_order_relaxed), 0, 3));
+        const auto want_qual =
+            static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5));
+        if (want_mode != upscaler_.mode() || want_qual != upscaler_.quality()) {
+            upscaler_.set_mode(want_mode);
+            upscaler_.set_quality(want_qual);
+            fsr_need_reset_ = true;
+        }
+    }
+
+    const bool use_fsr = upscaler_.active() && swapchain_.extent.width >= 480u && swapchain_.extent.height >= 272u;
+    std::uint32_t disp_w = 0, disp_h = 0;
+    std::uint32_t fsr_render_w = 0, fsr_render_h = 0;
+    std::uint32_t pw = blend_older_.width * static_cast<std::uint32_t>(scale_);
+    std::uint32_t ph = blend_older_.height * static_cast<std::uint32_t>(scale_);
+    if (use_fsr) {
+        const float sw = static_cast<float>(swapchain_.extent.width);
+        const float sh = static_cast<float>(swapchain_.extent.height);
+        const float psp_aspect = 480.0f / 272.0f;
+        if (sw / sh > psp_aspect) {
+            disp_h = swapchain_.extent.height;
+            disp_w = std::min(swapchain_.extent.width,
+                              (static_cast<std::uint32_t>(std::lround(sh * psp_aspect)) + 1u) & ~1u);
+        } else {
+            disp_w = swapchain_.extent.width;
+            disp_h = std::min(swapchain_.extent.height,
+                              (static_cast<std::uint32_t>(std::lround(sw / psp_aspect)) + 1u) & ~1u);
+        }
+        auto [rw, rh] = upscaler_.render_resolution(disp_w, disp_h);
+        fsr_render_w = rw;
+        fsr_render_h = rh;
+        pw = fsr_render_w;
+        ph = fsr_render_h;
+    }
+
     if (interp_rt_.color.image == VK_NULL_HANDLE || interp_rt_.color.width != pw || interp_rt_.color.height != ph) {
         retire_image(interp_rt_.color);
         retire_image(interp_rt_.depth);
@@ -4197,6 +4382,20 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
                                 VK_IMAGE_ASPECT_DEPTH_BIT);
     }
     interp_rt_.address = blend_older_.shown_addr;
+
+    float fsr_jx = 0.0f, fsr_jy = 0.0f;
+    if (use_fsr) {
+        upscaler_.jitter_offset(fsr_jitter_idx_++, fsr_render_w, disp_w, fsr_jx, fsr_jy);
+        const float vp_w = static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f;
+        const float vp_h = static_cast<float>(fsr_render_h) * static_cast<float>(blend_older_.height) / 272.0f;
+        active_jitter_ndc_[0] = fsr_jx * 2.0f / vp_w;
+        active_jitter_ndc_[1] = fsr_jy * 2.0f / vp_h;
+        active_lod_bias_ = vk::VkUpscaler::mip_lod_bias(fsr_render_w, disp_w);
+    } else {
+        active_jitter_ndc_[0] = 0.0f;
+        active_jitter_ndc_[1] = 0.0f;
+        active_lod_bias_ = 0.0f;
+    }
 
     // Velocity-matched cubic Hermite phase smoothing (zero extra frame latency):
     // Applied uniformly to the entire scene (characters + terrain) so skinned models never desync from the ground.
@@ -4678,13 +4877,19 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
 
     VkDescriptorSet set0 = descriptors_.set();
     vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
-    VkViewport vp_full{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph), 0.0f, 1.0f};
+    VkViewport vp_full = use_fsr
+        ? VkViewport{0.0f, 0.0f,
+                     static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f,
+                     static_cast<float>(fsr_render_h) * static_cast<float>(blend_older_.height) / 272.0f,
+                     0.0f, 1.0f}
+        : VkViewport{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph), 0.0f, 1.0f};
     vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
     PassStateCache interp_state{};
     VkBuffer last_vb = VK_NULL_HANDLE;
     VkDeviceSize last_vb_off = UINT64_MAX;
     bool interp_saw_3d = false;
     bool interp_lit = false;
+    bool interp_upscaled = false;
     bool interp_depth_snapped = false;
     bool interp_water_snapped = false;
     VkDeviceAddress interp_water_params_addr = 0u;
@@ -4700,12 +4905,13 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft, bool msaa,
                                          VkDeviceAddress water_params_addr, bool reflection_replay) {
         VkDeviceAddress params_addr = 0;
-        const bool apply_taa_jitter = use_taa && !clear && !rb.setup.through;
+        const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through;
+        const bool apply_taa_jitter = !use_fsr && use_taa && !clear && !rb.setup.through;
+        const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : (apply_taa_jitter ? taa_jitter_ndc[0] : 0.0f);
+        const float jy_ndc = apply_fsr_jitter ? active_jitter_ndc_[1] : (apply_taa_jitter ? taa_jitter_ndc[1] : 0.0f);
+        const float lod_b = apply_fsr_jitter ? active_lod_bias_ : (apply_taa_jitter ? -0.5f : 0.0f);
         if (!bind_ge_draw_state(f.cmd, rb.setup, blend_older_.width, blend_older_.height, soft, msaa,
-                                pass_hdr,
-                                apply_taa_jitter ? taa_jitter_ndc[0] : 0.0f,
-                                apply_taa_jitter ? taa_jitter_ndc[1] : 0.0f,
-                                apply_taa_jitter ? -0.5f : 0.0f,
+                                pass_hdr, jx_ndc, jy_ndc, lod_b,
                                 params_addr, interp_state, water_params_addr, reflection_replay)) {
             return;
         }
@@ -4908,7 +5114,7 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
             if (!rb.setup.through) {
                 interp_saw_3d = true;
             } else if (interp_saw_3d && !interp_lit && !rb.setup.self_sampled) {
-                const bool need_boundary = pass_msaa || pass_hdr ||
+                const bool need_boundary = pass_msaa || pass_hdr || use_fsr ||
                                            (lighting_.ready() &&
                                             (live_->enhanced_lighting.load(std::memory_order_relaxed) ||
                                              aa == LiveSettings::kAaFxaa || aa == LiveSettings::kAaTaa));
@@ -4916,7 +5122,7 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
                     vkCmdEndRendering(f.cmd);
                     apply_post_3d(interp_rt_, interp_light_in, taa_prev_from_curr, taa_valid_reproj, false,
                                   taa_jitter_uv, pass_hdr, interp_vlights.data(), interp_vl_count,
-                                  have_interp_view ? &interp_view : nullptr);
+                                  have_interp_view ? &interp_view : nullptr, /*force_skip_aa=*/use_fsr);
                     interp_lit = true;
                     if (phase <= 0.0f) {
                         capture_clean_3d_snapshot(interp_rt_);
@@ -4925,22 +5131,49 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
                     pass_msaa = false;
                     pass_hdr = false;
                     ri.colorAttachmentCount = 1u;
-                    color_atts[0].imageView = interp_rt_.color.view;
                     color_atts[0].resolveMode = VK_RESOLVE_MODE_NONE;
                     color_atts[0].resolveImageView = VK_NULL_HANDLE;
-                    depth_att.imageView = interp_rt_.depth.view;
                     depth_att.resolveMode = VK_RESOLVE_MODE_NONE;
                     depth_att.resolveImageView = VK_NULL_HANDLE;
-                    transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-                    transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-                    color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
+                                                        scene_phase, fsr_jx, fsr_jy, fsr_need_reset_)) {
+                        interp_upscaled = true;
+                        fsr_need_reset_ = false;
+                        fsr_prev_phase_ = scene_phase;
+                        active_jitter_ndc_[0] = 0.0f;
+                        active_jitter_ndc_[1] = 0.0f;
+                        active_lod_bias_ = 0.0f;
+                        transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        transition_resource(fsr_out_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        color_atts[0].imageView = fsr_out_color_.view;
+                        color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        depth_att.imageView = fsr_out_depth_.view;
+                        depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        depth_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                        ri.renderArea = {{0, 0}, {disp_w, disp_h}};
+                        vp_full = {0.0f, 0.0f,
+                                   static_cast<float>(disp_w) * static_cast<float>(blend_older_.width) / 480.0f,
+                                   static_cast<float>(disp_h) * static_cast<float>(blend_older_.height) / 272.0f,
+                                   0.0f, 1.0f};
+                    } else {
+                        color_atts[0].imageView = interp_rt_.color.view;
+                        depth_att.imageView = interp_rt_.depth.view;
+                        transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    }
                     sync_rendering_attachments(f.cmd);
                     vkCmdBeginRendering(f.cmd, &ri);
                     vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
@@ -4955,10 +5188,27 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     }
 
     vkCmdEndRendering(f.cmd);
+    active_jitter_ndc_[0] = 0.0f;
+    active_jitter_ndc_[1] = 0.0f;
+    active_lod_bias_ = 0.0f;
     if (interp_saw_3d && !interp_lit) {
         apply_post_3d(interp_rt_, interp_light_in, taa_prev_from_curr, taa_valid_reproj, false, taa_jitter_uv,
                       pass_hdr, interp_vlights.data(), interp_vl_count,
-                      have_interp_view ? &interp_view : nullptr);
+                      have_interp_view ? &interp_view : nullptr, /*force_skip_aa=*/use_fsr);
+        if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
+                                            scene_phase, fsr_jx, fsr_jy, fsr_need_reset_)) {
+            interp_upscaled = true;
+            fsr_need_reset_ = false;
+            fsr_prev_phase_ = scene_phase;
+        }
+    }
+    if (interp_upscaled) {
+        transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        maybe_save_vk_snapshot(fsr_out_color_, disp_w, disp_h);
+        const bool presented = show_to_swapchain(fsr_out_color_.bindless_slot, 1.0f, 1.0f, true, non_blocking);
+        if (presented) pacer_.on_present(std::chrono::steady_clock::now(), phase);
+        return presented;
     }
     transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -5143,6 +5393,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                 } else {
                     interpolator_.matcher().forget_motion();
                     has_prev_cam_ = false;
+                    fsr_need_reset_ = true;
                     lighting_.reset_taa_history();
                     taa_have_prev_ = false;
                 }

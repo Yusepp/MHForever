@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+// Full-render-resolution camera-reprojection motion vector generator for AMD FSR 4 / FSR 3.1.
+// Outputs un-jittered 2D UV-space velocity (prev_uv - curr_uv) into VK_FORMAT_R16G16_SFLOAT.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_textures[];
+layout(set = 1, binding = 0, rg16f) uniform writeonly image2D u_mv_out;
+
+struct MotionParams {
+    vec4 proj_info;     // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
+    vec4 vz_and_size;   // x = vz_scale, y = vz_center, z = render_w, w = render_h
+    vec4 jitter_proj;   // x = jitter_ndc_x, y = jitter_ndc_y, z = proj00, w = proj11
+    vec4 row0;          // prev_from_curr 3x4 row 0
+    vec4 row1;          // prev_from_curr 3x4 row 1
+    vec4 row2;          // prev_from_curr 3x4 row 2
+    uvec4 slots;        // x = depth_slot, y = render_w, z = render_h, w = valid_motion (0 or 1)
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer MotionParamsBuf {
+    MotionParams p;
+};
+
+layout(push_constant) uniform MotionPush {
+    MotionParamsBuf buf;
+} pc;
+
+float linear_eye_z(MotionParams p, float d) {
+    float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
+    float denom = zn + p.proj_info.z;
+    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
+    return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
+}
+
+void main() {
+    MotionParams p = pc.buf.p;
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (ip.x >= int(p.slots.y) || ip.y >= int(p.slots.z)) return;
+
+    if (p.slots.w == 0u) {
+        imageStore(u_mv_out, ip, vec4(0.0));
+        return;
+    }
+
+    float d = texelFetch(u_textures[p.slots.x], ip, 0).r;
+    vec2 uv_curr = (vec2(ip) + 0.5) / p.vz_and_size.zw;
+    // Screen NDC has +Y down (top = -1, bottom = +1); un-jitter in screen NDC first.
+    vec2 ndc_screen = (uv_curr * 2.0 - 1.0) - p.jitter_proj.xy;
+    // PSP/OpenGL 3D view space has +Y up (viewport flips Y), so flip Y before unprojecting.
+    vec2 ndc_gl = vec2(ndc_screen.x, -ndc_screen.y);
+
+    vec3 view_prev;
+    if (d >= 0.99995) {
+        // Sky/far plane: rotate direction only (ignore camera translation).
+        vec3 dir_curr = vec3(ndc_gl.x * p.proj_info.x, ndc_gl.y * p.proj_info.y, -1.0);
+        view_prev = vec3(dot(p.row0.xyz, dir_curr), dot(p.row1.xyz, dir_curr), dot(p.row2.xyz, dir_curr));
+    } else {
+        float z = linear_eye_z(p, d);
+        vec4 view_curr = vec4(ndc_gl.x * p.proj_info.x * z, ndc_gl.y * p.proj_info.y * z, -z, 1.0);
+        view_prev = vec3(dot(p.row0, view_curr), dot(p.row1, view_curr), dot(p.row2, view_curr));
+    }
+
+    float prev_w = max(-view_prev.z, 1e-4);
+    vec2 ndc_prev_gl = vec2(view_prev.x * p.jitter_proj.z, view_prev.y * p.jitter_proj.w) / prev_w;
+    vec2 uv_prev = vec2(ndc_prev_gl.x, -ndc_prev_gl.y) * 0.5 + 0.5;
+    vec2 mv = uv_prev - uv_curr;
+    imageStore(u_mv_out, ip, vec4(mv, 0.0, 0.0));
+}
