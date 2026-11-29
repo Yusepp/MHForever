@@ -3637,9 +3637,6 @@ void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
     if (soft_depth_copy_.image == VK_NULL_HANDLE ||
         soft_depth_copy_.width != rt.depth.width || soft_depth_copy_.height != rt.depth.height) {
         retire_image(soft_depth_copy_);
-        retire_image(water_bg_color_);
-        retire_image(water_bg_depth_);
-        retire_image(water_replay_mat_);
         if (!soft_depth_copy_.create(ctx_, &descriptors_, rt.depth.width, rt.depth.height, VK_FORMAT_D32_SFLOAT,
                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                      VK_IMAGE_ASPECT_DEPTH_BIT)) {
