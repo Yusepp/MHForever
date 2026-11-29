@@ -3,6 +3,7 @@
 // True 2D GPU Navier-Stokes Ground-Fog Solver — Stage 2:
 // - Fedkiw, Stam, Jensen (SIGGRAPH 2001) Vorticity Confinement (re-energizes crisp curling eddies!)
 // - Computes velocity divergence (div u) for Stage 3 Jacobi pressure projection.
+// - Uses a 12x12 cooperative LDS velocity tile (11x fewer global texture fetches than naive 25-tap).
 // Inputs:  binding 0 = writeonly u_state_out (RGBA16F: RG = vel_vort, B = density, A = |omega|)
 //          binding 1 = writeonly u_div_out   (RG16F:   R = 0, G = div_u)
 //          binding 2 = sampler2D u_state_in  (RGBA16F: advected vel + density)
@@ -15,49 +16,54 @@ layout(set = 0, binding = 2) uniform sampler2D u_state_in;
 
 const int kN = 256;
 
-float sample_curl(ivec2 c) {
-    ivec2 cL = clamp(c + ivec2(-1, 0), ivec2(0), ivec2(kN - 1));
-    ivec2 cR = clamp(c + ivec2( 1, 0), ivec2(0), ivec2(kN - 1));
-    ivec2 cD = clamp(c + ivec2( 0,-1), ivec2(0), ivec2(kN - 1));
-    ivec2 cU = clamp(c + ivec2( 0, 1), ivec2(0), ivec2(kN - 1));
-    float vR = texelFetch(u_state_in, cR, 0).g;
-    float vL = texelFetch(u_state_in, cL, 0).g;
-    float uU = texelFetch(u_state_in, cU, 0).r;
-    float uD = texelFetch(u_state_in, cD, 0).r;
+shared vec2 s_vel[12][12];
+
+float lds_curl(ivec2 lc) {
+    float vR = s_vel[lc.y][lc.x + 1].y;
+    float vL = s_vel[lc.y][lc.x - 1].y;
+    float uU = s_vel[lc.y + 1][lc.x].x;
+    float uD = s_vel[lc.y - 1][lc.x].x;
     return 0.5 * ((vR - vL) - (uU - uD));
 }
 
 void main() {
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+    uint tid = gl_LocalInvocationIndex;
+    for (uint idx = tid; idx < 144u; idx += 64u) {
+        int lx = int(idx % 12u);
+        int ly = int(idx / 12u);
+        ivec2 gc = clamp(base + ivec2(lx, ly), ivec2(0), ivec2(kN - 1));
+        s_vel[ly][lx] = texelFetch(u_state_in, gc, 0).rg;
+    }
+    barrier();
+
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= kN || gid.y >= kN) return;
 
-    vec4 sC = texelFetch(u_state_in, gid, 0);
-    ivec2 cL = clamp(gid + ivec2(-1, 0), ivec2(0), ivec2(kN - 1));
-    ivec2 cR = clamp(gid + ivec2( 1, 0), ivec2(0), ivec2(kN - 1));
-    ivec2 cD = clamp(gid + ivec2( 0,-1), ivec2(0), ivec2(kN - 1));
-    ivec2 cU = clamp(gid + ivec2( 0, 1), ivec2(0), ivec2(kN - 1));
+    ivec2 lc = ivec2(gl_LocalInvocationID.xy) + ivec2(2);
+    float density = texelFetch(u_state_in, gid, 0).b;
+    vec2 vel_c = s_vel[lc.y][lc.x];
 
     // Fedkiw (2001) Vorticity Confinement: N = grad(|omega|) / |grad(|omega|)|, f = eps * (N x omega).
-    float wC = sample_curl(gid);
-    float wL = abs(sample_curl(cL));
-    float wR = abs(sample_curl(cR));
-    float wD = abs(sample_curl(cD));
-    float wU = abs(sample_curl(cU));
+    float wC = lds_curl(lc);
+    float wL = abs(lds_curl(lc + ivec2(-1, 0)));
+    float wR = abs(lds_curl(lc + ivec2( 1, 0)));
+    float wD = abs(lds_curl(lc + ivec2( 0,-1)));
+    float wU = abs(lds_curl(lc + ivec2( 0, 1)));
 
     vec2 grad = 0.5 * vec2(wR - wL, wU - wD);
     float glen = length(grad) + 1e-5;
     vec2 N = grad / glen;
-    // Confinement strength eps = 2.6 * dt (~0.085) gives lively, crisp rolling smoke curls!
     vec2 f_conf = vec2(N.y, -N.x) * (wC * 0.085);
-    vec2 vel = clamp(sC.rg + f_conf, vec2(-80.0), vec2(80.0));
+    vec2 vel = clamp(vel_c + f_conf, vec2(-80.0), vec2(80.0));
 
     // Velocity divergence for incompressible pressure solve (Harris GPU Gems Ch. 38).
-    vec2 uL = texelFetch(u_state_in, cL, 0).rg;
-    vec2 uR = texelFetch(u_state_in, cR, 0).rg;
-    vec2 uD = texelFetch(u_state_in, cD, 0).rg;
-    vec2 uU = texelFetch(u_state_in, cU, 0).rg;
+    vec2 uL = s_vel[lc.y][lc.x - 1];
+    vec2 uR = s_vel[lc.y][lc.x + 1];
+    vec2 uD = s_vel[lc.y - 1][lc.x];
+    vec2 uU = s_vel[lc.y + 1][lc.x];
     float div = 0.5 * ((uR.x - uL.x) + (uU.y - uD.y));
 
-    imageStore(u_state_out, gid, vec4(vel, sC.b, abs(wC)));
+    imageStore(u_state_out, gid, vec4(vel, density, abs(wC)));
     imageStore(u_div_out,   gid, vec4(0.0, div, 0.0, 0.0));
 }

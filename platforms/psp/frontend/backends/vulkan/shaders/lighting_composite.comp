@@ -751,8 +751,9 @@ void main() {
             dens_scale *= cliff_fade;
 
             // Vary the crest gently across the basin using a stationary world-space sample.
+            float inv_ray_y = 1.0 / ray_w.y;
             if (nslot != 0u && dens_scale > 0.005) {
-                float floor_t = (floor_y - cam_w.y) / ray_w.y;
+                float floor_t = (floor_y - cam_w.y) * inv_ray_y;
                 if (floor_t > 28.0 && floor_t < 4800.0) {
                     vec2 floor_xz = (cam_w + ray_w * floor_t).xz;
                     float crest = sample_vapor_noise(nslot, lsamp, vec3(floor_xz * 0.0015, 0.37));
@@ -764,10 +765,11 @@ void main() {
             vec3 g_scatter = vec3(0.0);
             float g_trans = 1.0;
 
-            for (int pi = kPlanes - 1; pi >= 0 && dens_scale > 0.005; --pi) {
+            if (dens_scale > 0.005) {
+            for (int pi = kPlanes - 1; pi >= 0; --pi) {
                 float lf = (float(pi) + 0.5) / float(kPlanes);
                 float plane_y = floor_y + 6.0 + lf * max_h_cm;
-                float t_k = (plane_y - cam_w.y) / ray_w.y;
+                float t_k = (plane_y - cam_w.y) * inv_ray_y;
 
                 // True 3D depth occlusion against walls, hills, rocks, trees, and the hunter's body!
                 if (t_k <= 28.0 || t_k >= max_t || t_k > 4800.0) continue;
@@ -821,6 +823,7 @@ void main() {
                     g_trans *= (1.0 - alpha);
                     if (g_trans < 0.14) break;
                 }
+            }
             }
             col_lin = col_lin * g_trans + g_scatter;
         }

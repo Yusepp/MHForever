@@ -721,7 +721,7 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
     VkDescriptorSet inj_sets[2] = {bindless_set, inject_sets_[cur]};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, inject_pipe_layout_, 0, 2, inj_sets, 0, nullptr);
     vkCmdPushConstants(cmd, inject_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(inject_bda), &inject_bda);
-    vkCmdDispatch(cmd, (kWidth + 7u) / 8u, (kHeight + 7u) / 8u, kDepth);
+    vkCmdDispatch(cmd, (kWidth + 7u) / 8u, (kHeight + 1u) / 2u, (kDepth + 3u) / 4u);
 
     trans(scatter_vol_[cur], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     trans(integ_vol_,        VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);

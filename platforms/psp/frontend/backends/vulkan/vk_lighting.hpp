@@ -350,6 +350,7 @@ private:
     VmaAllocation noise3d_stage_alloc_ = VK_NULL_HANDLE;
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
+    std::uint64_t exposure_last_frame_ = UINT64_MAX;
     std::array<Target2D, 2> taa_hist_{}; // full-res RGBA8 ping-pong TAA history
     int taa_hist_idx_ = 0;
     bool taa_hist_valid_ = false;

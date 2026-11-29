@@ -68,7 +68,8 @@ public:
                     const std::vector<RtVertex> &static_verts,
                     const std::vector<RtStaticBatch> &static_batches,
                     const std::vector<RtVertex> &dyn_verts,
-                    const float view_mat[16]);
+                    const float view_mat[16],
+                    bool check_static = true);
 
     // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis).
     bool trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,

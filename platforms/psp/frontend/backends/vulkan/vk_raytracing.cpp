@@ -247,7 +247,8 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                                   const std::vector<RtVertex> &static_verts,
                                   const std::vector<RtStaticBatch> &static_batches,
                                   const std::vector<RtVertex> &dyn_verts,
-                                  const float view_mat[16]) {
+                                  const float view_mat[16],
+                                  bool check_static) {
     if (!ready()) return false;
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
     last_slot_ = fs;
@@ -273,6 +274,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
         has_last_cam_ = true;
     }
 
+    if (check_static) {
     if (static_verts.size() < 3u) {
         if (++empty_static_frames_ >= 6u) {
             reset_zone_cache();
@@ -308,6 +310,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
             }
         }
         if (added_any) ++zone_static_gen_;
+    }
     }
 
     // 1. Static zone BLAS: rebuild into a guaranteed GPU-idle slot ONLY when a brand-new chunk enters the zone!

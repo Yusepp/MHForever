@@ -4439,7 +4439,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
             const std::vector<vk::RtVertex> &dyn_ref =
                 !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
             rt_shadows_.update_bvh(f.cmd, ctx_, frame_slot_, blend_older_.rt_static_verts,
-                                   blend_older_.rt_static_batches, dyn_ref, interp_view.data());
+                                   blend_older_.rt_static_batches, dyn_ref, interp_view.data(), phase <= 0.0f);
             sun_shadows_.invalidate();
         } else if (phase <= 0.0f) {
             rt_shadows_.invalidate();

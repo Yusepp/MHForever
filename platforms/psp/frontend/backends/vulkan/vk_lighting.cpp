@@ -1683,11 +1683,15 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         queue_to_general(ssgi_blur_tex_.image);
     }
     if (want_fxaa) queue_to_general(lit_tmp_tex_.image);
-    push_barrier(exposure_tex_.image,
-                 exposure_initialized_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
-                 VK_IMAGE_LAYOUT_GENERAL,
-                 exposure_initialized_ ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0,
-                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    // Step adaptive eye exposure once per 30 Hz game frame (framerate-consistent adaptation speed at 30/60/120/180 Hz!).
+    const bool run_exposure = !exposure_initialized_ || exposure_reset_ || (in.frame_index != exposure_last_frame_);
+    if (run_exposure) {
+        push_barrier(exposure_tex_.image,
+                     exposure_initialized_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_GENERAL,
+                     exposure_initialized_ ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0,
+                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    }
     flush_barriers();
 
     // True 3D Froxel Volumetric Fog (160x90x64 RGBA16F): world-locked vapor + directional self-shadowing +
@@ -1792,7 +1796,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (run_2d_vol)     run_pass(vol_pipe_, vol_set_, vol_tex_.w, vol_tex_.h, kPassVol);
     if (need_bloom_src) run_pass(bloom_pipe_, bloom_set_, bloom_tex_.w, bloom_tex_.h, kPassBloom);
     if (want_ssgi)      run_pass(ssgi_pipe_, ssgi_set_, ssgi_tex_.w, ssgi_tex_.h, kPassSsgi);
-    {
+    if (run_exposure) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, exposure_pipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 1, 1, &exposure_set_, 0, nullptr);
         const VkDeviceAddress addr = params_bda + kPassExposure * sizeof(LightingComputeParams);
@@ -1800,13 +1804,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         vkCmdDispatch(cmd, 1u, 1u, 1u);
         exposure_initialized_ = true;
         exposure_reset_ = false;
+        exposure_last_frame_ = in.frame_index;
     }
 
-    // Stage 2: Bilateral GTAO/ContactShadow denoise + Kawase Bloom/SSGI blur + 4x2 dynamic flash.
+    // Stage 2: Bilateral GTAO/ContactShadow denoise + Kawase Bloom/SSGI blur.
     if (need_gtao_pass) queue_to_read(gtao_tex_.image);
     if (need_bloom_src) queue_to_read(bloom_tex_.image);
     if (want_ssgi)      queue_to_read(ssgi_tex_.image);
-    queue_to_read(exposure_tex_.image);
+    if (run_exposure)   queue_to_read(exposure_tex_.image);
     flush_barriers();
     if (need_gtao_pass) run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.w, gtao_blur_tex_.h, kPassGtaoDenoise);
     if (want_bloom)     run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.w, bloom_blur_tex_.h, kPassBloomBlur);

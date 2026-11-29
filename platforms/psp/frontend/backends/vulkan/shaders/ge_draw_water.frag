@@ -302,7 +302,8 @@ void main() {
         N_water = normalize(vec3(Np.x, -Np.y, Np.z));
         if (dot(N_water, U) < 0.0) N_water = U;
     } else {
-        vec3 T = normalize(cross(U, vec3(0.0, 0.0, 1.0)));
+        vec3 ref_axis = (abs(U.z) > 0.96) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+        vec3 T = normalize(cross(U, ref_axis));
         vec3 B = normalize(cross(T, U));
         N_water = normalize(U - T * slope.x - B * slope.y);
     }
@@ -349,11 +350,12 @@ void main() {
                         vec2 mid_uv = (qmid.xy / (mid_z * inv_proj)) * 0.5 + 0.5;
                         ivec2 mid_ip = clamp(ivec2(mid_uv * bg_vp), ivec2(0), bg_max);
                         float mid_d = texelFetch(u_textures[bg_dep_slot], mid_ip, 0).r;
-                        if (mid_d < 0.99998 && mid_z > linear_eye_z(wf, mid_d)) {
+                        float mid_scene_z = (mid_d < 0.99998) ? linear_eye_z(wf, mid_d) : 1e9;
+                        if (mid_d < 0.99998 && mid_z > mid_scene_z) {
                             hi = mid;
                             sample_uv = mid_uv;
                             sample_ip = mid_ip;
-                            scene_z = linear_eye_z(wf, mid_d);
+                            scene_z = mid_scene_z;
                             delta = mid_z - scene_z;
                         } else {
                             lo = mid;
@@ -380,6 +382,29 @@ void main() {
     }
 
     float reflection_weight = clamp(fresnel * ssr_conf, 0.0, 0.82);
+
+    if (cutout_puddle) {
+        // Inside an alpha-cutout puddle hole: blend dynamic SSR reflections (hunter, monsters, pillars) + 3D ripples
+        // cleanly OVER the underlying static planar reflection; discard misses so the underlying mirror stays untouched!
+        if (reflection_weight <= 0.005 && ripple_crest <= 0.008) discard;
+        vec3 puddle_lin = ssr_col;
+        if (ripple_crest > 0.008) {
+            vec3 ring_col = mix(vec3(0.32, 0.36, 0.39), wf.sky_horizon.rgb * 0.90, 0.40);
+            puddle_lin = mix(puddle_lin, ring_col * 1.4, clamp(ripple_crest * 0.85, 0.0, 1.0));
+        }
+        vec3 puddle_srgb = linear_to_srgb(clamp(puddle_lin, vec3(0.0), vec3(1.0)));
+        if ((p.tex_func_bits & 0x80u) != 0u) {
+            float f = clamp(v_fog, 0.0, 1.0);
+            if (p.jitter_and_lod.w > 0.5) f = smoothstep(0.0, 0.08, f);
+            puddle_srgb = mix(p.fog_and_zmin.rgb, puddle_srgb, f);
+        }
+        float puddle_a = clamp(reflection_weight * 1.25 + ripple_crest * 0.75, 0.0, 0.88) * hole_mask;
+        o_color = vec4(puddle_srgb, puddle_a);
+        uint pa4 = uint(puddle_a * 15.0 + 0.5);
+        o_mat_id = (2u) | (pa4 << 4u);
+        return;
+    }
+
     // Night / stormy rain mood: mute bright daytime tropical turquoise into stormy slate-grey / muddy coastal tones.
     vec3 base_water_lin = orig_lin;
     if (wf.storm_night_mood > 0.01) {
@@ -403,28 +428,6 @@ void main() {
             f = smoothstep(0.0, 0.08, f);
         }
         out_srgb = mix(p.fog_and_zmin.rgb, out_srgb, f);
-    }
-
-    if (cutout_puddle) {
-        // Inside an alpha-cutout puddle hole: blend dynamic SSR reflections (hunter, monsters, pillars) + 3D ripples
-        // cleanly OVER the underlying static planar reflection; discard misses so the underlying mirror stays untouched!
-        if (reflection_weight <= 0.005 && ripple_crest <= 0.008) discard;
-        vec3 puddle_lin = ssr_col;
-        if (ripple_crest > 0.008) {
-            vec3 ring_col = mix(vec3(0.32, 0.36, 0.39), wf.sky_horizon.rgb * 0.90, 0.40);
-            puddle_lin = mix(puddle_lin, ring_col * 1.4, clamp(ripple_crest * 0.85, 0.0, 1.0));
-        }
-        vec3 puddle_srgb = linear_to_srgb(clamp(puddle_lin, vec3(0.0), vec3(1.0)));
-        if ((p.tex_func_bits & 0x80u) != 0u) {
-            float f = clamp(v_fog, 0.0, 1.0);
-            if (p.jitter_and_lod.w > 0.5) f = smoothstep(0.0, 0.08, f);
-            puddle_srgb = mix(p.fog_and_zmin.rgb, puddle_srgb, f);
-        }
-        float puddle_a = clamp(reflection_weight * 1.25 + ripple_crest * 0.75, 0.0, 0.88) * hole_mask;
-        o_color = vec4(puddle_srgb, puddle_a);
-        uint pa4 = uint(puddle_a * 15.0 + 0.5);
-        o_mat_id = (2u) | (pa4 << 4u);
-        return;
     }
 
     // Smooth shoreline feathering via MHFU's vertex alpha: 0 at dry sand -> 1 across the water body.

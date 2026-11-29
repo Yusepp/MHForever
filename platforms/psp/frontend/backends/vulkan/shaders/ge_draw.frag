@@ -304,7 +304,6 @@ void main() {
         if (kSpecProcMat != 0u && kSpecTextured != 0u && ((p.pbr_slots.w & 0x400u) != 0u) && mat_id == 4u && p.pbr_slots.y == 0u) {
             vec3 N = (v_has_normal > 0.5) ? normalize(v_normal) : vec3(0.0, 0.0, 1.0);
             vec3 V = vec3(0.0, 0.0, 1.0);
-            float ndotv = clamp(dot(N, V), 0.05, 1.0);
             float luma = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
             // Keep bright powdery frost/snow dust matte; give bare translucent ice full parallax depth & sheen.
             float bare_ice = (1.0 - smoothstep(0.62, 0.88, luma)) * smoothstep(0.04, 0.18, luma);
@@ -334,38 +333,37 @@ void main() {
                 N_micro = normalize(N - Tn * (gx * 0.58) - Bn * (gy * 0.58));
             }
 
-            // Three refracted virtual depth layers of the real KHD texture with Beer-Lambert glacial absorption
-            // plus subtle physical RGB chromatic dispersion (IOR 1.307..1.314) on the deepest interior layer.
-            vec3 t_d1 = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                v_uv + par_uv * 0.35, p.jitter_and_lod.z).rgb * v_color.rgb;
-            vec3 t_d2 = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                v_uv + par_uv * 0.75, p.jitter_and_lod.z).rgb * v_color.rgb;
-            float t_d3r = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                  v_uv + par_uv * 1.16, p.jitter_and_lod.z).r * v_color.r;
-            float t_d3g = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                  v_uv + par_uv * 1.24, p.jitter_and_lod.z).g * v_color.g;
-            float t_d3b = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                  v_uv + par_uv * 1.32, p.jitter_and_lod.z).b * v_color.b;
-            vec3 t_d3 = vec3(t_d3r, t_d3g, t_d3b);
-            vec3 interior = t_d1 * vec3(0.66, 0.90, 0.99) * 0.48
-                          + t_d2 * vec3(0.36, 0.78, 0.96) * 0.32
-                          + t_d3 * vec3(0.14, 0.56, 0.86) * 0.20;
+            // Three refracted virtual depth layers + Voronoi stress veins (skipped on opaque powdery frost where bare_ice == 0).
+            if (bare_ice > 0.005) {
+                vec3 t_d1 = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                    v_uv + par_uv * 0.35, p.jitter_and_lod.z).rgb * v_color.rgb;
+                vec3 t_d2 = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                    v_uv + par_uv * 0.75, p.jitter_and_lod.z).rgb * v_color.rgb;
+                float t_d3r = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                      v_uv + par_uv * 1.16, p.jitter_and_lod.z).r * v_color.r;
+                float t_d3g = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                      v_uv + par_uv * 1.24, p.jitter_and_lod.z).g * v_color.g;
+                float t_d3b = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                      v_uv + par_uv * 1.32, p.jitter_and_lod.z).b * v_color.b;
+                vec3 t_d3 = vec3(t_d3r, t_d3g, t_d3b);
+                vec3 interior = t_d1 * vec3(0.66, 0.90, 0.99) * 0.48
+                              + t_d2 * vec3(0.36, 0.78, 0.96) * 0.32
+                              + t_d3 * vec3(0.14, 0.56, 0.86) * 0.20;
 
-            // Domain-warped, sparse organic internal stress veins + delicate trapped air-bubble flecks (zero grid look).
-            vec2 warp = vec2(fbm2(v_uv * 2.4 + par_uv * 1.8),
-                             fbm2(v_uv * 2.4 + par_uv * 1.8 + vec2(5.2, 1.3))) - 0.5;
-            float patch_m = smoothstep(0.46, 0.78, fbm2(v_uv * 1.5 + par_uv * 2.2));
-            float cd1 = voronoi_crack_dist(v_uv * 4.2 + par_uv * 3.5 + warp * 1.65, 0.0);
-            float cd2 = voronoi_crack_dist(v_uv * 7.8 + par_uv * 6.5 - warp * 1.35 + vec2(3.7, 8.1), 0.0);
-            float crack1 = (1.0 - smoothstep(0.008, 0.055, cd1)) * patch_m;
-            float crack2 = (1.0 - smoothstep(0.008, 0.050, cd2)) * patch_m;
-            float bubbles = smoothstep(0.78, 0.95, fbm2(v_uv * 24.0 + par_uv * 9.0 + warp * 0.6));
-            interior += vec3(0.62, 0.90, 1.00) * (crack1 * 0.09)
-                      + vec3(0.28, 0.74, 0.96) * (crack2 * 0.07)
-                      + vec3(0.74, 0.93, 1.00) * (bubbles * 0.06);
+                vec2 warp = vec2(fbm2(v_uv * 2.4 + par_uv * 1.8),
+                                 fbm2(v_uv * 2.4 + par_uv * 1.8 + vec2(5.2, 1.3))) - 0.5;
+                float patch_m = smoothstep(0.46, 0.78, fbm2(v_uv * 1.5 + par_uv * 2.2));
+                float cd1 = voronoi_crack_dist(v_uv * 4.2 + par_uv * 3.5 + warp * 1.65, 0.0);
+                float cd2 = voronoi_crack_dist(v_uv * 7.8 + par_uv * 6.5 - warp * 1.35 + vec2(3.7, 8.1), 0.0);
+                float crack1 = (1.0 - smoothstep(0.008, 0.055, cd1)) * patch_m;
+                float crack2 = (1.0 - smoothstep(0.008, 0.050, cd2)) * patch_m;
+                float bubbles = smoothstep(0.78, 0.95, fbm2(v_uv * 24.0 + par_uv * 9.0 + warp * 0.6));
+                interior += vec3(0.62, 0.90, 1.00) * (crack1 * 0.09)
+                          + vec3(0.28, 0.74, 0.96) * (crack2 * 0.07)
+                          + vec3(0.74, 0.93, 1.00) * (bubbles * 0.06);
 
-            // Composite translucent interior underneath surface frost without altering c.a.
-            c.rgb = mix(c.rgb, interior, bare_ice * 0.42);
+                c.rgb = mix(c.rgb, interior, bare_ice * 0.42);
+            }
 
             // Dual-lobe OpenPBR/Frostbite glazed ice specular + Schlick dielectric Fresnel (F0 = 0.018):
             // sharp clearcoat glint on bare polished black ice + broad soft frosted sheen on textured ridges.
