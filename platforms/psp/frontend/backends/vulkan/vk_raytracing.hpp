@@ -129,6 +129,12 @@ private:
     VkAccelerationStructureKHR tlas_[kRingSlots]{};
     GpuBuf tlas_buf_[kRingSlots]{};
     GpuBuf inst_buf_[kRingSlots]{};
+    bool ensure_scratch(const Context &ctx, GpuBuf &scratch, VkDeviceSize bytes);
+    struct RetiredScratch {
+        GpuBuf buffer;
+        std::uint64_t timeline;
+    };
+    std::vector<RetiredScratch> retired_scratch_;
     GpuBuf scratch_buf_[kRingSlots]{};
     bool tlas_valid_[kRingSlots]{};
     bool rt_desc_dirty_[kRingSlots]{true, true};
