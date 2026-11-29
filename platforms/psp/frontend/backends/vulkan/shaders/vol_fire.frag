@@ -130,6 +130,8 @@ vec2 fireSample(vec3 p, float t, float seed) {
     float f3 = plumeField(pw, vec2(-0.14, -0.36), 0.84, 0.82);
     float f4 = plumeField(pw, vec2( 0.26, -0.28), 0.72, 0.76);
     float shape = max(max(max(f0, f1), max(f2, f3)), f4);
+    // Early-out in empty outer bounding-box regions: max noise boost cannot lift raw above 0.24 when shape < -0.52.
+    if (shape < -0.52) return vec2(0.0);
 
     // High-frequency ridged 3D turbulence carves sharp, fiery MHFU-style flame licks & forked tips!
     vec3 qt = pw * vec3(5.6, 2.8, 5.6) + vec3(seed * 5.7, -t * 6.8, seed * 3.1);
@@ -186,7 +188,8 @@ vec3 fireColorLinear(float heat) {
 }
 
 vec2 intersectBox(vec3 ro, vec3 rd) {
-    vec3 inv_rd = 1.0 / (rd + sign(rd) * 1e-6);
+    vec3 safe_rd = mix(rd - 1e-6, rd + 1e-6, greaterThanEqual(rd, vec3(0.0)));
+    vec3 inv_rd = 1.0 / safe_rd;
     vec3 lo = vec3(-1.0, 0.0, -1.0);
     vec3 hi = vec3( 1.0, 2.5,  1.0);
     vec3 a = (lo - ro) * inv_rd;

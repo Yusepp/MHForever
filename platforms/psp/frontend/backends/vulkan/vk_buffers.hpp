@@ -16,6 +16,8 @@ struct MappedRingBuffer {
     std::uint8_t *mapped = nullptr;
     std::size_t capacity = 0;
     std::size_t offset = 0;
+    std::size_t peak = 0;
+    std::uint32_t failures = 0;
 
     bool create(const Context &ctx, std::size_t bytes, VkBufferUsageFlags usage);
     void destroy(const Context &ctx);

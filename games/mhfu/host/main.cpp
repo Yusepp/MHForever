@@ -1691,7 +1691,7 @@ int main(int argc, char **argv) {
     // The projected shadows (enhancement): --projected-shadows turns them on, --no-whole-map-shadows leaves only the hunter and
     // monsters casting, --shadow-quality 0..2 (low by default), --shadow-darkness 0..100 (50: as each zone was tuned).
     bool projected_shadows = false, whole_map_shadows = true, enhanced_lighting = false;
-    std::uint32_t vulkan_effects_mask = 0xBFFFu;
+    std::uint32_t vulkan_effects_mask = 0x3BFFFu;
     int aa_mode = 1; // 0=Off, 1=FXAA, 2=MSAA 4x, 3=TAA
     int shadow_quality = 0, shadow_darkness = 50;
     bool true_weapon_values = false; // --true-weapon-values: menus show attack and element without display multipliers
@@ -1742,7 +1742,7 @@ int main(int argc, char **argv) {
         else if (a == "--enhanced-lighting") enhanced_lighting = true;
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;
         else if (a == "--vulkan-effects-mask" && i + 1 < argc)
-            vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & 0xFFFFu;
+            vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & 0x3FFFFu;
         else if (a == "--aa-mode" && i + 1 < argc)
             aa_mode = std::clamp(std::stoi(argv[++i]), 0, 3);
         else if (a == "--no-whole-map-shadows") whole_map_shadows = false;
@@ -2265,8 +2265,12 @@ int main(int argc, char **argv) {
                     return chosen;
                 };
                 const std::uint64_t now = rt->now_us();
-                // Publish semantic world-space dynamic lights (elemental hit flashes + boss auras) to Vulkan.
-                {
+                // Publish semantic world-space dynamic lights (elemental hit flashes + boss auras) to Vulkan
+                // throttled to 125 Hz (8 ms) matching MonsterTracker to avoid thousands of mutex locks/sec.
+                static std::uint64_t s_last_sem_us = 0u;
+                static std::uint32_t s_prev_sem_lights = 1u;
+                if (now - s_last_sem_us >= 8'000u) {
+                    s_last_sem_us = now;
                     mhf::psp::SemanticSceneFrame sem{};
                     const float t_sec = static_cast<float>(now % 60'000'000u) * 1e-6f;
                     {
@@ -2336,7 +2340,10 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    frontend.set_semantic_frame(sem);
+                    if (sem.light_count != 0u || s_prev_sem_lights != 0u) {
+                        frontend.set_semantic_frame(sem);
+                        s_prev_sem_lights = sem.light_count;
+                    }
                 }
                 const bool show_skip = g_skip_quest_clear_timer.load(std::memory_order_relaxed) && g_quest_timer_skip.can_skip();
                 if (g_monster_tracker.in_active_quest() || show_skip) {

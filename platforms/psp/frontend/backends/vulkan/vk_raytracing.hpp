@@ -41,7 +41,7 @@ static_assert(sizeof(RtShadowParams) == 144);
 
 class RayTracedShadows {
 public:
-    static constexpr int kRingSlots = 3; // matches VkBackend::kFramesInFlight
+    static constexpr int kRingSlots = 2; // matches VkBackend::kFramesInFlight
 
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
@@ -68,7 +68,8 @@ public:
                     const std::vector<RtVertex> &static_verts,
                     const std::vector<RtStaticBatch> &static_batches,
                     const std::vector<RtVertex> &dyn_verts,
-                    const float view_mat[16]);
+                    const float view_mat[16],
+                    bool check_static = true);
 
     // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis).
     bool trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -128,9 +129,16 @@ private:
     VkAccelerationStructureKHR tlas_[kRingSlots]{};
     GpuBuf tlas_buf_[kRingSlots]{};
     GpuBuf inst_buf_[kRingSlots]{};
+    bool ensure_scratch(const Context &ctx, GpuBuf &scratch, VkDeviceSize bytes);
+    struct RetiredScratch {
+        GpuBuf buffer;
+        std::uint64_t timeline;
+    };
+    std::vector<RetiredScratch> retired_scratch_;
+    VkDeviceSize scratch_alignment_ = 1;
     GpuBuf scratch_buf_[kRingSlots]{};
     bool tlas_valid_[kRingSlots]{};
-    bool rt_desc_dirty_[kRingSlots]{true, true, true};
+    bool rt_desc_dirty_[kRingSlots]{true, true};
     int last_slot_ = 0;
 
     VkImage out_img_ = VK_NULL_HANDLE;

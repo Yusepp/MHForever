@@ -41,10 +41,11 @@ namespace {
 using namespace gpu_common;
 
 constexpr int kFramesInFlight = 2;
-constexpr std::size_t kVertexRingBytes = 32u * 1024u * 1024u;
-constexpr std::size_t kParamsRingBytes = 8u * 1024u * 1024u;
-constexpr std::size_t kStagingRingBytes = 32u * 1024u * 1024u;
+constexpr std::size_t kVertexRingBytes = 16u * 1024u * 1024u;
+constexpr std::size_t kParamsRingBytes = 4u * 1024u * 1024u;
+constexpr std::size_t kStagingRingBytes = 16u * 1024u * 1024u;
 constexpr std::size_t kMaxCachedTextures = 8192u;
+constexpr std::size_t kMaxPackCacheEntries = 32768u;
 
 VkBlendFactor psp_blend_factor(std::uint32_t f, bool is_src, std::uint32_t fix, bool &uses_constant) noexcept {
     switch (f) {
@@ -187,8 +188,6 @@ struct DrawSetup {
     bool is_skinned = false;
     bool is_additive_vfx = false;
     bool soft_billboard = false;
-    std::uint8_t fire_tile_code = 0;
-    float fire_uv_bounds[4]{0.0f, 0.0f, 1.0f, 1.0f}; // umin, vmin, inv_du, inv_dv
 };
 
 struct FrameSlice {
@@ -248,7 +247,7 @@ private:
         constexpr std::uint32_t kNonFxaaMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
         return (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & kNonFxaaMask) != 0u;
     }
-    bool ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph);
+    bool ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color = true);
     bool ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa);
     static void get_taa_jitter(std::uint64_t idx, float &jx, float &jy) noexcept {
         static constexpr float kHalton23[8][2] = {
@@ -269,7 +268,7 @@ private:
     RenderTarget &ensure_target(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t min_h);
     void apply_state(const gpu::Ge &ge);
     void draw_batch();
-    void upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
+    bool upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
     void upload_overlay_if_needed();
     void submit_recorded_without_present();
     void maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w, std::uint32_t vis_h);
@@ -574,7 +573,7 @@ private:
 
     // Clean HUD-free internal-res killcam capture + async VRAM readback (fixes black quest-end killcam and
     // upgrades it to full internal resolution without HUD baked in, supporting both full-frame and tiled/striped draws).
-    static constexpr std::size_t kKillcamSlots = 12;
+    static constexpr std::size_t kKillcamSlots = 4;
     struct KillcamSlot {
         VkImageResource image;
         std::vector<std::uint32_t> thumb; // 480x272 RGBA8 reference for full-frame or sub-tile matching
@@ -608,11 +607,8 @@ private:
     vk::LightingFrameInput cur_light_in_{};
     vk::LightingFrameInput last_light_in_{};
     interpolation::Matrix cur_view_mat_{interpolation::identity()};
-    interpolation::Matrix last_view_mat_{interpolation::identity()};
     bool has_cur_view_mat_ = false;
-    bool has_last_view_mat_ = false;
     std::vector<SemanticPointLight> cur_vfx_lights_;
-    std::vector<SemanticPointLight> last_vfx_lights_;
     float batch_world_sum_[3]{0.0f, 0.0f, 0.0f};
     float batch_world_min_[3]{1e20f, 1e20f, 1e20f};
     float batch_world_max_[3]{-1e20f, -1e20f, -1e20f};
@@ -633,6 +629,7 @@ private:
 
     bool have_state_ = false;
     std::uint64_t last_state_gen_ = 0;
+    std::uint64_t last_cam_gen_ = 0;
     DrawKey state_key_{};
     DrawSetup setup_{};
     std::vector<GpuVertex> batch_;
@@ -704,6 +701,8 @@ private:
     };
 
     struct ProfStats {
+        unsigned dropped_vertex_batches = 0;
+        unsigned repeated_transform_frames = 0;
         unsigned water_enabled_frames = 0;
         unsigned water_batches = 0;
         unsigned reflection_replay_batches = 0;
@@ -929,20 +928,25 @@ void VkBackend::end_render_pass() {
     active_target_addr_ = UINT32_MAX;
 }
 
-bool VkBackend::ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph) {
+bool VkBackend::ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color) {
     if (!ctx_.caps.msaa_4x || pw == 0 || ph == 0) return false;
-    if (msaa_color_.image != VK_NULL_HANDLE && msaa_color_.width == pw && msaa_color_.height == ph &&
-        msaa_depth_.image != VK_NULL_HANDLE && msaa_depth_.width == pw && msaa_depth_.height == ph) {
-        return true;
+    if (msaa_depth_.image == VK_NULL_HANDLE || msaa_depth_.width != pw || msaa_depth_.height != ph) {
+        retire_image(msaa_depth_);
+        if (!msaa_depth_.create(ctx_, nullptr, pw, ph, VK_FORMAT_D32_SFLOAT,
+                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, 1,
+                                VK_SAMPLE_COUNT_4_BIT)) {
+            return false;
+        }
     }
-    retire_image(msaa_color_);
-    retire_image(msaa_depth_);
-    return msaa_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
-                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                              VK_SAMPLE_COUNT_4_BIT) &&
-           msaa_depth_.create(ctx_, nullptr, pw, ph, VK_FORMAT_D32_SFLOAT,
-                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, 1,
-                              VK_SAMPLE_COUNT_4_BIT);
+    if (need_color && (msaa_color_.image == VK_NULL_HANDLE || msaa_color_.width != pw || msaa_color_.height != ph)) {
+        retire_image(msaa_color_);
+        if (!msaa_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                                VK_SAMPLE_COUNT_4_BIT)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa) {
@@ -965,7 +969,7 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need
         }
     }
     if (need_msaa) {
-        if (!ensure_msaa_targets(pw, ph)) return false;
+        if (!ensure_msaa_targets(pw, ph, false)) return false;
         if (msaa_hdr_color_.image == VK_NULL_HANDLE || msaa_hdr_color_.width != pw || msaa_hdr_color_.height != ph) {
             retire_image(msaa_hdr_color_);
             if (!msaa_hdr_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -1052,13 +1056,31 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
     return rt;
 }
 
+// Separate dynamic rendering instances need an explicit dependency even
+// when their attachment layouts stay the same.
+static void sync_rendering_attachments(VkCommandBuffer cmd) {
+    constexpr auto stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    constexpr auto writes = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    constexpr auto reads = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    const VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+                                   stages, writes, stages, reads | writes};
+    const VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr,
+                                      VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dependency);
+}
+
 void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr) {
     ensure_recording();
-    if (use_msaa && !ensure_msaa_targets(rt.color.width, rt.color.height)) {
+    if (use_msaa && !ensure_msaa_targets(rt.color.width, rt.color.height, !use_hdr)) {
         use_msaa = false;
     }
     if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height, use_msaa)) {
         use_hdr = false;
+        if (use_msaa) use_msaa = ensure_msaa_targets(rt.color.width, rt.color.height, true);
     }
     if (in_render_pass_ && active_target_addr_ == rt.address && active_pass_msaa_ == use_msaa &&
         active_pass_hdr_ == use_hdr) {
@@ -1068,9 +1090,11 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
 
     const bool first_use_color = (rt.color.layout == VK_IMAGE_LAYOUT_UNDEFINED);
     const bool first_use_depth = (rt.depth.layout == VK_IMAGE_LAYOUT_UNDEFINED);
-    transition_resource(rt.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    if (!use_hdr) {
+        transition_resource(rt.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
     transition_resource(rt.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
@@ -1172,6 +1196,7 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
     ri.pColorAttachments = color_atts.data();
     ri.pDepthAttachment = &depth_att;
 
+    sync_rendering_attachments(frames_[frame_slot_].cmd);
     vkCmdBeginRendering(frames_[frame_slot_].cmd, &ri);
     main_pass_state_.reset();
     VkDescriptorSet set0 = descriptors_.set();
@@ -1185,29 +1210,29 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
     rt.last_draw = frame_number_;
 }
 
-void VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels) {
+bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels) {
     ensure_recording();
     end_render_pass();
 
-    if (dst.image == VK_NULL_HANDLE || dst.width != w || dst.height != h) {
-        retire_image(dst);
-        if (!dst.create(ctx_, &descriptors_, w, h, VK_FORMAT_R8G8B8A8_UNORM,
-                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                        VK_IMAGE_ASPECT_COLOR_BIT)) {
-            return;
-        }
-    }
-
     const std::size_t bytes = static_cast<std::size_t>(w) * h * 4u;
     auto slice = frames_[frame_slot_].staging.allocate(bytes, 16);
-    if (!slice.ptr) {
-        // Never leave a newly created image in UNDEFINED layout while bound to a bindless slot.
-        if (dst.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            transition_resource(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (!slice.ptr) return false;
+
+    if (dst.image == VK_NULL_HANDLE || dst.width != w || dst.height != h) {
+        VkImageResource replacement;
+        if (!replacement.create(ctx_, &descriptors_, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT)) {
+            return false;
         }
-        return;
+        if (replacement.bindless_slot == 0) {
+            replacement.destroy_immediate(ctx_, &descriptors_);
+            return false;
+        }
+        retire_image(dst);
+        dst = replacement;
     }
+
     std::memcpy(slice.ptr, rgba_pixels, bytes);
 
     transition_resource(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1222,12 +1247,15 @@ void VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
 
     transition_resource(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return true;
 }
 
 void VkBackend::apply_state(const gpu::Ge &ge) {
     const std::uint64_t sgen = ge.state_generation();
-    // Only evaluate camera-facing billboard orientation on depth-tested, non-depth-writing blended draws;
-    // opaque 3D draws never split batches and hit the zero-cost sgen early-return!
+    const std::uint64_t cgen = ge.camera_generation();
+    // Fast path: neither GE register state nor world/view camera matrices changed since last triangle.
+    if (have_state_ && sgen == last_state_gen_ && cgen == last_cam_gen_) return;
+    // Only evaluate camera-facing billboard orientation on depth-tested, non-depth-writing blended draws.
     const bool soft_regs = (ge.reg(kAlphaBlendEnable) & 1u) != 0 && (ge.reg(kZTestEnable) & 1u) != 0 &&
                            (ge.reg(kZWriteDisable) & 1u) != 0;
     bool soft_billboard = false;
@@ -1241,6 +1269,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
         const float c2z2 = c2z * c2z;
         soft_billboard = (c2z2 > 1e-6f) && (c2xy2 < 0.01f * (c2xy2 + c2z2));
     }
+    last_cam_gen_ = cgen;
     if (have_state_ && sgen == last_state_gen_ && soft_billboard == setup_.soft_billboard) return;
 
     DrawKey key{};
@@ -1468,8 +1497,10 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                         entry.linear_override = (pfilter == textures::Filter::Linear);
                         entry.pending = pending;
                         entry.last_try_frame = frame_number_;
-                        pack_cache_[h] = entry;
-                        pit = pack_cache_.find(h);
+                        if (pack_cache_.size() >= kMaxPackCacheEntries) {
+                            pack_cache_.clear();
+                        }
+                        pit = pack_cache_.insert_or_assign(h, entry).first;
                     }
                     if (pit != pack_cache_.end() && pit->second.slot != 0) {
                         pack_slot = pit->second.slot;
@@ -1502,12 +1533,20 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                         auto it = textures_.find(h);
                         if (it == textures_.end()) {
                             if (textures_.size() >= kMaxCachedTextures) {
-                                auto oldest = textures_.begin();
-                                for (auto cur = textures_.begin(); cur != textures_.end(); ++cur) {
-                                    if (cur->second.last_used < oldest->second.last_used) oldest = cur;
+                                // Batch-evict the 64 oldest textures to amortize the O(N) scan by 64x.
+                                std::vector<std::pair<std::uint64_t, std::uint64_t>> ages;
+                                ages.reserve(textures_.size());
+                                for (const auto &[th, te] : textures_) {
+                                    ages.emplace_back(te.last_used, th);
                                 }
-                                retire_image(oldest->second.image);
-                                textures_.erase(oldest);
+                                const std::size_t evict_n = std::min<std::size_t>(64u, ages.size());
+                                std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(evict_n), ages.end());
+                                for (std::size_t ei = 0; ei < evict_n; ++ei) {
+                                    if (auto eit = textures_.find(ages[ei].second); eit != textures_.end()) {
+                                        retire_image(eit->second.image);
+                                        textures_.erase(eit);
+                                    }
+                                }
                             }
                             decode_buf_.resize(static_cast<std::size_t>(info.width) * info.height);
                             ge.decode_texture(decode_buf_.data());
@@ -1526,9 +1565,10 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                             } else {
                                 CachedTexture ct{};
                                 ct.last_used = frame_number_;
-                                upload_texture_2d(ct.image, info.width, info.height, decode_buf_.data());
-                                it = textures_.emplace(h, std::move(ct)).first;
-                                setup_.tex_slot = it->second.image.bindless_slot;
+                                if (upload_texture_2d(ct.image, info.width, info.height, decode_buf_.data())) {
+                                    it = textures_.emplace(h, std::move(ct)).first;
+                                    setup_.tex_slot = it->second.image.bindless_slot;
+                                }
                             }
                         } else {
                             it->second.last_used = frame_number_;
@@ -1546,7 +1586,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 bind.tex_data_hash = setup_.tex_data_hash;
                 bind.tex_clut_hash = setup_.tex_clut_hash;
                 std::copy_n(setup_.uv_xform, 4, bind.uv_xform);
-                frame_tex_cache_.emplace(param_key, bind);
+                if (bind.tex_slot != 0) frame_tex_cache_.emplace(param_key, bind);
             }
         }
     }
@@ -1626,14 +1666,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                               (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
                                LiveSettings::kVkEffectPbrMaterials) != 0u;
     dp.pbr_slots[3] = (!clear && !setup.through)
-                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u) |
-                             (static_cast<std::uint32_t>(setup.fire_tile_code & 3u) << 12u))
+                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u))
                           : 0u;
-    if (wtrace_.highlight_cave_layer && wtrace_.game_area == 69u && !clear && !setup.through &&
-        is_shown_target(setup.target) && setup.tex_data_hash == 0x9fb226a7u &&
-        setup.tex_clut_hash == 0xf852e614u) {
-        dp.pbr_slots[3] |= 0x100u;
-    }
     if (!reflection_replay && !clear && !setup.through && textured &&
         setup.material_id == static_cast<std::uint8_t>(MaterialClass::SplashAtlas) &&
         (R(kAlphaBlendEnable) & 1u) != 0 && (R(kBlendMode) & 0xFFFu) == 0x32u &&
@@ -1667,16 +1701,15 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
             dp.sun_dir_view[2] = sw[2];
         }
         dp.sun_dir_view[3] = lighting_.active_is_cave() ? 0.0f : 1.0f;
-    } else if (!clear && !setup.through && textured &&
-               static_cast<MaterialClass>(setup.material_id) == MaterialClass::Fire && setup.is_additive_vfx) {
-        std::copy_n(setup.fire_uv_bounds, 4, dp.sun_dir_view);
     }
     std::memcpy(pslice.ptr, &dp, sizeof(dp));
 
     vk::GePipelineKey pkey{};
     pkey.spec_clear = clear ? 1u : 0u;
     pkey.spec_textured = textured ? 1u : 0u;
-    pkey.spec_alpha_test = alpha_test ? 1u : 0u;
+    const auto mat_cls_draw = static_cast<MaterialClass>(setup.material_id);
+    const bool is_water_mat = (mat_cls_draw == MaterialClass::Water || mat_cls_draw == MaterialClass::ShallowWater);
+    pkey.spec_alpha_test = (alpha_test || is_water_mat) ? 1u : 0u;
     pkey.spec_zrange = zrange ? 1u : 0u;
     pkey.msaa_4x = msaa_4x ? 1u : 0u;
     pkey.hdr_3d = hdr_3d ? 1u : 0u;
@@ -1965,29 +1998,6 @@ void VkBackend::draw_batch() {
             water_params_addr = main_water_params_addr_;
         }
     }
-    setup_.fire_tile_code = 0u;
-    setup_.fire_uv_bounds[0] = 0.0f;
-    setup_.fire_uv_bounds[1] = 0.0f;
-    setup_.fire_uv_bounds[2] = 1.0f;
-    setup_.fire_uv_bounds[3] = 1.0f;
-    if (mat_cls == MaterialClass::Fire && setup_.is_additive_vfx && !clear && !setup_.through && !batch_.empty()) {
-        float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f;
-        for (const GpuVertex &v : batch_) {
-            const float u = v.u * setup_.uv_xform[0] + setup_.uv_xform[2];
-            const float vv = v.v * setup_.uv_xform[1] + setup_.uv_xform[3];
-            umin = std::min(umin, u);
-            umax = std::max(umax, u);
-            vmin = std::min(vmin, vv);
-            vmax = std::max(vmax, vv);
-        }
-        const float du = std::max(umax - umin, 1e-4f);
-        const float dv = std::max(vmax - vmin, 1e-4f);
-        setup_.fire_uv_bounds[0] = umin;
-        setup_.fire_uv_bounds[1] = vmin;
-        setup_.fire_uv_bounds[2] = 1.0f / du;
-        setup_.fire_uv_bounds[3] = 1.0f / dv;
-        setup_.fire_tile_code = (du <= 0.32f && dv <= 0.32f) ? 2u : ((du <= 0.56f && dv <= 0.56f) ? 1u : 0u);
-    }
     // When 120+ Hz frame-gen is actively presenting interp_rt_, skip rasterizing the discarded 5th pass
     // (clear, 3D, AND HUD) into main_rt so the CPU display list overlaps 100% in parallel with the GPU!
     // Also skip flat 2D crossed PSP flame quads when replaced by true 3D volumetric raymarched fire.
@@ -2058,6 +2068,7 @@ void VkBackend::draw_batch() {
         const std::size_t vbytes = batch_.size() * sizeof(GpuVertex);
         auto vslice = f.vertices.allocate(vbytes, 16);
         if (!vslice.ptr) {
+            if (prof_.enabled) ++prof_.dropped_vertex_batches;
             batch_.clear();
             return;
         }
@@ -2455,13 +2466,14 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
             batch_world_sum_[1] += v.world[1];
             batch_world_sum_[2] += v.world[2];
             // Convert GE world -> PSP eye -> true scene world space (matches fog_view / inv_view).
+            // Use cur_light_in_.fog_camera (safely snapshotted under semantic_mutex in draw_started()).
             float wx = v.world[0], wy = v.world[1], wz = v.world[2];
-            if (live_ && live_->scene_camera.valid) {
+            if (cur_light_in_.fog_camera.valid) {
                 const auto &vm = ge.view_matrix().m;
                 const float ex = vm[0] * wx + vm[3] * wy + vm[6] * wz + vm[9];
                 const float ey = vm[1] * wx + vm[4] * wy + vm[7] * wz + vm[10];
                 const float ez = vm[2] * wx + vm[5] * wy + vm[8] * wz + vm[11];
-                const auto &m = live_->scene_camera.world_to_eye;
+                const auto &m = cur_light_in_.fog_camera.world_to_eye;
                 const float dx = ex - m[12];
                 const float dy = ey - m[13];
                 const float dz = ez - m[14];
@@ -3129,6 +3141,7 @@ void VkBackend::upload_overlay_if_needed() {
     if (!overlay_) return;
     std::vector<std::uint32_t> pixels;
     int w = 0, h = 0;
+    std::uint64_t generation = 0;
     bool upload = false;
     {
         std::lock_guard lock(overlay_->mutex);
@@ -3141,12 +3154,13 @@ void VkBackend::upload_overlay_if_needed() {
             w = overlay_->width;
             h = overlay_->height;
             pixels = overlay_->pixels;
-            overlay_gen_ = overlay_->generation;
+            generation = overlay_->generation;
             upload = true;
         }
     }
-    if (upload && !pixels.empty()) {
-        upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pixels.data());
+    if (upload && !pixels.empty() &&
+        upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pixels.data())) {
+        overlay_gen_ = generation;
     }
 }
 
@@ -3288,6 +3302,7 @@ void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w
         put32be(png, crc32(body.data(), body.size()));
     };
 
+    vmaInvalidateAllocation(ctx_.allocator, stage_alloc, 0, VK_WHOLE_SIZE);
     const auto *rgba = static_cast<const std::uint8_t *>(stage_info.pMappedData);
     std::vector<std::uint8_t> raw;
     raw.reserve(static_cast<std::size_t>(h) * (static_cast<std::size_t>(w) * 3u + 1u));
@@ -3345,7 +3360,8 @@ void VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
 
     int pw = 0, ph = 0;
     SDL_GetWindowSizeInPixels(window_, &pw, &ph);
-    if (pw <= 0 || ph <= 0) {
+    const bool minimized = (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
+    if (minimized || pw <= 0 || ph <= 0) {
         submit_recorded_without_present();
         return;
     }
@@ -3565,8 +3581,18 @@ void VkBackend::apply_live_scale() {
         retire_image(msaa_depth_);
         retire_image(hdr_color_);
         retire_image(msaa_hdr_color_);
+        retire_image(mat_id_);
+        retire_image(msaa_mat_id_);
         retire_image(killcam_clean_);
         retire_image(killcam_staging_);
+        retire_image(killcam_pinned_.image);
+        killcam_pinned_.valid = false;
+        killcam_pinned_.thumb.clear();
+        for (auto &ks : killcam_slots_) {
+            retire_image(ks.image);
+            ks.valid = false;
+            ks.thumb.clear();
+        }
         lighting_.reset_taa_history();
         lighting_.reset_exposure();
         taa_have_prev_ = false;
@@ -3607,6 +3633,7 @@ bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVer
         VmaAllocationCreateInfo vaci{};
         vaci.usage = VMA_MEMORY_USAGE_AUTO;
         vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         VmaAllocationInfo rinfo{};
         if (vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &dst.buf, &dst.alloc, &rinfo) != VK_SUCCESS) {
             dst = SnapRawBuf{};
@@ -3628,9 +3655,6 @@ void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
     if (soft_depth_copy_.image == VK_NULL_HANDLE ||
         soft_depth_copy_.width != rt.depth.width || soft_depth_copy_.height != rt.depth.height) {
         retire_image(soft_depth_copy_);
-        retire_image(water_bg_color_);
-        retire_image(water_bg_depth_);
-        retire_image(water_replay_mat_);
         if (!soft_depth_copy_.create(ctx_, &descriptors_, rt.depth.width, rt.depth.height, VK_FORMAT_D32_SFLOAT,
                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                      VK_IMAGE_ASPECT_DEPTH_BIT)) {
@@ -4076,6 +4100,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
     const std::size_t ndraws = blend_older_.summaries.size();
     auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
     if (!tslice.ptr) {
+        if (prof_.enabled) ++prof_.repeated_transform_frames;
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_);
         return;
     }
@@ -4239,8 +4264,10 @@ void VkBackend::render_interpolated_subframe(float phase) {
 
     // 3. Render interpolated 3D + 2D batches into interp_rt_ via Dynamic Rendering.
     const int aa = effective_aa_mode();
-    bool pass_msaa = (aa == LiveSettings::kAaMsaa4x) && ensure_msaa_targets(pw, ph);
-    bool pass_hdr = want_enhanced_3d_hdr() && ensure_hdr_targets(pw, ph, pass_msaa);
+    const bool want_hdr = want_enhanced_3d_hdr();
+    bool pass_msaa = (aa == LiveSettings::kAaMsaa4x) && ensure_msaa_targets(pw, ph, !want_hdr);
+    bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph, pass_msaa);
+    if (want_hdr && !pass_hdr && pass_msaa) pass_msaa = ensure_msaa_targets(pw, ph, true);
     const bool use_taa = (aa == LiveSettings::kAaTaa);
 
     float taa_jitter_ndc[2]{0.0f, 0.0f};
@@ -4400,7 +4427,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
             const std::vector<vk::RtVertex> &dyn_ref =
                 !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
             rt_shadows_.update_bvh(f.cmd, ctx_, frame_slot_, blend_older_.rt_static_verts,
-                                   blend_older_.rt_static_batches, dyn_ref, interp_view.data());
+                                   blend_older_.rt_static_batches, dyn_ref, interp_view.data(), phase <= 0.0f);
             sun_shadows_.invalidate();
         } else if (phase <= 0.0f) {
             rt_shadows_.invalidate();
@@ -4408,31 +4435,50 @@ void VkBackend::render_interpolated_subframe(float phase) {
         }
     }
 
-    transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    if (!pass_hdr) {
+        transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
     transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+    // If MSAA 4x is active and no mid-pass snapshot (soft particles or forward water) will suspend & resume
+    // this render pass, discard the 4x multisample tile after hardware resolve to save ~16-64 MB/subframe writeback!
+    bool msaa_needs_store = false;
+    if (pass_msaa) {
+        for (const auto &rb : blend_older_.batches) {
+            if (rb.setup.soft_billboard ||
+                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::Water ||
+                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::ShallowWater ||
+                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::CutoutPuddle) {
+                msaa_needs_store = true;
+                break;
+            }
+        }
+    }
+    const VkAttachmentStoreOp msaa_store_op =
+        (pass_msaa && !msaa_needs_store) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 
     std::array<VkRenderingAttachmentInfo, 2> color_atts{};
     color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_atts[0].storeOp = msaa_store_op;
     color_atts[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
 
     color_atts[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_atts[1].storeOp = msaa_store_op;
     color_atts[1].clearValue.color.uint32[0] = 0u;
 
     VkRenderingAttachmentInfo depth_att{};
     depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth_att.storeOp = msaa_store_op;
     depth_att.clearValue.depthStencil = {1.0f, 0u};
 
     if (pass_hdr) {
@@ -4493,6 +4539,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
 
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {pw, ph}}, 1, 0,
                        pass_hdr ? 2u : 1u, color_atts.data(), &depth_att, nullptr};
+    sync_rendering_attachments(f.cmd);
     vkCmdBeginRendering(f.cmd, &ri);
 
     // Upload 2D/flat vertices once for this subframe.
@@ -4691,6 +4738,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
             color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            sync_rendering_attachments(f.cmd);
             vkCmdBeginRendering(f.cmd, &ri);
             vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
             vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
@@ -4707,6 +4755,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
                 color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                sync_rendering_attachments(f.cmd);
                 vkCmdBeginRendering(f.cmd, &ri);
                 vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
                 vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
@@ -4768,7 +4817,10 @@ void VkBackend::render_interpolated_subframe(float phase) {
                                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
                     color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    sync_rendering_attachments(f.cmd);
                     vkCmdBeginRendering(f.cmd, &ri);
                     vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
                     vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
@@ -4867,11 +4919,12 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                 }
             }
         }
-        upload_texture_2d(cpu_display_tex_, 480u, 272u, decode_buf_.data());
-        last_shown_slot_ = cpu_display_tex_.bindless_slot;
-        last_shown_uv_[0] = 1.0f;
-        last_shown_uv_[1] = 1.0f;
-        last_shown_linear_ = true;
+        if (upload_texture_2d(cpu_display_tex_, 480u, 272u, decode_buf_.data())) {
+            last_shown_slot_ = cpu_display_tex_.bindless_slot;
+            last_shown_uv_[0] = 1.0f;
+            last_shown_uv_[1] = 1.0f;
+            last_shown_linear_ = true;
+        }
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -5027,11 +5080,9 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         next_subframe_at_ = now + flip_period_ / subframes_;
     } else {
         if (it != targets_.end()) {
-            if (it != targets_.end()) {
-                maybe_save_vk_snapshot(it->second.color,
-                                       std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                       std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
-            }
+            maybe_save_vk_snapshot(it->second.color,
+                                   std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
+                                   std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
         }
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_);
     }
@@ -5039,11 +5090,6 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     last_menu_draw_ = now;
     if (frame_had_3d_) {
         last_light_in_ = cur_light_in_;
-        if (has_cur_view_mat_) {
-            last_view_mat_ = cur_view_mat_;
-            has_last_view_mat_ = true;
-        }
-        last_vfx_lights_ = cur_vfx_lights_;
     } else {
         // Loading screen / area transition (e.g. Swamp Area 5 -> Area 6): reset static ground-mist floor!
         lighting_.reset_froxel_history();
@@ -5146,6 +5192,26 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                 static_cast<double>(prof_.pres_ns) * ms,
                 prof_.water_enabled_frames, static_cast<unsigned>(prof_.frames), prof_.water_batches,
                 prof_.reflection_replay_batches, prof_.reflection_replay_skinned);
+            auto report_ring = [&](const char *name, vk::MappedRingBuffer FrameSlice::*member) {
+                std::size_t peak = 0;
+                std::size_t capacity = 0;
+                unsigned failures = 0;
+                for (auto &frame : frames_) {
+                    auto &ring = frame.*member;
+                    peak = std::max(peak, ring.peak);
+                    capacity = ring.capacity;
+                    failures += ring.failures;
+                    ring.peak = ring.offset;
+                    ring.failures = 0;
+                }
+                std::fprintf(stderr, " %s=%zu/%zu failures=%u", name, peak, capacity, failures);
+            };
+            std::fprintf(stderr, "[vk][rings] droppedVertexBatches=%u repeatedTransformFrames=%u",
+                         prof_.dropped_vertex_batches, prof_.repeated_transform_frames);
+            report_ring("vertices", &FrameSlice::vertices);
+            report_ring("params", &FrameSlice::params);
+            report_ring("staging", &FrameSlice::staging);
+            std::fputc('\n', stderr);
             std::fflush(stderr);
             prof_ = ProfStats{};
             prof_.enabled = true;
@@ -5155,16 +5221,23 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
 }
 
 std::optional<std::chrono::steady_clock::time_point> VkBackend::next_wakeup() const {
+    if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0) {
+        return std::nullopt;
+    }
     if (interp_active_ && subframes_ > 1 && next_subframe_ < subframes_) {
         return next_subframe_at_;
     }
-    if (overlay_visible_ && overlay_continuous_) {
+    if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
         return last_menu_draw_ + std::chrono::milliseconds(16);
     }
     return std::nullopt;
 }
 
 void VkBackend::tick() {
+    if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0) {
+        interp_active_ = false;
+        return;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (interp_active_ && subframes_ > 1 && next_subframe_ < subframes_ && now >= next_subframe_at_) {
         const float phase = static_cast<float>(next_subframe_) / static_cast<float>(subframes_);

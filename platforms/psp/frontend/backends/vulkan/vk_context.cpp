@@ -200,8 +200,17 @@ bool Context::init(SDL_Window *win) {
 
         if (!f13.dynamicRendering || !f13.synchronization2) continue;
         if (!f12.timelineSemaphore || !f12.bufferDeviceAddress || !f12.scalarBlockLayout ||
-            !f12.descriptorBindingPartiallyBound || !f12.descriptorBindingSampledImageUpdateAfterBind ||
+            !f12.descriptorIndexing || !f12.descriptorBindingPartiallyBound ||
+            !f12.descriptorBindingSampledImageUpdateAfterBind ||
             !f12.runtimeDescriptorArray || !f12.shaderSampledImageArrayNonUniformIndexing) {
+            continue;
+        }
+        VkPhysicalDeviceDescriptorIndexingProperties di_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES, nullptr};
+        VkPhysicalDeviceProperties2 p2_lim{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &di_props};
+        vkGetPhysicalDeviceProperties2(pd, &p2_lim);
+        if (p2_lim.properties.limits.maxPerStageDescriptorSamplers < 64u ||
+            di_props.maxPerStageDescriptorUpdateAfterBindSampledImages < 16384u) {
             continue;
         }
 
@@ -390,24 +399,31 @@ bool Context::init(SDL_Window *win) {
     f2.features.samplerAnisotropy = avail_f2.features.samplerAnisotropy;
     f2.features.textureCompressionBC = avail_f2.features.textureCompressionBC;
     f2.features.independentBlend = avail_f2.features.independentBlend;
+    f2.features.shaderStorageImageExtendedFormats = avail_f2.features.shaderStorageImageExtendedFormats;
 
-    std::set<std::uint32_t> unique_families = {families.graphics, families.transfer, families.compute};
-    std::vector<VkDeviceQueueCreateInfo> qcis;
-    const float prio = 1.0f;
-    for (std::uint32_t fam : unique_families) {
-        VkDeviceQueueCreateInfo qci{};
-        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-        qci.queueFamilyIndex = fam;
-        qci.queueCount = 1;
-        qci.pQueuePriorities = &prio;
-        qcis.push_back(qci);
+    caps.depth_clamp = avail_f2.features.depthClamp == VK_TRUE;
+    caps.independent_blend = avail_f2.features.independentBlend == VK_TRUE;
+    caps.storage_image_ext_formats = avail_f2.features.shaderStorageImageExtendedFormats == VK_TRUE;
+    if (caps.storage_image_ext_formats) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &fp);
+        constexpr VkFormatFeatureFlags kWant =
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        caps.b10g11r11_storage = (fp.optimalTilingFeatures & kWant) == kWant;
     }
+
+    const float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = families.graphics;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &f2;
-    dci.queueCreateInfoCount = static_cast<std::uint32_t>(qcis.size());
-    dci.pQueueCreateInfos = qcis.data();
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.data();
 

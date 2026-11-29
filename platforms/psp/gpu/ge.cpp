@@ -430,8 +430,10 @@ void Ge::light(const float wp[3], const float wn[3], Vertex &out, const DecodedV
     float sr = 0, sg = 0, sb = 0;
     const float a = global[3] * ambient[3] / 255.0f;
     float n[3] = {wn[0], wn[1], wn[2]};
-    const float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-    if (nl > 0) for (float &c : n) c /= nl;
+    if (!out.has_normal) {
+        const float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (nl > 0) for (float &c : n) c /= nl;
+    }
     if (s.reverse_normal) for (float &c : n) c = -c;
     const float shininess = s.shininess;
 
@@ -563,23 +565,22 @@ Vertex Ge::transform(const DecodedVertex &in) const {
         out.u = t[2] != 0 ? t[0] / t[2] : t[0];
         out.v = t[2] != 0 ? t[1] / t[2] : t[1];
     } else {
-        out.u = in.uv[0] * float24(regs_[kTexScaleU]) + float24(regs_[kTexOffsetU]);
-        out.v = in.uv[1] * float24(regs_[kTexScaleV]) + float24(regs_[kTexOffsetV]);
+        out.u = in.uv[0] * vp_setup_.tex_scale_u + vp_setup_.tex_offset_u;
+        out.v = in.uv[1] * vp_setup_.tex_scale_v + vp_setup_.tex_offset_v;
     }
 
     // Color.
     if ((regs_[kLightingEnable] & 1u) != 0) {
-        light(world, wn, out, in);
+        light(world, out.has_normal ? out.normal : wn, out, in);
     } else if (in.has_color) {
         out.r = in.color[0]; out.g = in.color[1]; out.b = in.color[2]; out.a = in.color[3];
     } else {
-        float m[4];
-        unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), m);
-        out.r = m[0]; out.g = m[1]; out.b = m[2]; out.a = m[3];
+        out.r = vp_setup_.mat_ambient[0]; out.g = vp_setup_.mat_ambient[1];
+        out.b = vp_setup_.mat_ambient[2]; out.a = vp_setup_.mat_ambient[3];
     }
     // Fog factor from view-space depth.
     if ((regs_[kFogEnable] & 1u) != 0) {
-        out.fog = std::clamp((view[2] + float24(regs_[kFog1])) * float24(regs_[kFog2]), 0.0f, 1.0f);
+        out.fog = std::clamp((view[2] + vp_setup_.fog1) * vp_setup_.fog2, 0.0f, 1.0f);
     }
     return out;
 }
@@ -610,7 +611,7 @@ void Ge::draw_primitive(std::uint32_t data) {
     ++stats_.primitives;
     stats_.vertices += count;
 
-    // Hoist viewport & screen-offset float24 unpacks once per draw (used by draw.viewport, to_screen, draw_triangle).
+    // Hoist draw-constant float24 & material unpacks once per draw (used by draw.viewport, to_screen, transform).
     vp_setup_.xscale = float24(regs_[kViewportXScale]);
     vp_setup_.yscale = float24(regs_[kViewportYScale]);
     vp_setup_.zscale = float24(regs_[kViewportZScale]);
@@ -619,6 +620,13 @@ void Ge::draw_primitive(std::uint32_t data) {
     vp_setup_.zcenter = float24(regs_[kViewportZCenter]);
     vp_setup_.offset_x = static_cast<float>(regs_[kOffsetX] & 0xFFFFu) / 16.0f;
     vp_setup_.offset_y = static_cast<float>(regs_[kOffsetY] & 0xFFFFu) / 16.0f;
+    vp_setup_.tex_scale_u = float24(regs_[kTexScaleU]);
+    vp_setup_.tex_scale_v = float24(regs_[kTexScaleV]);
+    vp_setup_.tex_offset_u = float24(regs_[kTexOffsetU]);
+    vp_setup_.tex_offset_v = float24(regs_[kTexOffsetV]);
+    vp_setup_.fog1 = float24(regs_[kFog1]);
+    vp_setup_.fog2 = float24(regs_[kFog2]);
+    unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), vp_setup_.mat_ambient);
 
     if (backend_ != nullptr) {
         DrawInfo draw;

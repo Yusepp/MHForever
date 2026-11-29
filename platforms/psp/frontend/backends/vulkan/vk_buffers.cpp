@@ -14,6 +14,7 @@ bool MappedRingBuffer::create(const Context &ctx, std::size_t bytes, VkBufferUsa
     VmaAllocationCreateInfo vaci{};
     vaci.usage = VMA_MEMORY_USAGE_AUTO;
     vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
     VmaAllocationInfo info{};
     if (const VkResult r = vmaCreateBuffer(ctx.allocator, &bci, &vaci, &buffer, &allocation, &info); r != VK_SUCCESS) {
@@ -26,7 +27,11 @@ bool MappedRingBuffer::create(const Context &ctx, std::size_t bytes, VkBufferUsa
 
     VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
     device_address = vkGetBufferDeviceAddress(ctx.device, &bdai);
-    return mapped != nullptr && device_address != 0;
+    if (mapped == nullptr || device_address == 0) {
+        destroy(ctx);
+        return false;
+    }
+    return true;
 }
 
 void MappedRingBuffer::destroy(const Context &ctx) {
@@ -43,8 +48,12 @@ void MappedRingBuffer::destroy(const Context &ctx) {
 
 MappedRingBuffer::Slice MappedRingBuffer::allocate(std::size_t bytes, std::size_t alignment) {
     const std::size_t aligned = (offset + alignment - 1u) & ~(alignment - 1u);
-    if (aligned + bytes > capacity) return {};
+    if (aligned > capacity || bytes > capacity - aligned) {
+        ++failures;
+        return {};
+    }
     offset = aligned + bytes;
+    if (offset > peak) peak = offset;
     return {mapped + aligned, aligned, device_address + aligned};
 }
 

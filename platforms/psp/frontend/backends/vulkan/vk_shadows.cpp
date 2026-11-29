@@ -149,7 +149,7 @@ bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layou
     gpci.pDynamicState = &dyn;
     gpci.layout = layout_;
 
-    const VkResult res = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe_);
+    const VkResult res = vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &pipe_);
     vkDestroyShaderModule(ctx.device, vs, nullptr);
     vkDestroyShaderModule(ctx.device, fs, nullptr);
     if (res != VK_SUCCESS) {
@@ -169,7 +169,7 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         layout_ = VK_NULL_HANDLE;
     }
     if (depth_slot_ != 0u) {
-        desc.free_texture(depth_slot_, UINT64_MAX);
+        desc.free_texture(depth_slot_, 0u);
         depth_slot_ = 0u;
     }
     if (depth_view_ != VK_NULL_HANDLE) {

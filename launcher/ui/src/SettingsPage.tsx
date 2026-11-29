@@ -558,16 +558,148 @@ export function SettingsPage({ state, onChange, onPseudonym, onCopyCode, friendC
   );
 }
 
+type GameSettingsTab = 'display' | 'graphics' | 'gameplay' | 'controls' | 'audio' | 'copy';
+type GraphicsPreset = 'original' | 'medium' | 'high' | 'ultra' | 'custom';
+
+type VkEffectKey =
+  | 'vkSunShadows' | 'vkRayTracing' | 'vkContactShadows' | 'vkDynamicLights'
+  | 'vkAo' | 'vkSsgi' | 'vkSpecular' | 'vkPbrMaterials' | 'vkWaterReflections'
+  | 'vkVolumetricFog' | 'vkFroxelFog' | 'vkWeather' | 'vkSoftParticles' | 'vkCombatVfx'
+  | 'vkBloom' | 'vkKillcamDof' | 'vkVignette';
+
+const vkPresetMasks: Record<Exclude<GraphicsPreset, 'custom'>, {
+  enhancedLighting: boolean;
+  aaMode: number;
+  effects: Partial<Record<VkEffectKey, boolean>>;
+}> = {
+  original: {
+    enhancedLighting: false,
+    aaMode: 0,
+    effects: {},
+  },
+  medium: {
+    enhancedLighting: true,
+    aaMode: 1,
+    effects: {
+      vkSunShadows: true, vkRayTracing: false, vkContactShadows: false, vkDynamicLights: true,
+      vkAo: true, vkSsgi: false, vkSpecular: true, vkPbrMaterials: false, vkWaterReflections: true,
+      vkVolumetricFog: false, vkFroxelFog: false, vkWeather: true, vkSoftParticles: true, vkCombatVfx: true,
+      vkBloom: true, vkKillcamDof: false, vkVignette: false,
+    },
+  },
+  high: {
+    enhancedLighting: true,
+    aaMode: 1,
+    effects: {
+      vkSunShadows: true, vkRayTracing: false, vkContactShadows: true, vkDynamicLights: true,
+      vkAo: true, vkSsgi: true, vkSpecular: true, vkPbrMaterials: true, vkWaterReflections: true,
+      vkVolumetricFog: true, vkFroxelFog: true, vkWeather: true, vkSoftParticles: true, vkCombatVfx: true,
+      vkBloom: true, vkKillcamDof: true, vkVignette: true,
+    },
+  },
+  ultra: {
+    enhancedLighting: true,
+    aaMode: 2,
+    effects: {
+      vkSunShadows: true, vkRayTracing: true, vkContactShadows: true, vkDynamicLights: true,
+      vkAo: true, vkSsgi: true, vkSpecular: true, vkPbrMaterials: true, vkWaterReflections: true,
+      vkVolumetricFog: true, vkFroxelFog: true, vkWeather: true, vkSoftParticles: true, vkCombatVfx: true,
+      vkBloom: true, vkKillcamDof: true, vkVignette: true,
+    },
+  },
+};
+
+function detectGraphicsPreset(s: Settings): GraphicsPreset {
+  const aa = s.aaMode ?? 1;
+  if (!s.enhancedLighting) return aa === 0 ? 'original' : 'custom';
+  for (const name of ['medium', 'high', 'ultra'] as const) {
+    const p = vkPresetMasks[name];
+    if (aa !== p.aaMode) continue;
+    let match = true;
+    for (const [k, v] of Object.entries(p.effects) as [VkEffectKey, boolean][]) {
+      const defOn = k !== 'vkRayTracing';
+      if ((s[k] ?? defOn) !== v) { match = false; break; }
+    }
+    if (match) return name;
+  }
+  return 'custom';
+}
+
+const vkLightingEffects: readonly [VkEffectKey, string, string, boolean][] = [
+  ['vkSunShadows', 'Projected sun shadows', '2048×2048 orthographic 3D shadows cast by monsters, hunter, and terrain.', true],
+  ['vkRayTracing', 'Hardware RT shadows (Ultra)', 'VK_KHR_ray_query ray-traced sun shadows via partitioned Static+Dynamic BVH.', false],
+  ['vkContactShadows', 'Contact shadows', 'Short-range screen-space grounding under feet and props.', true],
+  ['vkDynamicLights', 'Dynamic point lights', 'World-space lights for fireballs, campfires, combat hits, and boss auras.', true],
+  ['vkAo', 'Ambient occlusion', 'Multi-bounce horizon shading inside crevices and corners.', true],
+  ['vkSsgi', 'Indirect bounce (SSGI)', 'Subtle colored bounce light from nearby illuminated surfaces.', true],
+  ['vkSpecular', 'Hemisphere bounce', 'Sky and ground ambient hemisphere tinting per biome.', true],
+];
+
+const vkMaterialWaterEffects: readonly [VkEffectKey, string, string, boolean][] = [
+  ['vkPbrMaterials', 'PBR material packs', 'Uses optional _n normal, _r roughness/metallic, and _e emissive pack maps.', true],
+  ['vkWaterReflections', 'Water waves & reflections', 'Area-aware animated water ripples, Beer-Lambert depth tint, and screen-space reflections.', true],
+];
+
+const vkAtmosphereEffects: readonly [VkEffectKey, string, string, boolean][] = [
+  ['vkVolumetricFog', 'Volumetric fog & shafts', 'Biome height fog, outdoor sun shafts, and cave doorway rays.', true],
+  ['vkFroxelFog', '3D froxel volumetrics', '3D frustum fog grid with shadow-occluded shafts and firelight mist glow.', true],
+  ['vkWeather', '3D weather & rain ripples', 'Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen.', true],
+  ['vkSoftParticles', 'Soft 3D particles', 'Depth-softened smoke, snow, fire, and monster breath.', true],
+  ['vkCombatVfx', '3D combat hit VFX', '120 Hz blood arcs, crit slash flares, and elemental hit bursts.', true],
+];
+
+const vkPostEffects: readonly [VkEffectKey, string, string, boolean][] = [
+  ['vkBloom', 'Emissive bloom & shimmer', 'Selective glow on fire, lava, and lightning with rising heat haze.', true],
+  ['vkKillcamDof', 'Killcam depth of field', 'Peripheral bokeh blur during the monster killcam.', true],
+  ['vkVignette', 'Moody vignette', 'Subtle edge framing in caves, swamps, volcanoes, and sieges.', true],
+];
+
+const presetDescriptions: Record<GraphicsPreset, string> = {
+  original: 'Classic PSP presentation with modern resolution scaling and no post-processing.',
+  medium: 'Balanced Vulkan lighting, shadows, water, weather, and combat VFX with FXAA.',
+  high: 'Full modern Vulkan renderer with SSGI, PBR, froxel volumetrics, and FXAA.',
+  ultra: 'Everything enabled with MSAA 4× and VK_KHR_ray_query hardware ray-traced shadows.',
+  custom: 'Custom mix of anti-aliasing and Vulkan rendering features.',
+};
+
 export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, onLocateExecutable, onState, say }: Omit<Props, 'onPseudonym' | 'onCopyCode'> & {
   onState: (s: State) => void;
   say: (text: string) => void;
 }) {
+  const [tab, setTab] = useState<GameSettingsTab>('graphics');
   const s = state.settings;
   const game = selectedGame(state) ?? state.games[0];
   const fucomplete = game?.discId === 'ULJM05500-FUC'; // FUComplete's own options apply
   // Freedom Unite's own enhancements (widescreen, HUD scale, the Game section); other games have none yet. Frame
   // interpolation is the frontend's and works for every game.
   const enhanced = !game || game.id === 'mhfu';
+  const backend = s.graphicsBackend ?? 'opengl';
+  const isVulkan = backend === 'vulkan';
+  const preset = detectGraphicsPreset(s);
+
+  const applyPreset = (p: Exclude<GraphicsPreset, 'custom'>) => {
+    const cfg = vkPresetMasks[p];
+    onChange({
+      enhancedLighting: cfg.enhancedLighting,
+      aaMode: cfg.aaMode,
+      ...cfg.effects,
+    });
+  };
+
+  const renderVkList = (items: readonly [VkEffectKey, string, string, boolean][]) =>
+    items.map(([key, label, help, defOn]) => (
+      <ToggleRow key={key} label={label} help={help} on={s[key] ?? defOn} onToggle={() => onChange({ [key]: !(s[key] ?? defOn) })} />
+    ));
+
+  const tabs: { id: GameSettingsTab; label: string }[] = [
+    { id: 'display', label: 'Display' },
+    { id: 'graphics', label: 'Graphics' },
+    { id: 'gameplay', label: 'Gameplay' },
+    { id: 'controls', label: 'Controls' },
+    { id: 'audio', label: 'Audio' },
+    { id: 'copy', label: 'Saves & Copy' },
+  ];
+
   return (
     <section className="settings">
       <motion.div className="page-title" {...rise(0)}>
@@ -575,296 +707,392 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
         <p>Saved automatically for this copy of the game. Changes apply the next time the game starts.</p>
       </motion.div>
 
-      <motion.div className="glass section" {...rise(0.06)}>
-        <h3>Video</h3>
-        <div className="srow">
-          <div className="slabel">
-            <b>Graphics backend</b>
-            <span>{(s.graphicsBackend ?? 'opengl') === 'vulkan' ? 'Vulkan 1.3+ (experimental).' : (s.graphicsBackend ?? 'opengl') === 'software' ? 'CPU software renderer.' : 'OpenGL 3.3 (default).'}</span>
-          </div>
-          <Segmented
-            label="Graphics backend"
-            value={s.graphicsBackend ?? 'opengl'}
-            options={[{ value: 'opengl', label: 'OpenGL' }, { value: 'vulkan', label: 'Vulkan' }, { value: 'software', label: 'Software' }]}
-            onSelect={(graphicsBackend) => onChange({ graphicsBackend })}
-          />
-        </div>
-        <div className="srow">
-          <div className="slabel"><b>Internal resolution</b><span>{resolutions[s.scale - 1]}{s.scale === 4 ? ' (recommended)' : ''}</span></div>
-          <Segmented
-            label="Internal resolution"
-            value={s.scale}
-            options={resolutions.map((_, i) => ({ value: i + 1, label: `${i + 1}×` }))}
-            onSelect={(scale) => onChange({ scale })}
-          />
-        </div>
-        <div className="srow">
-          <div className="slabel"><b>Frame rate</b><span>{s.fps === 30 ? 'Original frame rate.' : `${s.fps} fps with interpolated frames. Experimental.`}</span></div>
-          <Segmented
-            label="Frame rate"
-            value={s.fps}
-            options={frameRates.map((n) => ({ value: n, label: String(n) }))}
-            onSelect={(fps) => onChange({ fps })}
-          />
-        </div>
-        <ToggleRow label="Fullscreen" help="Starts the game in fullscreen. Press F11 or Alt+Enter to switch while playing."
-          on={s.fullscreen} onToggle={() => onChange({ fullscreen: !s.fullscreen })} />
-        {enhanced && <ToggleRow label="Widescreen" help="Fills wide windows and screens with a wider view."
-          on={!!s.widescreen} onToggle={() => onChange({ widescreen: !s.widescreen })} />}
-        <ToggleRow label="Smooth texture filtering" help="Applies bilinear filtering to the game's textures."
-          on={s.smoothTextures} onToggle={() => onChange({ smoothTextures: !s.smoothTextures })} />
-        <div className="srow">
-          <div className="slabel">
-            <b>Text font</b>
-            <span>{s.textFontName ? `${s.textFontName}. Large fonts may overlap.` : 'Default font with HD text. Choose a .ttf or .otf file to use your own.'}</span>
-          </div>
-          <div className="row-wrap" style={{ gap: 10 }}>
-            <button className="ghost mid" onClick={() => api.mhf_textFont('choose').then((r) => {
-              onState(r.state);
-              if (r.error) say(r.error);
-              else if (r.picked) say('Font set');
-            })}>Choose…</button>
-            {s.textFontName && <button className="ghost mid" onClick={() => api.mhf_textFont('default').then((r) => onState(r.state))}>Default</button>}
-          </div>
-        </div>
-        {enhanced && <div className="srow">
-          <div className="slabel">
-            <b>HUD scale</b>
-            <span>{(s.hudSize ?? 100) === 100 ? 'Original size.' : `Quest HUD at ${s.hudSize}% of its original size.`}</span>
-          </div>
-          <Segmented
-            label="HUD scale"
-            value={s.hudSize ?? 100}
-            options={hudSizes.map((n) => ({ value: n, label: `${n}%` }))}
-            onSelect={(hudSize) => onChange({ hudSize })}
-          />
-        </div>}
-      </motion.div>
-      {(s.graphicsBackend ?? 'opengl') === 'vulkan' && <motion.div className="glass section" {...rise(0.062)}>
-        <h3>Vulkan Rendering</h3>
-        <div className="srow">
-          <div className="slabel">
-            <b>Anti-aliasing</b>
-            <span>
-              {(s.aaMode ?? 1) === 0
-                ? 'Off — sharpest native pixels with zero smoothing.'
-                : (s.aaMode ?? 1) === 1
-                ? 'FXAA — fast post-process edge smoothing applied before the 2D HUD.'
-                : (s.aaMode ?? 1) === 2
-                ? 'MSAA 4× — 4× hardware multisampling on 3D geometry edges.'
-                : 'TAA — temporal anti-aliasing with subpixel jitter and reprojection.'}
-            </span>
-          </div>
-          <Segmented
-            label="Anti-aliasing"
-            value={s.aaMode ?? 1}
-            options={[
-              { value: 0, label: 'Off' },
-              { value: 1, label: 'FXAA' },
-              { value: 2, label: 'MSAA 4×' },
-              { value: 3, label: 'TAA' },
-            ]}
-            onSelect={(aaMode) => onChange({ aaMode })}
-          />
-        </div>
-        <ToggleRow
-          label="Enhanced lighting"
-          help="Enables modern Vulkan lighting, shadows, and visual effects. Can also be adjusted live in-game from the Esc menu."
-          on={!!s.enhancedLighting}
-          onToggle={() => onChange({ enhancedLighting: !s.enhancedLighting })}
-        />
-        {s.enhancedLighting && (
-          <>
-            {([
-              ['vkSunShadows', 'Projected sun shadows', '2048x2048 orthographic 3D shadows cast by monsters, hunter, and terrain.', true],
-              ['vkDynamicLights', 'Dynamic point lights', 'World-space lights for fireballs, campfires, combat hits, and boss auras.', true],
-              ['vkAo', 'Ambient occlusion', 'Multi-bounce horizon shading inside crevices and corners.', true],
-              ['vkContactShadows', 'Contact shadows', 'Short-range screen-space grounding under feet and props.', true],
-              ['vkSsgi', 'Indirect bounce', 'Subtle colored bounce light from nearby illuminated surfaces.', true],
-              ['vkSpecular', 'Hemisphere bounce', 'Sky and ground ambient hemisphere tinting per biome.', true],
-              ['vkPbrMaterials', 'PBR material packs', 'Uses optional _n normal, _r roughness/metallic, and _e emissive pack maps.', true],
-              ['vkVolumetricFog', 'Volumetric fog & shafts', 'Biome height fog, outdoor sun shafts, and cave doorway rays.', true],
-              ['vkFroxelFog', '3D froxel volumetrics', '3D frustum fog grid with shadow-occluded shafts and firelight mist glow.', true],
-              ['vkBloom', 'Emissive bloom & shimmer', 'Selective glow on fire, lava, and lightning with rising heat haze.', true],
-              ['vkSoftParticles', 'Soft 3D particles', 'Depth-softened smoke, snow, fire, and monster breath.', true],
-              ['vkVignette', 'Moody vignette', 'Subtle edge framing in caves, swamps, volcanoes, and sieges.', true],
-              ['vkKillcamDof', 'Killcam depth of field', 'Peripheral bokeh blur during the monster killcam.', true],
-              ['vkRayTracing', 'Hardware RT shadows (Ultra)', 'VK_KHR_ray_query hardware ray-traced sun shadows via partitioned Static+Dynamic BVH.', false],
-              ['vkWaterReflections', 'Water waves & reflections', 'Area-aware animated water ripples, Beer-Lambert depth tint, and screen-space reflections.', true],
-              ['vkWeather', '3D weather & rain ripples', 'Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen.', true],
-              ['vkCombatVfx', '3D combat hit VFX', '120 Hz blood arcs, crit slash flares, and elemental hit bursts.', true],
-            ] as const).map(([key, label, help, defOn]) => (
-              <ToggleRow key={key} label={label} help={help} on={s[key] ?? defOn} onToggle={() => onChange({ [key]: !(s[key] ?? defOn) })} />
-            ))}
-          </>
-        )}
-      </motion.div>}
-
-      {enhanced && <motion.div className="glass section" {...rise(0.065)}>
-        <h3>Gameplay QoL</h3>
-        <ToggleRow
-          label="Show true weapon values"
-          help={fucomplete
-            ? "Uses FUComplete's true raw display for attack, element and status."
-            : "Displays attack and element without the game's display multipliers."}
-          on={s.trueWeaponValues}
-          onToggle={() => onChange({ trueWeaponValues: !s.trueWeaponValues })}
-        />
-        <ToggleRow label="Fast supply box" help="Shortens the delay between items taken from the supply box."
-          on={s.fastSupplyBox ?? false} onToggle={() => onChange({ fastSupplyBox: !(s.fastSupplyBox ?? false) })} />
-        <ToggleRow label="Dynamic Guild quest scaling" help="Scales large-monster HP and part stagger in Guild quests to the active hunter count (1–4 players)."
-          on={s.guildQuestScaling ?? false} onToggle={() => onChange({ guildQuestScaling: !(s.guildQuestScaling ?? false) })} />
-        <ToggleRow label="Quest auto-clear" help="Hold L + R + Select for 2 seconds during a quest to complete it."
-          on={s.questAutoclear ?? false} onToggle={() => onChange({ questAutoclear: !(s.questAutoclear ?? false) })} />
-        <ToggleRow label="Smithy: browse with panels open" help="Keeps the smithy list scrollable while the materials or Info panel is open."
-          on={s.smithyBrowse ?? false} onToggle={() => onChange({ smithyBrowse: !(s.smithyBrowse ?? false) })} />
-        {s.smithyBrowse && (
-          <ToggleRow label="Smithy: improved layout" help="Shows the Info panel beside the item list and its materials."
-            on={s.smithyLayout ?? false} onToggle={() => onChange({ smithyLayout: !(s.smithyLayout ?? false) })} />
-        )}
-        <ToggleRow label="Analog camera" help="The right stick turns and tilts the camera in proportion to how far it is pushed."
-          on={s.analogCamera ?? false} onToggle={() => onChange({ analogCamera: !(s.analogCamera ?? false) })} />
-        {s.analogCamera && (
-          <>
-            <PercentSlider id="camera-turn-speed" label="Analog camera turn speed" help="Turn speed at full stick deflection. 100% matches the D-pad." min={50} max={200} step={10} value={s.analogCameraTurnSpeed ?? 100} onCommit={(v) => onChange({ analogCameraTurnSpeed: v })} />
-            <PercentSlider id="camera-tilt-speed" label="Analog camera tilt speed" help="Tilt speed at full stick deflection." min={50} max={200} step={10} value={s.analogCameraTiltSpeed ?? 100} onCommit={(v) => onChange({ analogCameraTiltSpeed: v })} />
-            <ToggleRow label="Mouse camera" help="The mouse controls the camera and bow and bowgun aiming. Press Esc to release the mouse."
-              on={s.mouseCamera ?? false} onToggle={() => onChange({ mouseCamera: !(s.mouseCamera ?? false) })} />
-            {s.mouseCamera && (
-              <PercentSlider id="mouse-camera-speed" label="Mouse sensitivity" help="Camera sensitivity to mouse movement." min={25} max={300} step={25} value={s.mouseCameraSpeed ?? 100} onCommit={(v) => onChange({ mouseCameraSpeed: v })} />
-            )}
-          </>
-        )}
-        {([
-          ['gatheringAssistance', 'Gathering assistance', 'Shows nearby gathering, fishing, and carving targets; Circle selects a usable pickaxe, bug net, or bait.'],
-          ['infiniteGatheringTools', 'Infinite gathering tools', 'Mine, catch bugs, and fish without carrying pickaxes, bug nets, or bait (uses a temporary high-tier tool and removes it afterward).'],
-          ['questBoxIcons', 'Quest camp box icons', 'Shows contextual gathering-style icons near the camp Blue Supply Box and Red Delivery Box (red X when carrying nothing to deliver).'],
-          ['modernCarving', 'Modern carving', 'Hold Circle to repeat gathering, carving, mining, and bug-catching at the same spot.'],
-          ['invulnerableCarveQuest', 'Invulnerable post-quest carving', 'Ignores hits, roars and wind while carving after Quest Clear; normal vulnerability resumes right away.'],
-          ['keyQuestMarkers', 'Show key quest markers', 'Marks Village and Guild Hall key quests with a gold key, including completed quests.'],
-          ['betterSharpness', 'Better sharpness gauge', 'Shows how much of each sharpness tier is left during a quest.'],
-          ['damageNumbers', 'Floating damage numbers', 'Displays World/Rise/Wilds-style floating damage numbers when hitting monsters.'],
-          ['capturableIndicator', 'Capturable monster indicator', "Turns a capturable large monster's minimap dot cyan instead of pink."],
-          ['questStartTracker', 'Quest-start monster tracker (60s)', 'Reveals large monsters on the map for the first minute of each quest, then expires naturally.'],
-          ['skipQuestClearTimer', 'Skip post-quest countdown', 'Hold Select after Quest Clear to fast-forward the 60-second return countdown.'],
-          ['infiniteWhetstone', 'Infinite whetstone', 'Sharpen without consuming Whetstones (supplies a temporary Whetstone if none carried).'],
-          ['infinitePaintballs', 'Infinite paintballs', 'Throw Paintballs without consuming them (supplies a temporary Paintball if none carried).'],
-          ['comboBooksFromBox', 'Combo books from item box', 'Guarantees 100% combine rate once you own all 5 Books of Combos (in Item Box or Pouch).'],
-          ['itemPouchLoadouts', 'Hunter loadouts (Item & Armor sets)', 'Press Select in your House or Guild Hall Item Box to save and load up to 5 Item & Armor Sets.'],
-          ['hornSongs', 'Show hunting horn songs', "Displays the hunting horn's songs, the song being played and active effects during quests."],
-        ] as const).map(([key, label, help]) => (
-          <ToggleRow key={key} label={label} help={help} on={s[key] ?? false} onToggle={() => onChange({ [key]: !(s[key] ?? false) })} />
+      <div className="settings-tabs" role="tablist" aria-label="Game settings categories">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            role="tab"
+            aria-selected={tab === t.id}
+            className={tab === t.id ? 'on' : ''}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+          </button>
         ))}
-        {s.hornSongs && (
-          <div className="srow">
-            <div className="slabel"><b>Hunting horn songs position</b><span>{(s.hornSongsPlace ?? '').startsWith('custom:') ? 'Custom position set in game.' : 'Position of the song list. It can also be moved in game from Esc > QoL.'}</span></div>
-            <Segmented
-              label="Hunting horn songs position"
-              value={s.hornSongsPlace ?? 'next-to-sheet'}
-              options={songPlaces.map((p) => ({ value: p.id, label: p.label }))}
-              onSelect={(hornSongsPlace) => onChange({ hornSongsPlace })}
-              hidePill={(s.hornSongsPlace ?? '').startsWith('custom:')}
-            />
-          </div>
-        )}
-      </motion.div>}
-      <motion.div className="glass section" {...rise(0.07)}>
-        <h3>Texture pack</h3>
-        <TexturePackSection state={state} onState={onState} say={say} toggle={(p) => <Toggle {...p} />} />
-        {s.texturePack && s.texturePackEnabled && (
-          <>
-            <ToggleRow label="Mipmaps" help="Smooths distant textures and reduces shimmering."
-              on={s.packMipmaps ?? false} onToggle={() => onChange({ packMipmaps: !(s.packMipmaps ?? false) })} />
+      </div>
+
+      {tab === 'display' && (
+        <>
+          <motion.div className="glass section" {...rise(0.03)}>
+            <h3>Display & Performance</h3>
             <div className="srow">
-              <div className="slabel"><b>Anisotropic filtering</b><span>Sharpens textures viewed at an angle.</span></div>
+              <div className="slabel">
+                <b>Graphics backend</b>
+                <span>{isVulkan ? 'Vulkan 1.3+ modern renderer.' : backend === 'software' ? 'CPU software renderer.' : 'OpenGL 3.3 renderer.'}</span>
+              </div>
               <Segmented
-                label="Anisotropic filtering"
-                value={s.anisotropy ?? 16}
-                options={anisotropyLevels.map((n) => ({ value: n, label: n === 1 ? 'Off' : `${n}×` }))}
-                onSelect={(anisotropy) => onChange({ anisotropy })}
+                label="Graphics backend"
+                value={backend}
+                options={[{ value: 'opengl', label: 'OpenGL' }, { value: 'vulkan', label: 'Vulkan' }, { value: 'software', label: 'Software' }]}
+                onSelect={(graphicsBackend) => onChange({ graphicsBackend })}
               />
             </div>
-          </>
-        )}
-      </motion.div>
-      {game?.discId.includes('-FDX') && <motion.div className="glass section" {...rise(0.07)}>
-        <h3>Freedom DX</h3>
-        <div className="srow">
-          <div className="slabel">
-            <b>FDXDAT folder</b>
-            <span>{state.fdxData
-              ? 'In place: its event quests are available.'
-              : 'Needed for the event quests. Choose the FDXDAT folder from your Freedom DX download.'}</span>
-          </div>
-          <button className="ghost mid" onClick={() => api.mhf_fdxData().then((r) => {
-            onState(r.state);
-            if (r.error) say(r.error);
-            else if (r.picked) say('FDXDAT folder copied');
-          })}>{state.fdxData ? 'Replace…' : 'Choose…'}</button>
-        </div>
-        <FdxOptions s={s} onChange={onChange} toggle={(p) => <Toggle {...p} />} />
-      </motion.div>}
-      {fucomplete && <motion.div className="glass section" {...rise(0.07)}>
-        <h3>FUComplete</h3>
-        <FucOptions s={s} onChange={onChange} toggle={(p) => <Toggle {...p} />} />
-      </motion.div>}
-      {game?.market !== 'JP' && <motion.div className="glass section" {...rise(0.07)}>
-        <h3>Language</h3>
-        <div className="srow">
-          <div className="slabel">
-            <b>Language</b>
-            <span>
-              {s.language === ''
-                ? 'The game asks for a language at every start.'
-                : `The game starts in ${languageNames[s.language] ?? s.language}.`}
-            </span>
-          </div>
-          <Segmented
-            label="Language"
-            value={s.language}
-            options={languages.map(([id, label]) => ({ value: id, label }))}
-            onSelect={(language) => onChange({ language })}
-          />
-        </div>
-      </motion.div>}
-      <motion.div className="glass section" {...rise(0.08)}>
-        <h3>Controls</h3>
-        <Controls keys={s.keys ?? {}} pad={s.pad ?? {}} keyDefaults={state.keyDefaults ?? {}} padDefaults={state.padDefaults ?? {}} onChange={onChange} />
-      </motion.div>
-      <motion.div className="glass section" {...rise(0.12)}>
-        <h3>Audio</h3>
-        <Volume id="vol-music" label="Music" value={s.musicVolume} onCommit={(v) => onChange({ musicVolume: v })} />
-        <Volume id="vol-sfx" label="Sound effects" value={s.sfxVolume} onCommit={(v) => onChange({ sfxVolume: v })} />
-      </motion.div>
-      <motion.div className="glass section" {...rise(0.21)}>
-        <h3>Saves</h3>
-        {game && (
-          <div className="srow">
-            <div className="slabel">
-              <b>Saved in</b>
-              <span className="path">{copySavesPath(state.savesFolder, game.discId)}</span>
+            <div className="srow">
+              <div className="slabel"><b>Internal resolution</b><span>{resolutions[s.scale - 1]}{s.scale === 4 ? ' (recommended)' : ''}</span></div>
+              <Segmented
+                label="Internal resolution"
+                value={s.scale}
+                options={resolutions.map((_, i) => ({ value: i + 1, label: `${i + 1}×` }))}
+                onSelect={(scale) => onChange({ scale })}
+              />
             </div>
-          </div>
-        )}
-        <ImportSaves gameId={game?.supported ? game.id : undefined} />
-      </motion.div>
-      <motion.div className="glass section" {...rise(0.24)}>
-        <h3>Your copy</h3>
-        <div className="srow">
-          <div className="slabel"><b>Your copy</b><span>{game ? game.isoPath : 'No copy added yet'}</span></div>
-          <div className="row-wrap" style={{ gap: 10 }}>
-            <button className="ghost mid" onClick={onChangeCopy}>{game ? 'Change' : 'Add my copy'}</button>
-            {game && <button className="ghost mid danger" onClick={() => onRemoveCopy(game.discId)}>Remove</button>}
-          </div>
-        </div>
-        <div className="srow">
-          <div className="slabel">
-            <b>Decrypted executable (developer build)</b>
-            <span>{state.executable.found ? state.executable.path : 'Not found'}</span>
-          </div>
-          <button className="ghost mid" onClick={onLocateExecutable}>Locate</button>
-        </div>
-      </motion.div>
+            <div className="srow">
+              <div className="slabel"><b>Frame rate</b><span>{s.fps === 30 ? 'Original frame rate.' : `${s.fps} fps with bone-interpolated frames.`}</span></div>
+              <Segmented
+                label="Frame rate"
+                value={s.fps}
+                options={frameRates.map((n) => ({ value: n, label: String(n) }))}
+                onSelect={(fps) => onChange({ fps })}
+              />
+            </div>
+            <ToggleRow label="Fullscreen" help="Starts the game in fullscreen. Press F11 or Alt+Enter to switch while playing."
+              on={s.fullscreen} onToggle={() => onChange({ fullscreen: !s.fullscreen })} />
+            {enhanced && <ToggleRow label="Widescreen" help="Fills wide windows and screens with a wider view."
+              on={!!s.widescreen} onToggle={() => onChange({ widescreen: !s.widescreen })} />}
+          </motion.div>
+
+          <motion.div className="glass section" {...rise(0.06)}>
+            <h3>Interface & Typography</h3>
+            {enhanced && <div className="srow">
+              <div className="slabel">
+                <b>HUD scale</b>
+                <span>{(s.hudSize ?? 100) === 100 ? 'Original size.' : `Quest HUD at ${s.hudSize}% of its original size.`}</span>
+              </div>
+              <Segmented
+                label="HUD scale"
+                value={s.hudSize ?? 100}
+                options={hudSizes.map((n) => ({ value: n, label: `${n}%` }))}
+                onSelect={(hudSize) => onChange({ hudSize })}
+              />
+            </div>}
+            <div className="srow">
+              <div className="slabel">
+                <b>Text font</b>
+                <span>{s.textFontName ? `${s.textFontName}. Large fonts may overlap.` : 'Default font with HD text. Choose a .ttf or .otf file to use your own.'}</span>
+              </div>
+              <div className="row-wrap" style={{ gap: 10 }}>
+                <button className="ghost mid" onClick={() => api.mhf_textFont('choose').then((r) => {
+                  onState(r.state);
+                  if (r.error) say(r.error);
+                  else if (r.picked) say('Font set');
+                })}>Choose…</button>
+                {s.textFontName && <button className="ghost mid" onClick={() => api.mhf_textFont('default').then((r) => onState(r.state))}>Default</button>}
+              </div>
+            </div>
+          </motion.div>
+        </>
+      )}
+
+      {tab === 'graphics' && (
+        <>
+          {isVulkan && (
+            <motion.div className="glass section" {...rise(0.03)}>
+              <h3>Quality Preset & Anti-Aliasing</h3>
+              <div className="srow">
+                <div className="slabel">
+                  <b>Graphics quality preset</b>
+                  <span>{presetDescriptions[preset]}</span>
+                </div>
+                <Segmented
+                  label="Graphics quality preset"
+                  value={preset}
+                  options={[
+                    { value: 'original', label: 'Original' },
+                    { value: 'medium', label: 'Medium' },
+                    { value: 'high', label: 'High' },
+                    { value: 'ultra', label: 'Ultra' },
+                  ]}
+                  onSelect={(p) => applyPreset(p as Exclude<GraphicsPreset, 'custom'>)}
+                  hidePill={preset === 'custom'}
+                />
+              </div>
+              <div className="srow">
+                <div className="slabel">
+                  <b>Anti-aliasing</b>
+                  <span>
+                    {(s.aaMode ?? 1) === 0
+                      ? 'Off — sharpest native pixels with zero smoothing.'
+                      : (s.aaMode ?? 1) === 1
+                      ? 'FXAA — fast post-process edge smoothing applied before the 2D HUD.'
+                      : (s.aaMode ?? 1) === 2
+                      ? 'MSAA 4× — 4× hardware multisampling on 3D geometry edges.'
+                      : 'TAA — temporal anti-aliasing with subpixel jitter and reprojection.'}
+                  </span>
+                </div>
+                <Segmented
+                  label="Anti-aliasing"
+                  value={s.aaMode ?? 1}
+                  options={[
+                    { value: 0, label: 'Off' },
+                    { value: 1, label: 'FXAA' },
+                    { value: 2, label: 'MSAA 4×' },
+                    { value: 3, label: 'TAA' },
+                  ]}
+                  onSelect={(aaMode) => onChange({ aaMode })}
+                />
+              </div>
+              <ToggleRow
+                label="Enhanced Vulkan lighting"
+                help="Master switch for modern lighting, shadows, PBR, water, weather, and post-processing. Also adjustable live in-game from Esc → Graphics."
+                on={!!s.enhancedLighting}
+                onToggle={() => onChange({ enhancedLighting: !s.enhancedLighting })}
+              />
+            </motion.div>
+          )}
+
+          {isVulkan && s.enhancedLighting && (
+            <>
+              <motion.div className="glass section" {...rise(0.05)}>
+                <h3>Lighting & Shadows</h3>
+                {renderVkList(vkLightingEffects)}
+              </motion.div>
+
+              <motion.div className="glass section" {...rise(0.07)}>
+                <h3>Atmosphere & World VFX</h3>
+                {renderVkList(vkAtmosphereEffects)}
+              </motion.div>
+
+              <motion.div className="glass section" {...rise(0.09)}>
+                <h3>Post-Processing</h3>
+                {renderVkList(vkPostEffects)}
+              </motion.div>
+            </>
+          )}
+
+          {!isVulkan && (
+            <motion.div className="glass section" {...rise(0.03)}>
+              <h3>Shadows ({backend === 'software' ? 'Software' : 'OpenGL'})</h3>
+              <p className="section-note">Switch Graphics backend to Vulkan in the Display tab to unlock modern lighting, RT shadows, water, and 3D weather.</p>
+              <ToggleRow label="Projected shadows" help="Characters and scenery cast projected shadows."
+                on={!!s.projectedShadows} onToggle={() => onChange({ projectedShadows: !s.projectedShadows })} />
+              {s.projectedShadows && (
+                <>
+                  <ToggleRow label="Whole map shadows" help="Terrain and scenery cast shadows in addition to monsters and hunters."
+                    on={s.wholeMapShadows ?? true} onToggle={() => onChange({ wholeMapShadows: !(s.wholeMapShadows ?? true) })} />
+                  <div className="srow">
+                    <div className="slabel"><b>Shadow quality</b><span>Higher quality uses a larger shadow map.</span></div>
+                    <Segmented
+                      label="Shadow quality"
+                      value={s.shadowQuality ?? 0}
+                      options={[{ value: 0, label: 'Low' }, { value: 1, label: 'Medium' }, { value: 2, label: 'High' }]}
+                      onSelect={(shadowQuality) => onChange({ shadowQuality })}
+                    />
+                  </div>
+                </>
+              )}
+            </motion.div>
+          )}
+
+          <motion.div className="glass section" {...rise(0.11)}>
+            <h3>Materials, Water & Textures</h3>
+            {isVulkan && s.enhancedLighting && renderVkList(vkMaterialWaterEffects)}
+            <ToggleRow label="Smooth texture filtering" help="Applies bilinear filtering to the game's textures."
+              on={s.smoothTextures} onToggle={() => onChange({ smoothTextures: !s.smoothTextures })} />
+            <div className="section-sub">HD Texture Pack</div>
+            <TexturePackSection state={state} onState={onState} say={say} toggle={(p) => <Toggle {...p} />} />
+            {s.texturePack && s.texturePackEnabled && (
+              <>
+                <ToggleRow label="Mipmaps" help="Smooths distant textures and reduces shimmering."
+                  on={s.packMipmaps ?? false} onToggle={() => onChange({ packMipmaps: !(s.packMipmaps ?? false) })} />
+                <div className="srow">
+                  <div className="slabel"><b>Anisotropic filtering</b><span>Sharpens textures viewed at an angle.</span></div>
+                  <Segmented
+                    label="Anisotropic filtering"
+                    value={s.anisotropy ?? 16}
+                    options={anisotropyLevels.map((n) => ({ value: n, label: n === 1 ? 'Off' : `${n}×` }))}
+                    onSelect={(anisotropy) => onChange({ anisotropy })}
+                  />
+                </div>
+              </>
+            )}
+          </motion.div>
+        </>
+      )}
+
+      {tab === 'gameplay' && (
+        <>
+          {enhanced && (
+            <>
+              <motion.div className="glass section" {...rise(0.03)}>
+                <h3>Camera & Aiming</h3>
+                <ToggleRow label="Analog camera" help="The right stick turns and tilts the camera in proportion to how far it is pushed."
+                  on={s.analogCamera ?? false} onToggle={() => onChange({ analogCamera: !(s.analogCamera ?? false) })} />
+                {s.analogCamera && (
+                  <>
+                    <PercentSlider id="camera-turn-speed" label="Analog camera turn speed" help="Turn speed at full stick deflection. 100% matches the D-pad." min={50} max={200} step={10} value={s.analogCameraTurnSpeed ?? 100} onCommit={(v) => onChange({ analogCameraTurnSpeed: v })} />
+                    <PercentSlider id="camera-tilt-speed" label="Analog camera tilt speed" help="Tilt speed at full stick deflection." min={50} max={200} step={10} value={s.analogCameraTiltSpeed ?? 100} onCommit={(v) => onChange({ analogCameraTiltSpeed: v })} />
+                    <ToggleRow label="Mouse camera" help="The mouse controls the camera and bow and bowgun aiming. Press Esc to release the mouse."
+                      on={s.mouseCamera ?? false} onToggle={() => onChange({ mouseCamera: !(s.mouseCamera ?? false) })} />
+                    {s.mouseCamera && (
+                      <PercentSlider id="mouse-camera-speed" label="Mouse sensitivity" help="Camera sensitivity to mouse movement." min={25} max={300} step={25} value={s.mouseCameraSpeed ?? 100} onCommit={(v) => onChange({ mouseCameraSpeed: v })} />
+                    )}
+                  </>
+                )}
+              </motion.div>
+
+              <motion.div className="glass section" {...rise(0.05)}>
+                <h3>Hunting & Combat QoL</h3>
+                <ToggleRow
+                  label="Show true weapon values"
+                  help={fucomplete
+                    ? "Uses FUComplete's true raw display for attack, element and status."
+                    : "Displays attack and element without the game's display multipliers."}
+                  on={s.trueWeaponValues}
+                  onToggle={() => onChange({ trueWeaponValues: !s.trueWeaponValues })}
+                />
+                {([
+                  ['guildQuestScaling', 'Dynamic Guild quest scaling', 'Scales large-monster HP and part stagger in Guild quests to the active hunter count (1–4 players).'],
+                  ['damageNumbers', 'Floating damage numbers', 'Displays World/Rise/Wilds-style floating damage numbers when hitting monsters.'],
+                  ['betterSharpness', 'Better sharpness gauge', 'Shows how much of each sharpness tier is left during a quest.'],
+                  ['capturableIndicator', 'Capturable monster indicator', "Turns a capturable large monster's minimap dot cyan instead of pink."],
+                  ['questStartTracker', 'Quest-start monster tracker (60s)', 'Reveals large monsters on the map for the first minute of each quest, then expires naturally.'],
+                  ['infiniteWhetstone', 'Infinite whetstone', 'Sharpen without consuming Whetstones (supplies a temporary Whetstone if none carried).'],
+                  ['infinitePaintballs', 'Infinite paintballs', 'Throw Paintballs without consuming them (supplies a temporary Paintball if none carried).'],
+                  ['hornSongs', 'Show hunting horn songs', "Displays the hunting horn's songs, the song being played and active effects during quests."],
+                ] as const).map(([key, label, help]) => (
+                  <ToggleRow key={key} label={label} help={help} on={s[key] ?? false} onToggle={() => onChange({ [key]: !(s[key] ?? false) })} />
+                ))}
+                {s.hornSongs && (
+                  <div className="srow">
+                    <div className="slabel"><b>Hunting horn songs position</b><span>{(s.hornSongsPlace ?? '').startsWith('custom:') ? 'Custom position set in game.' : 'Position of the song list. It can also be moved in game from Esc > QoL.'}</span></div>
+                    <Segmented
+                      label="Hunting horn songs position"
+                      value={s.hornSongsPlace ?? 'next-to-sheet'}
+                      options={songPlaces.map((p) => ({ value: p.id, label: p.label }))}
+                      onSelect={(hornSongsPlace) => onChange({ hornSongsPlace })}
+                      hidePill={(s.hornSongsPlace ?? '').startsWith('custom:')}
+                    />
+                  </div>
+                )}
+              </motion.div>
+
+              <motion.div className="glass section" {...rise(0.07)}>
+                <h3>Gathering, Camp & Menus</h3>
+                {([
+                  ['gatheringAssistance', 'Gathering assistance', 'Shows nearby gathering, fishing, and carving targets; Circle selects a usable pickaxe, bug net, or bait.'],
+                  ['infiniteGatheringTools', 'Infinite gathering tools', 'Mine, catch bugs, and fish without carrying pickaxes, bug nets, or bait (uses a temporary high-tier tool and removes it afterward).'],
+                  ['questBoxIcons', 'Quest camp box icons', 'Shows contextual gathering-style icons near the camp Blue Supply Box and Red Delivery Box (red X when carrying nothing to deliver).'],
+                  ['fastSupplyBox', 'Fast supply box', 'Shortens the delay between items taken from the supply box.'],
+                  ['modernCarving', 'Modern carving', 'Hold Circle to repeat gathering, carving, mining, and bug-catching at the same spot.'],
+                  ['invulnerableCarveQuest', 'Invulnerable post-quest carving', 'Ignores hits, roars and wind while carving after Quest Clear; normal vulnerability resumes right away.'],
+                  ['skipQuestClearTimer', 'Skip post-quest countdown', 'Hold Select after Quest Clear to fast-forward the 60-second return countdown.'],
+                  ['questAutoclear', 'Quest auto-clear', 'Hold L + R + Select for 2 seconds during a quest to complete it.'],
+                  ['keyQuestMarkers', 'Show key quest markers', 'Marks Village and Guild Hall key quests with a gold key, including completed quests.'],
+                  ['comboBooksFromBox', 'Combo books from item box', 'Guarantees 100% combine rate once you own all 5 Books of Combos (in Item Box or Pouch).'],
+                  ['itemPouchLoadouts', 'Hunter loadouts (Item & Armor sets)', 'Press Select in your House or Guild Hall Item Box to save and load up to 5 Item & Armor Sets.'],
+                  ['smithyBrowse', 'Smithy: browse with panels open', 'Keeps the smithy list scrollable while the materials or Info panel is open.'],
+                ] as const).map(([key, label, help]) => (
+                  <ToggleRow key={key} label={label} help={help} on={s[key] ?? false} onToggle={() => onChange({ [key]: !(s[key] ?? false) })} />
+                ))}
+                {s.smithyBrowse && (
+                  <ToggleRow label="Smithy: improved layout" help="Shows the Info panel beside the item list and its materials."
+                    on={s.smithyLayout ?? false} onToggle={() => onChange({ smithyLayout: !(s.smithyLayout ?? false) })} />
+                )}
+              </motion.div>
+            </>
+          )}
+
+          {game?.discId.includes('-FDX') && <motion.div className="glass section" {...rise(0.08)}>
+            <h3>Freedom DX</h3>
+            <div className="srow">
+              <div className="slabel">
+                <b>FDXDAT folder</b>
+                <span>{state.fdxData
+                  ? 'In place: its event quests are available.'
+                  : 'Needed for the event quests. Choose the FDXDAT folder from your Freedom DX download.'}</span>
+              </div>
+              <button className="ghost mid" onClick={() => api.mhf_fdxData().then((r) => {
+                onState(r.state);
+                if (r.error) say(r.error);
+                else if (r.picked) say('FDXDAT folder copied');
+              })}>{state.fdxData ? 'Replace…' : 'Choose…'}</button>
+            </div>
+            <FdxOptions s={s} onChange={onChange} toggle={(p) => <Toggle {...p} />} />
+          </motion.div>}
+          {fucomplete && <motion.div className="glass section" {...rise(0.08)}>
+            <h3>FUComplete</h3>
+            <FucOptions s={s} onChange={onChange} toggle={(p) => <Toggle {...p} />} />
+          </motion.div>}
+          {game?.market !== 'JP' && <motion.div className="glass section" {...rise(0.09)}>
+            <h3>Language</h3>
+            <div className="srow">
+              <div className="slabel">
+                <b>Language</b>
+                <span>
+                  {s.language === ''
+                    ? 'The game asks for a language at every start.'
+                    : `The game starts in ${languageNames[s.language] ?? s.language}.`}
+                </span>
+              </div>
+              <Segmented
+                label="Language"
+                value={s.language}
+                options={languages.map(([id, label]) => ({ value: id, label }))}
+                onSelect={(language) => onChange({ language })}
+              />
+            </div>
+          </motion.div>}
+        </>
+      )}
+
+      {tab === 'controls' && (
+        <motion.div className="glass section" {...rise(0.03)}>
+          <h3>Controls</h3>
+          <Controls keys={s.keys ?? {}} pad={s.pad ?? {}} keyDefaults={state.keyDefaults ?? {}} padDefaults={state.padDefaults ?? {}} onChange={onChange} />
+        </motion.div>
+      )}
+
+      {tab === 'audio' && (
+        <motion.div className="glass section" {...rise(0.03)}>
+          <h3>Audio</h3>
+          <Volume id="vol-music" label="Music" value={s.musicVolume} onCommit={(v) => onChange({ musicVolume: v })} />
+          <Volume id="vol-sfx" label="Sound effects" value={s.sfxVolume} onCommit={(v) => onChange({ sfxVolume: v })} />
+        </motion.div>
+      )}
+
+      {tab === 'copy' && (
+        <>
+          <motion.div className="glass section" {...rise(0.03)}>
+            <h3>Saves</h3>
+            {game && (
+              <div className="srow">
+                <div className="slabel">
+                  <b>Saved in</b>
+                  <span className="path">{copySavesPath(state.savesFolder, game.discId)}</span>
+                </div>
+              </div>
+            )}
+            <ImportSaves gameId={game?.supported ? game.id : undefined} />
+          </motion.div>
+          <motion.div className="glass section" {...rise(0.06)}>
+            <h3>Your copy</h3>
+            <div className="srow">
+              <div className="slabel"><b>Your copy</b><span>{game ? game.isoPath : 'No copy added yet'}</span></div>
+              <div className="row-wrap" style={{ gap: 10 }}>
+                <button className="ghost mid" onClick={onChangeCopy}>{game ? 'Change' : 'Add my copy'}</button>
+                {game && <button className="ghost mid danger" onClick={() => onRemoveCopy(game.discId)}>Remove</button>}
+              </div>
+            </div>
+            <div className="srow">
+              <div className="slabel">
+                <b>Decrypted executable (developer build)</b>
+                <span>{state.executable.found ? state.executable.path : 'Not found'}</span>
+              </div>
+              <button className="ghost mid" onClick={onLocateExecutable}>Locate</button>
+            </div>
+          </motion.div>
+        </>
+      )}
     </section>
   );
 }

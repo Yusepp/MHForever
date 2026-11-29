@@ -101,6 +101,10 @@ export interface Settings {
   texturePackEnabled?: boolean;
   texturePackSummary?: string;
   aaMode?: number;
+  projectedShadows?: boolean;
+  wholeMapShadows?: boolean;
+  shadowQuality?: number;
+  shadowDarkness?: number;
   enhancedLighting?: boolean;
   vkAo?: boolean;
   vkContactShadows?: boolean;

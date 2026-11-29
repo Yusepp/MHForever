@@ -76,22 +76,6 @@ void main() {
         float crown = (jet_l + jet_r + jet_c * 0.85) * smoothstep(0.0, 0.18, h) * smoothstep(1.0, 0.25, h);
         shape = clamp(base_ring * 0.90 + crown * 0.85, 0.0, 1.25);
         depth_feather = 24.0;
-    } else if (v_kind < 2.0) {
-        // Sweeping volumetric rain-mist curtain: soft Perlin-Worley downpour veil.
-        float r2 = q.x * q.x + q.y * q.y * 1.1;
-        if (r2 >= 1.0) discard;
-        float env = pow(1.0 - r2, 2.2);
-        float turb = 0.70;
-        if (p.slots.y != 0u) {
-            float t = p.cam_pos_time.w;
-            vec2 nuv1 = fract(v_uv * vec2(0.55, 0.40) + vec2(t * 0.14, -t * 0.35));
-            vec2 nuv2 = fract(v_uv * vec2(1.10, 0.75) + vec2(t * 0.22 + 0.31, -t * 0.55 + 0.17));
-            float n1 = texture(sampler2D(u_textures[p.slots.y], u_samplers[p.slots.z]), nuv1).r;
-            float n2 = texture(sampler2D(u_textures[p.slots.y], u_samplers[p.slots.z]), nuv2).r;
-            turb = smoothstep(0.18, 0.88, n1 * 0.65 + n2 * 0.35);
-        }
-        shape = env * turb;
-        depth_feather = 150.0;
     } else if (v_kind < 3.5) {
         // Snow / Blizzard flake: soft circular bokeh disc.
         float r2 = dot(q, q);

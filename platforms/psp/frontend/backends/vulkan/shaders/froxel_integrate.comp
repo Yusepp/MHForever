@@ -42,10 +42,12 @@ void main() {
     vec3 accum_rgb = vec3(0.0);
     float accum_trans = 1.0;
 
+    float ratio = pow(far_z / near_z, 1.0 / float(kFroxelD));
+    float z0 = near_z;
     for (int z = 0; z < kFroxelD; ++z) {
-        float z0 = slice_depth(float(z), near_z, far_z);
-        float z1 = slice_depth(float(z + 1), near_z, far_z);
+        float z1 = z0 * ratio;
         float dz = max(z1 - z0, 1.0);
+        z0 = z1;
 
         vec4 s = texelFetch(u_scatter_cur, ivec3(gid.x, gid.y, z), 0);
         vec3 in_scatter = max(s.rgb, vec3(0.0));
