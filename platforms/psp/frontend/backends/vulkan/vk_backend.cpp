@@ -1063,9 +1063,9 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
     }
     if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height, use_msaa)) {
         use_hdr = false;
+        if (use_msaa) use_msaa = ensure_msaa_targets(rt.color.width, rt.color.height, true);
     }
     if (in_render_pass_ && active_target_addr_ == rt.address && active_pass_msaa_ == use_msaa &&
-        if (use_msaa) use_msaa = ensure_msaa_targets(rt.color.width, rt.color.height, true);
         active_pass_hdr_ == use_hdr) {
         return;
     }
@@ -1214,8 +1214,8 @@ bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
         retire_image(dst);
         dst = replacement;
     }
-    std::memcpy(slice.ptr, rgba_pixels, bytes);
 
+    std::memcpy(slice.ptr, rgba_pixels, bytes);
 
     transition_resource(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1229,9 +1229,9 @@ bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
 
     transition_resource(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return true;
 }
 
-    return true;
 void VkBackend::apply_state(const gpu::Ge &ge) {
     const std::uint64_t sgen = ge.state_generation();
     const std::uint64_t cgen = ge.camera_generation();
@@ -3123,10 +3123,10 @@ void VkBackend::upload_overlay_if_needed() {
     if (!overlay_) return;
     std::vector<std::uint32_t> pixels;
     int w = 0, h = 0;
+    std::uint64_t generation = 0;
     bool upload = false;
     {
         std::lock_guard lock(overlay_->mutex);
-    std::uint64_t generation = 0;
         const bool now_visible = overlay_->visible && overlay_->width > 0 && overlay_->height > 0;
         if (now_visible && !overlay_visible_) overlay_shown_at_ms_ = SDL_GetTicks();
         overlay_visible_ = now_visible;
@@ -4252,6 +4252,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
     const bool want_hdr = want_enhanced_3d_hdr();
     bool pass_msaa = (aa == LiveSettings::kAaMsaa4x) && ensure_msaa_targets(pw, ph, !want_hdr);
     bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph, pass_msaa);
+    if (want_hdr && !pass_hdr && pass_msaa) pass_msaa = ensure_msaa_targets(pw, ph, true);
     const bool use_taa = (aa == LiveSettings::kAaTaa);
 
     float taa_jitter_ndc[2]{0.0f, 0.0f};
@@ -4260,7 +4261,6 @@ void VkBackend::render_interpolated_subframe(float phase) {
                                  0.0f, 1.0f, 0.0f, 0.0f,
                                  0.0f, 0.0f, 1.0f, 0.0f};
     bool taa_valid_reproj = false;
-    if (want_hdr && !pass_hdr && pass_msaa) pass_msaa = ensure_msaa_targets(pw, ph, true);
     if (use_taa) {
         float jx = 0.0f, jy = 0.0f;
         get_taa_jitter(taa_sample_idx_++, jx, jy);
