@@ -74,6 +74,8 @@ layout(push_constant) uniform LightingPush {
 
 shared uint s_tile_count;
 shared uint s_tile_lights[32];
+shared vec3 s_rt[8][8];
+shared float s_rtd[8][8];
 
 vec3 multi_bounce_ao(float ao, vec3 albedo) {
     vec3 a =  2.0404 * albedo - 0.3324;
@@ -292,6 +294,18 @@ void main() {
         barrier();
     }
 
+    // 0b. Cooperative 8x8 half-res LDS tile for the 5x5 RT bilateral upsample (25x fewer global fetches!).
+    if (p.shadow_info.z != 0u) {
+        ivec2 rts = textureSize(u_textures[p.shadow_info.z], 0);
+        ivec2 rtmax = rts - ivec2(1);
+        ivec2 full_max_rt = sz - ivec2(1);
+        ivec2 lxy = ivec2(gl_LocalInvocationID.xy);
+        ivec2 rc = clamp(ivec2(gl_WorkGroupID.xy) * 4 - ivec2(2) + lxy, ivec2(0), rtmax);
+        s_rt[lxy.y][lxy.x] = texelFetch(u_textures[p.shadow_info.z], rc, 0).rgb;
+        s_rtd[lxy.y][lxy.x] = texelFetch(u_textures[dslot], clamp(rc * 2, ivec2(0), full_max_rt), 0).r;
+        barrier();
+    }
+
     if (!in_bounds) return;
 
     vec4 scene = (kSpecInPlace != 0u) ? imageLoad(u_lit_out, ip) : texelFetch(u_textures[p.tex_slots.x], ip, 0);
@@ -346,23 +360,22 @@ void main() {
         float sun_shadow = 1.0;
         float pt_shadow = 1.0;
         if (p.shadow_info.z != 0u) {
-            // Unified Hardware RT Lighting (VK_KHR_ray_query): 5x5 depth-aware bilateral upsample of half-res RGBA8:
+            // Unified Hardware RT Lighting (VK_KHR_ray_query): 5x5 depth-aware bilateral upsample from 8x8 LDS tile:
             //   R = 4-spp soft sun shadow (outdoors), G = 2-spp dynamic point-light shadow (campfires/caves),
             //   B = 2-spp short-range 3D RTAO (halo-free grounding outdoors & in caves!).
-            ivec2 rts = textureSize(u_textures[p.shadow_info.z], 0);
-            ivec2 rtmax = rts - ivec2(1);
-            ivec2 rbase = clamp(ip / 2, ivec2(0), rtmax);
+            const float kGauss[5] = float[5](0.24659696, 0.70468809, 1.0, 0.70468809, 0.24659696);
+            ivec2 lbase = (ivec2(gl_LocalInvocationID.xy) >> 1) + ivec2(2);
             vec3 rt_sum = vec3(0.0);
             float rt_w = 0.0;
             for (int dy = -2; dy <= 2; ++dy) {
+                float wy = kGauss[dy + 2];
+                int ly = lbase.y + dy;
                 for (int dx = -2; dx <= 2; ++dx) {
-                    ivec2 rc = clamp(rbase + ivec2(dx, dy), ivec2(0), rtmax);
-                    ivec2 fc = clamp(rc * 2, ivec2(0), full_max);
-                    float ds = texelFetch(u_textures[dslot], fc, 0).r;
+                    int lx = lbase.x + dx;
+                    float ds = s_rtd[ly][lx];
                     float dw = exp(-abs(ds - d_here) * 3200.0);
-                    float sw = exp(-float(dx * dx + dy * dy) * 0.35);
-                    float w = dw * sw + 1e-4;
-                    rt_sum += texelFetch(u_textures[p.shadow_info.z], rc, 0).rgb * w;
+                    float w = dw * (wy * kGauss[dx + 2]) + 1e-4;
+                    rt_sum += s_rt[ly][lx] * w;
                     rt_w += w;
                 }
             }

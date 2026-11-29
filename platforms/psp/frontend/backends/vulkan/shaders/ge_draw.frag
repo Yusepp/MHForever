@@ -539,7 +539,8 @@ void main() {
     }
     // Discard nearly-invisible water fade-out fragments (e.g. ocean quads extending inland over sand with c.a -> 0)
     // so they never overwrite the underlying terrain's MaterialClass in the non-blended R8_UINT MRT!
-    if ((mat_id == 1u || mat_id == 2u) && c.a < 0.05) {
+    // Gated on kSpecAlphaTest so opaque 3D geometry compiles without OpKill (preserving hardware Early-Z / Hi-Z).
+    if (kSpecAlphaTest != 0u && (mat_id == 1u || mat_id == 2u) && c.a < 0.05) {
         discard;
     }
     // If an explicit moddable PBR roughness/metallic map (_r) is bound on Snow/Ice/Metal/Wood,

@@ -1676,7 +1676,9 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     vk::GePipelineKey pkey{};
     pkey.spec_clear = clear ? 1u : 0u;
     pkey.spec_textured = textured ? 1u : 0u;
-    pkey.spec_alpha_test = alpha_test ? 1u : 0u;
+    const auto mat_cls_draw = static_cast<MaterialClass>(setup.material_id);
+    const bool is_water_mat = (mat_cls_draw == MaterialClass::Water || mat_cls_draw == MaterialClass::ShallowWater);
+    pkey.spec_alpha_test = (alpha_test || is_water_mat) ? 1u : 0u;
     pkey.spec_zrange = zrange ? 1u : 0u;
     pkey.msaa_4x = msaa_4x ? 1u : 0u;
     pkey.hdr_3d = hdr_3d ? 1u : 0u;

@@ -186,7 +186,8 @@ vec3 fireColorLinear(float heat) {
 }
 
 vec2 intersectBox(vec3 ro, vec3 rd) {
-    vec3 inv_rd = 1.0 / (rd + sign(rd) * 1e-6);
+    vec3 safe_rd = mix(rd - 1e-6, rd + 1e-6, greaterThanEqual(rd, vec3(0.0)));
+    vec3 inv_rd = 1.0 / safe_rd;
     vec3 lo = vec3(-1.0, 0.0, -1.0);
     vec3 hi = vec3( 1.0, 2.5,  1.0);
     vec3 a = (lo - ro) * inv_rd;
