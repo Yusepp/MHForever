@@ -471,8 +471,8 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
 }
 
 bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh) {
-    if (out_img_ != VK_NULL_HANDLE && out_w_ == hw && out_h_ == hh) return true;
-    ctx.wait_idle();
+    if (out_slot_ != 0u && out_w_ == hw && out_h_ == hh) return true;
+    if (out_img_ != VK_NULL_HANDLE) ctx.wait_idle();
     if (out_slot_ != 0u) { desc.free_texture(out_slot_, 0u); out_slot_ = 0u; }
     if (out_view_ != VK_NULL_HANDLE) { vkDestroyImageView(ctx.device, out_view_, nullptr); out_view_ = VK_NULL_HANDLE; }
     if (out_img_ != VK_NULL_HANDLE) { vmaDestroyImage(ctx.allocator, out_img_, out_alloc_); out_img_ = VK_NULL_HANDLE; out_alloc_ = VK_NULL_HANDLE; }
@@ -495,14 +495,22 @@ bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &de
     ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
     ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &out_view_) != VK_SUCCESS) return false;
-
-    out_slot_ = desc.allocate_texture(ctx, out_view_);
+    if (vkCreateImageView(ctx.device, &ivci, nullptr, &out_view_) == VK_SUCCESS) {
+        out_slot_ = desc.allocate_texture(ctx, out_view_);
+    }
+    if (out_slot_ == 0u) {
+        if (out_view_ != VK_NULL_HANDLE) vkDestroyImageView(ctx.device, out_view_, nullptr);
+        vmaDestroyImage(ctx.allocator, out_img_, out_alloc_);
+        out_view_ = VK_NULL_HANDLE;
+        out_img_ = VK_NULL_HANDLE;
+        out_alloc_ = VK_NULL_HANDLE;
+        return false;
+    }
     out_w_ = hw;
     out_h_ = hh;
     out_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     for (int i = 0; i < kRingSlots; ++i) rt_desc_dirty_[i] = true;
-    return out_slot_ != 0u;
+    return true;
 }
 
 bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
