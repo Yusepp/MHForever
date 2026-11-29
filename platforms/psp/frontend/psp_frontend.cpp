@@ -924,7 +924,7 @@ void update_dialogs(Frontend::Impl &impl, Runtime &rt) {
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
-    kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
+    kVkPreset, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
@@ -1264,7 +1264,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     }
     fps.value = fps_index;
     fps.detail = "Frames above 30 fps are interpolated.";
-    overlay::MenuTab video{"Video", {scale, fps,
+    overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fps,
                                       menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
                                       menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},
                            "Changes apply immediately.", {}};
@@ -1346,50 +1346,76 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         const std::uint32_t mask = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
         const int aa_mode = std::clamp(impl.live.aa_mode.load(std::memory_order_relaxed), 0, 3);
         const bool msaa_ok = impl.live.msaa_4x_supported.load(std::memory_order_relaxed);
+        const bool rq_ok = impl.live.ray_query_supported.load(std::memory_order_relaxed);
+        constexpr std::uint32_t kPresetCheckMask = LiveSettings::kVkEffectAll & ~LiveSettings::kVkEffectFxaa;
+        constexpr std::uint32_t kPresetMediumMask =
+            LiveSettings::kVkEffectSunShadows | LiveSettings::kVkEffectDynamicLights | LiveSettings::kVkEffectAo |
+            LiveSettings::kVkEffectSpecular | LiveSettings::kVkEffectBloom | LiveSettings::kVkEffectSoftParticles |
+            LiveSettings::kVkEffectWaterReflections | LiveSettings::kVkEffectWeather | LiveSettings::kVkEffectCombatVfx;
+        constexpr std::uint32_t kPresetHighMask = LiveSettings::kVkEffectDefault & kPresetCheckMask;
+        constexpr std::uint32_t kPresetUltraMask = LiveSettings::kVkEffectAll & kPresetCheckMask;
+        int preset_val = 4; // Custom
+        if (!lit_on && aa_mode == 0) preset_val = 0;
+        else if (lit_on && aa_mode == 1 && (mask & kPresetCheckMask) == kPresetMediumMask) preset_val = 1;
+        else if (lit_on && aa_mode == 1 && (mask & kPresetCheckMask) == kPresetHighMask) preset_val = 2;
+        else if (lit_on && aa_mode == 2 && (mask & kPresetCheckMask) == kPresetUltraMask) preset_val = 3;
+        static constexpr const char *kPresetNames[5] = {"Original", "Medium", "High", "Ultra", "Custom"};
+        static constexpr const char *kPresetDetails[5] = {
+            "Classic PSP presentation with modern resolution scaling and no post-processing.",
+            "Balanced Vulkan lighting, shadows, water, weather, and combat VFX with FXAA.",
+            "Full modern Vulkan renderer with SSGI, PBR, froxel volumetrics, and FXAA.",
+            "Everything enabled with MSAA 4x and VK_KHR_ray_query hardware ray-traced shadows.",
+            "Custom mix of anti-aliasing and Vulkan rendering features.",
+        };
         static constexpr const char *kAaDetails[4] = {
             "No anti-aliasing (sharpest native pixels).",
             "Fast post-process edge smoothing applied before the 2D HUD.",
             "4x hardware multisampling on 3D geometry edges.",
             "Temporal anti-aliasing with subpixel jitter and reprojection.",
         };
-        overlay::MenuTab vk_tab{"Vulkan", {}, "Changes apply immediately.", lit_on ? "On" : "Off"};
+        overlay::MenuTab vk_tab{"Graphics", {}, "Changes apply immediately.", kPresetNames[preset_val]};
         auto add_toggle = [&](int id, const char *label, const char *detail, bool on) {
             overlay::MenuItem item = menu_item(Kind::Toggle, id, label, on ? 1 : 0);
             item.detail = detail;
             vk_tab.items.push_back(std::move(item));
         };
+        overlay::MenuItem preset_item = menu_item(Kind::Choice, kVkPreset, "Quality preset", preset_val);
+        preset_item.options = {"Original", "Medium", "High", "Ultra"};
+        if (preset_val == 4) preset_item.options.push_back("Custom");
+        preset_item.detail = kPresetDetails[preset_val];
+        vk_tab.items.push_back(std::move(preset_item));
         overlay::MenuItem aa_item = menu_item(Kind::Choice, kVkAaMode, "Anti-aliasing", aa_mode);
         aa_item.options = {"Off", "FXAA", msaa_ok ? "MSAA 4x" : "MSAA 4x (N/A)", "TAA"};
         aa_item.detail = (aa_mode == 2 && !msaa_ok)
                              ? "MSAA 4x is not supported on this GPU; falls back to FXAA."
                              : kAaDetails[aa_mode];
         vk_tab.items.push_back(std::move(aa_item));
-        add_toggle(kVkEnhancedLighting, "Enhanced lighting", "Enables modern Vulkan lighting, shadows, and visual effects.", lit_on);
+        add_toggle(kVkEnhancedLighting, "Enhanced Vulkan lighting", "Master switch for modern Vulkan lighting, shadows, and visual effects.", lit_on);
         if (lit_on) {
-            const bool rq_ok = impl.live.ray_query_supported.load(std::memory_order_relaxed);
             vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Lighting & shadows"));
             add_toggle(kVkSunShadows, "Projected sun shadows", "2048x2048 orthographic 3D shadows cast by monsters, hunter, and terrain.", (mask & LiveSettings::kVkEffectSunShadows) != 0u);
-            add_toggle(kVkDynamicLights, "Dynamic point lights", "World-space lights for fireballs, campfires, combat hits, and boss auras.", (mask & LiveSettings::kVkEffectDynamicLights) != 0u);
-            add_toggle(kVkAo, "Ambient occlusion", "Multi-bounce horizon shading inside crevices and corners.", (mask & LiveSettings::kVkEffectAo) != 0u);
-            add_toggle(kVkContactShadows, "Contact shadows", "Short-range screen-space grounding under feet and props.", (mask & LiveSettings::kVkEffectContactShadows) != 0u);
-            add_toggle(kVkSsgi, "Indirect bounce", "Subtle colored bounce light from nearby illuminated surfaces.", (mask & LiveSettings::kVkEffectSsgi) != 0u);
-            add_toggle(kVkSpecular, "Hemisphere bounce", "Sky and ground ambient hemisphere tinting per biome.", (mask & LiveSettings::kVkEffectSpecular) != 0u);
-            add_toggle(kVkPbrMaterials, "PBR material packs", "Uses optional _n normal, _r roughness/metallic, and _e emissive pack maps.", (mask & LiveSettings::kVkEffectPbrMaterials) != 0u);
             add_toggle(kVkRayTracing, rq_ok ? "Hardware RT shadows (Ultra)" : "Hardware RT shadows (N/A)",
                        rq_ok ? "VK_KHR_ray_query hardware ray-traced sun shadows via partitioned Static+Dynamic BVH."
                              : "Requires a GPU/driver with VK_KHR_ray_query support.",
                        (mask & LiveSettings::kVkEffectRayTracing) != 0u);
-            vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Atmosphere & effects"));
+            add_toggle(kVkContactShadows, "Contact shadows", "Short-range screen-space grounding under feet and props.", (mask & LiveSettings::kVkEffectContactShadows) != 0u);
+            add_toggle(kVkDynamicLights, "Dynamic point lights", "World-space lights for fireballs, campfires, combat hits, and boss auras.", (mask & LiveSettings::kVkEffectDynamicLights) != 0u);
+            add_toggle(kVkAo, "Ambient occlusion", "Multi-bounce horizon shading inside crevices and corners.", (mask & LiveSettings::kVkEffectAo) != 0u);
+            add_toggle(kVkSsgi, "Indirect bounce (SSGI)", "Subtle colored bounce light from nearby illuminated surfaces.", (mask & LiveSettings::kVkEffectSsgi) != 0u);
+            add_toggle(kVkSpecular, "Hemisphere bounce", "Sky and ground ambient hemisphere tinting per biome.", (mask & LiveSettings::kVkEffectSpecular) != 0u);
+            vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Materials & water"));
+            add_toggle(kVkPbrMaterials, "PBR material packs", "Uses optional _n normal, _r roughness/metallic, and _e emissive pack maps.", (mask & LiveSettings::kVkEffectPbrMaterials) != 0u);
+            add_toggle(kVkWaterReflections, "Water waves & reflections", "Area-aware animated water ripples, Beer-Lambert depth tint, and screen-space reflections.", (mask & LiveSettings::kVkEffectWaterReflections) != 0u);
+            vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Atmosphere & world VFX"));
             add_toggle(kVkVolumetricFog, "Volumetric fog & shafts", "Biome height fog, outdoor sun shafts, and cave doorway rays.", (mask & LiveSettings::kVkEffectVolumetricFog) != 0u);
             add_toggle(kVkFroxelFog, "3D froxel volumetrics", "3D frustum fog grid with shadow-occluded shafts and firelight mist glow.", (mask & LiveSettings::kVkEffectFroxelFog) != 0u);
-            add_toggle(kVkWaterReflections, "Water waves & reflections", "World-locked ripples, Beer-Lambert depth tint, and Hi-Z water reflections.", (mask & LiveSettings::kVkEffectWaterReflections) != 0u);
             add_toggle(kVkWeather, "3D weather & rain ripples", "Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen.", (mask & LiveSettings::kVkEffectWeather) != 0u);
-            add_toggle(kVkCombatVfx, "3D combat hit VFX", "120 Hz blood arcs, crit slash flares, and elemental hit bursts.", (mask & LiveSettings::kVkEffectCombatVfx) != 0u);
-            add_toggle(kVkBloom, "Emissive bloom & shimmer", "Selective glow on fire, lava, and lightning with rising heat haze.", (mask & LiveSettings::kVkEffectBloom) != 0u);
             add_toggle(kVkSoftParticles, "Soft 3D particles", "Depth-softened smoke, snow, fire, and monster breath.", (mask & LiveSettings::kVkEffectSoftParticles) != 0u);
+            add_toggle(kVkCombatVfx, "3D combat hit VFX", "120 Hz blood arcs, crit slash flares, and elemental hit bursts.", (mask & LiveSettings::kVkEffectCombatVfx) != 0u);
             vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Post-processing"));
-            add_toggle(kVkVignette, "Moody vignette", "Subtle edge framing in caves, swamps, volcanoes, and sieges.", (mask & LiveSettings::kVkEffectVignette) != 0u);
+            add_toggle(kVkBloom, "Emissive bloom & shimmer", "Selective glow on fire, lava, and lightning with rising heat haze.", (mask & LiveSettings::kVkEffectBloom) != 0u);
             add_toggle(kVkKillcamDof, "Killcam depth of field", "Peripheral bokeh blur during the monster killcam.", (mask & LiveSettings::kVkEffectKillcamDof) != 0u);
+            add_toggle(kVkVignette, "Moody vignette", "Subtle edge framing in caves, swamps, volcanoes, and sieges.", (mask & LiveSettings::kVkEffectVignette) != 0u);
         }
         v.tabs.push_back(std::move(vk_tab));
     }
@@ -1826,6 +1852,33 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.shadows_known = true;
             save_controls(impl);
             break;
+        case kVkPreset: {
+            constexpr std::uint32_t kPresetMediumMask =
+                LiveSettings::kVkEffectSunShadows | LiveSettings::kVkEffectDynamicLights | LiveSettings::kVkEffectAo |
+                LiveSettings::kVkEffectSpecular | LiveSettings::kVkEffectBloom | LiveSettings::kVkEffectSoftParticles |
+                LiveSettings::kVkEffectFxaa | LiveSettings::kVkEffectWaterReflections |
+                LiveSettings::kVkEffectWeather | LiveSettings::kVkEffectCombatVfx;
+            if (e.value == 0) {
+                impl.live.enhanced_lighting.store(false, std::memory_order_relaxed);
+                impl.live.aa_mode.store(LiveSettings::kAaOff, std::memory_order_relaxed);
+            } else if (e.value == 1) {
+                impl.live.enhanced_lighting.store(true, std::memory_order_relaxed);
+                impl.live.aa_mode.store(LiveSettings::kAaFxaa, std::memory_order_relaxed);
+                impl.live.vulkan_effects_mask.store(kPresetMediumMask, std::memory_order_relaxed);
+            } else if (e.value == 2) {
+                impl.live.enhanced_lighting.store(true, std::memory_order_relaxed);
+                impl.live.aa_mode.store(LiveSettings::kAaFxaa, std::memory_order_relaxed);
+                impl.live.vulkan_effects_mask.store(LiveSettings::kVkEffectDefault, std::memory_order_relaxed);
+            } else if (e.value == 3) {
+                impl.live.enhanced_lighting.store(true, std::memory_order_relaxed);
+                impl.live.aa_mode.store(LiveSettings::kAaMsaa4x, std::memory_order_relaxed);
+                impl.live.vulkan_effects_mask.store(LiveSettings::kVkEffectAll, std::memory_order_relaxed);
+            }
+            impl.vulkan_lighting_known = true;
+            save_controls(impl);
+            refresh_menu(impl);
+            break;
+        }
         case kVkEnhancedLighting:
             impl.live.enhanced_lighting.store(e.value != 0, std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;
@@ -1863,6 +1916,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.live.vulkan_effects_mask.store(m & LiveSettings::kVkEffectAll, std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;
             save_controls(impl);
+            refresh_menu(impl); // keeps the Quality preset indicator in sync
             break;
         }
         case kWidescreen:

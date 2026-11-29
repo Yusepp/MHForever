@@ -381,7 +381,23 @@ button { -webkit-tap-highlight-color: transparent; }
 .server-custom .text-input { width: min(360px, 100%); }
 .server-error { color: var(--warn); font-size: 13px; }
 
-/* ------------------------------------------------------------------ settings: saves folder */
+/* ------------------------------------------------------------------ settings: tabs & saves folder */
+.settings-tabs {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 6px; border-radius: 18px;
+  background: rgba(0, 0, 0, 0.35); border: 1px solid var(--line);
+}
+.settings-tabs button {
+  flex: 1 1 auto; min-width: 96px; height: 40px; padding: 0 16px; border: 0; border-radius: 12px;
+  background: transparent; color: var(--mute); font-family: var(--display); font-weight: 700; font-size: 14px;
+  cursor: pointer; transition: background 0.2s, color 0.2s, box-shadow 0.2s;
+}
+.settings-tabs button:hover { color: var(--ink); background: rgba(255, 236, 210, 0.06); }
+.settings-tabs button.on { background: var(--accent); color: var(--on-accent); box-shadow: 0 8px 24px -8px var(--accent); }
+.section-sub {
+  margin: 18px 0 2px; font-size: 12px; font-weight: 700; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--accent);
+}
+.section-note { margin: 4px 0 8px; color: var(--mute); font-size: 13px; }
 .slabel span.path { color: var(--ink); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .row-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
