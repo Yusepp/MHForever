@@ -72,8 +72,7 @@ layout(push_constant) uniform LightingPush {
     LightingParamsBuf buf;
 } pc;
 
-shared uint s_tile_count;
-shared uint s_tile_lights[32];
+shared uint s_tile_lights[2];
 shared vec3 s_rt[8][8];
 shared float s_rtd[8][8];
 
@@ -264,7 +263,7 @@ void main() {
     // 0. Lock-free 2D screen-tile culling for up to 64 world-space dynamic point lights.
     uint lid = gl_LocalInvocationIndex;
     if (p.light_count > 0u) {
-        if (lid == 0u) s_tile_count = 0u;
+        if (lid < 2u) s_tile_lights[lid] = 0u;
         barrier();
         if (lid < p.light_count) {
             ViewPointLight pl = p.lights.items[lid];
@@ -286,8 +285,7 @@ void main() {
                                (c_ndc.y + r_ndc.y >= ndc_min.y) && (c_ndc.y - r_ndc.y <= ndc_max.y);
                 }
                 if (overlaps) {
-                    uint slot = atomicAdd(s_tile_count, 1u);
-                    if (slot < 32u) s_tile_lights[slot] = lid;
+                    atomicOr(s_tile_lights[lid >> 5u], 1u << (lid & 31u));
                 }
             }
         }
@@ -473,11 +471,14 @@ void main() {
         bool want_pbr_mat = ((p.ext_slots.w & 256u) != 0u);
         vec3 dyn_spec_accum = vec3(0.0);
         if (p.light_count > 0u) {
-            uint n_lights = min(s_tile_count, 32u);
+            uvec2 light_mask = uvec2(s_tile_lights[0], s_tile_lights[1]);
             vec3 dyn_accum = vec3(0.0);
             float ndotv_pl = max(dot(N, V), 0.02);
-            for (uint i = 0u; i < n_lights; ++i) {
-                ViewPointLight pl = p.lights.items[s_tile_lights[i]];
+            while ((light_mask.x | light_mask.y) != 0u) {
+                uint word = light_mask.x != 0u ? 0u : 1u;
+                uint light = uint(findLSB(light_mask[word]));
+                light_mask[word] &= light_mask[word] - 1u;
+                ViewPointLight pl = p.lights.items[word * 32u + light];
                 vec3 to_l = pl.pos_radius.xyz - P;
                 float dist2 = dot(to_l, to_l);
                 float rad = pl.pos_radius.w;
