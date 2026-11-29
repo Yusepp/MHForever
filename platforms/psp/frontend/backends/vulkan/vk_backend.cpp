@@ -5094,8 +5094,12 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
                     auto wslice = f.params.allocate(sizeof(vk::WaterFrameParams), 16);
                     if (wslice.ptr) {
                         vk::WaterFrameParams wp{};
-                        const float vp_w = static_cast<float>(std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_));
-                        const float vp_h = static_cast<float>(std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
+                        const float vp_w = use_fsr
+                            ? static_cast<float>(fsr_render_w)
+                            : static_cast<float>(std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_));
+                        const float vp_h = use_fsr
+                            ? static_cast<float>(fsr_render_h)
+                            : static_cast<float>(std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
                         const float elapsed_sec = active_visual_time_sec_;
                         lighting_.fill_water_frame_params(wp, interp_light_in,
                                                           have_interp_view ? interp_view.data() : nullptr,

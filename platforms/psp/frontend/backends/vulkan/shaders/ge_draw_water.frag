@@ -325,7 +325,7 @@ void main() {
         //   steps 18..31: exponential horizon reach (distant trees, hills, cliffs, snowy mountains up to 200m+)
         float step_len = max(4.0, z_water * 0.007);
         float prev_t = 0.0;
-        float ray_t = step_len * (0.45 + 0.55 * ign(gl_FragCoord.xy));
+        float ray_t = step_len * (0.78 + 0.22 * ign(gl_FragCoord.xy));
         if (dot(ray, U) > -0.02) {
             if (dot(ray, U) < 0.01) ray = normalize(ray + U * (0.01 - dot(ray, U)));
             for (int i = 0; i < 32; ++i) {
@@ -339,7 +339,7 @@ void main() {
                 float sample_d = texelFetch(u_textures[bg_dep_slot], sample_ip, 0).r;
                 float scene_z = linear_eye_z(wf, sample_d);
                 float delta = eye_z - scene_z;
-                float tolerance = max(28.0, step_len * 2.6);
+                float tolerance = max(48.0, step_len * 3.4);
                 if (sample_d < 0.99998 && delta > 0.0 && delta < tolerance) {
                     float lo = prev_t;
                     float hi = ray_t;
