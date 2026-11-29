@@ -1655,8 +1655,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     };
     auto queue_to_general = [&](VkImage img) {
         push_barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                     0, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     };
     auto queue_to_read = [&](VkImage img) {
         push_barrier(img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -2390,8 +2389,7 @@ bool LightingPipeline::dispatch_taa(VkCommandBuffer cmd, const Context &ctx, Bin
     Target2D &dst_hist = taa_hist_[static_cast<std::size_t>(next_idx)];
     Context::cmd_transition_image(cmd, dst_hist.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
     const VkDescriptorSet bindless_set = desc.set();

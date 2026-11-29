@@ -586,12 +586,40 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         vkCmdDispatch(cmd, gx, gy, 1u);
 
         // Stage 3: Harris Jacobi Pressure Poisson Solve (12 ping-pong iterations: press[0] <-> press[1]).
+        // Batch both ping-pong image transitions into 1 vkCmdPipelineBarrier2 per iteration (12 vs 24 barriers).
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jacobi_pipe_);
         for (int it = 0; it < kJacobiIters; ++it) {
             const int src_p = it & 1;
             const int dst_p = 1 - src_p;
-            trans(fluid_press_[src_p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            trans(fluid_press_[dst_p], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            VkImageMemoryBarrier2 jbar[2]{};
+            jbar[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            jbar[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            jbar[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            jbar[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            jbar[0].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            jbar[0].oldLayout = fluid_press_[src_p].layout;
+            jbar[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            jbar[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            jbar[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            jbar[0].image = fluid_press_[src_p].image;
+            jbar[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            fluid_press_[src_p].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            jbar[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            jbar[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            jbar[1].srcAccessMask = 0;
+            jbar[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            jbar[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            jbar[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            jbar[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            jbar[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            jbar[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            jbar[1].image = fluid_press_[dst_p].image;
+            jbar[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            fluid_press_[dst_p].layout = VK_IMAGE_LAYOUT_GENERAL;
+
+            VkDependencyInfo jdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 2, jbar};
+            vkCmdPipelineBarrier2(cmd, &jdep);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jacobi_pipe_layout_, 0, 1, &jacobi_sets_[src_p], 0, nullptr);
             vkCmdDispatch(cmd, gx, gy, 1u);
         }

@@ -1074,9 +1074,11 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
 
     const bool first_use_color = (rt.color.layout == VK_IMAGE_LAYOUT_UNDEFINED);
     const bool first_use_depth = (rt.depth.layout == VK_IMAGE_LAYOUT_UNDEFINED);
-    transition_resource(rt.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    if (!use_hdr) {
+        transition_resource(rt.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
     transition_resource(rt.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
@@ -4432,31 +4434,50 @@ void VkBackend::render_interpolated_subframe(float phase) {
         }
     }
 
-    transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    if (!pass_hdr) {
+        transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
     transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+    // If MSAA 4x is active and no mid-pass snapshot (soft particles or forward water) will suspend & resume
+    // this render pass, discard the 4x multisample tile after hardware resolve to save ~16-64 MB/subframe writeback!
+    bool msaa_needs_store = false;
+    if (pass_msaa) {
+        for (const auto &rb : blend_older_.batches) {
+            if (rb.setup.soft_billboard ||
+                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::Water ||
+                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::ShallowWater ||
+                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::CutoutPuddle) {
+                msaa_needs_store = true;
+                break;
+            }
+        }
+    }
+    const VkAttachmentStoreOp msaa_store_op =
+        (pass_msaa && !msaa_needs_store) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 
     std::array<VkRenderingAttachmentInfo, 2> color_atts{};
     color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_atts[0].storeOp = msaa_store_op;
     color_atts[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
 
     color_atts[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_atts[1].storeOp = msaa_store_op;
     color_atts[1].clearValue.color.uint32[0] = 0u;
 
     VkRenderingAttachmentInfo depth_att{};
     depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth_att.storeOp = msaa_store_op;
     depth_att.clearValue.depthStencil = {1.0f, 0u};
 
     if (pass_hdr) {
@@ -4792,7 +4813,9 @@ void VkBackend::render_interpolated_subframe(float phase) {
                                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
                     color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                     vkCmdBeginRendering(f.cmd, &ri);
                     vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
                     vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
