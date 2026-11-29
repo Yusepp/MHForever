@@ -268,7 +268,7 @@ private:
     RenderTarget &ensure_target(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t min_h);
     void apply_state(const gpu::Ge &ge);
     void draw_batch();
-    void upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
+    bool upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
     void upload_overlay_if_needed();
     void submit_recorded_without_present();
     void maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w, std::uint32_t vis_h);
@@ -1190,30 +1190,30 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
     rt.last_draw = frame_number_;
 }
 
-void VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels) {
+bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels) {
     ensure_recording();
     end_render_pass();
 
-    if (dst.image == VK_NULL_HANDLE || dst.width != w || dst.height != h) {
-        retire_image(dst);
-        if (!dst.create(ctx_, &descriptors_, w, h, VK_FORMAT_R8G8B8A8_UNORM,
-                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                        VK_IMAGE_ASPECT_COLOR_BIT)) {
-            return;
-        }
-    }
-
     const std::size_t bytes = static_cast<std::size_t>(w) * h * 4u;
     auto slice = frames_[frame_slot_].staging.allocate(bytes, 16);
-    if (!slice.ptr) {
-        // Never leave a newly created image in UNDEFINED layout while bound to a bindless slot.
-        if (dst.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            transition_resource(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (!slice.ptr) return false;
+
+    if (dst.image == VK_NULL_HANDLE || dst.width != w || dst.height != h) {
+        VkImageResource replacement;
+        if (!replacement.create(ctx_, &descriptors_, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT)) {
+            return false;
         }
-        return;
+        if (replacement.bindless_slot == 0) {
+            replacement.destroy_immediate(ctx_, &descriptors_);
+            return false;
+        }
+        retire_image(dst);
+        dst = replacement;
     }
     std::memcpy(slice.ptr, rgba_pixels, bytes);
+
 
     transition_resource(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1229,6 +1229,7 @@ void VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
+    return true;
 void VkBackend::apply_state(const gpu::Ge &ge) {
     const std::uint64_t sgen = ge.state_generation();
     const std::uint64_t cgen = ge.camera_generation();
@@ -1544,9 +1545,10 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                             } else {
                                 CachedTexture ct{};
                                 ct.last_used = frame_number_;
-                                upload_texture_2d(ct.image, info.width, info.height, decode_buf_.data());
-                                it = textures_.emplace(h, std::move(ct)).first;
-                                setup_.tex_slot = it->second.image.bindless_slot;
+                                if (upload_texture_2d(ct.image, info.width, info.height, decode_buf_.data())) {
+                                    it = textures_.emplace(h, std::move(ct)).first;
+                                    setup_.tex_slot = it->second.image.bindless_slot;
+                                }
                             }
                         } else {
                             it->second.last_used = frame_number_;
@@ -1564,7 +1566,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 bind.tex_data_hash = setup_.tex_data_hash;
                 bind.tex_clut_hash = setup_.tex_clut_hash;
                 std::copy_n(setup_.uv_xform, 4, bind.uv_xform);
-                frame_tex_cache_.emplace(param_key, bind);
+                if (bind.tex_slot != 0) frame_tex_cache_.emplace(param_key, bind);
             }
         }
     }
@@ -3121,6 +3123,7 @@ void VkBackend::upload_overlay_if_needed() {
     bool upload = false;
     {
         std::lock_guard lock(overlay_->mutex);
+    std::uint64_t generation = 0;
         const bool now_visible = overlay_->visible && overlay_->width > 0 && overlay_->height > 0;
         if (now_visible && !overlay_visible_) overlay_shown_at_ms_ = SDL_GetTicks();
         overlay_visible_ = now_visible;
@@ -3130,12 +3133,13 @@ void VkBackend::upload_overlay_if_needed() {
             w = overlay_->width;
             h = overlay_->height;
             pixels = overlay_->pixels;
-            overlay_gen_ = overlay_->generation;
+            generation = overlay_->generation;
             upload = true;
         }
     }
-    if (upload && !pixels.empty()) {
-        upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pixels.data());
+    if (upload && !pixels.empty() &&
+        upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pixels.data())) {
+        overlay_gen_ = generation;
     }
 }
 
@@ -4892,11 +4896,12 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                 }
             }
         }
-        upload_texture_2d(cpu_display_tex_, 480u, 272u, decode_buf_.data());
-        last_shown_slot_ = cpu_display_tex_.bindless_slot;
-        last_shown_uv_[0] = 1.0f;
-        last_shown_uv_[1] = 1.0f;
-        last_shown_linear_ = true;
+        if (upload_texture_2d(cpu_display_tex_, 480u, 272u, decode_buf_.data())) {
+            last_shown_slot_ = cpu_display_tex_.bindless_slot;
+            last_shown_uv_[0] = 1.0f;
+            last_shown_uv_[1] = 1.0f;
+            last_shown_linear_ = true;
+        }
     }
 
     const auto now = std::chrono::steady_clock::now();
