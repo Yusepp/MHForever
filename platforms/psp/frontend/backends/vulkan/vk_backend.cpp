@@ -701,6 +701,8 @@ private:
     };
 
     struct ProfStats {
+        unsigned dropped_vertex_batches = 0;
+        unsigned repeated_transform_frames = 0;
         unsigned water_enabled_frames = 0;
         unsigned water_batches = 0;
         unsigned reflection_replay_batches = 0;
@@ -2048,6 +2050,7 @@ void VkBackend::draw_batch() {
         const std::size_t vbytes = batch_.size() * sizeof(GpuVertex);
         auto vslice = f.vertices.allocate(vbytes, 16);
         if (!vslice.ptr) {
+            if (prof_.enabled) ++prof_.dropped_vertex_batches;
             batch_.clear();
             return;
         }
@@ -4082,6 +4085,7 @@ void VkBackend::render_interpolated_subframe(float phase) {
     const std::size_t ndraws = blend_older_.summaries.size();
     auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
     if (!tslice.ptr) {
+        if (prof_.enabled) ++prof_.repeated_transform_frames;
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_);
         return;
     }
@@ -5169,6 +5173,26 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                 static_cast<double>(prof_.pres_ns) * ms,
                 prof_.water_enabled_frames, static_cast<unsigned>(prof_.frames), prof_.water_batches,
                 prof_.reflection_replay_batches, prof_.reflection_replay_skinned);
+            auto report_ring = [&](const char *name, vk::MappedRingBuffer FrameSlice::*member) {
+                std::size_t peak = 0;
+                std::size_t capacity = 0;
+                unsigned failures = 0;
+                for (auto &frame : frames_) {
+                    auto &ring = frame.*member;
+                    peak = std::max(peak, ring.peak);
+                    capacity = ring.capacity;
+                    failures += ring.failures;
+                    ring.peak = ring.offset;
+                    ring.failures = 0;
+                }
+                std::fprintf(stderr, " %s=%zu/%zu failures=%u", name, peak, capacity, failures);
+            };
+            std::fprintf(stderr, "[vk][rings] droppedVertexBatches=%u repeatedTransformFrames=%u",
+                         prof_.dropped_vertex_batches, prof_.repeated_transform_frames);
+            report_ring("vertices", &FrameSlice::vertices);
+            report_ring("params", &FrameSlice::params);
+            report_ring("staging", &FrameSlice::staging);
+            std::fputc('\n', stderr);
             std::fflush(stderr);
             prof_ = ProfStats{};
             prof_.enabled = true;

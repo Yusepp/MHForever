@@ -48,8 +48,12 @@ void MappedRingBuffer::destroy(const Context &ctx) {
 
 MappedRingBuffer::Slice MappedRingBuffer::allocate(std::size_t bytes, std::size_t alignment) {
     const std::size_t aligned = (offset + alignment - 1u) & ~(alignment - 1u);
-    if (aligned + bytes > capacity) return {};
+    if (aligned > capacity || bytes > capacity - aligned) {
+        ++failures;
+        return {};
+    }
     offset = aligned + bytes;
+    if (offset > peak) peak = offset;
     return {mapped + aligned, aligned, device_address + aligned};
 }
 
