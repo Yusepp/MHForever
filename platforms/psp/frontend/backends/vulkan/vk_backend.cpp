@@ -634,6 +634,7 @@ private:
 
     bool have_state_ = false;
     std::uint64_t last_state_gen_ = 0;
+    std::uint64_t last_cam_gen_ = 0;
     DrawKey state_key_{};
     DrawSetup setup_{};
     std::vector<GpuVertex> batch_;
@@ -1234,8 +1235,10 @@ void VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
 
 void VkBackend::apply_state(const gpu::Ge &ge) {
     const std::uint64_t sgen = ge.state_generation();
-    // Only evaluate camera-facing billboard orientation on depth-tested, non-depth-writing blended draws;
-    // opaque 3D draws never split batches and hit the zero-cost sgen early-return!
+    const std::uint64_t cgen = ge.camera_generation();
+    // Fast path: neither GE register state nor world/view camera matrices changed since last triangle.
+    if (have_state_ && sgen == last_state_gen_ && cgen == last_cam_gen_) return;
+    // Only evaluate camera-facing billboard orientation on depth-tested, non-depth-writing blended draws.
     const bool soft_regs = (ge.reg(kAlphaBlendEnable) & 1u) != 0 && (ge.reg(kZTestEnable) & 1u) != 0 &&
                            (ge.reg(kZWriteDisable) & 1u) != 0;
     bool soft_billboard = false;
@@ -1249,6 +1252,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
         const float c2z2 = c2z * c2z;
         soft_billboard = (c2z2 > 1e-6f) && (c2xy2 < 0.01f * (c2xy2 + c2z2));
     }
+    last_cam_gen_ = cgen;
     if (have_state_ && sgen == last_state_gen_ && soft_billboard == setup_.soft_billboard) return;
 
     DrawKey key{};
@@ -1512,12 +1516,20 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                         auto it = textures_.find(h);
                         if (it == textures_.end()) {
                             if (textures_.size() >= kMaxCachedTextures) {
-                                auto oldest = textures_.begin();
-                                for (auto cur = textures_.begin(); cur != textures_.end(); ++cur) {
-                                    if (cur->second.last_used < oldest->second.last_used) oldest = cur;
+                                // Batch-evict the 64 oldest textures to amortize the O(N) scan by 64x.
+                                std::vector<std::pair<std::uint64_t, std::uint64_t>> ages;
+                                ages.reserve(textures_.size());
+                                for (const auto &[th, te] : textures_) {
+                                    ages.emplace_back(te.last_used, th);
                                 }
-                                retire_image(oldest->second.image);
-                                textures_.erase(oldest);
+                                const std::size_t evict_n = std::min<std::size_t>(64u, ages.size());
+                                std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(evict_n), ages.end());
+                                for (std::size_t ei = 0; ei < evict_n; ++ei) {
+                                    if (auto eit = textures_.find(ages[ei].second); eit != textures_.end()) {
+                                        retire_image(eit->second.image);
+                                        textures_.erase(eit);
+                                    }
+                                }
                             }
                             decode_buf_.resize(static_cast<std::size_t>(info.width) * info.height);
                             ge.decode_texture(decode_buf_.data());
@@ -3359,7 +3371,8 @@ void VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
 
     int pw = 0, ph = 0;
     SDL_GetWindowSizeInPixels(window_, &pw, &ph);
-    if (pw <= 0 || ph <= 0) {
+    const bool minimized = (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
+    if (minimized || pw <= 0 || ph <= 0) {
         submit_recorded_without_present();
         return;
     }
@@ -5202,16 +5215,23 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
 }
 
 std::optional<std::chrono::steady_clock::time_point> VkBackend::next_wakeup() const {
+    if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0) {
+        return std::nullopt;
+    }
     if (interp_active_ && subframes_ > 1 && next_subframe_ < subframes_) {
         return next_subframe_at_;
     }
-    if (overlay_visible_ && overlay_continuous_) {
+    if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
         return last_menu_draw_ + std::chrono::milliseconds(16);
     }
     return std::nullopt;
 }
 
 void VkBackend::tick() {
+    if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0) {
+        interp_active_ = false;
+        return;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (interp_active_ && subframes_ > 1 && next_subframe_ < subframes_ && now >= next_subframe_at_) {
         const float phase = static_cast<float>(next_subframe_) / static_cast<float>(subframes_);

@@ -268,7 +268,7 @@ void PackStreamer::probe_and_stream_pbr(const Context &ctx, BindlessDescriptors 
                 total_vram_bytes_ += comp.vram_bytes;
             }
             loader_->forget(cid);
-        } else if (st == textures::Loader::State::Missing) {
+        } else if (st == textures::Loader::State::Failed) {
             comp.file_path.clear();
             loader_->forget(cid);
         }
@@ -312,10 +312,20 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
     if (auto it = uploaded_.find(id); it != uploaded_.end()) {
         it->second.last_used = frame_num;
         has_mips = it->second.mip_levels > 1u;
-        // Stream optional PBR companion maps (_n, _r, _e) asynchronously alongside the albedo texture.
-        const auto base_file = match.entry->levels.empty() ? std::filesystem::path{}
-                                                           : chosen->path_of(match.entry->levels.begin()->second);
-        probe_and_stream_pbr(ctx, desc, id, base_file, begin_upload_cmd, retire_timeline, it->second);
+        // Stream optional PBR companion maps (_n, _r, _e) only if any slot still needs probing or upload.
+        bool pbr_pending = false;
+        for (int ci = 0; ci < 3; ++ci) {
+            const auto &c = it->second.pbr[ci];
+            if (c.bindless_slot == 0u && (!c.probed || !c.file_path.empty())) {
+                pbr_pending = true;
+                break;
+            }
+        }
+        if (pbr_pending) {
+            const auto base_file = match.entry->levels.empty() ? std::filesystem::path{}
+                                                               : chosen->path_of(match.entry->levels.begin()->second);
+            probe_and_stream_pbr(ctx, desc, id, base_file, begin_upload_cmd, retire_timeline, it->second);
+        }
         if (pbr_out) {
             pbr_out->normal_slot = it->second.pbr[0].bindless_slot;
             pbr_out->rough_metal_slot = it->second.pbr[1].bindless_slot;

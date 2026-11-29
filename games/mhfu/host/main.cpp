@@ -2265,8 +2265,12 @@ int main(int argc, char **argv) {
                     return chosen;
                 };
                 const std::uint64_t now = rt->now_us();
-                // Publish semantic world-space dynamic lights (elemental hit flashes + boss auras) to Vulkan.
-                {
+                // Publish semantic world-space dynamic lights (elemental hit flashes + boss auras) to Vulkan
+                // throttled to 125 Hz (8 ms) matching MonsterTracker to avoid thousands of mutex locks/sec.
+                static std::uint64_t s_last_sem_us = 0u;
+                static std::uint32_t s_prev_sem_lights = 1u;
+                if (now - s_last_sem_us >= 8'000u) {
+                    s_last_sem_us = now;
                     mhf::psp::SemanticSceneFrame sem{};
                     const float t_sec = static_cast<float>(now % 60'000'000u) * 1e-6f;
                     {
@@ -2336,7 +2340,10 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    frontend.set_semantic_frame(sem);
+                    if (sem.light_count != 0u || s_prev_sem_lights != 0u) {
+                        frontend.set_semantic_frame(sem);
+                        s_prev_sem_lights = sem.light_count;
+                    }
                 }
                 const bool show_skip = g_skip_quest_clear_timer.load(std::memory_order_relaxed) && g_quest_timer_skip.can_skip();
                 if (g_monster_tracker.in_active_quest() || show_skip) {

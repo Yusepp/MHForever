@@ -199,6 +199,8 @@ struct Frontend::Impl {
     std::optional<SongsView> songs_shown;
     std::optional<std::optional<SongsView>> songs_pending; // dialog_mutex
     std::chrono::steady_clock::time_point quest_hud_seen{};
+    std::chrono::steady_clock::time_point songs_last_check{};
+    std::vector<std::int16_t> audio_mix_buf_;
     // Whose picture the overlay holds (written with overlay.mutex held): the songs give way to everything else and only
     // ever take down their own picture.
     std::shared_ptr<const std::vector<std::uint32_t>> game_image, game_image_shown;
@@ -804,6 +806,8 @@ void show_songs(Frontend::Impl &impl, Runtime &rt) {
     const auto now = std::chrono::steady_clock::now();
     const bool quest_hud = impl.live.quest_hud.load(std::memory_order_relaxed);
     if (quest_hud) impl.quest_hud_seen = now;
+    if (!impl.song_placing && now - impl.songs_last_check < std::chrono::milliseconds(16)) return;
+    impl.songs_last_check = now;
     const bool hud = now - impl.quest_hud_seen < std::chrono::milliseconds(300);
     // What to show: the songs being moved, wherever the game is; else the host's songs at their place, over the quest HUD.
     const overlay::SongPanel *panel = nullptr;
@@ -2472,9 +2476,9 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                         st.last_print_us = now;
                     }
                 }
-                std::vector<std::int16_t> mixed(frames * 2);
-                const std::size_t produced = mix_audio(*runtime, mixed.data(), frames);
-                if (produced > 0) impl->host.queue_audio(mixed.data(), produced);
+                impl->audio_mix_buf_.resize(frames * 2);
+                const std::size_t produced = mix_audio(*runtime, impl->audio_mix_buf_.data(), frames);
+                if (produced > 0) impl->host.queue_audio(impl->audio_mix_buf_.data(), produced);
             }
         }
         if (!impl->open && extra) extra();

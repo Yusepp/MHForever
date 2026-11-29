@@ -143,6 +143,10 @@ private:
         float xscale{}, yscale{}, zscale{};
         float xcenter{}, ycenter{}, zcenter{};
         float offset_x{}, offset_y{};
+        float tex_scale_u{1.0f}, tex_scale_v{1.0f};
+        float tex_offset_u{}, tex_offset_v{};
+        float fog1{}, fog2{};
+        float mat_ambient[4]{};
     };
     ViewportSetup vp_setup_{};
 
