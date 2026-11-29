@@ -188,8 +188,6 @@ struct DrawSetup {
     bool is_skinned = false;
     bool is_additive_vfx = false;
     bool soft_billboard = false;
-    std::uint8_t fire_tile_code = 0;
-    float fire_uv_bounds[4]{0.0f, 0.0f, 1.0f, 1.0f}; // umin, vmin, inv_du, inv_dv
 };
 
 struct FrameSlice {
@@ -609,11 +607,8 @@ private:
     vk::LightingFrameInput cur_light_in_{};
     vk::LightingFrameInput last_light_in_{};
     interpolation::Matrix cur_view_mat_{interpolation::identity()};
-    interpolation::Matrix last_view_mat_{interpolation::identity()};
     bool has_cur_view_mat_ = false;
-    bool has_last_view_mat_ = false;
     std::vector<SemanticPointLight> cur_vfx_lights_;
-    std::vector<SemanticPointLight> last_vfx_lights_;
     float batch_world_sum_[3]{0.0f, 0.0f, 0.0f};
     float batch_world_min_[3]{1e20f, 1e20f, 1e20f};
     float batch_world_max_[3]{-1e20f, -1e20f, -1e20f};
@@ -1648,14 +1643,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                               (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
                                LiveSettings::kVkEffectPbrMaterials) != 0u;
     dp.pbr_slots[3] = (!clear && !setup.through)
-                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u) |
-                             (static_cast<std::uint32_t>(setup.fire_tile_code & 3u) << 12u))
+                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u))
                           : 0u;
-    if (wtrace_.highlight_cave_layer && wtrace_.game_area == 69u && !clear && !setup.through &&
-        is_shown_target(setup.target) && setup.tex_data_hash == 0x9fb226a7u &&
-        setup.tex_clut_hash == 0xf852e614u) {
-        dp.pbr_slots[3] |= 0x100u;
-    }
     if (!reflection_replay && !clear && !setup.through && textured &&
         setup.material_id == static_cast<std::uint8_t>(MaterialClass::SplashAtlas) &&
         (R(kAlphaBlendEnable) & 1u) != 0 && (R(kBlendMode) & 0xFFFu) == 0x32u &&
@@ -1689,9 +1678,6 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
             dp.sun_dir_view[2] = sw[2];
         }
         dp.sun_dir_view[3] = lighting_.active_is_cave() ? 0.0f : 1.0f;
-    } else if (!clear && !setup.through && textured &&
-               static_cast<MaterialClass>(setup.material_id) == MaterialClass::Fire && setup.is_additive_vfx) {
-        std::copy_n(setup.fire_uv_bounds, 4, dp.sun_dir_view);
     }
     std::memcpy(pslice.ptr, &dp, sizeof(dp));
 
@@ -1988,29 +1974,6 @@ void VkBackend::draw_batch() {
             }
             water_params_addr = main_water_params_addr_;
         }
-    }
-    setup_.fire_tile_code = 0u;
-    setup_.fire_uv_bounds[0] = 0.0f;
-    setup_.fire_uv_bounds[1] = 0.0f;
-    setup_.fire_uv_bounds[2] = 1.0f;
-    setup_.fire_uv_bounds[3] = 1.0f;
-    if (mat_cls == MaterialClass::Fire && setup_.is_additive_vfx && !clear && !setup_.through && !batch_.empty()) {
-        float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f;
-        for (const GpuVertex &v : batch_) {
-            const float u = v.u * setup_.uv_xform[0] + setup_.uv_xform[2];
-            const float vv = v.v * setup_.uv_xform[1] + setup_.uv_xform[3];
-            umin = std::min(umin, u);
-            umax = std::max(umax, u);
-            vmin = std::min(vmin, vv);
-            vmax = std::max(vmax, vv);
-        }
-        const float du = std::max(umax - umin, 1e-4f);
-        const float dv = std::max(vmax - vmin, 1e-4f);
-        setup_.fire_uv_bounds[0] = umin;
-        setup_.fire_uv_bounds[1] = vmin;
-        setup_.fire_uv_bounds[2] = 1.0f / du;
-        setup_.fire_uv_bounds[3] = 1.0f / dv;
-        setup_.fire_tile_code = (du <= 0.32f && dv <= 0.32f) ? 2u : ((du <= 0.56f && dv <= 0.56f) ? 1u : 0u);
     }
     // When 120+ Hz frame-gen is actively presenting interp_rt_, skip rasterizing the discarded 5th pass
     // (clear, 3D, AND HUD) into main_rt so the CPU display list overlaps 100% in parallel with the GPU!
@@ -5087,11 +5050,9 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         next_subframe_at_ = now + flip_period_ / subframes_;
     } else {
         if (it != targets_.end()) {
-            if (it != targets_.end()) {
-                maybe_save_vk_snapshot(it->second.color,
-                                       std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                       std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
-            }
+            maybe_save_vk_snapshot(it->second.color,
+                                   std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
+                                   std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
         }
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_);
     }
@@ -5099,11 +5060,6 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     last_menu_draw_ = now;
     if (frame_had_3d_) {
         last_light_in_ = cur_light_in_;
-        if (has_cur_view_mat_) {
-            last_view_mat_ = cur_view_mat_;
-            has_last_view_mat_ = true;
-        }
-        last_vfx_lights_ = cur_vfx_lights_;
     } else {
         // Loading screen / area transition (e.g. Swamp Area 5 -> Area 6): reset static ground-mist floor!
         lighting_.reset_froxel_history();

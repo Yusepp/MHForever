@@ -367,7 +367,6 @@ private:
     };
     std::vector<ZoneInfo> zones_;
     std::unordered_map<std::uint32_t, int> tex_to_zone_;
-    std::unordered_map<std::uint64_t, int> content_hash_to_zone_;
     // Clean-room MaterialClass lookup keyed by (data_hash, clut_hash) + optional zone_hint.
     struct MatKey {
         std::uint32_t data = 0u;
