@@ -183,7 +183,7 @@ private:
 
     Backend *backend_{};
     bool backend_list_access_{};
-    bool trace_backend_decode_{};
+    bool backend_decode_yield_{};
     unsigned backend_decode_vertices_{};
     unsigned backend_decode_max_draw_{};
     unsigned backend_decode_candidates_{};

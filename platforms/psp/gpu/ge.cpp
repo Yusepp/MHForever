@@ -174,18 +174,22 @@ Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &o
                 ge.backend_->end_list_recording();
                 ge.backend_list_access_ = false;
             }
-            if (ge.backend_decode_max_draw_ != 0) {
+            static const bool print = [] {
+                const char *v = std::getenv("MHF_PACE_TRACE");
+                return v && v[0] == '2';
+            }();
+            if (print && ge.backend_decode_max_draw_ != 0) {
                 std::fprintf(stderr, "[ge][unlocked-decode] list=%08x max_draw=%u candidates=%u draws=%u decode_us=%llu\n",
                              address, ge.backend_decode_max_draw_, ge.backend_decode_candidates_,
                              ge.backend_decode_yields_, static_cast<unsigned long long>(ge.backend_unlocked_decode_us_));
             }
         }
     } backend_list{*this, pc};
-    static const bool trace_decode = [] {
+    static const bool decode_yield = [] {
         const char *v = std::getenv("MHF_NATIVE_GE_DECODE_YIELD");
         return v && v[0] == '1';
     }();
-    trace_backend_decode_ = trace_decode && backend_ != nullptr;
+    backend_decode_yield_ = decode_yield && backend_ != nullptr;
     backend_decode_vertices_ = 0;
     backend_decode_max_draw_ = 0;
     backend_decode_candidates_ = 0;
@@ -768,7 +772,7 @@ void Ge::draw_primitive(std::uint32_t data) {
     constexpr unsigned kYieldVertexBudget = 256u;
     bool yielded = false;
     std::chrono::steady_clock::time_point decode_start;
-    if (trace_backend_decode_) {
+    if (backend_decode_yield_) {
         backend_decode_max_draw_ = std::max(backend_decode_max_draw_, count);
         backend_decode_vertices_ = std::min(kYieldVertexBudget, backend_decode_vertices_ + count);
         if (backend_list_access_ && count != 0 && backend_decode_vertices_ == kYieldVertexBudget) {
