@@ -44,6 +44,7 @@ if(MHF_WITH_SDL)
     # Vulkan 1.3+ hardware backend (owns volk, VMA, Vulkan-Headers, and SPIR-V shaders).
     add_library(mhf_psp_backend_vulkan STATIC
         frontend/backends/vulkan/vk_backend.cpp
+        frontend/backends/vulkan/vk_native.cpp
         frontend/backends/vulkan/vk_context.cpp
         frontend/backends/vulkan/vk_swapchain.cpp
         frontend/backends/vulkan/vk_descriptors.cpp
