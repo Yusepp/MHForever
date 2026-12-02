@@ -597,8 +597,6 @@ private:
         std::vector<std::uint8_t> draw_rt_flags; // bit0 = rt_caster, bit1 = dynamic (skinned or non-identity world)
         std::vector<vk::RawGpuVertex> raw_verts;
         std::vector<SkinTriangle> skin_triangles;
-        std::vector<std::array<std::uint32_t, 3>> skin_sources;
-        std::vector<std::uint16_t> skin_reuse;
         std::array<gpu::Matrix43, 256> skin_palette;
         std::bitset<256> skin_palette_nodes;
         std::uint64_t skin_palette_actor{};
@@ -631,8 +629,6 @@ private:
             draw_rt_flags.clear();
             raw_verts.clear();
             skin_triangles.clear();
-            skin_sources.clear();
-            skin_reuse.clear();
             skin_palette_nodes.reset();
             skin_palette_actor = 0;
             skin_palette_conflict = false;
@@ -809,7 +805,6 @@ private:
         bool used_active_handoff = false;
     };
     void check_native_actor_coverage(NativeCameraWindow &window, const InterpSnapshot &scene, bool trace);
-    static void prepare_native_skin_reuse(InterpSnapshot &scene, bool build_map, bool trace);
     struct NativePoseEndpoint {
         NativePoseEndpoint(const NativeCameraWindow &window, const InterpSnapshot &scene);
         void sample();
@@ -830,7 +825,6 @@ private:
     std::uint64_t native_texture_timeline_{};
     bool native_admission_trace_{};
     bool native_draw_cpu_trace_{};
-    bool native_skin_reuse_{};
     // Last observed readiness for the pending scene and its required signal.
     mutable std::uint64_t admission_trace_scene_{}, admission_trace_signal_{};
     mutable bool admission_trace_ready_{};

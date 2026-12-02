@@ -286,83 +286,6 @@ void VkBackend::check_native_actor_coverage(NativeCameraWindow &window, const In
                      window.actor_coverage, window.shadow_coverage);
 }
 
-void VkBackend::prepare_native_skin_reuse(InterpSnapshot &scene, bool build_map, bool trace) {
-    scene.skin_reuse.clear();
-    const auto vertex_count = scene.skin_triangles.size() * 3u;
-    if (scene.skin_sources.empty() || scene.skin_sources.size() != scene.skin_triangles.size() ||
-        vertex_count > UINT16_MAX) return;
-
-    const auto begin = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (build_map) scene.skin_reuse.resize(vertex_count);
-    struct Corner {
-        std::uint32_t source;
-        std::uint16_t index;
-    };
-    std::vector<Corner> corners;
-    std::size_t draws = 0, repeated_draws = 0, total = 0, reusable = 0, conflicts = 0;
-    const auto input = [&](const Corner &c) -> const gpu::SkinVertexInput & {
-        return scene.skin_triangles[c.index / 3u].vertices[c.index % 3u];
-    };
-    const auto same_input = [](const gpu::SkinVertexInput &a, const gpu::SkinVertexInput &b) {
-        return a.has_normal == b.has_normal &&
-               std::memcmp(a.position.data(), b.position.data(), sizeof(a.position)) == 0 &&
-               std::memcmp(a.normal.data(), b.normal.data(), sizeof(a.normal)) == 0 &&
-               std::memcmp(a.weights.data(), b.weights.data(), sizeof(a.weights)) == 0;
-    };
-    for (std::size_t first = 0; first < scene.skin_triangles.size();) {
-        const auto draw = scene.raw_verts[scene.skin_triangles[first].raw_start].draw_idx;
-        std::size_t end = first + 1u;
-        while (end < scene.skin_triangles.size() &&
-               scene.raw_verts[scene.skin_triangles[end].raw_start].draw_idx == draw) ++end;
-        const auto count = (end - first) * 3u;
-        if (count == scene.draw_raw_count[draw] &&
-            scene.skin_triangles[first].raw_start == scene.draw_raw_start[draw] &&
-            scene.skin_triangles[end - 1u].raw_start == scene.draw_raw_start[draw] + count - 3u) {
-            corners.clear();
-            for (std::size_t i = first; i < end; ++i) {
-                for (std::size_t corner = 0; corner < 3u; ++corner)
-                    corners.push_back({scene.skin_sources[i][corner], static_cast<std::uint16_t>(i * 3u + corner)});
-            }
-            std::ranges::sort(corners, {}, &Corner::source);
-            const auto reused_before = reusable;
-            for (std::size_t group = 0; group < corners.size();) {
-                std::size_t alias = group + 1u;
-                bool compatible = true;
-                auto earliest = corners[group].index;
-                for (; alias < corners.size() && corners[alias].source == corners[group].source; ++alias) {
-                    compatible &= same_input(input(corners[group]), input(corners[alias]));
-                    earliest = std::min(earliest, corners[alias].index);
-                }
-                if (compatible) {
-                    reusable += alias - group - 1u;
-                    if (build_map && alias > group + 1u) {
-                        // Distance to an already evaluated corner in the same complete draw.
-                        for (auto k = group; k < alias; ++k)
-                            scene.skin_reuse[corners[k].index] = corners[k].index - earliest;
-                    }
-                } else {
-                    ++conflicts;
-                }
-                group = alias;
-            }
-            total += count;
-            ++draws;
-            repeated_draws += reusable != reused_before;
-        }
-        first = end;
-    }
-
-    if (reusable == 0) scene.skin_reuse.clear();
-    if (!trace) return;
-    using Us = std::chrono::duration<double, std::micro>;
-    std::fprintf(stderr,
-                 "[vk][native-skin-reuse] scene=%llu draws=%zu repeated_draws=%zu corners=%zu "
-                 "unique_evals=%zu reusable=%zu conflicts=%zu map_bytes=%zu inspect_us=%.2f\n",
-                 static_cast<unsigned long long>(scene.scene), draws, repeated_draws, total,
-                 total - reusable, reusable, conflicts, scene.skin_reuse.size() * sizeof(std::uint16_t),
-                 Us(std::chrono::steady_clock::now() - begin).count());
-}
-
 bool VkBackend::activate_native_scene() {
     const int slot = recording_on_native_worker_ ? -1
                                                 : pick_ready_raw_slot(native_camera_window_ ? raw_old_slot_ : -1, -1);
@@ -1048,8 +971,6 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         source.draw_raw_count.swap(blend_newer_.draw_raw_count);
         if (native_skin_capture_) {
             source.skin_triangles.swap(blend_newer_.skin_triangles);
-            source.skin_sources.swap(blend_newer_.skin_sources);
-            source.skin_reuse.swap(blend_newer_.skin_reuse);
             source.actor_shadow_ranges.swap(blend_newer_.actor_shadow_ranges);
         }
     };
@@ -1080,11 +1001,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
                              ? std::chrono::steady_clock::now() : prepared;
     if (log_endpoint && native_skin_capture_) trace_native_skin_parity(source);
     const auto checked = log_endpoint && native_skin_capture_ ? std::chrono::steady_clock::now() : covered;
-    const bool profile_reuse = log_endpoint && (native_draw_cpu_trace_ || native_skin_reuse_);
-    if (native_skin_reuse_ || profile_reuse)
-        prepare_native_skin_reuse(source, native_skin_reuse_, profile_reuse);
-    const auto staged = (profile_reuse || native_skin_reuse_) && (pace_trace_ || native_lock_trace_ || native_admission_trace_)
-                            ? std::chrono::steady_clock::now() : checked;
+    const auto staged = checked;
     lock.lock();
     const auto resumed = (native_lock_trace_ || native_admission_trace_) ? std::chrono::steady_clock::now()
                                                                         : std::chrono::steady_clock::time_point{};

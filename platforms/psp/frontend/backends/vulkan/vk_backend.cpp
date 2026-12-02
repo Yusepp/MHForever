@@ -130,8 +130,6 @@ bool VkBackend::init() {
         native_lock_trace_ = trace_enabled("lock");
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
-        // Opt-in: its back-references assume every hunter draw is skinned, which a palette conflict breaks.
-        if (const char *v = std::getenv("MHF_NATIVE_SKIN_REUSE")) native_skin_reuse_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_GE_IDLE_YIELD")) native_ge_idle_yield_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_SPLIT_GUEST_SLOT")) native_split_guest_slot_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_KEEP_GUEST_RECORDING"))
@@ -1986,8 +1984,6 @@ void VkBackend::triangle_unclipped_skin(const gpu::Ge &ge, const gpu::Vertex &a,
     constexpr std::size_t kMaxSkinTriangles = 16'000u;
     if (cur_snap_.raw_verts.size() != start + 3u || cur_snap_.skin_triangles.size() >= kMaxSkinTriangles) return;
     cur_snap_.skin_triangles.push_back({start, {*skin[0], *skin[1], *skin[2]}});
-    if (native_skin_reuse_ || native_draw_cpu_trace_)
-        cur_snap_.skin_sources.push_back({a.source, b.source, c.source});
     if (start != cur_snap_.draw_raw_start.back()) return;
     const auto &draw = cur_snap_.summaries.back();
     if (cur_snap_.skin_palette_actor && cur_snap_.skin_palette_actor != draw.skin_actor)
@@ -4614,9 +4610,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     interp_dyn_xforms_.clear();
     const auto &rt_flags = blend_older_.draw_rt_flags;
     const auto &skin_triangles = blend_older_.skin_triangles;
-    const auto &skin_reuse = blend_older_.skin_reuse;
-    const bool check_skin_reuse = native_admission_trace_ && !skin_reuse.empty() && blend_older_.scene % 30u == 1u;
-    unsigned checked_reuse = 0, mismatched_reuse = 0;
     vk::MappedRingBuffer::Slice skin_slice{};
     std::span<std::uint32_t> skin_draw_offsets;
     vk::SampledSkinVertex *sampled_skin = nullptr;
@@ -4772,24 +4765,8 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                     skin_draw_offsets[i] = skin_vertices + 1u;
                     tr.vp_scale[3] = static_cast<float>(skin_draw_offsets[i]);
                     ScopedTimer eval_timer(time_draw_cpu, skin_eval_ns);
-                    const auto *reuse = skin_reuse.empty() ? nullptr : skin_reuse.data() + first * 3u;
                     for (const auto &triangle : triangles) {
                         for (const auto &v : triangle.vertices) {
-                            const auto back = reuse ? *reuse++ : 0u;
-                            if (back) {
-                                sampled_skin[skin_vertices] = sampled_skin[skin_vertices - back];
-                                if (check_skin_reuse) {
-                                    const auto pose = gpu::skin_world_vertex(v, world, bones);
-                                    const vk::SampledSkinVertex expected{pose.position, pose.normal};
-                                    ++checked_reuse;
-                                    if (std::memcmp(&sampled_skin[skin_vertices], &expected, sizeof(expected)) != 0) {
-                                        ++mismatched_reuse;
-                                        sampled_skin[skin_vertices] = expected;
-                                    }
-                                }
-                                ++skin_vertices;
-                                continue;
-                            }
                             const auto pose = gpu::skin_world_vertex(v, world, bones);
                             sampled_skin[skin_vertices++] = {pose.position, pose.normal};
                         }
@@ -5545,11 +5522,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     const auto present_scene = [&](std::uint32_t slot, float uv_x, float uv_y) {
         const auto seq = submit_sequence_;
         const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, non_blocking, phase);
-        if (checked_reuse != 0 && submit_sequence_ != seq) {
-            std::fprintf(stderr, "[vk][native-skin-reuse-check] seq=%llu scene=%llu checked=%u mismatches=%u\n",
-                         static_cast<unsigned long long>(submit_sequence_),
-                         static_cast<unsigned long long>(blend_older_.scene), checked_reuse, mismatched_reuse);
-        }
         if (time_draw_cpu && submit_sequence_ != seq) {
             using Us = std::chrono::duration<double, std::micro>;
             std::fprintf(stderr,
