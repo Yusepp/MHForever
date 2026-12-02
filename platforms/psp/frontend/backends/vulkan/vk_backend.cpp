@@ -119,9 +119,11 @@ bool VkBackend::init() {
     }
     if (pace_trace_) {
         const char *driver = SDL_GetCurrentVideoDriver();
-        std::fprintf(stderr, "[vk][pace-config] sdl=%s present_mode=%d swapchain=%ux%u images=%zu scanout=unavailable\n",
+        std::fprintf(stderr, "[vk][pace-config] sdl=%s present_mode=%d swapchain=%ux%u images=%zu scanout=%s refresh_ns=%llu\n",
                      driver ? driver : "unknown", static_cast<int>(swapchain_.present_mode),
-                     swapchain_.extent.width, swapchain_.extent.height, swapchain_.images.size());
+                     swapchain_.extent.width, swapchain_.extent.height, swapchain_.images.size(),
+                     swapchain_.timing.enabled ? "present_timing" : "unavailable",
+                     static_cast<unsigned long long>(swapchain_.timing.refresh_ns));
         if (native_frames_[0].cmd)
             std::fprintf(stderr, "[vk][native-shadow-config] sun_isolated=%d rt_isolated=%d\n",
                          native_shadows_.sun.ready(), native_shadows_.rt.ready());
@@ -3040,9 +3042,14 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
 
 #ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
     // Check backpressure before submitting and leave the GE worker free on timeout.
-    if (!swapchain_dirty_ && swapchain_.handle != VK_NULL_HANDLE && ctx_.caps.present_wait &&
-        vkWaitForPresentKHR && swapchain_.next_present_id > 2u) {
-        const auto wait = vkWaitForPresentKHR(ctx_.device, swapchain_.handle, swapchain_.next_present_id - 2u, 0u);
+    if (!swapchain_dirty_ && swapchain_.handle != VK_NULL_HANDLE &&
+        (swapchain_.timing.id2 ? swapchain_.timing.wait2 : ctx_.caps.present_wait && vkWaitForPresentKHR) &&
+        swapchain_.next_present_id > 2u) {
+        const VkPresentWait2InfoKHR wait2{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr,
+                                          swapchain_.next_present_id - 2u, 0u};
+        const auto wait = swapchain_.timing.id2
+                              ? vkWaitForPresent2KHR(ctx_.device, swapchain_.handle, &wait2)
+                              : vkWaitForPresentKHR(ctx_.device, swapchain_.handle, swapchain_.next_present_id - 2u, 0u);
         if (wait == VK_TIMEOUT) {
             if (pace_trace_) ++pace_present_retries_;
             present_retry_ = now + std::chrono::milliseconds(1);
@@ -3314,19 +3321,51 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
 VkBackend::PresentCompletion VkBackend::queue_present(const PresentJob &job) {
     VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr,
                           1, &job.render_finished, 1, &job.swapchain, &job.image, nullptr};
-#ifdef VK_KHR_PRESENT_ID_EXTENSION_NAME
     VkPresentIdKHR present_id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &job.id};
-    if (job.id != 0u) info.pNext = &present_id;
-#endif
+    VkPresentTimingInfoEXT timing_info{VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT, nullptr, 0, 0,
+                                       job.timing.domain_id, job.timing.stages, 0};
+    VkPresentTimingsInfoEXT timings{VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT, nullptr, 1, &timing_info};
+    VkPresentId2KHR present_id2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, job.timing.enabled ? &timings : nullptr, 1, &job.id};
+    if (job.id != 0u) info.pNext = job.timing.id2 ? static_cast<const void *>(&present_id2) : &present_id;
     const auto requested = native_lock_trace_ ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
     std::lock_guard lock(ctx_.graphics_queue_mutex);
     const auto started = std::chrono::steady_clock::now();
     const auto result = vkQueuePresentKHR(ctx_.graphics_queue, &info);
     const auto returned = std::chrono::steady_clock::now();
-    return {result, returned, std::chrono::duration_cast<std::chrono::microseconds>(returned - started),
-            native_lock_trace_ ? std::chrono::duration_cast<std::chrono::microseconds>(started - requested)
-                               : std::chrono::microseconds::zero()};
+    PresentCompletion completion{result, returned, std::chrono::duration_cast<std::chrono::microseconds>(returned - started),
+                                 native_lock_trace_ ? std::chrono::duration_cast<std::chrono::microseconds>(started - requested)
+                                                    : std::chrono::microseconds::zero()};
+    if (job.timing.enabled && job.id != 0u) read_scanout_reports(job, completion);
+    return completion;
+}
+
+void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &completion) {
+    // Drain completed reports so the swapchain's timing queue never fills; keep the newest few.
+    constexpr std::uint32_t kReports = 8u;
+    std::array<std::array<VkPresentStageTimeEXT, 4>, kReports> stages{};
+    std::array<VkPastPresentationTimingEXT, kReports> reports{};
+    for (std::uint32_t i = 0; i < kReports; ++i) {
+        reports[i] = {VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT, nullptr};
+        reports[i].presentStageCount = static_cast<std::uint32_t>(stages[i].size());
+        reports[i].pPresentStages = stages[i].data();
+    }
+    const VkPastPresentationTimingInfoEXT info{VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT, nullptr, 0, job.swapchain};
+    for (int pass = 0; pass < 4; ++pass) {
+        VkPastPresentationTimingPropertiesEXT props{VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT, nullptr};
+        props.presentationTimingCount = kReports;
+        props.pPresentationTimings = reports.data();
+        const auto result = vkGetPastPresentationTimingEXT(ctx_.device, &info, &props);
+        if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
+        for (std::uint32_t i = 0; i < props.presentationTimingCount; ++i) {
+            const auto &report = reports[i];
+            if (!report.reportComplete || report.presentStageCount == 0u) continue;
+            const auto &last = report.pPresentStages[report.presentStageCount - 1u];
+            if (completion.scanout_count < completion.scanouts.size())
+                completion.scanouts[completion.scanout_count++] = {report.presentId, last.time, last.stage};
+        }
+        if (result != VK_INCOMPLETE) return;
+    }
 }
 
 void VkBackend::present_worker_main(std::stop_token stop) {
@@ -3350,9 +3389,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
     if (graphics_failed_ || !submitted_image_) return;
     auto &pending = *submitted_image_;
     std::uint64_t present_id = 0u;
-#ifdef VK_KHR_PRESENT_ID_EXTENSION_NAME
-    if (ctx_.caps.present_id) present_id = swapchain_.next_present_id;
-#endif
+    if (ctx_.caps.present_id || swapchain_.timing.id2) present_id = swapchain_.next_present_id;
 
     if (!pending.ready) {
         std::uint64_t complete = 0u;
@@ -3390,7 +3427,8 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
             pending.present_job_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 now - pending.submitted_at).count();
         }
-        const PresentJob job{swapchain_.handle, swapchain_.render_finished[pending.image], pending.image, present_id};
+        const PresentJob job{swapchain_.handle, swapchain_.render_finished[pending.image], pending.image, present_id,
+                             swapchain_.timing};
         if (present_worker_.joinable()) {
             // Keep the submitted image pending so acquisition and recreation cannot overtake the worker.
             pending.queued_to_worker = true;
@@ -3414,9 +3452,8 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         fail_graphics("swapchain present", pres);
         return;
     }
-#ifdef VK_KHR_PRESENT_ID_EXTENSION_NAME
-    if (ctx_.caps.present_id) ++swapchain_.next_present_id;
-#endif
+    if (ctx_.caps.present_id || swapchain_.timing.id2) ++swapchain_.next_present_id;
+    if (completion.scanout_count != 0u) record_scanouts(completion);
     last_present_wall_ = completion.returned_at;
     if (image.source.kind == SampleKind::NativeCamera) {
         const bool first = image.source.scene != last_native_queued_scene_;
@@ -5993,6 +6030,13 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             return (gap > 15883u && gap < 17483u) || (gap > 32567u && gap < 34167u);
         });
         const double harmonic = gaps.empty() ? 0.0 : static_cast<double>(locked) / static_cast<double>(gaps.size());
+        auto &scan = pace_scanout_gaps_us_;
+        const auto scan_at = [&scan](double q) -> std::uint32_t {
+            if (scan.empty()) return 0u;
+            const auto nth = scan.begin() + static_cast<std::ptrdiff_t>(q * static_cast<double>(scan.size() - 1u));
+            std::nth_element(scan.begin(), nth, scan.end());
+            return *nth;
+        };
         const char *fallback = nullptr;
         unsigned fallback_count = 0;
         for (const auto &[name, count] : pace_fallbacks_) {
@@ -6006,7 +6050,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "stallSkips=%llu taggedDraws=%llu target=%d frame_gen=%d guest_presents=%u native_presents=%u "
                      "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u interp_rendered=%u unavailable_pairs=%u "
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu deferred_bytes=%zu "
-                     "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u\n",
+                     "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
+                     "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
@@ -6023,9 +6068,11 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_samples_[static_cast<std::size_t>(SampleKind::Overlay)], pace_interp_rendered_,
                      pace_unblendable_, pace_acquire_retries_, pace_present_retries_,
                      pace_raw_bytes_, pace_flat_bytes_, pace_deferred_bytes_, pace_area_,
-                     gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count);
+                     gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
+                     scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99));
         std::fflush(stderr);
         pace_gaps_us_.clear();
+        pace_scanout_gaps_us_.clear();
         pace_fallbacks_.fill({});
         pace_sim_ticks_ = 0;
         pace_presents_ = 0;

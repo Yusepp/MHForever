@@ -18,6 +18,16 @@ struct Swapchain {
     std::vector<VkImageView> views;
     std::vector<VkSemaphore> render_finished; // per swapchain image for safe vkQueuePresentKHR
     std::uint64_t next_present_id = 1;        // monotonically increasing ID for VK_KHR_present_wait
+    // VK_EXT_present_timing feedback (present IDs v2 on this swapchain when enabled).
+    struct Timing {
+        bool enabled = false;
+        bool id2 = false;                    // created with PRESENT_ID_2: presents use VkPresentId2KHR
+        bool wait2 = false;                  // created with PRESENT_WAIT_2: backpressure uses vkWaitForPresent2KHR
+        VkPresentStageFlagsEXT stages = 0;   // stages whose times are queried per present
+        std::uint64_t domain_id = 0;
+        VkTimeDomainKHR domain = VK_TIME_DOMAIN_DEVICE_KHR;
+        std::uint64_t refresh_ns = 0;        // 0 when unknown or variable
+    } timing;
 
     bool create(const Context &ctx, int width, int height);
     void destroy(const Context &ctx);

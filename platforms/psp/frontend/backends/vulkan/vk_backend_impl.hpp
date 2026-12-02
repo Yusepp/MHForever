@@ -687,14 +687,38 @@ private:
         VkSemaphore render_finished;
         std::uint32_t image;
         std::uint64_t id;
+        vk::Swapchain::Timing timing;
+    };
+    // A completed VK_EXT_present_timing report: when an earlier present reached the display.
+    struct ScanoutReport {
+        std::uint64_t id;
+        std::uint64_t time_ns;          // in the swapchain's timing domain (CLOCK_MONOTONIC when available)
+        VkPresentStageFlagsEXT stage;   // the latest stage reported for it
     };
     struct PresentCompletion {
         VkResult result;
         std::chrono::steady_clock::time_point returned_at;
         std::chrono::microseconds call_time;
         std::chrono::microseconds queue_wait;
+        std::array<ScanoutReport, 8> scanouts{};
+        std::uint32_t scanout_count = 0;
     };
     PresentCompletion queue_present(const PresentJob &job);
+    void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
+    // Scanout intervals feed the pace summary; MHF_PACE_TRACE=2 also logs each report.
+    void record_scanouts(const PresentCompletion &completion) {
+        for (std::uint32_t i = 0; i < std::min<std::uint32_t>(completion.scanout_count, completion.scanouts.size()); ++i) {
+            const auto &report = completion.scanouts[i];
+            if (pace_trace_ && pace_last_scanout_ns_ != 0u && report.time_ns > pace_last_scanout_ns_)
+                pace_scanout_gaps_us_.push_back(static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>((report.time_ns - pace_last_scanout_ns_) / 1000u, UINT32_MAX)));
+            pace_last_scanout_ns_ = report.time_ns;
+            if (frame_trace_)
+                std::fprintf(stderr, "[vk][scanout] present_id=%llu stage=0x%x time_ns=%llu\n",
+                             static_cast<unsigned long long>(report.id), report.stage,
+                             static_cast<unsigned long long>(report.time_ns));
+        }
+    }
     mutable std::mutex present_worker_mutex_;
     std::condition_variable_any present_worker_wake_;
     std::optional<PresentJob> present_job_;
@@ -759,6 +783,8 @@ private:
     bool frame_trace_ = false; // MHF_PACE_TRACE=2 adds per-frame lines
     // Per-second pace summary: present intervals, last native area and native fallback reasons.
     std::vector<std::uint32_t> pace_gaps_us_;
+    std::vector<std::uint32_t> pace_scanout_gaps_us_;
+    std::uint64_t pace_last_scanout_ns_ = 0;
     std::chrono::steady_clock::time_point pace_last_present_{};
     unsigned pace_area_ = 0;
     std::array<std::pair<const char *, unsigned>, 8> pace_fallbacks_{};

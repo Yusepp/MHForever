@@ -34,6 +34,9 @@ struct Capabilities {
     bool present_fifo_latest_ready = false;
     bool present_id = false;
     bool present_wait = false;
+    bool surface_capabilities2 = false; // instance: VK_KHR_get_surface_capabilities2
+    bool present_id2 = false;           // present_id2 + present_wait2
+    bool present_timing = false;        // VK_EXT_present_timing (needs a supporting surface too)
     bool msaa_4x = false;
     bool ray_query = false;
     bool depth_clamp = false;

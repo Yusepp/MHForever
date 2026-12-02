@@ -110,6 +110,14 @@ bool Context::init(SDL_Window *win) {
         extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
         inst_flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     }
+    // Needed by present_id2 / present_timing to query per-surface presentation support.
+    if (has_extension(avail_exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&
+        std::find_if(extensions.begin(), extensions.end(), [](const char *e) {
+            return std::strcmp(e, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0;
+        }) == extensions.end()) {
+        extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    }
+    caps.surface_capabilities2 = has_extension(avail_exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 
     const bool want_validation = [] {
         const char *v = std::getenv("MHF_VK_VALIDATION");
@@ -382,6 +390,43 @@ bool Context::init(SDL_Window *win) {
         }
     }
 #endif
+
+    // Display timing feedback: present IDs v2, present wait v2 and VK_EXT_present_timing.
+    VkPhysicalDevicePresentId2FeaturesKHR present_id2_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, nullptr};
+    VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR,
+                                                                &present_id2_query};
+    VkPhysicalDevicePresentTimingFeaturesEXT timing_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
+                                                          &present_wait2_query};
+    VkPhysicalDevicePresentId2FeaturesKHR present_id2_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, nullptr};
+    VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, nullptr};
+    VkPhysicalDevicePresentTimingFeaturesEXT timing_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT, nullptr};
+    if (caps.surface_capabilities2 && has_extension(dexts, VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+        has_extension(dexts, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timing_query};
+        vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
+        if (present_id2_query.presentId2 && present_wait2_query.presentWait2) {
+            dev_exts.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+            dev_exts.push_back(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+            caps.present_id2 = true;
+            present_id2_enable.presentId2 = VK_TRUE;
+            present_wait2_enable.presentWait2 = VK_TRUE;
+            *pnext_tail = &present_id2_enable;
+            pnext_tail = &present_id2_enable.pNext;
+            *pnext_tail = &present_wait2_enable;
+            pnext_tail = &present_wait2_enable.pNext;
+            if (timing_query.presentTiming && has_extension(dexts, VK_EXT_PRESENT_TIMING_EXTENSION_NAME) &&
+                has_extension(dexts, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+                dev_exts.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+                dev_exts.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+                caps.present_timing = true;
+                timing_enable.presentTiming = VK_TRUE;
+                timing_enable.presentAtAbsoluteTime = timing_query.presentAtAbsoluteTime;
+                timing_enable.presentAtRelativeTime = timing_query.presentAtRelativeTime;
+                *pnext_tail = &timing_enable;
+                pnext_tail = &timing_enable.pNext;
+            }
+        }
+    }
 
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;

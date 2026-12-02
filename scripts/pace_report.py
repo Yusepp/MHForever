@@ -36,6 +36,7 @@ def summarize(seconds):
     p50 = [int(s['gap_p50_us']) / 1000 for s in seconds if s.get('gap_p50_us', '0') != '0']
     p95 = [int(s['gap_p95_us']) / 1000 for s in seconds if s.get('gap_p95_us', '0') != '0']
     harmonic = [float(s['harmonic']) for s in seconds if 'harmonic' in s]
+    scan95 = [int(s['scanout_p95_us']) / 1000 for s in seconds if s.get('scanouts', '0') != '0']
     fallbacks = collections.Counter()
     for s in seconds:
         if s.get('fallback', 'none') != 'none':
@@ -43,7 +44,8 @@ def summarize(seconds):
     top = ','.join(f'{k}:{v}' for k, v in fallbacks.most_common(2)) or '-'
     return (f"{len(seconds):>4}s  fps {statistics.median(fps):6.1f} (min {min(fps):5.1f})  "
             f"gap p50 {statistics.median(p50) if p50 else float('nan'):5.2f} p95 {statistics.median(p95) if p95 else float('nan'):5.2f} ms  "
-            f"harmonic {statistics.mean(harmonic) if harmonic else 0:4.2f}  native {100 * native / total:5.1f}%  fallback {top}")
+            f"harmonic {statistics.mean(harmonic) if harmonic else 0:4.2f}  native {100 * native / total:5.1f}%  fallback {top}"
+            + (f"  scanout p95 {statistics.median(scan95):5.2f} ms" if scan95 else ''))
 
 
 def main():
@@ -56,15 +58,21 @@ def main():
 
     seconds, marks = [], []
     present_us, skin, poses, waits = [], [], collections.Counter(), collections.Counter()
+    scanouts, refresh_ns = [], 0
     gpu_us, record_us, vuids = [], [], collections.Counter()
     with open(opts.log, errors='replace') as log:
         for line in log:
+            if line.startswith('[vk][pace-config]'):
+                refresh_ns = int(fields(line).get('refresh_ns', '0'))
             if line.startswith('[vk][pace] '):
                 seconds.append(fields(line))
             elif line.startswith('[mark] '):
                 marks.append((fields(line).get('n', '?'), len(seconds)))
             elif line.startswith('[vk][queue-present]') and 'kind=native' in line:
                 present_us.append(int(fields(line)['host_us']))
+            elif line.startswith('[vk][scanout]'):
+                f = fields(line)
+                scanouts.append((int(f['present_id']), int(f['time_ns'])))
             elif line.startswith('[vk][native-skin]'):
                 skin.append(fields(line))
             elif line.startswith('[vk][native-camera] '):
@@ -106,6 +114,12 @@ def main():
         gaps = [(b - a) / 1000 for a, b in zip(present_us, present_us[1:]) if b - a < 200000]
         print(f'frames   native presents {len(present_us)}  gap p50 {pct(gaps, .5):.2f} p95 {pct(gaps, .95):.2f} '
               f'p99 {pct(gaps, .99):.2f} ms')
+    if scanouts and refresh_ns:
+        held = collections.Counter(round((b[1] - a[1]) / refresh_ns) for a, b in zip(scanouts, scanouts[1:])
+                                   if 0 < b[0] - a[0] < 10)
+        n = sum(held.values()) or 1
+        print('screen   ' + '  '.join(f'{k} refresh {100 * v / n:4.1f}%' for k, v in sorted(held.items()) if k <= 4)
+              + f'  (refresh {refresh_ns / 1e6:.2f} ms)')
     if gpu_us or record_us:
         print(f'cost     gpu {statistics.median(gpu_us) if gpu_us else 0:.0f} us  '
               f'cpu record {statistics.median(record_us) if record_us else 0:.0f} us')
