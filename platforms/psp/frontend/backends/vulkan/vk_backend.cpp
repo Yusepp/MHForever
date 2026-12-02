@@ -132,6 +132,7 @@ bool VkBackend::init() {
         native_lock_trace_ = trace_enabled("lock");
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
+        if (const char *v = std::getenv("MHF_NATIVE_GUEST_LIGHTING")) native_guest_lighting_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_GE_IDLE_YIELD")) native_ge_idle_yield_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_SPLIT_GUEST_SLOT")) native_split_guest_slot_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_KEEP_GUEST_RECORDING"))
@@ -1398,6 +1399,12 @@ void VkBackend::draw_batch() {
                 main_taa_jitter_set_ = true;
             }
         } else if (frame_had_3d_ && !setup_.self_sampled) {
+            // Native rendering presents this scene with its own lighting; the guest copy stays unlit
+            // (as the PSP drew it) for framebuffer feedback and readbacks.
+            if (!lit_3d_this_frame_ && !main_rt_skipped && native_presents_guest_scenes()) {
+                lit_3d_this_frame_ = true;
+                guest_unlit_ = true;
+            }
             // Skip redundant 5th post-3D pass on main_rt when frame-gen is actively presenting interp_rt_!
             if (!lit_3d_this_frame_ && !main_rt_skipped) {
                 const bool had_hdr = main_hdr_started_;
@@ -3025,6 +3032,7 @@ const char *VkBackend::sample_kind_name(SampleKind kind) {
 
 bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
                                   PresentSource source, bool non_blocking, std::optional<float> phase) {
+    if (pace_trace_ && guest_unlit_ && source.kind == SampleKind::Guest) ++pace_unlit_guest_;
     const auto now = std::chrono::steady_clock::now();
     if (graphics_failed_ || now < present_retry_ || submitted_image_ ||
         (non_blocking && !gpu_frame_slot_ready())) {
@@ -3568,6 +3576,7 @@ void VkBackend::reset_main_raster_state() {
     frame_had_3d_ = false;
     captured_clean_3d_ = false;
     lit_3d_this_frame_ = false;
+    guest_unlit_ = false;
     main_depth_snapped_ = false;
     main_water_snapped_ = false;
     main_water_params_addr_ = 0u;
@@ -6051,7 +6060,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u interp_rendered=%u unavailable_pairs=%u "
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu deferred_bytes=%zu "
                      "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
-                     "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u\n",
+                     "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
@@ -6069,7 +6078,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_unblendable_, pace_acquire_retries_, pace_present_retries_,
                      pace_raw_bytes_, pace_flat_bytes_, pace_deferred_bytes_, pace_area_,
                      gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
-                     scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99));
+                     scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_);
+        pace_unlit_guest_ = 0;
         std::fflush(stderr);
         pace_gaps_us_.clear();
         pace_scanout_gaps_us_.clear();

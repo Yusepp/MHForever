@@ -785,6 +785,7 @@ private:
     std::vector<std::uint32_t> pace_gaps_us_;
     std::vector<std::uint32_t> pace_scanout_gaps_us_;
     std::uint64_t pace_last_scanout_ns_ = 0;
+    unsigned pace_unlit_guest_ = 0;
     std::chrono::steady_clock::time_point pace_last_present_{};
     unsigned pace_area_ = 0;
     std::array<std::pair<const char *, unsigned>, 8> pace_fallbacks_{};
@@ -1057,6 +1058,12 @@ private:
     bool frame_had_3d_ = false;
     bool captured_clean_3d_ = false;
     bool lit_3d_this_frame_ = false;
+    bool guest_unlit_ = false;          // this guest frame skipped enhanced lighting for native display
+    bool native_guest_lighting_ = false; // MHF_NATIVE_GUEST_LIGHTING=1: light guest frames anyway (A/B)
+    [[nodiscard]] bool native_presents_guest_scenes() const noexcept {
+        return !native_guest_lighting_ && native_camera_capture_ && native_camera_window_.has_value() &&
+               std::chrono::steady_clock::now() < native_camera_window_->expires;
+    }
     vk::LightingFrameInput cur_light_in_{};
     vk::LightingFrameInput last_light_in_{};
     interpolation::Matrix cur_view_mat_{interpolation::identity()};
