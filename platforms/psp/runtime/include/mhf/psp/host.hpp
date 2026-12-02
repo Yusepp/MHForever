@@ -4,6 +4,7 @@
 
 #include "mhf/psp/runtime.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -14,6 +15,13 @@ namespace mhf::psp {
 namespace gpu {
 class Backend;
 } // namespace gpu
+
+void tag_gpu_draw_commands(Runtime &rt, std::uint64_t source, std::uint32_t enqueue_caller,
+                           std::uint32_t begin, std::uint32_t end, std::uint64_t tag);
+void tag_gpu_bone_commands(Runtime &rt, std::uint64_t source, std::uint32_t enqueue_caller,
+                           std::uint32_t address, std::uint64_t actor, std::uint64_t draw_tag, unsigned slot,
+                           unsigned group_index, unsigned group_size, std::uint8_t node,
+                           const std::array<std::uint32_t, 12> &words);
 
 // Framebuffer the guest asked the display to scan out (sceDisplaySetFrameBuf).
 struct DisplayState {

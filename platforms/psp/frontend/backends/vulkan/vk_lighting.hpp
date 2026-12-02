@@ -146,6 +146,26 @@ struct alignas(16) TaaComputeParams {
 };
 static_assert(sizeof(TaaComputeParams) == 128);
 
+struct LightingGpuTiming {
+    enum Pass : std::uint32_t {
+        Froxel, Gather, Exposure, Denoise, Composite, Weather, Fire, WeatherParticles, Fxaa,
+        Gtao, Volumetric2d, BloomExtract, Ssgi, Count
+    };
+    VkQueryPool pool = VK_NULL_HANDLE;
+    std::uint32_t first_query = 0;
+
+    static constexpr std::uint32_t query_count = Count * 2u;
+
+    [[nodiscard]] std::uint32_t index(Pass pass, bool end) const noexcept {
+        return first_query + 2u * pass + end;
+    }
+
+    void mark(VkCommandBuffer cmd, Pass pass, bool end,
+              VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) const {
+        if (pool) vkCmdWriteTimestamp2(cmd, stage, pool, index(pass, end));
+    }
+};
+
 struct LightingFrameInput {
     SceneCamera fog_camera{};
     static constexpr std::size_t kMaxViewLights = 64;
@@ -173,7 +193,8 @@ struct LightingFrameInput {
 
 class LightingPipeline {
 public:
-    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, const LiveSettings *live);
+    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, const LiveSettings *live,
+              bool classify_textures = true);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
     [[nodiscard]] bool ready() const noexcept {
@@ -191,6 +212,7 @@ public:
                                std::uint32_t *out_data_hash = nullptr,
                                std::uint32_t *out_clut_hash = nullptr);
     void end_frame_zone_vote() noexcept;
+    void set_scene_environment(int zone, const LightingFrameInput &in) noexcept;
 
     // Runs enabled lighting/atmosphere compute passes on `scene_color` using `kParamSlotsPerDispatch`
     // contiguous `LightingComputeParams` slots starting at `params_cpu_ptr` / `params_bda`.
@@ -206,7 +228,8 @@ public:
                   std::uint32_t shadow_map_slot = 0, const float *shadow_from_view = nullptr,
                   std::uint32_t rt_shadow_slot = 0, const float *view_mat = nullptr,
                   float elapsed_sec = 0.0f, VkImageView mat_id_view = VK_NULL_HANDLE,
-                  std::uint32_t soft_depth_slot = 0, bool has_water_draws = false);
+                  std::uint32_t soft_depth_slot = 0, bool has_water_draws = false,
+                  LightingGpuTiming timing = {});
 
     // Standalone pre-HUD FXAA 3.11 pass (used when Enhanced Lighting is OFF and AA Mode == FXAA).
     // Expects `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; leaves it in VK_IMAGE_LAYOUT_GENERAL.
@@ -228,6 +251,11 @@ public:
     void reset_taa_history() noexcept { taa_hist_valid_ = false; }
     void reset_exposure() noexcept { exposure_reset_ = true; }
     void reset_froxel_history() noexcept { froxel_.reset_history(); froxel_has_valid_ = false; }
+    void reset_display_history() noexcept {
+        reset_taa_history();
+        reset_exposure();
+        reset_froxel_history();
+    }
     [[nodiscard]] bool active_is_cave() const noexcept { return active_is_cave_; }
     [[nodiscard]] bool active_is_ice_cave() const noexcept { return active_biome_ == BiomeKind::IceCave; }
     [[nodiscard]] bool active_is_snowy_peak() const noexcept { return active_biome_ == BiomeKind::SnowyPeak; }
@@ -427,6 +455,8 @@ private:
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;
     bool active_is_cave_ = false;
     bool active_weather_is_rain_ = false;
+    std::uint64_t last_froxel_log_ = UINT64_MAX;
+    std::uint64_t last_weather_log_ = UINT64_MAX;
     struct ActiveCombatHit {
         SceneCombatHit hit{};
         float birth_sec = -100.0f;

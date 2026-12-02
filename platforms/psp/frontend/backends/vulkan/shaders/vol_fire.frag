@@ -136,9 +136,14 @@ vec2 fireSample(vec3 p, float t, float seed) {
     // High-frequency ridged 3D turbulence carves sharp, fiery MHFU-style flame licks & forked tips!
     vec3 qt = pw * vec3(5.6, 2.8, 5.6) + vec3(seed * 5.7, -t * 6.8, seed * 3.1);
     float ridges = ridged3(qt);
+    float ridge_shape = shape + (ridges - 0.47) * mix(0.58, 1.22, h);
+    bool can_spark = p.y > 0.80 && p.y < 2.28 && length(p.xz) < 0.52;
+    // The three fBm octaves sum to less than 0.90. Skip wisps where even
+    // their maximum cannot contribute density, unless an ember can pass here.
+    if (!can_spark && ridge_shape + 0.40 * 0.34 < 0.24) return vec2(0.0);
     float wisps  = fbm3(qt * 1.55 + vec3(7.1, -t * 2.8, 4.3));
 
-    float raw = shape + (ridges - 0.47) * mix(0.58, 1.22, h) + (wisps - 0.50) * 0.34;
+    float raw = ridge_shape + (wisps - 0.50) * 0.34;
     float density = smoothstep(0.24, 0.56, raw);
     density *= smoothstep(0.0, 0.07, p.y);
     density *= 1.0 - smoothstep(1.62, 2.35, p.y);
@@ -155,7 +160,7 @@ vec2 fireSample(vec3 p, float t, float seed) {
         0.0, 1.0);
 
     // Tight, tiny glowing embers rising only directly above the flame core (never straying outside logs).
-    if (p.y > 0.80 && p.y < 2.28 && length(p.xz) < 0.52) {
+    if (can_spark) {
         vec3 sp = p * vec3(8.0, 5.2, 8.0) + vec3(sin(t * 2.0 + p.y * 3.2) * 0.30, -t * 5.2, cos(t * 1.8 + p.y * 2.9) * 0.30);
         vec3 cell = floor(sp);
         vec3 cf = fract(sp) - 0.5;
@@ -259,10 +264,12 @@ void main() {
     float transmittance = 1.0;
     float heat_acc = 0.0;
     float w_acc = 0.0;
+    float top = is_candle ? 2.25 : 2.35;
 
     for (int i = 0; i < kSteps; ++i) {
         float t = start + (float(i) + jitter) * ds;
         vec3 pos = ro + rd * t;
+        if (pos.y <= 0.0 || pos.y >= top) continue;
 
         vec2 dh = is_candle ? candleSample(pos, t_anim, seed) : fireSample(pos, t_anim, seed);
         float density = dh.x;

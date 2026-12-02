@@ -14,6 +14,25 @@
 
 namespace mhf::psp::gpu {
 
+struct DrawCommandTag {
+    std::uint32_t begin{}, end{};
+    std::uint64_t tag{};
+};
+
+struct BoneCommandTag {
+    std::uint32_t address{};
+    std::uint64_t actor{}, draw_tag{};
+    unsigned slot{};
+    std::uint8_t node{};
+    std::array<std::uint32_t, 12> words{};
+};
+
+struct SkinVertexInput {
+    std::array<float, 3> position{}, normal{};
+    std::array<float, 8> weights{};
+    bool has_normal{};
+};
+
 class Ge;
 struct Vertex;
 
@@ -30,6 +49,9 @@ struct DrawInfo {
     bool clear{};   // clear mode
     bool skip_interp{}; // RT64-style SkipAll flag: snap cleanly on cuts, teleports, or spawns
     std::uint64_t actor_tag{}; // Optional deterministic object/actor ID (0 = heuristic matching)
+    std::uint64_t skin_actor{}; // Owner verified against the active bone uploads.
+    std::array<std::uint8_t, 8> skin_nodes{};
+    unsigned skin_slots{};
     std::uint32_t target{}; // the framebuffer drawn into (its offset in VRAM)
     std::array<float, 12> world{}, view{};
     std::array<float, 16> projection{};
@@ -51,6 +73,12 @@ public:
         (void)b;
         (void)c;
     }
+    virtual void triangle_unclipped_skin(const Ge &ge, const Vertex &a, const Vertex &b, const Vertex &c,
+                                         const std::array<const SkinVertexInput *, 3> &skin) {
+        (void)skin;
+        triangle_unclipped(ge, a, b, c);
+    }
+    [[nodiscard]] virtual bool wants_skin_inputs() const { return false; }
     // A drawing command starts (called even when nothing of it reaches the screen).
     virtual void draw_started(const DrawInfo &draw) { (void)draw; }
     // Axis-aligned rectangle between two corners; color, depth and fog come from `b`.
@@ -59,10 +87,18 @@ public:
     virtual void block_transfer(std::uint32_t src, std::uint32_t src_stride, std::uint32_t sx, std::uint32_t sy,
                                 std::uint32_t dst, std::uint32_t dst_stride, std::uint32_t dx, std::uint32_t dy,
                                 std::uint32_t width, std::uint32_t height, std::uint32_t bytes_per_pixel) = 0;
+    // Claim a pending renderer handoff while holding the recording lease, before CPU-only decoding.
+    [[nodiscard]] virtual bool try_yield_vertex_decode() { return false; }
+    // Bracket backend access for a decoded list or stalled list segment, through its flush.
+    virtual void begin_list_recording() {}
+    virtual void end_list_recording() {}
     // The current display list has ended (or stalled): submit pending work.
     virtual void flush() = 0;
+    // The game-tagged world list was decoded. Its source is the flip at enqueue.
+    virtual void world_list_completed(std::uint64_t source) { (void)source; }
     // The game asked to show the framebuffer at `address` (VRAM, as given to sceDisplaySetFrameBuf).
-    virtual void present(std::uint32_t address, std::uint32_t stride, std::uint32_t pixel_format) = 0;
+    virtual void present(std::uint32_t address, std::uint32_t stride, std::uint32_t pixel_format,
+                         std::uint64_t guest_flip) = 0;
 
     // For backends that show more than one picture per flip (frame interpolation): when `tick` should be called next
     // (on the steady clock), or nothing. Called on the thread that owns the backend, between display lists.

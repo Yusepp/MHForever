@@ -25,7 +25,7 @@ struct DrawTransform {
     vec4 mv_old[3];   // 3x4 affine: eye_blend * inverse(older_world)
     vec4 mv_new[3];   // 3x4 affine: eye_blend * inverse(newer_world)
     mat4 proj;        // projection matrix
-    vec4 vp_scale;    // x_scale, y_scale, z_scale, unused
+    vec4 vp_scale;    // x_scale, y_scale, z_scale, one-based sampled skin vertex offset
     vec4 vp_center;   // x_center - off_x, y_center - off_y, z_center, overlay_stretch
     uvec4 pair_info;  // x = older_raw_start, y = newer_raw_start, z = flags, w = floatBitsToUint(max_deform_dist)
 };
@@ -51,6 +51,15 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Ou
     GpuVertexOut items[];
 };
 
+struct SampledSkinVertex {
+    vec3 position;
+    vec3 normal;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer SampledSkinBuf {
+    SampledSkinVertex items[];
+};
+
 layout(push_constant) uniform PlacePush {
     RawVertexBuf raw_verts_old;
     RawVertexBuf raw_verts_new;
@@ -58,6 +67,7 @@ layout(push_constant) uniform PlacePush {
     OutVertexBuf out_verts;
     uint vertex_count;
     float phase;
+    SampledSkinBuf sampled_skin;
 } pc;
 
 const float kNearW = 1e-4;
@@ -152,6 +162,14 @@ void main() {
     rvs[1] = pc.raw_verts_old.items[base + 1u];
     rvs[2] = pc.raw_verts_old.items[base + 2u];
     DrawTransform tr = pc.transforms.items[rvs[0].draw_idx];
+    if (tr.vp_scale.w > 0.0) {
+        uint start = uint(tr.vp_scale.w) - 1u + base - tr.pair_info.x;
+        for (uint k = 0u; k < 3u; ++k) {
+            SampledSkinVertex sample_vertex = pc.sampled_skin.items[start + k];
+            rvs[k].world_pos = sample_vertex.position;
+            rvs[k].world_normal = sample_vertex.normal;
+        }
+    }
 
     vec3 eye_old[3];
     eye_old[0] = mul_3x4(tr.mv_old, rvs[0].world_pos);

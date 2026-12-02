@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace mhf::psp {
 
@@ -148,6 +149,34 @@ struct SemanticSceneFrame {
     static constexpr std::size_t kMaxLights = 32;
     std::uint32_t light_count{0};
     std::array<SemanticPointLight, kMaxLights> lights{};
+};
+
+// Immutable inputs to the render-only camera probe, tied to one published guest scene.
+struct RenderCameraInput {
+    std::uint64_t flip{};
+    std::uint32_t camera{};
+    std::uint16_t area{};
+    std::array<float, 3> eye{}, target{}, up{};
+    std::array<float, 16> view{}, projection{};
+    bool has_look_at{};
+};
+
+class RenderActorPose {
+public:
+    using Bone = std::array<float, 12>;
+    virtual ~RenderActorPose() = default;
+    [[nodiscard]] virtual bool sample(float phase, std::span<const std::uint8_t> nodes,
+                                     std::span<Bone> matrices) const = 0;
+};
+
+struct RenderActorRoot {
+    std::uint64_t flip{};
+    std::uint64_t actor{};
+    std::uint64_t draw_tag{}; // Authoritative world draw scope, including equipment.
+    std::uint16_t area{};
+    bool on_collision_ground{};
+    std::array<float, 3> position{};
+    std::shared_ptr<const RenderActorPose> pose;
 };
 
 } // namespace mhf::psp

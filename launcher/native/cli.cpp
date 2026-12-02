@@ -226,9 +226,8 @@ int set(const std::vector<std::string> &args) {
             }
             partial[name] = static_cast<double>(number);
         } else if (name == "graphicsBackend") {
-            if (value == "opengl" || value == "vulkan" || value == "software") partial[name] = value;
-            else {
-                std::fprintf(stderr, "error: graphicsBackend is opengl, vulkan or software\n");
+            if (value != "opengl" && value != "vulkan" && value != "software") {
+                std::fprintf(stderr, "error: graphicsBackend is vulkan\n");
                 return 2;
             }
         } else {

@@ -93,6 +93,10 @@ public:
     [[nodiscard]] bool decoupled() const noexcept { return frame_gen_ != kFrameGenOff; }
     [[nodiscard]] bool uncapped() const noexcept { return frame_gen_ == kFrameGenAuto && fps_limit_ == kUncappedFps; }
 
+    [[nodiscard]] TimePoint present_deadline(TimePoint now) const noexcept {
+        return has_present_time_ ? std::max(now, last_present_at_ + limit_period_) : now;
+    }
+
     // Called once per authoritative 30 Hz guest flip (after GE decode publishes SceneSnapshot).
     // Updates the EMA-smoothed guest tick period and resets the per-tick monotonic alpha floor.
     void on_sim_tick(TimePoint now, bool blendable) noexcept {
@@ -137,7 +141,7 @@ public:
             const double base_tick = (blendable_ && sim_tick_id_ > 0u)
                                          ? static_cast<double>(sim_tick_id_ - 1u)
                                          : static_cast<double>(sim_tick_id_);
-            const double t_sec = (base_tick + static_cast<double>(c.phase)) / 30.0;
+            const double t_sec = (base_tick + (blendable_ ? static_cast<double>(c.phase) : 0.0)) / 30.0;
             c.visual_time_sec = std::max(t_sec, last_visual_time_sec_);
         }
         return c;
@@ -154,9 +158,8 @@ public:
             last_alpha_ = 1.0f;
         }
         last_visual_time_sec_ = c.visual_time_sec;
-        ++render_seq_id_;
         ++presents_in_tick_;
-        last_present_at_ = now;
+        on_overlay_present(now);
         const Duration pace_period = effective_period();
         if (pace_period > Duration::zero()) {
             if (next_present_at_.time_since_epoch().count() == 0 || now > next_present_at_ + pace_period * 2) {
@@ -165,6 +168,12 @@ public:
                 next_present_at_ += pace_period;
             }
         }
+    }
+
+    void on_overlay_present(TimePoint now) noexcept {
+        ++render_seq_id_;
+        last_present_at_ = now;
+        has_present_time_ = true;
     }
 
     // Returns when the GE/render worker should next wake to synthesize a frame, or std::nullopt if
@@ -181,12 +190,12 @@ public:
             return now + std::chrono::microseconds(500);
         }
         if (effective_period() == Duration::zero()) {
-            return now;
+            return present_deadline(now);
         }
         if (next_present_at_.time_since_epoch().count() == 0) {
-            return now;
+            return present_deadline(now);
         }
-        return next_present_at_;
+        return std::max(next_present_at_, present_deadline(now));
     }
 
     // Returns true if a synthesized frame is due right now without starving queued guest GE work.
@@ -231,6 +240,7 @@ private:
     TimePoint last_present_at_{};
     TimePoint next_present_at_{};
     bool has_tick_time_{false};
+    bool has_present_time_{false};
     bool blendable_{false};
     long long tick_period_us_{kDefaultTickUs};
     std::uint64_t sim_tick_id_{0};

@@ -673,8 +673,6 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
   // Freedom Unite's own enhancements (widescreen, HUD scale, the Game section); other games have none yet. Frame
   // interpolation is the frontend's and works for every game.
   const enhanced = !game || game.id === 'mhfu';
-  const backend = s.graphicsBackend ?? 'opengl';
-  const isVulkan = backend === 'vulkan';
   const preset = detectGraphicsPreset(s);
 
   const applyPreset = (p: Exclude<GraphicsPreset, 'custom'>) => {
@@ -726,18 +724,6 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
           <motion.div className="glass section" {...rise(0.03)}>
             <h3>Display & Performance</h3>
             <div className="srow">
-              <div className="slabel">
-                <b>Graphics backend</b>
-                <span>{isVulkan ? 'Vulkan 1.3+ modern renderer.' : backend === 'software' ? 'CPU software renderer.' : 'OpenGL 3.3 renderer.'}</span>
-              </div>
-              <Segmented
-                label="Graphics backend"
-                value={backend}
-                options={[{ value: 'opengl', label: 'OpenGL' }, { value: 'vulkan', label: 'Vulkan' }, { value: 'software', label: 'Software' }]}
-                onSelect={(graphicsBackend) => onChange({ graphicsBackend })}
-              />
-            </div>
-            <div className="srow">
               <div className="slabel"><b>Internal resolution</b><span>{resolutions[s.scale - 1]}{s.scale === 4 ? ' (recommended)' : ''}</span></div>
               <Segmented
                 label="Internal resolution"
@@ -751,9 +737,9 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 <b>Frame generation</b>
                 <span>
                   {(s.frameGen ?? 0) < 0
-                    ? 'Auto — continuous unlocked 3D interpolation on every display/GPU wakeup (30 Hz gameplay).'
+                    ? 'Auto adds 3D samples between the original game frames as capacity allows.'
                     : (s.frameGen ?? 0) === 0
-                    ? 'Off — original 30 Hz frames only (no interpolated frames).'
+                    ? 'Off displays original game frames at about 30 FPS during gameplay.'
                     : `×${s.frameGen} — generates ${(s.frameGen ?? 2) - 1} additional interpolated 3D frame${(s.frameGen ?? 2) > 2 ? 's' : ''} per 30 Hz game tick (up to ${(s.frameGen ?? 2) * 30} fps).`}
                 </span>
               </div>
@@ -772,8 +758,8 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 <b>Frame rate limit</b>
                 <span>
                   {s.fps === 0
-                    ? 'Uncapped — runs as fast as Frame generation and your VRR display / GPU allow.'
-                    : `Capped at ${s.fps} fps (host presentation limiter; gameplay stays at 30 Hz).`}
+                    ? 'Uncapped removes the software limit on presentation. Your graphics settings and display still affect the rate.'
+                    : `Limits presentation to ${s.fps} FPS.`}
                 </span>
               </div>
               <Segmented
@@ -826,7 +812,6 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
 
       {tab === 'graphics' && (
         <>
-          {isVulkan && (
             <motion.div className="glass section" {...rise(0.03)}>
               <h3>Quality Preset, Upscaling & Anti-Aliasing</h3>
               <div className="srow">
@@ -925,9 +910,8 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 onToggle={() => onChange({ enhancedLighting: !s.enhancedLighting })}
               />
             </motion.div>
-          )}
 
-          {isVulkan && s.enhancedLighting && (
+          {s.enhancedLighting && (
             <>
               <motion.div className="glass section" {...rise(0.05)}>
                 <h3>Lighting & Shadows</h3>
@@ -946,33 +930,9 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
             </>
           )}
 
-          {!isVulkan && (
-            <motion.div className="glass section" {...rise(0.03)}>
-              <h3>Shadows ({backend === 'software' ? 'Software' : 'OpenGL'})</h3>
-              <p className="section-note">Switch Graphics backend to Vulkan in the Display tab to unlock modern lighting, RT shadows, water, and 3D weather.</p>
-              <ToggleRow label="Projected shadows" help="Characters and scenery cast projected shadows."
-                on={!!s.projectedShadows} onToggle={() => onChange({ projectedShadows: !s.projectedShadows })} />
-              {s.projectedShadows && (
-                <>
-                  <ToggleRow label="Whole map shadows" help="Terrain and scenery cast shadows in addition to monsters and hunters."
-                    on={s.wholeMapShadows ?? true} onToggle={() => onChange({ wholeMapShadows: !(s.wholeMapShadows ?? true) })} />
-                  <div className="srow">
-                    <div className="slabel"><b>Shadow quality</b><span>Higher quality uses a larger shadow map.</span></div>
-                    <Segmented
-                      label="Shadow quality"
-                      value={s.shadowQuality ?? 0}
-                      options={[{ value: 0, label: 'Low' }, { value: 1, label: 'Medium' }, { value: 2, label: 'High' }]}
-                      onSelect={(shadowQuality) => onChange({ shadowQuality })}
-                    />
-                  </div>
-                </>
-              )}
-            </motion.div>
-          )}
-
           <motion.div className="glass section" {...rise(0.11)}>
             <h3>Materials, Water & Textures</h3>
-            {isVulkan && s.enhancedLighting && renderVkList(vkMaterialWaterEffects)}
+            {s.enhancedLighting && renderVkList(vkMaterialWaterEffects)}
             <ToggleRow label="Smooth texture filtering" help="Applies bilinear filtering to the game's textures."
               on={s.smoothTextures} onToggle={() => onChange({ smoothTextures: !s.smoothTextures })} />
             <div className="section-sub">HD Texture Pack</div>

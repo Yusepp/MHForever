@@ -61,12 +61,22 @@ public:
                 const float view_mat[16], const float sun_dir_world[3],
                 const std::vector<ShadowVertex> &verts, const std::vector<ShadowBatch> &batches,
                 VkBuffer vb_handle, VkDeviceSize vb_offset,
-                void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches);
+                void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches,
+                VkCommandBuffer prepared_draws = VK_NULL_HANDLE);
+
+    // Record draw commands with per-slice storage. The primary pass fills the shadow matrix before submit.
+    VkResult prepare_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set, const std::vector<ShadowBatch> &batches,
+                           VkBuffer vb_handle, VkDeviceSize vb_offset,
+                           void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const;
 
     // Computes column-major `out_shadow_from_view = shadow_vp * inverse(view_mat)` for sampling in lighting_composite.
     void compute_shadow_from_view(const float view_mat[16], float out_shadow_from_view[16]) const noexcept;
 
 private:
+    void record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set, const std::vector<ShadowBatch> &batches,
+                      VkBuffer vb_handle, VkDeviceSize vb_offset,
+                      void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const;
+
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
 

@@ -78,7 +78,8 @@ public:
     // Checks VMA heap budgets (VK_EXT_memory_budget when available) and evicts LRU pack images under pressure.
     // Returns true if any pack textures were evicted (so callers can invalidate cached slot lookups).
     bool trim_vram(const Context &ctx, BindlessDescriptors &desc, std::uint64_t retire_timeline,
-                   std::uint64_t current_frame);
+                   std::uint64_t current_frame, const BindlessDescriptors::TextureSlots &leased_slots,
+                   bool force_test = false);
 
 private:
     struct RetiredStaging {

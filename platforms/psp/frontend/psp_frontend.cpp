@@ -2,7 +2,7 @@
 
 #include "dialog_overlay.hpp"
 #include <SDL3/SDL_keyboard.h>
-#include "backends/opengl/gl_backend.hpp"
+#include <SDL3/SDL_video.h>
 #include "backends/vulkan/vk_backend.hpp"
 #include "game_overlay_policy.hpp"
 #include "host/keymap.hpp"
@@ -63,6 +63,15 @@ SongAnchor song_anchor(const overlay::SongSpot &spot, int hud_size) {
 
 struct Frontend::Impl {
     host::SdlHost host;
+    void publish_window_pixels(int width, int height) {
+        auto *window = static_cast<SDL_Window *>(host.window_handle());
+        if (!gpu || !window) return;
+        const auto flags = SDL_GetWindowFlags(window);
+        const auto pixels = width > 0 && height > 0 && (flags & SDL_WINDOW_MINIMIZED) == 0
+                                ? (static_cast<std::uint64_t>(width) << 32u) | static_cast<std::uint32_t>(height)
+                                : 0u;
+        live.window_pixels.store(pixels, std::memory_order_relaxed);
+    }
     std::vector<std::uint32_t> frame = std::vector<std::uint32_t>(480 * 272);
     std::uint64_t last_vblank{};
     std::uint64_t last_audio_us{};
@@ -129,7 +138,7 @@ struct Frontend::Impl {
     bool open{};
     bool gpu{};
     std::optional<GraphicsBackend> requested_backend;
-    GraphicsBackend backend{GraphicsBackend::OpenGL};
+    GraphicsBackend backend{GraphicsBackend::Vulkan};
     int render_scale{4};
     bool smooth_textures{};
     int target_fps{30};
@@ -461,15 +470,12 @@ void Frontend::set_graphics_backend(GraphicsBackend backend) { impl_->requested_
 bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int render_scale, bool fullscreen,
                     bool smooth_textures, int target_fps) {
     const GraphicsBackend chosen =
-        impl_->requested_backend.value_or(gpu ? GraphicsBackend::OpenGL : GraphicsBackend::Software);
+        impl_->requested_backend.value_or(gpu ? GraphicsBackend::Vulkan : GraphicsBackend::Software);
     host::HostOptions o;
     o.title = title;
     o.hidden = hidden;
     o.scale = scale;
-    o.graphics_api = chosen == GraphicsBackend::Vulkan   ? host::GraphicsApi::Vulkan
-                     : chosen == GraphicsBackend::OpenGL ? host::GraphicsApi::OpenGL
-                                                         : host::GraphicsApi::Software;
-    o.opengl = (chosen == GraphicsBackend::OpenGL);
+    o.graphics_api = chosen == GraphicsBackend::Vulkan ? host::GraphicsApi::Vulkan : host::GraphicsApi::Software;
     impl_->backend = chosen;
     impl_->gpu = (chosen != GraphicsBackend::Software);
     impl_->render_scale = render_scale;
@@ -482,6 +488,11 @@ bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int ren
     impl_->title = title;
     impl_->open = impl_->host.open(o);
     if (impl_->open && fullscreen && !hidden) impl_->host.toggle_fullscreen();
+    if (impl_->open && impl_->gpu) {
+        int width = 0, height = 0;
+        impl_->host.window_pixel_size(width, height);
+        impl_->publish_window_pixels(width, height);
+    }
     return impl_->open;
 }
 
@@ -571,6 +582,18 @@ void Frontend::set_aa_mode(int mode) {
 void Frontend::set_scene_camera(const SceneCamera &camera) {
     std::lock_guard<std::mutex> lock(impl_->live.semantic_mutex);
     impl_->live.scene_camera = camera;
+}
+
+void Frontend::set_render_camera(const RenderCameraInput &camera) {
+    std::lock_guard<std::mutex> lock(impl_->live.semantic_mutex);
+    auto &inputs = impl_->live.render_cameras;
+    inputs[camera.flip % inputs.size()] = camera;
+}
+
+void Frontend::set_render_actor_root(const RenderActorRoot &root) {
+    std::lock_guard<std::mutex> lock(impl_->live.semantic_mutex);
+    auto &roots = impl_->live.render_actor_roots;
+    roots[root.flip % roots.size()] = root;
 }
 
 void Frontend::set_semantic_frame(const SemanticSceneFrame &frame) {
@@ -1286,7 +1309,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         if (mode == impl.frame_gen) fg_index = static_cast<int>(i);
     }
     fg.value = fg_index;
-    fg.detail = "3D interpolation multiplier (x2..x6) or Auto (continuous unlocked synthesis) while gameplay stays 30 Hz.";
+    fg.detail = "Adds 3D samples between original game frames. Off displays the original frames at about 30 FPS.";
     overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate limit");
     int fps_index = 0;
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {
@@ -1297,7 +1320,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         }
     }
     fps.value = fps_index;
-    fps.detail = "Host presentation FPS cap (or Uncapped for VRR / full speed).";
+    fps.detail = "Limits presentation rate. Uncapped removes the software limit.";
     overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fg, fps,
                                       menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
                                       menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},
@@ -2458,17 +2481,12 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
     }
     if (impl->gpu && impl->open) {
         set_gpu_backend_factory(rt, [impl, runtime]() -> std::unique_ptr<gpu::Backend> {
-            std::unique_ptr<gpu::Backend> backend;
-            if (impl->backend == GraphicsBackend::Vulkan) {
-                backend = make_vk_backend(static_cast<SDL_Window *>(impl->host.window_handle()), impl->render_scale,
-                                          runtime->memory(), impl->smooth_textures, &impl->overlay, impl->target_fps,
-                                          &impl->live);
-                if (!backend) std::fprintf(stderr, "[frontend] Vulkan 1.3 unavailable: using the software renderer\n");
-            } else {
-                backend = make_gl_backend(static_cast<SDL_Window *>(impl->host.window_handle()), impl->render_scale,
-                                          runtime->memory(), impl->smooth_textures, &impl->overlay, impl->target_fps,
-                                          &impl->live);
-                if (!backend) std::fprintf(stderr, "[frontend] no OpenGL 3.3: using the software renderer\n");
+            auto backend = make_vk_backend(static_cast<SDL_Window *>(impl->host.window_handle()), impl->render_scale,
+                                           runtime->memory(), impl->smooth_textures, &impl->overlay, impl->target_fps,
+                                           &impl->live);
+            if (!backend) {
+                std::fprintf(stderr, "[frontend] Vulkan initialization failed\n");
+                impl->live.gpu_failed.store(true, std::memory_order_release);
             }
             impl->gpu_state = backend ? 1 : 2;
             return backend;
@@ -2477,6 +2495,10 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
         impl->gpu_state = 2;
     }
     rt.kernel_host_poll([impl, runtime, extra]() {
+        if (impl->live.gpu_failed.load(std::memory_order_acquire)) {
+            runtime->exit_program_from_host(1);
+            return;
+        }
         if (impl->open) {
             if (!impl->host.poll()) {
                 runtime->exit_program_from_host(0);
@@ -2488,6 +2510,7 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                 float aspect = 0.0f;
                 int pixel_w = 0, pixel_h = 0;
                 impl->host.window_pixel_size(pixel_w, pixel_h);
+                impl->publish_window_pixels(pixel_w, pixel_h);
                 if (impl->live.widescreen.load(std::memory_order_relaxed) && impl->gpu_state == 1 && pixel_w > 0 && pixel_h > 0) {
                     const float window = static_cast<float>(pixel_w) / static_cast<float>(pixel_h);
                     if (window > 480.0f / 272.0f * 1.01f) aspect = std::min(window, 32.0f / 9.0f);

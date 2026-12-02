@@ -41,17 +41,6 @@ target_link_libraries(mhf_texture_images PRIVATE mhf_basisu mhf_stb_image)
 mhf_target_warnings(mhf_texture_images)
 
 if(MHF_WITH_SDL)
-    # OpenGL 3.3 hardware backend (isolated from Vulkan dependencies).
-    add_library(mhf_psp_backend_opengl STATIC
-        frontend/backends/opengl/gl_backend.cpp)
-    target_include_directories(mhf_psp_backend_opengl
-        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/frontend
-        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/gpu)
-    target_link_libraries(mhf_psp_backend_opengl
-        PUBLIC mhf_psp_runtime
-        PRIVATE mhf_core_host mhf_psp_interpolation mhf_texture_pack mhf_texture_images)
-    mhf_target_warnings(mhf_psp_backend_opengl)
-
     # Vulkan 1.3+ hardware backend (owns volk, VMA, Vulkan-Headers, and SPIR-V shaders).
     add_library(mhf_psp_backend_vulkan STATIC
         frontend/backends/vulkan/vk_backend.cpp
@@ -86,7 +75,7 @@ if(MHF_WITH_SDL)
     target_link_libraries(mhf_psp_frontend
         PUBLIC mhf_psp_runtime mhf_overlay
         PRIVATE mhf_core_host mhf_stb_truetype mhf_psp_interpolation mhf_texture_pack mhf_texture_images
-                mhf_psp_backend_opengl mhf_psp_backend_vulkan)
+                mhf_psp_backend_vulkan)
     target_compile_definitions(mhf_psp_frontend PUBLIC MHF_HAS_FRONTEND=1)
     mhf_target_warnings(mhf_psp_frontend)
 endif()

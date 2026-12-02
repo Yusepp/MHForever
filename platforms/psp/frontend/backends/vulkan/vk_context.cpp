@@ -601,6 +601,7 @@ void Context::save_pipeline_cache() const {
 }
 
 void Context::wait_idle() const {
+    std::lock_guard lock(graphics_queue_mutex);
     if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
 }
 

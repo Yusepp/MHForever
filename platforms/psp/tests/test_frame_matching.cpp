@@ -353,6 +353,16 @@ int main() {
         pacer.on_present(tx0 + std::chrono::milliseconds(17), 0.5f);
         MHF_CHECK(!pacer.next_wakeup(tx0 + std::chrono::milliseconds(25), true, true).has_value());
     }
+    {
+        using namespace std::chrono_literals;
+        const auto now = FramePacer::TimePoint{} + 1s;
+        FramePacer pacer(90, FramePacer::kFrameGenOff);
+        pacer.on_sim_tick(now, false);
+        MHF_CHECK(std::fabs(pacer.clocks_at(now).visual_time_sec - 1.0 / 30.0) < 1e-9);
+        pacer.on_present(now, 1.0f);
+        MHF_CHECK(pacer.present_deadline(now + 1ms) == now + 11'111us);
+        MHF_CHECK(pacer.present_deadline(now + 20ms) == now + 20ms);
+    }
 
     return mhf::test::finish("frame_matching");
 }

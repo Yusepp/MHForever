@@ -44,7 +44,7 @@ struct CapturedInput {
     std::string name;
 };
 
-enum class GraphicsApi { Software, OpenGL, Vulkan };
+enum class GraphicsApi { Software, Vulkan };
 
 struct HostOptions {
     const char *title = "MH-Forever";
@@ -53,7 +53,6 @@ struct HostOptions {
     int scale = 2;     // initial window scale
     bool hidden = false; // no visible window (tests, servers)
     int audio_rate = 44100;
-    bool opengl = false; // legacy shorthand: treated as GraphicsApi::OpenGL when graphics_api == Software
     GraphicsApi graphics_api = GraphicsApi::Software;
 };
 
@@ -103,7 +102,7 @@ public:
     // Text entry (IME, typed characters). While it is on, the keyboard no longer acts as a gamepad.
     void set_text_input(bool on);
 
-    // The SDL_Window (for OpenGL contexts); nullptr before open().
+    // The SDL_Window; nullptr before open().
     [[nodiscard]] void *window_handle() const;
     // Toggles borderless fullscreen.
     void toggle_fullscreen();

@@ -28,11 +28,16 @@ struct alignas(16) DrawTransform {
     float mv_old[12]{};   // 3x4 affine rows: eye_blend * inverse(older_world)
     float mv_new[12]{};   // 3x4 affine rows: eye_blend * inverse(newer_world)
     float proj[16]{};     // 4x4 column-major projection matrix
-    float vp_scale[4]{};  // x_scale, y_scale, z_scale, unused
+    float vp_scale[4]{};  // x_scale, y_scale, z_scale, one-based sampled skin vertex offset
     float vp_center[4]{}; // x_center - off_x, y_center - off_y, z_center, overlay_stretch
     std::uint32_t pair_info[4]{}; // older_raw_start, newer_raw_start, flags, float_bits(max_deform_dist)
 };
 static_assert(sizeof(DrawTransform) == 208);
+
+struct SampledSkinVertex {
+    std::array<float, 3> position, normal;
+};
+static_assert(sizeof(SampledSkinVertex) == 24);
 
 struct PlacePush {
     VkDeviceAddress raw_verts_old{0};
@@ -41,7 +46,9 @@ struct PlacePush {
     VkDeviceAddress out_verts{0};
     std::uint32_t vertex_count{0};
     float phase{0.0f};
+    VkDeviceAddress sampled_skin{0};
 };
+static_assert(offsetof(PlacePush, sampled_skin) == 40 && sizeof(PlacePush) == 48);
 
 class GpuInterpolator {
 public:
@@ -55,7 +62,7 @@ public:
     // inserting a Synchronization2 COMPUTE -> VERTEX_ATTRIBUTE_READ barrier.
     void dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceAddress raw_verts_old_bda,
                            VkDeviceAddress raw_verts_new_bda, VkDeviceAddress transforms_bda,
-                           std::uint32_t vertex_count, float phase);
+                           std::uint32_t vertex_count, float phase, VkDeviceAddress sampled_skin);
 
     [[nodiscard]] VkBuffer out_vertex_buffer(int slot) const noexcept { return out_buf_[slot & 1]; }
     [[nodiscard]] std::uint32_t max_in_vertices() const noexcept { return max_in_vertices_; }

@@ -32,6 +32,17 @@ mh_smithy_panel_draw          = 0x09A7ED60 # (List*): the panel the list shows (
 mh_smithy_model_update        = 0x09AB2060 # (Model*): the smithy's weapon model; the left stick turns it
 
 [data]
+mh_world_command_cursor = 0x089C70D0
+mh_render_camera_ptr = 0x089C6CB4 # Active world-pass camera pointer.
+mh_render_actor_root_caller = 0x0886417C # Return address of the model-root hierarchy dispatch.
+mh_render_equipment_mesh_return = 0x08864740 # Model mesh writer return within the equipment wrapper.
+mh_render_equipment_draw_return = 0x088D199C # Equipment wrapper return within the player model loop.
+mh_render_equipment_joint_table = 0x089B2A40 # Per-slot tables of signed equipment-to-hunter joint selections.
+mh_render_weapon_mesh_return = 0x09A91BC0 # Gameplay attachment's direct call to the palette mesh writer.
+mh_render_village_attachment_mesh_return = 0x088D83A8 # Executable attachment renderer's direct mesh call.
+mh_render_actor_channel = 0x088630C8 # Native animation channel reference for sampler parity.
+mh_render_actor_channel_return = 0x08863248 # Return to the local node's channel dispatcher.
+mh_world_list_enqueue_caller = 0x08859084
 mh_hit_manager = 0x09D14FE0 # HitManager* singleton in the gameplay sub overlay
 mh_ground_height_query = 0x09C389F0 # game_sub.ovl: (HitManager*, aligned world point) -> ground Y in f0
 # Original icon atlases in DATA.BIN (same images in stock 2nd G and FUComplete v1.4.0).
@@ -99,6 +110,14 @@ system_active_overlays  = 0x00F7A3C0 # u16[6] inside System, active DATA.BIN fil
 # move (and paging) while the R panel is open (a test of flag 0x20; immediate 0 never finds it set) and while
 # Info is open (a branch on the Info level, never taken).
 [patches]
+mh_render_camera_inputs = "executable 0x088164C0 call" # Capture view-builder inputs for the render-only probe.
+mh_render_camera_scene = "executable 0x0884BAB4 call" # The world pass emits this camera's view and projection.
+mh_render_actor_root = "executable 0x08860320 call" # Capture the model root's render transform inputs.
+mh_render_actor_palette = "executable 0x08864D70 call" # Capture the actor owning a bone upload.
+mh_render_actor_channel_probe = "executable 0x088630C8 filter" # Validate retained animation keys.
+mh_render_actor_local = "executable 0x0885FAF4 call" # Validate the local matrix after channel composition.
+mh_world_draw_begin = "executable 0x0884BF4C call"
+mh_world_draw_end = "executable 0x0884BF58 call"
 mh_swamp_effect13_update = "game_sub.ovl 0x09CBC990 call"
 mh_swamp_effect19_update = "game_sub.ovl 0x09CBFD00 call"
 mh_stage_fog_draw = "executable 0x088CD4E0 call" # StageBase::emit_fog entry

@@ -378,10 +378,12 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
 }
 
 bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std::uint64_t retire_timeline,
-                             std::uint64_t current_frame) {
-    if (uploaded_.empty()) return false;
-    std::size_t budget = 1536ull << 20; // 1.5 GB fallback budget
-    if (ctx.caps.memory_budget) {
+                             std::uint64_t current_frame, const BindlessDescriptors::TextureSlots &leased_slots,
+                             bool force_test) {
+    if (uploaded_.empty() || total_vram_bytes_ == 0) return false;
+    // The test asks the regular eviction path to free one entry, irrespective of VRAM size.
+    std::size_t budget = force_test ? total_vram_bytes_ - 1u : 1536ull << 20;
+    if (!force_test && ctx.caps.memory_budget) {
         VmaBudget heaps[VK_MAX_MEMORY_HEAPS]{};
         vmaGetHeapBudgets(ctx.allocator, heaps);
         VkPhysicalDeviceMemoryProperties mp{};
@@ -398,11 +400,22 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
     // Sort entries once by last_used (O(N log N)) instead of repeated O(N) full-map scans.
     std::vector<std::pair<std::uint64_t, std::string>> order;
     order.reserve(uploaded_.size());
+    std::size_t protected_count = 0;
     for (const auto &[id, img] : uploaded_) {
+        const bool recent = img.last_used + 2u >= current_frame;
+        if (recent && !force_test) continue;
+        if (leased_slots[img.bindless_slot] ||
+            std::ranges::any_of(img.pbr, [&](const auto &companion) {
+                return leased_slots[companion.bindless_slot];
+            })) {
+            ++protected_count;
+            continue;
+        }
         // Never evict textures still active in the current/previous frame (including frame-gen snapshots).
-        if (img.last_used + 2u >= current_frame) continue;
+        if (recent) continue;
         order.emplace_back(img.last_used, id);
     }
+    if (force_test && (protected_count == 0 || order.empty())) return false;
     std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
     bool evicted = false;
     for (const auto &[used, id] : order) {
@@ -427,6 +440,10 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
         uploaded_.erase(it);
         evicted = true;
     }
+    if (force_test && evicted)
+        std::fprintf(stderr, "[vk][scene-pack-trim] frame=%llu leased=%zu retired_at=%llu\n",
+                     static_cast<unsigned long long>(current_frame), protected_count,
+                     static_cast<unsigned long long>(retire_timeline));
     return evicted;
 }
 

@@ -68,6 +68,8 @@ struct ShadowZoneSun {
     float turn = 0;
 };
 inline constexpr ShadowZoneSun kShadowZoneSuns[] = {
+    // Farm GE light0 varies with the camera. Use the dominant outdoor direction from the farm trace.
+    {"areas/pokke/farm", 35.466f, -1, 93.779f},
     {"areas/hunting/forestandhills/area8", 43.25f, 60},  {"areas/hunting/forestandhills/area6", 44.5f, -1, 95},
     {"areas/hunting/forestandhills/area7", 68.0f},  {"areas/hunting/forestandhills/area10", 68.0f, 60},
     {"areas/hunting/forestandhills/area11", 68.0f}, {"areas/hunting/forestandhills/area12", 68.0f},

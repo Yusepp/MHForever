@@ -1,6 +1,6 @@
 #pragma once
 
-// Backend-agnostic types and GE register/pixel helpers shared between the OpenGL and Vulkan hardware renderers.
+// Backend-agnostic types and GE register/pixel helpers used by the Vulkan renderer.
 
 #include "backend.hpp"
 #include "../semantic_scene.hpp"
@@ -36,6 +36,7 @@ struct OverlayImage {
 
 // What the player can change while the game runs (read by the drawing thread).
 struct LiveSettings {
+    std::atomic<bool> gpu_failed{false};
     std::atomic<bool> smooth_textures{false};
     // Requests for the drawing thread, taken at the start of the next picture:
     // scale (0 = none, 1..10), fps (-1 = none, 0 = Uncapped/VRR, 30..360 = FPS cap),
@@ -88,6 +89,8 @@ struct LiveSettings {
     // 0 while off, with the software renderer or in a window no wider than 480:272.
     std::atomic<bool> widescreen{false};
     std::atomic<float> wide_aspect{0.0f};
+    // Main-thread SDL drawable size, packed as width:height. Zero while minimized.
+    std::atomic<std::uint64_t> window_pixels{0u};
     // Written by the drawing thread at every flip: that flip drew the quest HUD (its clock). The hunting horn's song
     // panel is only shown over it.
     std::atomic<bool> quest_hud{false};
@@ -147,6 +150,8 @@ struct LiveSettings {
     mutable std::mutex semantic_mutex;
     SemanticSceneFrame semantic_frame{};
     SceneCamera scene_camera{};
+    std::array<RenderCameraInput, 3> render_cameras{};
+    std::array<RenderActorRoot, 3> render_actor_roots{};
 };
 
 namespace gpu_common {
@@ -188,7 +193,7 @@ constexpr std::array<int, 256> kKeyIndex = [] {
     return i >= 0 ? key[static_cast<std::size_t>(i)] : 0u;
 }
 
-// Screen-space vertex layout shared by both OpenGL and Vulkan draw pipelines (40 bytes).
+// Screen-space vertex layout used by the Vulkan draw pipelines (40 bytes).
 struct GpuVertex {
     float x, y, z, inv_w;
     float u, v;

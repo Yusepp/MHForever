@@ -131,7 +131,7 @@ std::optional<std::string> sha1_file(const fs::path &path, std::uint64_t size, c
 Json default_settings() {
     Json s;
     s["scale"] = 4;
-    s["graphicsBackend"] = "opengl"; // opengl, vulkan (experimental) or software
+    s["graphicsBackend"] = "vulkan";
     s["aaMode"] = 1; // 0 = Off, 1 = FXAA, 2 = MSAA 4x, 3 = TAA
     s["enhancedLighting"] = false; // Vulkan compute GTAO, volumetric fog/sun shafts, bloom, rim light
     s["vkAo"] = true;
@@ -875,6 +875,17 @@ void Launcher::load() {
             }
         }
     };
+    const auto migrate_display_settings = [&](Json &dst, const Json &stored) {
+        if (stored["graphicsBackend"].is_string() && stored["graphicsBackend"].as_string() != "vulkan") {
+            dst["graphicsBackend"] = "vulkan";
+            changed = true;
+        }
+        if (stored["fps"].is_number() && !stored["frameGen"].is_number()) {
+            const auto fps = stored["fps"].as_number();
+            dst["frameGen"] = (fps <= 0.0 || fps > 30.0) ? -1 : 0;
+            changed = true;
+        }
+    };
     if (stored_settings.is_object()) {
         for (const auto &[dk, dv] : defaults.as_object()) {
             if (stored_settings.as_object().find(dk) == stored_settings.as_object().end()) changed = true;
@@ -891,12 +902,15 @@ void Launcher::load() {
     } else {
         changed = true;
     }
+    migrate_display_settings(settings, stored_settings);
     data_["settings"] = settings;
     if (!data_["gameSettings"].is_object()) {
         data_["gameSettings"] = Json(Json::Object{});
     } else {
         for (auto &[disc, own] : data_["gameSettings"].object()) {
             if (!own.is_object()) continue;
+            const Json stored = own;
+            migrate_display_settings(own, stored);
             for (const char *nested : {"keys", "pad"}) {
                 if (own.as_object().find(nested) != own.as_object().end() && own[nested].is_object() && defaults[nested].is_object()) {
                     Json merged;
@@ -1243,10 +1257,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     if (partial["hornSongsPlace"].is_string() && overlay::parse_song_spot(partial["hornSongsPlace"].as_string())) {
         s["hornSongsPlace"] = partial["hornSongsPlace"];
     }
-    if (partial["graphicsBackend"].is_string()) {
-        const std::string backend = partial["graphicsBackend"].as_string();
-        if (backend == "opengl" || backend == "vulkan" || backend == "software") s["graphicsBackend"] = backend;
-    }
+
     if (partial["language"].is_string()) {
         const std::string language = partial["language"].as_string();
         for (const char *known : {"", "en", "fr", "de", "es", "it"}) {
@@ -1627,15 +1638,6 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         }
     } else if (s["trueWeaponValues"].as_bool()) {
         plan.args.push_back("--true-weapon-values");
-    }
-    if (s["graphicsBackend"].is_string()) {
-        const std::string backend = s["graphicsBackend"].as_string();
-        if (backend == "vulkan") {
-            plan.args.push_back("--backend");
-            plan.args.push_back("vulkan");
-        } else if (backend == "software") {
-            plan.args.push_back("--software");
-        }
     }
     if (s["fastSupplyBox"].as_bool()) plan.args.push_back("--fast-supply-box");
     if (std::string_view(entry->game) == "mhfu" && s["guildQuestScaling"].as_bool()) plan.args.push_back("--guild-quest-scaling");

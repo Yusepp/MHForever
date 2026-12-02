@@ -22,11 +22,10 @@
 
 namespace mhf::psp {
 
-enum class GraphicsBackend { OpenGL, Vulkan, Software };
+enum class GraphicsBackend { Vulkan, Software };
 
 [[nodiscard]] inline std::optional<GraphicsBackend> parse_graphics_backend(std::string_view name) noexcept {
-    if (name == "opengl" || name == "gl") return GraphicsBackend::OpenGL;
-    if (name == "vulkan" || name == "vk") return GraphicsBackend::Vulkan;
+    if (name == "vulkan" || name == "vk" || name == "opengl" || name == "gl") return GraphicsBackend::Vulkan;
     if (name == "software" || name == "sw") return GraphicsBackend::Software;
     return std::nullopt;
 }
@@ -36,12 +35,12 @@ public:
     Frontend();
     ~Frontend();
 
-    // Chooses the rendering backend before open() (default: OpenGL when gpu=true, Software when gpu=false).
+    // Chooses the rendering backend before open() (default: Vulkan when gpu=true, Software when gpu=false).
     void set_graphics_backend(GraphicsBackend backend);
 
     // Opens the window (hidden = no visible window, for tests). Returns false when no display is available.
-    // With `gpu`, the GE draws through OpenGL at `render_scale` times the PSP resolution (software rendering is the
-    // fallback when OpenGL 3.3 is missing). `fullscreen` starts in borderless fullscreen; `smooth_textures` is the
+    // With `gpu`, the GE draws through Vulkan at `render_scale` times the PSP resolution.
+    // `fullscreen` starts in borderless fullscreen; `smooth_textures` is the
     // bilinear texture enhancement and `target_fps` the output rate: multiples of the game's 30 fps up to 180, made with in-between pictures.
     bool open(const char *title, bool hidden = false, int scale = 2, bool gpu = true, int render_scale = 4,
               bool fullscreen = false, bool smooth_textures = false, int target_fps = 30);
@@ -64,7 +63,7 @@ public:
     void set_friends_files(const std::string &friends, const std::string &actions);
     // A texture pack (frontend/texture_pack.hpp): its folder, and the release being played ("ULES01213"), which
     // chooses the pack's ini; `mipmaps` makes mip levels for its images that ship none, and `anisotropy` (1: off, 2, 4,
-    // 8 or 16) filters them (gl_backend.hpp, LiveSettings). Before attach(). The Video tab of the in-game menu then
+    // 8 or 16) filters them. Before attach(). The Video tab of the in-game menu then
     // turns the pack on and off.
     void set_texture_pack(const std::string &folder, const std::string &game_id, bool mipmaps = false, int anisotropy = 16);
     // What a game knows about its textures, for the projected shadows (LiveSettings). Before attach().
@@ -76,16 +75,16 @@ public:
     void set_shadow_zone_biomes(std::vector<std::pair<std::uint8_t, bool>> biomes); // (biome_id, is_cave) aligned with shadow_zone_names
     void set_shadow_zone_mist_profiles(std::vector<GroundMistProfile> profiles);  // aligned with shadow_zone_names
     void set_material_registry(std::vector<MaterialRegistryEntry> entries);       // deterministic texture -> MaterialClass registry
-    // The quest HUD's size in percent, 50..100 (gl_backend.hpp, LiveSettings). The Video tab of the in-game menu
+    // The quest HUD's size in percent, 50..100. The Video tab of the in-game menu
     // changes it while playing.
     void set_hud(int size);
-    // Widescreen (gl_backend.hpp, LiveSettings): the 3D fills a window wider than the PSP's screen, 2D keeps its shape.
+    // Widescreen: the 3D fills a window wider than the PSP's screen, 2D keeps its shape.
     // Before attach(); the Video tab turns it on and off while playing.
     void set_widescreen(bool on);
     // The shape the game should draw its 3D at (width over height), 0 while widescreen does not apply. Read by the
     // game program's camera hooks.
     [[nodiscard]] float game_aspect() const;
-    // The projected shadows as the launcher keeps them (gl_backend.hpp, LiveSettings): on, whole map, quality 0..2,
+    // The projected shadows as the launcher keeps them: on, whole map, quality 0..2,
     // darkness 0..100. The Video tab changes them while playing, and the controls file keeps them for the launcher.
     void set_shadows(bool on, bool whole_map, int quality, int darkness);
     // Vulkan compute lighting & atmosphere (GTAO, volumetric fog/sun shafts, emissive bloom, rim light, etc.).
@@ -97,6 +96,8 @@ public:
     // Publishes game-semantic world-space dynamic lights (e.g., elemental hit flashes, monster auras)
     // for the Vulkan renderer; safe to call from the host poll thread.
     void set_scene_camera(const SceneCamera &camera);
+    void set_render_camera(const RenderCameraInput &camera);
+    void set_render_actor_root(const RenderActorRoot &root);
     void set_semantic_frame(const SemanticSceneFrame &frame);
     // Turns the hunting horn's songs on (an enhancement, off unless called) at the place the player chose; the Game tab
     // of the in-game menu changes the place or lets the player drag them anywhere, and the controls file keeps the new
@@ -132,7 +133,7 @@ public:
     void add_game_action(GameAction action);
     // The hunting horn's songs (overlay/song_panel.hpp), from the `extra` poll: shown at their place while the game draws
     // its quest HUD and no menu, system dialog or notice is up; std::nullopt (no horn, not in a quest) hides them. Only
-    // the OpenGL renderer finds the quest HUD, so the software renderer never shows them.
+    // the Vulkan renderer finds the quest HUD, so the software renderer never shows them.
     void set_song_panel(std::optional<overlay::SongPanel> panel);
     // A game-supplied bar over the quest HUD, composed with the other quest overlays.
     void set_hud_bar(std::optional<overlay::HudBar> bar);

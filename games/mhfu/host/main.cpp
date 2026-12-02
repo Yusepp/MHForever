@@ -2,7 +2,7 @@
 //
 // usage: mhfu --iso <image.iso> --exe <decrypted executable> [--trace] [--memstick <dir>]
 //             [--window] [--auto-dialogs] [--dump-frames <dir> [--dump-every N] [--dump-from S]] [--seconds S] [--quiet-overlays]
-//             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--backend opengl|vulkan|software] [--scale N] [--fullscreen]
+//             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--backend vulkan|software] [--scale N] [--fullscreen]
 //             [--smooth-textures] [--texture-pack <folder> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--quest-autoclear]
 //             [--smithy-browse [--smithy-layout]]
 //             [--analog-camera [--analog-camera-turn-speed 50-200] [--analog-camera-tilt-speed 50-200]]
@@ -22,6 +22,7 @@
 
 #include "gathering.hpp"
 #include "gathering_game_art.hpp"
+#include "native_animation.hpp"
 #include "texture_pack.hpp"
 #include "mhf/psp/abi.hpp"
 #include "mhf/psp/frame_dump.hpp"
@@ -47,6 +48,7 @@
 #include "item_loadouts.hpp"
 #include "monster_tracker.hpp"
 #include "quest_autoclear.hpp"
+#include "quest_player.hpp"
 #include "quest_timer_skip.hpp"
 
 #include <algorithm>
@@ -59,6 +61,7 @@
 #include <functional>
 
 #if defined(MHF_HAS_FRONTEND)
+#include "frame_matching.hpp"
 #include "horn_songs.hpp"
 #include "overlay/painter.hpp"
 #include "psp_frontend.hpp"
@@ -70,6 +73,7 @@
 #include <cstring>
 #include <exception>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -98,7 +102,17 @@ using mhf::psp::Context;
 using mhf::psp::Runtime;
 namespace region = mhf::psp::generated::mhfu_region_data;
 mhf::mhfu::Gathering g_gathering;
-void on_gathering_update(Runtime &rt, Context &ctx) { g_gathering.update(rt, ctx); }
+void on_gathering_update(Runtime &rt, Context &ctx) {
+    static const bool trace = std::getenv("MHF_PACE_TRACE") != nullptr;
+    static std::uint64_t count = 0;
+    if (trace) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        std::fprintf(stderr, "[mhfu][gameplay] update=%llu host_us=%lld\n",
+            static_cast<unsigned long long>(++count),
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()));
+    }
+    g_gathering.update(rt, ctx);
+}
 bool preserve_modern_carving_action(Runtime &rt, Context &ctx) { return g_gathering.preserve_action(rt, ctx); }
 void choose_modern_carving_pose(Runtime &rt, Context &ctx) { g_gathering.choose_crouched_pose(rt, ctx); }
 bool modern_carving_animation_sample(Runtime &rt, Context &ctx) { g_gathering.animation_sample(rt, ctx); return false; }
@@ -151,6 +165,68 @@ constexpr bool kFucomplete = true;
 #else
 constexpr bool kFucomplete = false;
 #endif
+
+constexpr std::uint64_t world_draw_tag(std::uint32_t object, std::uint32_t target) {
+    return target ? (static_cast<std::uint64_t>(target) << 32u) | object : 0u;
+}
+
+#if defined(MHF_HAS_FRONTEND)
+void finish_render_actor_pose(std::uint64_t source, std::uint64_t draw_tag);
+#endif
+
+struct WorldDrawScope {
+    std::uint32_t begin{}, object{}, target{};
+    std::uint64_t source{};
+    unsigned hunter_palette_groups{}, other_palette_groups{};
+    struct PaletteModel {
+        std::uint32_t model, caller;
+        unsigned groups;
+        unsigned slot, uploads, bound;
+    };
+    std::array<PaletteModel, 8> other_palette_models{};
+} g_world_draw_scope;
+
+void on_world_draw_begin(Runtime &rt, Context &ctx) {
+    if (!region::mh_world_command_cursor) return;
+    auto &scope = g_world_draw_scope;
+    scope = {};
+    const auto &memory = rt.memory();
+    const auto vtable = ctx.gpr[25];
+    if (!vtable || !ctx.gpr[19] || !memory.contains(vtable, 16u)) return;
+    scope = {memory.load32(*region::mh_world_command_cursor) & 0x0FFFFFFFu, ctx.gpr[19],
+             memory.load32(vtable + 12u), mhf::psp::display_state(rt).frames + 1u};
+}
+
+void on_world_draw_end(Runtime &rt, Context &ctx) {
+    const auto scope = std::exchange(g_world_draw_scope, WorldDrawScope{});
+    if (!scope.begin || !scope.target || scope.object != ctx.gpr[19] ||
+        !region::mh_world_command_cursor || !region::mh_world_list_enqueue_caller) return;
+    const auto end = rt.memory().load32(*region::mh_world_command_cursor) & 0x0FFFFFFFu;
+    if (end <= scope.begin || !rt.memory().contains(scope.begin, end - scope.begin)) return;
+    mhf::psp::tag_gpu_draw_commands(rt, scope.source, *region::mh_world_list_enqueue_caller,
+                                   scope.begin, end, world_draw_tag(scope.object, scope.target));
+#if defined(MHF_HAS_FRONTEND)
+    finish_render_actor_pose(scope.source, world_draw_tag(scope.object, scope.target));
+#endif
+    if (scope.source % 30u == 29u && (scope.hunter_palette_groups || scope.other_palette_groups)) {
+        static const bool trace = [] {
+            const auto *v = std::getenv("MHF_PACE_TRACE");
+            return v && v[0] == '1';
+        }();
+        if (trace) {
+            std::fprintf(stderr, "[mhfu][native-actor-palette-groups] source=%llu hunter=%u other=%u\n",
+                         static_cast<unsigned long long>(scope.source), scope.hunter_palette_groups,
+                         scope.other_palette_groups);
+            for (const auto &model : scope.other_palette_models) {
+                if (!model.groups) break;
+                std::fprintf(stderr, "[mhfu][native-actor-palette-model] source=%llu model=%08x caller=%08x groups=%u "
+                                     "slot=%u uploads=%u bound=%u\n",
+                             static_cast<unsigned long long>(scope.source), model.model, model.caller, model.groups,
+                             model.slot, model.uploads, model.bound);
+            }
+        }
+    }
+}
 
 constexpr bool kTrueWeaponValuesMapped =
     region::mh_attack_display_multipliers &&
@@ -941,6 +1017,876 @@ constexpr std::uint32_t kCameraBuiltCopy = 16;         // float, kCameraBuilt as
 constexpr std::uint32_t kPspAspectBits = 0x3FE1E1E2u;  // 480 / 272, as the game builds it
 std::atomic<std::uint32_t> g_wanted_aspect{kPspAspectBits}; // from the frontend at every poll
 std::vector<std::uint32_t> g_cameras;                   // the cameras set up so far (the latest last)
+constexpr std::uint32_t kHunterContactRecord = 0x290u, kHunterGroundHeight = 0x2CCu;
+#if defined(MHF_HAS_FRONTEND)
+constexpr std::uint32_t kRenderCameraViewOffset = 2944;
+constexpr std::uint32_t kRenderPlayerAreaOffset = 0x29Au;
+mhf::psp::Frontend *g_render_camera_frontend{};
+mhf::psp::RenderCameraInput g_render_camera_inputs{};
+mhf::psp::RenderActorRoot g_render_actor_root{};
+
+constexpr std::uint32_t kHunterNodeSize = 592u, kHunterSkinMatrix = 80u;
+constexpr std::uint32_t kHunterBindMatrix = 16u, kHunterWorldMatrix = 144u;
+
+struct HunterRenderPose;
+std::shared_ptr<HunterRenderPose> g_hunter_pose;
+std::shared_ptr<const HunterRenderPose> g_previous_hunter_pose;
+std::shared_ptr<HunterRenderPose> capture_render_actor_pose(
+    const psprecomp::GuestMemory &memory, const Context &ctx, const mhf::psp::RenderActorRoot &root);
+
+void publish_render_actor_root(Runtime &rt, Context &ctx) {
+    if (!region::mh_render_actor_root_caller || ctx.gpr[31] != *region::mh_render_actor_root_caller ||
+        !g_render_camera_frontend) return;
+    const auto &memory = rt.memory();
+    const auto player = local_player(memory);
+    const auto model = ctx.gpr[4];
+    const auto parent = ctx.gpr[5];
+    constexpr std::uint32_t kPositionOffset = 0x200u;
+    if (!player || model < player + 0x1000u || model >= player + 0x4300u ||
+        !memory.contains(parent, 64u) || !memory.contains(player + kRenderPlayerAreaOffset, 2u)) return;
+
+    mhf::psp::RenderActorRoot root{};
+    root.area = memory.load16(player + kRenderPlayerAreaOffset);
+    if (!root.area || (g_monster_tracker.in_active_quest() && root.area != g_monster_tracker.player_area())) return;
+    for (unsigned axis = 0; axis < root.position.size(); ++axis) {
+        const auto word = memory.load32(parent + (12u + axis) * 4u);
+        if (word != memory.load32(player + kPositionOffset + axis * 4u)) return;
+        root.position[axis] = std::bit_cast<float>(word);
+        if (!std::isfinite(root.position[axis])) return;
+    }
+    root.flip = mhf::psp::display_state(rt).frames + 1u;
+    root.actor = (static_cast<std::uint64_t>(player) << 32u) | model;
+    if (memory.contains(player, 4u)) {
+        const auto vtable = memory.load32(player);
+        if (vtable && memory.contains(vtable, 16u))
+            root.draw_tag = world_draw_tag(player, memory.load32(vtable + 12u));
+    }
+    if constexpr (kFucomplete) {
+        static const bool trace = [] {
+            const char *value = std::getenv("MHF_TRACE_NATIVE_ROOT_CONTACT");
+            return value && value[0] == '1';
+        }();
+        // These are the hunter collision query outputs also used by the water-contact trace.
+        if (memory.contains(player + kHunterGroundHeight, 4u)) {
+            const auto contact = memory.load32(player + kHunterContactRecord);
+            const auto ground = std::bit_cast<float>(memory.load32(player + kHunterGroundHeight));
+            root.on_collision_ground = contact != 0u && root.position[1] == ground;
+            if (trace) {
+                std::fprintf(stderr, "[mhfu][native-root-contact] flip=%llu area=%u x=%.3f y=%.3f z=%.3f ground=%.3f contact=%08x\n",
+                             static_cast<unsigned long long>(root.flip), static_cast<unsigned>(root.area),
+                             static_cast<double>(root.position[0]), static_cast<double>(root.position[1]),
+                             static_cast<double>(root.position[2]), static_cast<double>(ground), contact);
+            }
+        }
+    }
+    g_hunter_pose = capture_render_actor_pose(memory, ctx, root);
+    g_render_actor_root = root;
+    g_render_camera_frontend->set_render_actor_root(root);
+}
+
+struct RenderNodeChannel {
+    std::array<mhf::mhfu::NativeAnimationKey, 12> keys;
+    std::uint64_t flip{};
+    std::uint32_t source{}, clip{};
+    float previous_time{}, time{}, scale{};
+    unsigned count{};
+    bool wrapped{};
+};
+
+struct RenderNodeAnimation {
+    std::uint32_t node{};
+    std::uint64_t flip{};
+    std::array<RenderNodeChannel, 6> channels;
+};
+
+std::array<RenderNodeAnimation, 64> g_render_node_animation{};
+
+using mhf::mhfu::NativeMatrix;
+
+std::array<NativeMatrix, 64> g_hunter_world_endpoints;
+
+NativeMatrix read_native_matrix(const psprecomp::GuestMemory &memory, std::uint32_t address) {
+    NativeMatrix matrix;
+    for (unsigned i = 0; i < matrix.size(); ++i)
+        matrix[i] = std::bit_cast<float>(memory.load32(address + i * 4u));
+    return matrix;
+}
+
+// The model mesh writer saves the caller's player model container. Its wrapper
+// saves the current equipment slot before dispatching individual palette groups.
+std::optional<unsigned> render_equipment_slot(const psprecomp::GuestMemory &memory, const Context &ctx,
+                                              std::uint32_t model, std::uint32_t hierarchy) {
+    if (!region::mh_render_equipment_mesh_return || !region::mh_render_equipment_draw_return ||
+        !memory.contains(ctx.gpr[29], 352u)) return std::nullopt;
+    const auto stack = ctx.gpr[29];
+    if (memory.load32(stack + 44u) != *region::mh_render_equipment_mesh_return ||
+        memory.load32(stack + 348u) != *region::mh_render_equipment_draw_return) return std::nullopt;
+    const auto slot = memory.load32(stack + 344u);
+    const auto container = memory.load32(stack + 24u);
+    if (!container || slot == 0u || slot > 5u ||
+        !memory.contains(container, 2256u + slot * 320u) ||
+        memory.load32(container + 400u) != hierarchy ||
+        memory.load32(container + 2256u + (slot - 1u) * 320u + 272u) != model) return std::nullopt;
+    return slot;
+}
+
+bool near_native_attachment(const NativeMatrix &a, const NativeMatrix &b) {
+    for (unsigned i = 0; i < a.size(); ++i) {
+        const float tolerance = i >= 12u && i < 15u ? 0.02f : 0.0002f;
+        if (!(std::abs(a[i] - b[i]) <= tolerance)) return false;
+    }
+    return true;
+}
+
+std::optional<NativeMatrix> sample_render_node_local(const psprecomp::GuestMemory &memory, std::uint32_t local,
+                                                     std::uint64_t flip, float phase,
+                                                     unsigned &bound, unsigned &mismatches) {
+    const auto entry = std::ranges::find(g_render_node_animation, local, &RenderNodeAnimation::node);
+    if (entry == g_render_node_animation.end() || entry->flip != flip || !memory.contains(local, 100u))
+        return std::nullopt;
+    std::array<float, 6> channels{};
+    for (unsigned lane = 0; lane < channels.size(); ++lane) {
+        channels[lane] = std::bit_cast<float>(memory.load32(local + 76u + lane * 4u));
+        if (!std::isfinite(channels[lane])) return std::nullopt;
+    }
+    bool changed = false;
+    for (unsigned lane = 0; lane < channels.size(); ++lane) {
+        const auto &track = entry->channels[lane];
+        if (track.flip != flip || track.count == 0u) continue;
+        const auto keys = std::span(track.keys).first(track.count);
+        const auto endpoint = mhf::mhfu::evaluate_native_keys(keys, track.time);
+        const auto sample = mhf::mhfu::evaluate_native_keys(keys, std::lerp(track.previous_time, track.time, phase));
+        ++bound;
+        if (!endpoint || !sample ||
+            std::abs(*endpoint * track.scale - channels[lane]) > 1e-4f + std::abs(channels[lane]) * 2e-6f) {
+            ++mismatches;
+            continue;
+        }
+        const float value = *sample * track.scale;
+        changed |= value != channels[lane];
+        channels[lane] = value;
+    }
+    if (!changed) return std::nullopt;
+    return mhf::mhfu::compose_native_local_matrix(channels);
+}
+
+struct HunterRenderPose final : mhf::psp::RenderActorPose {
+    struct Channel {
+        unsigned lane{}, first_key{}, key_count{};
+        float previous_time{}, time{}, scale{};
+    };
+    struct Node {
+        std::uint32_t address{};
+        unsigned parent{}, first_channel{}, channel_count{};
+        NativeMatrix local{};
+        std::array<float, 3> parent_scale{}, scale{};
+        std::array<float, 6> values{};
+    };
+    struct PaletteNode {
+        enum class Transform { Joint, EquipmentOrientation, Fixed, Attachment };
+        std::uint32_t address;
+        unsigned driver;
+        Transform transform = Transform::Joint;
+        NativeMatrix bind{}, base{}, local{};
+        bool continuous;
+
+        NativeMatrix skin(const NativeMatrix &joint, bool endpoint) const {
+            if (transform == Transform::Fixed) return mhf::mhfu::multiply_native_matrices(base, bind);
+            if (transform == Transform::Joint) return mhf::mhfu::multiply_native_matrices(joint, bind);
+            if (transform == Transform::Attachment) {
+                const auto attached = endpoint ? base : mhf::mhfu::multiply_native_matrices(joint, local);
+                return mhf::mhfu::multiply_native_matrices(attached, bind);
+            }
+            auto oriented = base;
+            for (unsigned col = 0; col < 3u; ++col) {
+                for (unsigned row = 0; row < 3u; ++row) {
+                    float value = 0.0f;
+                    for (unsigned axis = 0; axis < 3u; ++axis)
+                        value += joint[axis * 4u + row] * local[col * 4u + axis];
+                    oriented[col * 4u + row] = value;
+                }
+            }
+            return mhf::mhfu::multiply_native_matrices(oriented, bind);
+        }
+    };
+    struct LocalMotion {
+        unsigned node{};
+        NativeMatrix previous{};
+        mhf::psp::interpolation::RigidMotion rotation{};
+    };
+    static constexpr unsigned kMaxNodes = 64u, kRootParent = kMaxNodes;
+
+    NativeMatrix parent{};
+    std::vector<Node> nodes;
+    std::vector<Channel> channels;
+    std::vector<mhf::mhfu::NativeAnimationKey> keys;
+    std::vector<PaletteNode> palette;
+    std::vector<LocalMotion> local_motions;
+    std::uint64_t flip{}, actor{};
+    std::uint32_t model{};
+    bool world_endpoints_ready = false;
+    bool stable_locals = false;
+    const char *keyless_blocker = "source";
+    unsigned wrapped_channels = 0;
+    float wrap_from = 0.0f, wrap_to = 0.0f;
+
+    std::optional<std::uint8_t> bind_palette_node(const psprecomp::GuestMemory &memory,
+                                                 std::uint32_t address, bool primary, std::optional<unsigned> slot,
+                                                 std::optional<std::uint32_t> attachment_joint,
+                                                 const std::array<std::uint32_t, 12> &words) {
+        const auto existing = std::ranges::find(palette, address, &PaletteNode::address);
+        if (existing != palette.end()) return static_cast<std::uint8_t>(existing - palette.begin());
+        if (palette.size() == 256u || !memory.contains(address, kHunterBindMatrix + 64u)) return std::nullopt;
+        PaletteNode recipe{};
+        recipe.address = address;
+        recipe.bind = read_native_matrix(memory, address + kHunterBindMatrix);
+        if (primary) {
+            const auto driver = std::ranges::find(nodes, address, &Node::address);
+            if (driver == nodes.end()) return std::nullopt;
+            recipe.driver = static_cast<unsigned>(driver - nodes.begin());
+            recipe.continuous = true;
+        } else {
+            if (!world_endpoints_ready) {
+                for (std::size_t i = 0; i < nodes.size(); ++i)
+                    g_hunter_world_endpoints[i] = read_native_matrix(memory, nodes[i].address + kHunterWorldMatrix);
+                world_endpoints_ready = true;
+            }
+            const auto matches = [&](const PaletteNode &candidate) {
+                const auto skin = candidate.skin(g_hunter_world_endpoints[candidate.driver], true);
+                for (unsigned col = 0; col < 4u; ++col)
+                    for (unsigned row = 0; row < 3u; ++row)
+                        if ((std::bit_cast<std::uint32_t>(skin[col * 4u + row]) >> 8u) != words[col * 3u + row])
+                            return false;
+                return true;
+            };
+            const auto equipment = slot ? equipment_palette_node(memory, *slot, recipe)
+                                 : attachment_joint ? attachment_palette_node(memory, *attachment_joint, recipe)
+                                                    : std::nullopt;
+            if (attachment_joint && flip % 30u == 29u)
+                std::fprintf(stderr, "[mhfu][native-attachment] source=%llu expression=%d upload=%d\n",
+                             static_cast<unsigned long long>(flip), equipment.has_value(),
+                             equipment && matches(*equipment));
+            if (equipment && matches(*equipment)) {
+                recipe = *equipment;
+            } else {
+                // Older or separate draw paths can still select the joint directly.
+                std::optional<unsigned> unique;
+                for (unsigned i = 0; i < nodes.size(); ++i) {
+                    recipe.driver = i;
+                    if (!matches(recipe)) continue;
+                    if (unique) return std::nullopt;
+                    unique = i;
+                }
+                if (!unique) return std::nullopt;
+                recipe.driver = *unique;
+            }
+            if (g_previous_hunter_pose && g_previous_hunter_pose->flip + 1u == flip &&
+                g_previous_hunter_pose->actor == actor) {
+                const auto &previous = *g_previous_hunter_pose;
+                const auto old = std::ranges::find(previous.palette, address, &PaletteNode::address);
+                const bool attachment = recipe.transform == PaletteNode::Transform::Attachment;
+                recipe.continuous = old != previous.palette.end() && old->bind == recipe.bind &&
+                                    old->transform == recipe.transform &&
+                                    (attachment ? near_native_attachment(old->local, recipe.local)
+                                                : old->base == recipe.base && old->local == recipe.local) &&
+                                    (recipe.transform == PaletteNode::Transform::Fixed ||
+                                     previous.nodes[old->driver].address == nodes[recipe.driver].address);
+            }
+        }
+        const auto id = static_cast<std::uint8_t>(palette.size());
+        palette.push_back(recipe);
+        return id;
+    }
+
+    std::optional<PaletteNode> attachment_palette_node(const psprecomp::GuestMemory &memory, std::uint32_t joint_address,
+                                                      PaletteNode recipe) const {
+        if (!memory.contains(recipe.address + kHunterWorldMatrix, 64u)) return std::nullopt;
+        const auto anchor = read_native_matrix(memory, joint_address);
+        std::optional<unsigned> driver;
+        // The overlay overwrites the saved joint's translation with the weapon
+        // offset in place. Its three basis columns still identify the source.
+        for (unsigned i = 0; i < nodes.size(); ++i) {
+            const auto &joint = g_hunter_world_endpoints[i];
+            if (!std::equal(joint.begin(), joint.begin() + 12u, anchor.begin())) continue;
+            if (driver) return std::nullopt;
+            driver = i;
+        }
+        NativeMatrix inverse;
+        if (!driver) return std::nullopt;
+        const auto &joint = g_hunter_world_endpoints[*driver];
+        if (!mhf::psp::interpolation::affine_inverse(joint, inverse)) return std::nullopt;
+        recipe.driver = *driver;
+        recipe.transform = PaletteNode::Transform::Attachment;
+        recipe.base = read_native_matrix(memory, recipe.address + kHunterWorldMatrix);
+        recipe.local = mhf::mhfu::multiply_native_matrices(inverse, recipe.base);
+        if (!near_native_attachment(mhf::mhfu::multiply_native_matrices(joint, recipe.local), recipe.base))
+            return std::nullopt;
+        return recipe;
+    }
+
+    std::optional<PaletteNode> equipment_palette_node(const psprecomp::GuestMemory &memory, unsigned slot,
+                                                     PaletteNode recipe) const {
+        constexpr std::uint32_t kJointIndex = 278u, kLocalMatrix = 336u, kBindTranslation = 192u;
+        if (!region::mh_render_equipment_joint_table ||
+            !memory.contains(recipe.address, kLocalMatrix + 64u)) return std::nullopt;
+        const auto table_entry = *region::mh_render_equipment_joint_table + slot * 4u;
+        if (!memory.contains(table_entry, 4u)) return std::nullopt;
+        const auto table = memory.load32(table_entry);
+        const auto index = memory.load16(recipe.address + kJointIndex);
+        if (!table || !memory.contains(table + index * 2u, 2u)) return std::nullopt;
+        const int joint = std::bit_cast<std::int16_t>(memory.load16(table + index * 2u));
+        using Transform = PaletteNode::Transform;
+        if (joint <= 0) {
+            recipe.transform = Transform::Fixed;
+            recipe.base[0] = recipe.base[5] = recipe.base[10] = 1.0f;
+            for (unsigned axis = 0; axis < 4u; ++axis)
+                recipe.base[12u + axis] = std::bit_cast<float>(memory.load32(recipe.address + kBindTranslation + 4u * axis));
+        } else if (joint >= 64 && (slot == 2u || slot == 3u || slot == 5u)) {
+            recipe.transform = Transform::Fixed;
+            recipe.base = read_native_matrix(memory, recipe.address + kLocalMatrix);
+        } else {
+            const auto driver = std::ranges::find(nodes, model + (joint & 63) * kHunterNodeSize, &Node::address);
+            if (driver == nodes.end()) return std::nullopt;
+            recipe.driver = static_cast<unsigned>(driver - nodes.begin());
+            if (joint >= 64) {
+                recipe.transform = Transform::EquipmentOrientation;
+                recipe.base = read_native_matrix(memory, recipe.address + kHunterWorldMatrix);
+                recipe.local = read_native_matrix(memory, recipe.address + kLocalMatrix);
+                // The guest replaces only the basis and preserves this model's remaining entries.
+                for (unsigned col = 0; col < 3u; ++col)
+                    for (unsigned row = 0; row < 3u; ++row)
+                        recipe.base[col * 4u + row] = 0.0f;
+            }
+        }
+        return recipe;
+    }
+
+    void prepare_keyless_motion(const HunterRenderPose &previous) {
+        if (previous.flip + 1u != flip || previous.actor != actor) return;
+        keyless_blocker = "parent";
+        if (!std::equal(previous.parent.begin(), previous.parent.begin() + 12u, parent.begin()) ||
+            previous.parent[13] != parent[13] || previous.parent[15] != parent[15]) return;
+        keyless_blocker = "hierarchy";
+        if (!std::ranges::equal(previous.nodes, nodes, [](const auto &a, const auto &b) {
+                return a.address == b.address && a.parent == b.parent &&
+                       a.scale == b.scale && a.parent_scale == b.parent_scale;
+            })) return;
+
+        // Only bridge small rigid changes within a continuous hierarchy.
+        // Root placement and large/discontinuous motion retain their existing handling.
+        constexpr float kMaxLocalTurn = 0.35f;
+        constexpr float kMaxLocalStep = 12.0f;
+        for (unsigned i = 0; i < nodes.size(); ++i) {
+            const auto &older = previous.nodes[i].local;
+            const auto &current = nodes[i].local;
+            if (older == current) continue;
+            const float dx = current[12] - older[12];
+            const float dy = current[13] - older[13];
+            const float dz = current[14] - older[14];
+            auto older_basis = older;
+            auto current_basis = current;
+            std::fill_n(older_basis.begin() + 12u, 3u, 0.0f);
+            std::fill_n(current_basis.begin() + 12u, 3u, 0.0f);
+            mhf::psp::interpolation::RigidMotion rotation;
+            const bool short_step = dx * dx + dy * dy + dz * dz <= kMaxLocalStep * kMaxLocalStep;
+            const bool rigid = short_step && mhf::psp::interpolation::rigid_between(older_basis, current_basis, rotation);
+            if (!rigid || !(rotation.angle <= kMaxLocalTurn)) {
+                keyless_blocker = !short_step ? "distance" : !rigid ? "non_rigid" : "angle";
+                local_motions.clear();
+                return;
+            }
+            local_motions.push_back({i, older, rotation});
+        }
+        stable_locals = local_motions.empty();
+        keyless_blocker = "none";
+    }
+
+    [[nodiscard]] bool sample(float phase, std::span<const std::uint8_t> requested,
+                              std::span<Bone> matrices) const override {
+        if (requested.size() != matrices.size() || !std::isfinite(phase) || phase < 0.0f || phase > 1.0f)
+            return false;
+        static const bool trace = [] {
+            const char *value = std::getenv("MHF_TRACE_NATIVE_POSE_FALLBACK");
+            return value && value[0] == '1';
+        }();
+        const auto fallback = [&](const char *reason) {
+            if (trace && phase < 1.0f) {
+                std::fprintf(stderr, "[mhfu][native-pose-fallback] flip=%llu reason=%s channels=%zu wraps=%u from=%.3f to=%.3f keyless_blocker=%s\n",
+                             static_cast<unsigned long long>(flip), reason, channels.size(), wrapped_channels,
+                             static_cast<double>(wrap_from), static_cast<double>(wrap_to), keyless_blocker);
+            }
+            return false;
+        };
+        const bool keyless = phase < 1.0f && !local_motions.empty();
+        if (phase < 1.0f && channels.empty() && !stable_locals && !keyless) return fallback("channels");
+        auto motion = local_motions.begin();
+        std::array<NativeMatrix, kMaxNodes> world;
+        for (unsigned i = 0; i < nodes.size(); ++i) {
+            const auto &node = nodes[i];
+            auto local = node.local;
+            if (phase < 1.0f && node.channel_count != 0u) {
+                auto values = node.values;
+                for (const auto &channel : std::span(channels).subspan(node.first_channel, node.channel_count)) {
+                    const auto channel_keys = std::span(keys).subspan(channel.first_key, channel.key_count);
+                    const auto value = mhf::mhfu::evaluate_native_keys(
+                        channel_keys, std::lerp(channel.previous_time, channel.time, phase));
+                    if (!value) return fallback("key");
+                    values[channel.lane] = *value * channel.scale;
+                }
+                local = mhf::mhfu::compose_native_local_matrix(values);
+            } else if (keyless && motion != local_motions.end() && motion->node == i) {
+                local = mhf::psp::interpolation::follow_rigid(motion->previous, motion->rotation, phase);
+                for (unsigned axis = 12u; axis < 15u; ++axis)
+                    local[axis] = std::lerp(motion->previous[axis], node.local[axis], phase);
+                ++motion;
+            }
+            const auto scaled = mhf::mhfu::scale_native_local(local, node.parent_scale, node.scale);
+            if (!scaled) return fallback("scale");
+            world[i] = mhf::mhfu::multiply_native_matrices(
+                node.parent == kRootParent ? parent : world[node.parent], *scaled);
+        }
+        for (unsigned i = 0; i < requested.size(); ++i) {
+            if (requested[i] >= palette.size()) return fallback("palette");
+            const auto &node = palette[requested[i]];
+            if (phase < 1.0f && !node.continuous) return fallback("attachment");
+            const auto skin = node.skin(world[node.driver], phase == 1.0f);
+            for (unsigned col = 0; col < 4u; ++col) {
+                for (unsigned row = 0; row < 3u; ++row) {
+                    const float value = skin[col * 4u + row];
+                    if (!std::isfinite(value)) return fallback("matrix");
+                    const auto bits = std::bit_cast<std::uint32_t>(value) & 0xFFFFFF00u;
+                    matrices[i][col * 3u + row] = std::bit_cast<float>(bits);
+                }
+            }
+        }
+        if (trace && keyless) {
+            std::fprintf(stderr, "[mhfu][native-pose-keyless] flip=%llu joints=%zu wraps=%u phase=%.5f\n",
+                         static_cast<unsigned long long>(flip), local_motions.size(), wrapped_channels,
+                         static_cast<double>(phase));
+        }
+        return true;
+    }
+};
+
+std::shared_ptr<HunterRenderPose> capture_render_actor_pose(
+    const psprecomp::GuestMemory &memory, const Context &ctx, const mhf::psp::RenderActorRoot &root) {
+    static const bool enabled = [] {
+        const char *value = std::getenv("MHF_NATIVE_CHANNEL_PARITY");
+        return value && value[0] == '1';
+    }();
+    if (!enabled || !memory.contains(ctx.gpr[6], 64u)) return {};
+    const auto player = static_cast<std::uint32_t>(root.actor >> 32u);
+    const auto flip = root.flip - 1u;
+    auto pose = std::make_shared<HunterRenderPose>();
+    pose->model = static_cast<std::uint32_t>(root.actor);
+    pose->flip = root.flip;
+    pose->actor = root.actor;
+    pose->parent = read_native_matrix(memory, ctx.gpr[6]);
+    pose->nodes.reserve(32u);
+    pose->channels.reserve(64u);
+    pose->keys.reserve(192u);
+    pose->palette.reserve(32u);
+    constexpr unsigned kLocal = 336u, kScale = 400u, kSibling = 328u, kChild = 332u;
+
+    const auto walk = [&](auto &self, std::uint32_t address, unsigned parent,
+                          const std::array<float, 3> &parent_scale) -> bool {
+        if (!address) return true;
+        if (pose->nodes.size() == HunterRenderPose::kMaxNodes || address < player + 0x1000u ||
+            address >= player + 0x4300u || !memory.contains(address, kHunterNodeSize) ||
+            std::ranges::find(pose->nodes, address, &HunterRenderPose::Node::address) != pose->nodes.end()) return false;
+        const auto local = address + kLocal;
+        HunterRenderPose::Node node{};
+        node.address = address;
+        node.parent = parent;
+        node.parent_scale = parent_scale;
+        node.local = read_native_matrix(memory, local);
+        std::array<float, 3> cumulative{};
+        for (unsigned axis = 0; axis < node.scale.size(); ++axis) {
+            node.scale[axis] = std::bit_cast<float>(memory.load32(address + kScale + axis * 4u));
+            cumulative[axis] = node.scale[axis] * parent_scale[axis];
+        }
+        const auto entry = std::ranges::find(g_render_node_animation, local, &RenderNodeAnimation::node);
+        if (entry != g_render_node_animation.end() && entry->flip == flip) {
+            for (unsigned lane = 0; lane < node.values.size(); ++lane)
+                node.values[lane] = std::bit_cast<float>(memory.load32(local + 76u + lane * 4u));
+            const auto recomposed = mhf::mhfu::compose_native_local_matrix(node.values);
+            const bool same = std::equal(recomposed.begin(), recomposed.end(), node.local.begin(),
+                                         [](float a, float b) { return std::abs(a - b) <= 2e-5f; });
+            if (same) {
+                node.first_channel = static_cast<unsigned>(pose->channels.size());
+                for (unsigned lane = 0; lane < node.values.size(); ++lane) {
+                    const auto &track = entry->channels[lane];
+                    if (track.flip != flip) continue;
+                    if (track.wrapped) {
+                        ++pose->wrapped_channels;
+                        pose->wrap_from = track.previous_time;
+                        pose->wrap_to = track.time;
+                    }
+                    if (!track.count || track.previous_time == track.time) continue;
+                    const auto keys = std::span(track.keys).first(track.count);
+                    const auto endpoint = mhf::mhfu::evaluate_native_keys(keys, track.time);
+                    const float tolerance = 1e-4f + std::abs(node.values[lane]) * 2e-6f;
+                    if (!endpoint || !(std::abs(*endpoint * track.scale - node.values[lane]) <= tolerance)) continue;
+                    pose->channels.push_back({lane, static_cast<unsigned>(pose->keys.size()), track.count,
+                                              track.previous_time, track.time, track.scale});
+                    pose->keys.insert(pose->keys.end(), keys.begin(), keys.end());
+                    ++node.channel_count;
+                }
+            }
+        }
+        const auto index = static_cast<unsigned>(pose->nodes.size());
+        pose->nodes.push_back(node);
+        return self(self, memory.load32(address + kChild), index, cumulative) &&
+               self(self, memory.load32(address + kSibling), parent, parent_scale);
+    };
+    if (!walk(walk, pose->model, HunterRenderPose::kRootParent, {ctx.fpr[12], ctx.fpr[13], ctx.fpr[14]}))
+        return {};
+    if (pose->channels.empty() && g_previous_hunter_pose)
+        pose->prepare_keyless_motion(*g_previous_hunter_pose);
+    return pose;
+}
+
+void finish_render_actor_pose(std::uint64_t source, std::uint64_t draw_tag) {
+    auto &root = g_render_actor_root;
+    if (!g_hunter_pose || root.flip != source || !draw_tag || draw_tag != root.draw_tag) return;
+    g_previous_hunter_pose = std::move(g_hunter_pose);
+    root.pose = g_previous_hunter_pose;
+    g_render_camera_frontend->set_render_actor_root(root);
+}
+
+void tag_render_actor_palette(Runtime &rt, Context &ctx) {
+    if (!region::mh_world_list_enqueue_caller) return;
+    const auto &root = g_render_actor_root;
+    const auto source = mhf::psp::display_state(rt).frames + 1u;
+    const auto &memory = rt.memory();
+    const auto command = ctx.gpr[18] & 0x0FFFFFFFu;
+    if (root.flip != source || !root.actor ||
+        !memory.contains(ctx.gpr[29] + 292u, 4u) || !memory.contains(ctx.gpr[20], 2u) ||
+        !memory.contains(ctx.gpr[21], 2u) || !memory.contains(command, 13u * 4u)) return;
+    const auto model = memory.load32(ctx.gpr[29] + 292u);
+    auto &scope = g_world_draw_scope;
+    const bool player_scope = scope.source == source && root.draw_tag &&
+                              world_draw_tag(scope.object, scope.target) == root.draw_tag;
+    const bool primary = model == static_cast<std::uint32_t>(root.actor);
+    if (player_scope && ctx.gpr[19] == 0u) {
+        if (primary) ++scope.hunter_palette_groups;
+        else ++scope.other_palette_groups;
+    }
+    const auto slot = !primary && g_hunter_pose && player_scope
+                        ? render_equipment_slot(memory, ctx, model, g_hunter_pose->model) : std::nullopt;
+    WorldDrawScope::PaletteModel *trace_model = nullptr;
+    std::optional<std::uint32_t> attachment_joint;
+    if (!primary && player_scope && memory.contains(ctx.gpr[29] + 44u, 4u)) {
+        const auto caller = memory.load32(ctx.gpr[29] + 44u);
+        // The attachment renderer saves its selected hunter joint before applying
+        // the attachment's local offset, then calls the mesh writer directly.
+        if (!slot) {
+            std::uint32_t joint = 0u;
+            if (region::mh_render_weapon_mesh_return && caller == *region::mh_render_weapon_mesh_return)
+                joint = ctx.gpr[29] + 320u + 208u;
+            if (region::mh_render_village_attachment_mesh_return && caller == *region::mh_render_village_attachment_mesh_return)
+                joint = ctx.gpr[29] + 320u + 176u;
+            if (joint && memory.contains(joint, 64u)) attachment_joint = joint;
+        }
+        if (source % 30u == 29u) {
+            for (auto &entry : scope.other_palette_models) {
+                if (entry.uploads != 0u && (entry.model != model || entry.caller != caller)) continue;
+                entry.model = model;
+                entry.caller = caller;
+                entry.slot = slot.value_or(0u);
+                entry.groups += ctx.gpr[19] == 0u;
+                ++entry.uploads;
+                trace_model = &entry;
+                break;
+            }
+        }
+    }
+    if (!primary && (!g_hunter_pose || !player_scope)) return;
+
+    const auto node = memory.load8(ctx.gpr[20] + 1u);
+    const auto address = model + node * kHunterNodeSize;
+    const auto matrix = address + kHunterSkinMatrix;
+    if (!memory.contains(matrix, 64u)) return;
+    std::array<std::uint32_t, 12> words{};
+    unsigned word = 0;
+    for (unsigned col = 0; col < 4u; ++col) {
+        for (unsigned row = 0; row < 3u; ++row) {
+            words[word++] = memory.load32(matrix + col * 16u + row * 4u) >> 8u;
+        }
+    }
+    const auto id = g_hunter_pose ? g_hunter_pose->bind_palette_node(memory, address, primary, slot, attachment_joint, words)
+                                  : std::optional{node};
+    if (!id) return;
+    if (trace_model) ++trace_model->bound;
+    mhf::psp::tag_gpu_bone_commands(rt, source, *region::mh_world_list_enqueue_caller, command, root.actor, root.draw_tag,
+                                    memory.load8(ctx.gpr[20]), ctx.gpr[19], memory.load8(ctx.gpr[21] + 1u), *id, words);
+}
+
+float native_channel_word(const psprecomp::GuestMemory &memory, std::uint32_t address) {
+    return static_cast<float>(std::bit_cast<std::int16_t>(memory.load16(address)));
+}
+
+mhf::mhfu::NativeAnimationKey read_native_animation_key(const psprecomp::GuestMemory &memory,
+                                                         std::uint32_t address) {
+    return {native_channel_word(memory, address + 2u), native_channel_word(memory, address),
+            native_channel_word(memory, address + 4u), native_channel_word(memory, address + 6u)};
+}
+
+void retain_render_node_channel(const psprecomp::GuestMemory &memory, const Context &ctx, std::uint64_t flip,
+                                std::uint32_t key_count) {
+    if (!region::mh_render_actor_channel_return || ctx.gpr[31] != *region::mh_render_actor_channel_return) return;
+    const auto node = ctx.gpr[4];
+    constexpr unsigned kFirstChannel = 64u + 12u;
+    const auto lane_offset = ctx.gpr[16] - (node + kFirstChannel);
+    if (lane_offset >= 6u * 4u || lane_offset % 4u || !memory.contains(node + 100u, 4u)) return;
+    const auto source = ctx.gpr[5];
+    const auto clip = memory.load32(node + 100u);
+    if (!clip) return;
+
+    auto entry = std::ranges::find(g_render_node_animation, node, &RenderNodeAnimation::node);
+    if (entry == g_render_node_animation.end()) {
+        entry = std::ranges::find_if(g_render_node_animation, [flip](const auto &old) {
+            return old.node == 0u || old.flip + 1u < flip;
+        });
+        if (entry == g_render_node_animation.end()) return;
+        *entry = {};
+        entry->node = node;
+    }
+    entry->flip = flip;
+    auto &track = entry->channels[lane_offset / 4u];
+    const float time = ctx.fpr[12];
+    if (track.flip == flip && track.clip == clip && track.source == source && track.time == time) return;
+    const bool same_channel = track.flip + 1u == flip && track.source == source && track.clip == clip;
+    track.wrapped = same_channel && time < track.time;
+    const bool continuous = same_channel && !track.wrapped && time - track.time <= 8.0f;
+    track.previous_time = (continuous || track.wrapped) ? track.time : time;
+    track.flip = flip;
+    track.source = source;
+    track.clip = clip;
+    track.time = time;
+    track.scale = (memory.load16(source) & 56u) ? std::bit_cast<float>(0x39C90FDBu) : 1.0f / 16.0f;
+    track.count = 0;
+    if (!continuous) return;
+
+    const auto key_time = [&](unsigned index) {
+        return native_channel_word(memory, source + 14u + index * 8u);
+    };
+    unsigned low = 0, high = key_count;
+    while (low < high) {
+        const unsigned mid = low + (high - low) / 2u;
+        if (key_time(mid) < track.previous_time) low = mid + 1u;
+        else high = mid;
+    }
+    const unsigned first = low == 0u ? 0u : low - 1u;
+    for (unsigned i = first; i < key_count; ++i) {
+        const auto key = read_native_animation_key(memory, source + 12u + i * 8u);
+        if (track.count == track.keys.size() ||
+            (track.count && key.time <= track.keys[track.count - 1u].time)) {
+            track.count = 0;
+            break;
+        }
+        track.keys[track.count++] = key;
+        if (key.time >= time) break;
+    }
+}
+
+bool check_render_actor_channel(Runtime &rt, Context &ctx) {
+    if (!region::mh_render_actor_channel) return false;
+    struct Probe {
+        std::vector<mhf::mhfu::NativeAnimationKey> keys;
+        std::uint64_t flip{};
+        std::uint32_t scratch{};
+        unsigned compared{}, mismatches{}, fractional{};
+        float max_error{};
+        bool sampling{};
+    };
+    static Probe probe;
+    if (probe.sampling) return false;
+    const auto flip = mhf::psp::display_state(rt).frames;
+    auto &memory = rt.memory();
+    const auto player = local_player(memory);
+    const auto node = ctx.gpr[4];
+    const auto channel = ctx.gpr[5];
+    const auto cursor = ctx.gpr[6];
+    const auto time = ctx.fpr[12];
+    if (!player || node < player + 0x1200u || node >= player + 0x4300u ||
+        !memory.contains(channel, 12u) || !memory.contains(cursor, 2u) ||
+        !std::isfinite(time) || time < 0.0f) return false;
+    const auto count = memory.load32(channel + 4u);
+    if (!count || count > 2048u || !memory.contains(channel + 12u, count * 8u)) return false;
+    retain_render_node_channel(memory, ctx, flip, count);
+    if (flip % 30u != 0) return false;
+    if (probe.flip != flip) {
+        probe.flip = flip;
+        probe.compared = probe.mismatches = probe.fractional = 0;
+        probe.max_error = 0.0f;
+    }
+    constexpr unsigned kComparisons = 32u;
+    if (probe.compared >= kComparisons) return false;
+    auto &keys = probe.keys;
+    keys.clear();
+    keys.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto key = read_native_animation_key(memory, channel + 12u + i * 8u);
+        if (!keys.empty() && key.time <= keys.back().time) return false;
+        keys.push_back(key);
+    }
+    if (!probe.scratch) {
+        probe.scratch = rt.allocate_kernel_block("native-channel-reference", 256u).value_or(0);
+        if (!probe.scratch) return false;
+    }
+    const auto saved_cursor = memory.load16(cursor);
+    probe.sampling = true;
+    const std::array sample_times{time, std::max(0.0f, time - 0.5f)};
+    for (const float at : sample_times) {
+        const auto sampled = mhf::mhfu::evaluate_native_keys(keys, at);
+        if (!sampled) continue;
+        Context call = ctx;
+        call.set_gpr(6, probe.scratch);
+        call.set_gpr(29, probe.scratch + 256u);
+        call.fpr[12] = at;
+        memory.store16(probe.scratch, saved_cursor);
+        rt.call(call, *region::mh_render_actor_channel);
+        const float expected = call.fpr[0];
+        const float error = std::fabs(*sampled - expected);
+        const bool match = std::isfinite(error) && error <= 0.01f + std::fabs(expected) * 2e-6f;
+        ++probe.compared;
+        probe.mismatches += !match;
+        probe.fractional += at > keys.front().time && at < keys.back().time && std::floor(at) != at;
+        if (std::isfinite(error)) probe.max_error = std::max(probe.max_error, error);
+    }
+    probe.sampling = false;
+    if (probe.compared >= kComparisons) {
+        std::fprintf(stderr, "[native-channel] flip=%llu compared=%u fractional=%u mismatches=%u max_error=%.6f\n",
+                     static_cast<unsigned long long>(flip), probe.compared, probe.fractional, probe.mismatches,
+                     static_cast<double>(probe.max_error));
+    }
+    return false;
+}
+
+void check_render_actor_local(Runtime &rt, Context &ctx) {
+    if (!g_monster_tracker.in_active_quest()) return;
+    const auto flip = mhf::psp::display_state(rt).frames;
+    if (flip % 30u != 0u) return;
+    struct Probe {
+        std::uint64_t flip{};
+        unsigned matched{}, mismatches{};
+        unsigned channels{}, channel_mismatches{}, sampled_nodes{};
+        float max_error{};
+    };
+    static Probe probe;
+    if (probe.flip != flip) {
+        if (probe.matched || probe.mismatches)
+            std::fprintf(stderr, "[native-local] flip=%llu matched=%u mismatches=%u max_error=%.7f "
+                                 "bound_channels=%u channel_mismatches=%u sampled_nodes=%u\n",
+                         static_cast<unsigned long long>(probe.flip), probe.matched, probe.mismatches,
+                         static_cast<double>(probe.max_error), probe.channels, probe.channel_mismatches,
+                         probe.sampled_nodes);
+        probe = {.flip = flip};
+    }
+    const auto &memory = rt.memory();
+    const auto player = local_player(memory);
+    const auto node = ctx.gpr[16];
+    if (!player || node < player + 0x1200u || node >= player + 0x4300u || !memory.contains(node, 100u)) return;
+
+    constexpr unsigned kRotationChannels = 64u + 12u;
+    std::array<float, 6> channels{};
+    for (unsigned axis = 0; axis < channels.size(); ++axis) {
+        channels[axis] = std::bit_cast<float>(memory.load32(node + kRotationChannels + axis * 4u));
+        if (!std::isfinite(channels[axis])) return;
+    }
+    const auto local = mhf::mhfu::compose_native_local_matrix(channels);
+    bool same = true;
+    for (unsigned i = 0; i < local.size(); ++i) {
+        const float reference = std::bit_cast<float>(memory.load32(node + i * 4u));
+        const float error = std::abs(reference - local[i]);
+        same &= error <= 2e-5f;
+        if (std::isfinite(error)) probe.max_error = std::max(probe.max_error, error);
+    }
+    if (same) ++probe.matched;
+    else ++probe.mismatches;
+    const auto sampled = sample_render_node_local(memory, node, flip, 0.5f, probe.channels, probe.channel_mismatches);
+    if (sampled && *sampled != local) ++probe.sampled_nodes;
+}
+
+void capture_render_camera_inputs(Runtime &rt, Context &ctx) {
+    if (!region::mh_render_camera_ptr) return;
+    const auto &memory = rt.memory();
+    const auto camera = memory.load32(*region::mh_render_camera_ptr);
+    if (!camera || ctx.gpr[4] != camera + kRenderCameraViewOffset) return;
+    auto &inputs = g_render_camera_inputs;
+    inputs = {};
+    const std::array vectors{&inputs.eye, &inputs.target, &inputs.up};
+    for (unsigned i = 0; i < vectors.size(); ++i) {
+        const auto address = ctx.gpr[5u + i];
+        if (!memory.contains(address, 3u * sizeof(float))) return;
+        for (unsigned j = 0; j < vectors[i]->size(); ++j) {
+            (*vectors[i])[j] = std::bit_cast<float>(memory.load32(address + j * 4u));
+        }
+    }
+    inputs.camera = camera;
+    inputs.flip = mhf::psp::display_state(rt).frames + 1u;
+    inputs.has_look_at = true;
+}
+
+void publish_render_camera_inputs(Runtime &rt, Context &) {
+    if (!region::mh_render_camera_ptr || !g_render_camera_frontend) return;
+    auto inputs = g_render_camera_inputs;
+    const auto &memory = rt.memory();
+    constexpr std::uint32_t kProjectionOffset = 3072;
+    constexpr std::uint32_t kInverseOffset = 3136;
+    const auto camera = memory.load32(*region::mh_render_camera_ptr);
+    const auto flip = mhf::psp::display_state(rt).frames + 1u;
+    if (!camera ||
+        !memory.contains(camera + kRenderCameraViewOffset, kInverseOffset + 64u - kRenderCameraViewOffset)) return;
+    inputs.has_look_at = inputs.has_look_at && inputs.camera == camera && inputs.flip == flip;
+    inputs.camera = camera;
+    inputs.flip = flip;
+    inputs.area = g_monster_tracker.player_area();
+    if (!g_monster_tracker.in_active_quest()) {
+        const auto player = local_player(memory);
+        if (!player || !memory.contains(player + kRenderPlayerAreaOffset, 2u)) return;
+        inputs.area = memory.load16(player + kRenderPlayerAreaOffset);
+    }
+    if (!inputs.area) return;
+    static const bool trace_menu = [] {
+        const auto *value = std::getenv("MHF_TRACE_NATIVE_WORLD_MENU");
+        return value && value[0] == '1';
+    }();
+    if (trace_menu && region::mh_game_sys && region::mh_cockpit) {
+        const bool open = mhf::mhfu::quest_menu_open(memory, memory.load32(*region::mh_game_sys),
+                                                    memory.load32(*region::mh_cockpit));
+        static std::uint16_t last_area = 0u;
+        static bool last_open = false;
+        if (inputs.area != last_area || open != last_open) {
+            std::fprintf(stderr, "[mhfu][native-world-menu] flip=%llu area=%u open=%d\n",
+                         static_cast<unsigned long long>(inputs.flip), static_cast<unsigned>(inputs.area), open);
+            last_area = inputs.area;
+            last_open = open;
+        }
+    }
+    for (unsigned i = 0; i < inputs.view.size(); ++i) {
+        inputs.view[i] = std::bit_cast<float>(memory.load32(inputs.camera + kRenderCameraViewOffset + i * 4u));
+        inputs.projection[i] = std::bit_cast<float>(memory.load32(inputs.camera + kProjectionOffset + i * 4u));
+    }
+    if (!inputs.has_look_at) {
+        // A world pass can reuse its view without calling the look-at builder.
+        // Verify the live view against the game's inverse before publishing it.
+        std::array<float, 16> inverse{};
+        for (unsigned i = 0; i < inverse.size(); ++i)
+            inverse[i] = std::bit_cast<float>(memory.load32(camera + kInverseOffset + i * 4u));
+        for (unsigned col = 0; col < 4u; ++col) {
+            for (unsigned row = 0; row < 4u; ++row) {
+                float value = 0.0f;
+                for (unsigned k = 0; k < 4u; ++k)
+                    value += inputs.view[k * 4u + row] * inverse[col * 4u + k];
+                if (!(std::fabs(value - (row == col ? 1.0f : 0.0f)) < 0.02f)) return;
+            }
+        }
+    }
+    g_render_camera_frontend->set_render_camera(inputs);
+}
+#endif
 std::vector<std::uint32_t> g_aspects_put;               // the shapes put into them so far (wider than 480:272)
 
 void set_camera_aspect(Context &ctx, std::uint32_t camera) {
@@ -1098,14 +2044,12 @@ void trace_water_contact(Runtime &rt, std::uint16_t area, const std::array<float
     if (player == 0u || !memory.contains(player + kActorFlags, 4u)) return;
 
     // game_task's hunter collision call to game_sub:09C39588 passes these output fields.
-    constexpr std::uint32_t kContactRecord = 0x290u;
     constexpr std::uint32_t kSurfaceHeight = 0x2A0u;
-    constexpr std::uint32_t kGroundHeight = 0x2CCu;
-    if (!memory.contains(player + kGroundHeight, 4u)) return;
+    if (!memory.contains(player + kHunterGroundHeight, 4u)) return;
 
-    const auto contact = memory.load32(player + kContactRecord);
+    const auto contact = memory.load32(player + kHunterContactRecord);
     const auto surface_y = std::bit_cast<float>(memory.load32(player + kSurfaceHeight));
-    const auto ground_y = std::bit_cast<float>(memory.load32(player + kGroundHeight));
+    const auto ground_y = std::bit_cast<float>(memory.load32(player + kHunterGroundHeight));
     const auto flags = memory.load32(player + kActorFlags);
     const bool in_water = (flags & kInWater) != 0;
     static std::uint16_t previous_area = 0;
@@ -1681,7 +2625,7 @@ int main(int argc, char **argv) {
     bool window = false;
     bool auto_dialogs = false;
     bool software = false; // --software: draw with the CPU renderer even in a window
-    std::string backend_name; // --backend opengl|vulkan|software (empty: OpenGL unless --software)
+    std::string backend_name; // --backend vulkan|software (empty: Vulkan unless --software)
     int render_scale = 4;  // --scale N: internal resolution = N x 480x272 (GPU renderer)
     bool fullscreen = false;
     bool smooth_textures = false;
@@ -1832,6 +2776,14 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    if (const char *baseline = std::getenv("MHF_PACE_BASELINE")) {
+        const std::string_view profile = baseline;
+        if (profile == "off" || profile == "auto" || profile == "75" || profile == "native-75") {
+            target_fps = (profile == "75" || profile == "native-75") ? 75 : 0;
+            frame_gen = (profile == "off" || profile == "native-75") ? 0 : -1;
+            std::fprintf(stderr, "[mhfu][pace-baseline] target=%d frame_gen=%d\n", target_fps, frame_gen);
+        }
+    }
     if (options.disc_image.empty() || exe.empty()) {
         std::fprintf(stderr, "error: --iso and --exe are required\n");
         return 2;
@@ -1928,6 +2880,10 @@ int main(int argc, char **argv) {
         }
         if constexpr (kFucomplete) {
             runtime.register_hook("mh_stage_fog_draw", &on_stage_fog_draw);
+            if (window && !software) {
+                runtime.register_hook("mh_world_draw_begin", &on_world_draw_begin);
+                runtime.register_hook("mh_world_draw_end", &on_world_draw_end);
+            }
             runtime.register_hook("mh_swamp_effect13_update", &on_swamp_effect13_update);
             runtime.register_hook("mh_swamp_effect19_update", &on_swamp_effect19_update);
             runtime.register_hook("mh_stage_flash_draw", &on_stage_fog_draw);
@@ -2085,7 +3041,7 @@ int main(int argc, char **argv) {
             if (const auto parsed = mhf::psp::parse_graphics_backend(backend_name)) {
                 frontend.set_graphics_backend(*parsed);
             } else {
-                std::fprintf(stderr, "error: unknown --backend '%s' (opengl, vulkan, software)\n", backend_name.c_str());
+                std::fprintf(stderr, "error: unknown --backend '%s' (vulkan, software)\n", backend_name.c_str());
                 return 2;
             }
         }
@@ -2539,6 +3495,23 @@ int main(int argc, char **argv) {
                 if constexpr (kFucomplete) publish_fog_camera(*rt, *fe);
                 if (previous) previous();
             };
+            if constexpr (kFucomplete) {
+                const char *probe = std::getenv("MHF_NATIVE_CAMERA_PROBE");
+                if (!software && probe && probe[0] == '1' && region::mh_render_camera_ptr) {
+                    g_render_camera_frontend = &frontend;
+                    runtime.register_hook("mh_render_camera_inputs", &capture_render_camera_inputs);
+                    runtime.register_hook("mh_render_camera_scene", &publish_render_camera_inputs);
+                    if (region::mh_render_actor_root_caller) {
+                        runtime.register_hook("mh_render_actor_root", &publish_render_actor_root);
+                        runtime.register_hook("mh_render_actor_palette", &tag_render_actor_palette);
+                    }
+                    if (const char *parity = std::getenv("MHF_NATIVE_CHANNEL_PARITY");
+                        parity && parity[0] == '1' && region::mh_render_actor_channel) {
+                        runtime.register_call_filter("mh_render_actor_channel_probe", &check_render_actor_channel);
+                        runtime.register_hook("mh_render_actor_local", &check_render_actor_local);
+                    }
+                }
+            }
             frontend.attach(runtime, extra);
         } else if (window) {
             // A player asked for a window: never keep running invisibly.

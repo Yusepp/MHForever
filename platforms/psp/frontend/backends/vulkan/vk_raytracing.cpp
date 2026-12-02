@@ -230,8 +230,8 @@ bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasS
                                             &bgi, &tri_count, &sizes);
 
     if (slot.as == VK_NULL_HANDLE || slot.as_buf.size < sizes.accelerationStructureSize) {
-        ctx.wait_idle();
         if (slot.as != VK_NULL_HANDLE) {
+            ctx.wait_idle();
             vkDestroyAccelerationStructureKHR(ctx.device, slot.as, nullptr);
             slot.as = VK_NULL_HANDLE;
         }
@@ -442,8 +442,8 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                                             &tbgi, &icount, &tsizes);
 
     if (tlas_[fs] == VK_NULL_HANDLE || tlas_buf_[fs].size < tsizes.accelerationStructureSize) {
-        ctx.wait_idle();
         if (tlas_[fs] != VK_NULL_HANDLE) {
+            ctx.wait_idle();
             vkDestroyAccelerationStructureKHR(ctx.device, tlas_[fs], nullptr);
             tlas_[fs] = VK_NULL_HANDLE;
         }

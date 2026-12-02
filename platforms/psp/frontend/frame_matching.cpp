@@ -44,6 +44,9 @@ DrawSummary summarize(const gpu::DrawInfo &call) {
     draw.primitive = call.primitive;
     draw.target = call.target;
     draw.actor_tag = call.actor_tag;
+    draw.skin_actor = call.skin_actor;
+    draw.skin_nodes = call.skin_nodes;
+    draw.skin_slots = call.skin_slots;
     draw.skip_interp = call.skip_interp;
     draw.world = from_4x3(call.world);
     draw.view = from_4x3(call.view);
