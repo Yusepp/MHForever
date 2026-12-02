@@ -2554,8 +2554,8 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                     request_input_tape_snap(*runtime);
                 }
                 impl->snap_key_down = f10_now;
-                // F9 stamps the log so a moment in play (a menu, a stutter) can be found in the pace summary.
-                const bool f9_now = kb && kb[SDL_SCANCODE_F9];
+                // F9 or L3+R3 stamps the log so a moment in play (a menu, a stutter) can be found in the pace summary.
+                const bool f9_now = (kb && kb[SDL_SCANCODE_F9]) || pad.mark;
                 if (f9_now && !impl->mark_key_down) {
                     std::fprintf(stderr, "[mark] n=%u\n", ++impl->marks);
                     std::fflush(stderr);

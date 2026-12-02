@@ -19,6 +19,7 @@ struct GamepadState {
     bool south{}, east{}, west{}, north{};      // face buttons (A/B/X/Y on Xbox layout: south = A)
     bool left_shoulder{}, right_shoulder{};
     bool start{}, select{}, guide{};
+    bool mark{}; // L3 and R3 held together: a diagnostic log mark, not a game input
     bool up{}, down{}, left{}, right{};
     float left_x{}, left_y{};                   // -1..1
     float right_x{}, right_y{};

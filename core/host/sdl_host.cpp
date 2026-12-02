@@ -373,6 +373,8 @@ GamepadState SdlHost::input() const {
         s.start |= pad_pressed(g, p.buttons[6]);
         s.select |= pad_pressed(g, p.buttons[7]);
         s.guide |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_GUIDE);
+        s.mark |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_LEFT_STICK) &&
+                  SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
         s.up |= pad_pressed(g, p.buttons[8]);
         s.down |= pad_pressed(g, p.buttons[9]);
         s.left |= pad_pressed(g, p.buttons[10]);
