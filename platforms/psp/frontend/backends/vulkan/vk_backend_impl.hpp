@@ -445,8 +445,11 @@ private:
     }
     void advance_submission_slots() noexcept {
         if (!preserving_guest_recording_) effect_slot_ = (effect_slot_ + 1) % kFramesInFlight;
-        if (!native_split_guest_slot_ || !recording_native_)
+        if (!native_split_guest_slot_ || !recording_native_) {
             frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
+            // A mid-frame submit (native worker) moves the guest to the other slot, whose rings reset on reuse.
+            main_water_params_addr_ = 0u;
+        }
     }
     [[nodiscard]] std::uint64_t native_frame_signal() const noexcept {
         return std::max(native_frames_[0].timeline_value, native_frames_[1].timeline_value);
