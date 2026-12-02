@@ -130,6 +130,8 @@ bool VkBackend::init() {
         native_lock_trace_ = trace_enabled("lock");
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
+        // Opt-in: its back-references assume every hunter draw is skinned, which a palette conflict breaks.
+        if (const char *v = std::getenv("MHF_NATIVE_SKIN_REUSE")) native_skin_reuse_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_GE_IDLE_YIELD")) native_ge_idle_yield_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_SPLIT_GUEST_SLOT")) native_split_guest_slot_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_KEEP_GUEST_RECORDING"))

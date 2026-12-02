@@ -827,7 +827,7 @@ private:
     std::uint64_t native_texture_timeline_{};
     bool native_admission_trace_{};
     bool native_draw_cpu_trace_{};
-    bool native_skin_reuse_ = true;
+    bool native_skin_reuse_{};
     // Last observed readiness for the pending scene and its required signal.
     mutable std::uint64_t admission_trace_scene_{}, admission_trace_signal_{};
     mutable bool admission_trace_ready_{};

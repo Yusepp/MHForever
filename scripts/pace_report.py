@@ -98,7 +98,10 @@ def main():
         if window:
             print(f'mark {n:>4} {summarize(window)}')
 
-    failing = [s for s in skin if s.get('mismatches', '0') != '0' or s.get('missing', '0') != '0']
+    # A palette conflict (another actor sharing the hunter's bone nodes) holds the pose; only mismatches fail.
+    held = [s for s in skin if s.get('conflict', '0') == '1']
+    failing = [s for s in skin if s.get('mismatches', '0') != '0' or
+               (s.get('missing', '0') != '0' and s.get('conflict', '0') != '1')]
     if present_us:
         gaps = [(b - a) / 1000 for a, b in zip(present_us, present_us[1:]) if b - a < 200000]
         print(f'frames   native presents {len(present_us)}  gap p50 {pct(gaps, .5):.2f} p95 {pct(gaps, .95):.2f} '
@@ -111,7 +114,8 @@ def main():
     if waits:
         print('waits    ' + '  '.join(f'{k} {v / 1e6:.1f}s' for k, v in waits.most_common()))
     if skin:
-        print(f'skin     {len(skin) - len(failing)}/{len(skin)} checkpoints')
+        print(f'skin     {len(skin) - len(failing)}/{len(skin)} checkpoints'
+              + (f'  ({len(held)} held by palette conflict)' if held else ''))
     print('vuids    ' + ('  '.join(f'{k} x{v}' for k, v in vuids.most_common()) or 'none'))
     if opts.check and (failing or set(vuids) - set(opts.allow_vuid)):
         sys.exit(1)
