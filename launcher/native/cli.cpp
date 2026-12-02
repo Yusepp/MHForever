@@ -226,8 +226,9 @@ int set(const std::vector<std::string> &args) {
             }
             partial[name] = static_cast<double>(number);
         } else if (name == "graphicsBackend") {
+            // Vulkan is the only hardware renderer; older values are accepted and ignored.
             if (value != "opengl" && value != "vulkan" && value != "software") {
-                std::fprintf(stderr, "error: graphicsBackend is vulkan\n");
+                std::fprintf(stderr, "error: graphicsBackend is always vulkan (opengl and software are ignored)\n");
                 return 2;
             }
         } else {

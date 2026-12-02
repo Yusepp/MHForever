@@ -779,6 +779,7 @@ private:
     std::deque<DeferredDisplay> ready_displays_;
     int test_render_stall_ms_ = 0;
     bool pace_trace_ = false;
+    bool frame_trace_ = false; // MHF_PACE_TRACE=2 adds per-frame lines
     std::chrono::steady_clock::time_point last_present_wall_{};
     std::chrono::steady_clock::time_point pace_window_start_{};
     std::uint64_t pace_sim_ticks_ = 0;
@@ -842,7 +843,6 @@ private:
     bool native_camera_probe_{}, native_camera_capture_{}, native_retain_scene_{}, native_root_motion_{};
     bool native_skin_capture_{};
     bool native_actor_motion_trace_{};
-    bool native_test_endpoint_{};
     std::chrono::microseconds native_test_period_{};
     std::chrono::steady_clock::time_point native_test_deadline_{};
     std::uint64_t world_list_flip_{};
@@ -1237,10 +1237,6 @@ bool VkBackend::init() {
         native_camera_probe_ = v[0] == '1';
     }
     if (native_camera_probe_) {
-        if (const char *v = std::getenv("MHF_TEST_NATIVE_ENDPOINT")) {
-            native_test_endpoint_ = v[0] == '1';
-            if (native_test_endpoint_) std::fprintf(stderr, "[vk][native-camera] endpoint_control=1\n");
-        }
         if (const char *v = std::getenv("MHF_TRACE_NATIVE_ACTOR_MOTION")) native_actor_motion_trace_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_TEST_NATIVE_FPS")) {
             const int fps = std::atoi(v);
@@ -1282,7 +1278,8 @@ bool VkBackend::init() {
         }
     }
     if (const char *pt = std::getenv("MHF_PACE_TRACE")) {
-        pace_trace_ = (pt[0] == '1');
+        pace_trace_ = pt[0] == '1' || pt[0] == '2';
+        frame_trace_ = pt[0] == '2';
     }
     if (pace_trace_) {
         const char *driver = SDL_GetCurrentVideoDriver();
@@ -1311,7 +1308,7 @@ bool VkBackend::init() {
         if (const char *v = std::getenv("MHF_NATIVE_LIGHTING_TIMING")) native_lighting_timing_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_DEFER_GUEST_POST")) native_defer_guest_post_ = v[0] == '1';
         native_pass_timing_ |= native_lighting_timing_;
-        if (pace_trace_) {
+        if (frame_trace_ || native_pass_timing_) {
             std::uint32_t count = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
             std::vector<VkQueueFamilyProperties> families(count);
@@ -4480,18 +4477,18 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
             test_pack_trim_pending_ = false;
         }
     }
-    if (preserving_guest_recording_ && pace_trace_)
+    if (preserving_guest_recording_ && frame_trace_)
         std::fprintf(stderr, "[vk][native-guest-open] seq=%llu slot=%d signal=%llu\n",
                      static_cast<unsigned long long>(submit_sequence_ + 1u), frame_slot_,
                      static_cast<unsigned long long>(sig));
-    if (native_split_guest_slot_ && recording_native_ && pace_trace_)
+    if (native_split_guest_slot_ && recording_native_ && frame_trace_)
         std::fprintf(stderr, "[vk][native-guest-slot] slot=%d effect_slot=%d guest_signal=%llu shared_signal=%llu\n",
                      frame_slot_, effect_slot_, static_cast<unsigned long long>(frames_[frame_slot_].timeline_value),
                      static_cast<unsigned long long>(shared_effect_slot_until_[effect_slot_]));
     advance_submission_slots();
     submitted_image_ = SubmittedImage{swap_img_idx, sig, frame_number_, pacer_.sim_tick_id(),
                                       std::chrono::steady_clock::now(), phase, source, ++submit_sequence_};
-    if (pace_trace_) {
+    if (frame_trace_) {
         const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
             submitted_image_->submitted_at.time_since_epoch()).count();
         std::fprintf(stderr,
@@ -4631,6 +4628,8 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         pacer_.on_overlay_present(last_present_wall_);
     if (pace_trace_) {
         ++pace_samples_[static_cast<std::size_t>(image.source.kind)];
+    }
+    if (frame_trace_) {
         const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
             last_present_wall_.time_since_epoch()).count();
         std::fprintf(stderr,
@@ -4689,7 +4688,7 @@ bool VkBackend::capture_deferred_batch(const RenderTarget &target, bool clear) {
         if (native_defer_guest_post_ && replaces_target) {
             std::erase_if(ready_displays_, [&](const DeferredDisplay &old) {
                 if (!old.native_trial || old.target != target.address) return false;
-                if (pace_trace_)
+                if (frame_trace_)
                     std::fprintf(stderr, "[vk][native-guest-post] event=overwrite frame=%llu target=%06x\n",
                                  static_cast<unsigned long long>(old.frame), old.target);
                 return true;
@@ -4705,7 +4704,7 @@ bool VkBackend::capture_deferred_batch(const RenderTarget &target, bool clear) {
             display.frame = frame_number_;
             display.replaces_target = replaces_target;
             display.native_trial = native_trial;
-            if (pace_trace_) {
+            if (frame_trace_) {
                 std::fprintf(stderr, "[vk][deferred-display] capture frame=%llu target=%06x overwrite=%d native_trial=%d\n",
                              static_cast<unsigned long long>(frame_number_), target.address, replaces_target, native_trial);
             }
@@ -4731,7 +4730,7 @@ void VkBackend::reset_main_raster_state() {
 }
 
 void VkBackend::replay_deferred_display(DeferredDisplay &display, bool complete) {
-    if (display.native_trial && pace_trace_)
+    if (display.native_trial && frame_trace_)
         std::fprintf(stderr, "[vk][native-guest-post] event=replay frame=%llu target=%06x complete=%d\n",
                      static_cast<unsigned long long>(display.frame), display.target, complete);
     const auto target = targets_.find(display.target);
@@ -4795,7 +4794,7 @@ void VkBackend::replay_deferred_display(DeferredDisplay &display, bool complete)
 
 void VkBackend::drain_deferred_displays(std::source_location from) {
     if (ready_displays_.empty() && !deferred_display_) return;
-    if (pace_trace_) {
+    if (frame_trace_) {
         std::fprintf(stderr, "[vk][deferred-display] ordered frame=%llu complete=%zu partial=%d caller=%s line=%u\n",
                      static_cast<unsigned long long>(frame_number_), ready_displays_.size(),
                      deferred_display_.has_value(), from.function_name(), static_cast<unsigned>(from.line()));
@@ -4826,7 +4825,7 @@ void VkBackend::present_deferred_display() {
             last_shown_uv_[0] = std::min(1.0f, 480.0f / static_cast<float>(rt.width));
             last_shown_uv_[1] = std::min(1.0f, 272.0f / static_cast<float>(rt.height));
             last_shown_linear_ = true;
-            if (pace_trace_) {
+            if (frame_trace_) {
                 std::fprintf(stderr, "[vk][deferred-display] present frame=%llu target=%06x\n",
                              static_cast<unsigned long long>(frame), addr);
             }
@@ -5350,7 +5349,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                view_mat != nullptr ? view_mat->data() : nullptr, elapsed_sec,
                                mat_view, soft_dslot, had_water, lighting_timing)) {
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
-            if (native_defer_guest_post_ && !recording_native_ && !active_native_sample_ && pace_trace_)
+            if (native_defer_guest_post_ && !recording_native_ && !active_native_sample_ && frame_trace_)
                 std::fprintf(stderr, "[vk][native-guest-post] event=lighting frame=%llu replay=%d\n",
                              static_cast<unsigned long long>(frame_number_), replaying_display_);
         }
@@ -6075,7 +6074,7 @@ const char *VkBackend::guest_recording_blocker() const {
 void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) {
     if (!native_camera_window_ || now >= native_camera_window_->expires || now < present_retry_ ||
         !gpu_frame_slot_ready(true)) return;
-    const auto cpu_start = pace_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto cpu_start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (recording_on_native_worker_ && native_gpu_sample_seq_ != 0u) {
         struct Timestamp { std::uint64_t ticks, available; };
         std::array<Timestamp, kGpuTimestampCount + vk::LightingGpuTiming::query_count> times{};
@@ -6132,8 +6131,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                            ? std::min(slower - native_queue_delay_[first], std::chrono::microseconds(8000))
                            : std::chrono::microseconds::zero();
     const auto sample_time = std::clamp(now - delay, window.start, window.end);
-    const float phase = native_test_endpoint_ ? 1.0f :
-                        std::chrono::duration<float>(sample_time - window.start).count() /
+    const float phase = std::chrono::duration<float>(sample_time - window.start).count() /
                         std::chrono::duration<float>(window.end - window.start).count();
     const bool at_endpoint = window.endpoint_only || window.stationary || phase >= 1.0f;
     const auto view = at_endpoint ? std::optional{window.current.view}
@@ -6251,7 +6249,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             // Advance on the absolute grid. A late frame restarts the grid
             // instead of trying to catch up with a short interval.
             native_test_deadline_ = (rebase ? now : deadline) + native_test_period_;
-            if (pace_trace_) {
+            if (frame_trace_) {
                 std::fprintf(stderr, "[vk][native-deadline] seq=%llu late_us=%lld rebase=%d\n",
                              static_cast<unsigned long long>(submit_sequence_),
                              static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(late).count()),
@@ -6262,7 +6260,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         if (recording_on_native_worker_ && native_gpu_queries_) native_gpu_sample_seq_ = submit_sequence_;
         const bool held = window.stationary || phase == window.last_phase;
         window.last_phase = phase;
-        if (pace_trace_) {
+        if (frame_trace_) {
             std::fprintf(stderr, "[vk][native-camera] seq=%llu scene=%llu source_flip=%llu phase=%.5f held=%d "
                                  "retained=%d past_window=%d visual_sec=%.6f sample_age_us=%lld visual_delay_us=%lld "
                                  "root_match=%d root_sample=%d root_offset=%.3f root_draws=%zu root_applied=%d skin_triangles=%zu pose_sample=%d "
@@ -6539,7 +6537,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     FrameSlice &f = recording_frame();
     const std::size_t ndraws = blend_older_.summaries.size();
     const bool time_draw_cpu = native_draw_cpu_trace_ && native && recording_on_native_worker_;
-    const bool time_placement = time_draw_cpu || (native && pace_trace_);
+    const bool time_placement = time_draw_cpu || (native && frame_trace_);
     const auto placement_start = time_placement ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
     std::uint64_t skin_ns = 0, skin_eval_ns = 0, skin_upload_ns = 0;
@@ -6813,7 +6811,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
 
     const auto placement_elapsed = time_placement ? std::chrono::steady_clock::now() - placement_start
                                                  : std::chrono::steady_clock::duration{};
-    if (native && pace_trace_) {
+    if (native && frame_trace_) {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(placement_elapsed);
         std::fprintf(stderr, "[vk][native-placement] scene=%llu slot=%u prepared=%d finalize_us=%lld\n",
                      static_cast<unsigned long long>(blend_older_.scene), native_frame_slot_, placement_ahead,
@@ -6830,7 +6828,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     if (time_gpu && (native_placement_output_ || time_passes))
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
     f.placement_output = placement_slot;
-    if (own_placement_output && pace_trace_) {
+    if (own_placement_output && frame_trace_) {
         std::fprintf(stderr, "[vk][native-placement-output] scene=%llu slot=%d last_use=%llu other_use=%llu\n",
                      static_cast<unsigned long long>(blend_older_.scene), placement_slot,
                      static_cast<unsigned long long>(placement_output_until_[placement_slot]),
@@ -7616,7 +7614,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         if (display.replaces_target) {
             std::erase_if(ready_displays_, [off](const DeferredDisplay &previous) { return previous.target == off; });
         }
-        if (pace_trace_) {
+        if (frame_trace_) {
             std::fprintf(stderr, "[vk][deferred-display] complete frame=%llu target=%06x batches=%zu\n",
                          static_cast<unsigned long long>(display.frame), off, display.batches.size());
         }
@@ -7628,7 +7626,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     have_state_ = false;
     last_state_gen_ = 0;
     ++frame_number_;
-    if (pace_trace_) {
+    if (frame_trace_) {
         const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         std::fprintf(stderr, "[vk][scene] scene=%llu guest_flip=%llu host_us=%lld\n",
@@ -7899,7 +7897,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         } else {
             discard_native_scene();
         }
-        if (native_deferred_flip && pace_trace_)
+        if (native_deferred_flip && frame_trace_)
             std::fprintf(stderr, "[vk][native-guest-post] event=flip frame=%llu admitted=%d\n",
                          static_cast<unsigned long long>(frame_number_ - 1u), holds_guest_fallback());
         if (native_camera_capture_) {
@@ -8129,7 +8127,7 @@ bool VkBackend::try_yield_vertex_decode() {
 
 void VkBackend::begin_list_recording() {
     if (!native_render_worker_.joinable()) return;
-    const auto started = (pace_trace_ || native_lock_trace_) ? std::chrono::steady_clock::now()
+    const auto started = (frame_trace_ || native_lock_trace_) ? std::chrono::steady_clock::now()
                                                             : std::chrono::steady_clock::time_point{};
     ge_waiting_for_render_.store(true, std::memory_order_relaxed);
     std::unique_lock lock(render_access_mutex_);
@@ -8147,7 +8145,7 @@ void VkBackend::begin_list_recording() {
         ge_lock_acquired_ = std::chrono::steady_clock::now();
         ge_lock_is_flip_ = false;
     }
-    if (pace_trace_) {
+    if (frame_trace_) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started);
         if (elapsed >= std::chrono::milliseconds(1))
@@ -8319,14 +8317,14 @@ void VkBackend::prepare_native_commands() {
 
     // Begin an empty buffer in the idle pool. Shared effects and swapchain
     // resources still enter the command stream only after normal admission.
-    const auto start = pace_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto result = frame.begin(ctx_);
     if (result != VK_SUCCESS) {
         fail_graphics("native command preparation", result);
         return;
     }
     frame.prepared = true;
-    if (pace_trace_) {
+    if (frame_trace_) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
         std::fprintf(stderr, "[vk][native-command-ahead] slot=%u slot_signal=%llu previous_signal=%llu "
                              "completed=%llu prepare_us=%lld placement_signal=%llu\n",
@@ -8395,7 +8393,7 @@ void VkBackend::prepare_native_placement() {
     frame.placement_scene = scene->scene;
     const auto bytes = scene->summaries.size() * sizeof(vk::DrawTransform);
     if (bytes == 0 || bytes > frame.params.capacity) return;
-    const auto start = pace_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     frame.placement = frame.params.allocate(bytes, 16);
     if (!frame.placement.ptr) return;
     auto *transforms = reinterpret_cast<vk::DrawTransform *>(frame.placement.ptr);
@@ -8418,7 +8416,7 @@ void VkBackend::prepare_native_placement() {
         tr.pair_info[3] = pd.max_deform_bits;
         set_placement_viewport(tr, scene->viewports[i]);
     }
-    if (pace_trace_) {
+    if (frame_trace_) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
         std::fprintf(stderr, "[vk][native-placement-ahead] scene=%llu slot=%u draws=%zu bytes=%zu prepare_us=%lld\n",
                      static_cast<unsigned long long>(scene->scene), native_frame_slot_, active_draws, bytes,
@@ -8434,7 +8432,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     const auto bytes = blend_newer_.raw_verts.size() * sizeof(vk::RawGpuVertex);
     // The active raw slot stays immutable even if the GE replaces the pending scene during the copy.
     auto &dst = (native_retain_scene_ || native_stage_ahead_) ? native_raw_staging_ : native_raw_;
-    const bool gpu_busy = native_stage_ahead_ && pace_trace_ && native_raw_.last_gpu_timeline != 0u &&
+    const bool gpu_busy = native_stage_ahead_ && frame_trace_ && native_raw_.last_gpu_timeline != 0u &&
                           ctx_.query_timeline(ctx_.graphics_timeline) < native_raw_.last_gpu_timeline;
     native_raw_scene_ = scene;
     native_raw_ready_ = false;
@@ -8447,7 +8445,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     NativeCameraWindow coverage = native_scene_pending_->window;
     NativePoseEndpoint endpoint(coverage, blend_newer_);
     const bool log_endpoint = pace_trace_ && native_scene_pending_->guest_flip % 30u == 0u;
-    const bool log_sample = log_endpoint || (pace_trace_ && native_stage_ahead_);
+    const bool log_sample = log_endpoint || (frame_trace_ && native_stage_ahead_);
     const auto swap_inputs = [&] {
         source.raw_verts.swap(blend_newer_.raw_verts);
         source.summaries.swap(blend_newer_.summaries);
@@ -8475,9 +8473,9 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         std::fprintf(stderr, "[vk][native-lock] owner=native_stage scene=%llu begin_us=%lld end_us=%lld\n",
                      static_cast<unsigned long long>(scene), render_trace_us(stage_begin), render_trace_us(stage_release));
     }
-    const auto start = pace_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::memcpy(dst.mapped, source.raw_verts.data(), bytes);
-    const auto copied = pace_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto copied = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     prepare_native_draws(source, pending_native_draws_, log_endpoint && native_admission_trace_);
     endpoint.sample();
     const auto prepared = (pace_trace_ || native_lock_trace_ || native_admission_trace_)
@@ -8519,7 +8517,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
                      current, native_stage_ahead_);
     source.clear();
     if (pace_trace_) pace_raw_bytes_ += bytes;
-    if (log_sample || (pace_trace_ && !current)) {
+    if (log_sample || (frame_trace_ && !current)) {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(copied - start).count();
         const auto prep_us = std::chrono::duration_cast<std::chrono::microseconds>(prepared - copied).count();
         std::fprintf(stderr, "[vk][native-raw-stage] scene=%llu bytes=%zu unlocked_copy_us=%lld superseded=%d "
