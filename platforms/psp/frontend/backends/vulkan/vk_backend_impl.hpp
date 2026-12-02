@@ -2,6 +2,7 @@
 #pragma once
 
 #include "vk_backend.hpp"
+#include "mhf/psp/trace.hpp"
 #include "frame_pacer.hpp"
 #include "vk_buffers.hpp"
 #include "vk_context.hpp"
@@ -206,16 +207,11 @@ enum NativeGpuTimestamp : std::uint32_t {
 struct FrameSlice {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkCommandBuffer shadow_cmd = VK_NULL_HANDLE;
-    vk::MappedRingBuffer::Slice shadow_vertices{}, shadow_params{};
-    std::uint64_t shadow_scene{};
     VkSemaphore image_available = VK_NULL_HANDLE;
     std::uint64_t timeline_value = 0;
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
     vk::MappedRingBuffer staging;
-    vk::MappedRingBuffer::Slice placement{};
-    std::uint64_t placement_scene = 0;
     int placement_output = -1;
     bool prepared = false;
     bool recording = false;
@@ -245,11 +241,6 @@ struct FrameSlice {
         vertices.reset();
         params.reset();
         staging.reset();
-        placement = {};
-        placement_scene = 0;
-        shadow_vertices = {};
-        shadow_params = {};
-        shadow_scene = 0u;
         placement_output = -1;
         ordered_submit_reason = nullptr;
         in_render_pass = false;
@@ -410,8 +401,6 @@ private:
     void native_render_worker_main(std::stop_token stop);
     [[nodiscard]] bool stage_native_vertices(std::unique_lock<std::mutex> &lock);
     void prepare_native_commands();
-    void prepare_native_shadows();
-    void prepare_native_placement();
     [[nodiscard]] bool native_worker_has_scene() const noexcept;
     [[nodiscard]] bool holds_guest_fallback() const noexcept;
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
@@ -720,17 +709,15 @@ private:
     std::atomic<bool> ge_waiting_for_render_{false};
     std::uint64_t display_work_generation_{};
     bool recording_on_native_worker_{};
-    bool native_early_present_{};
+    bool native_early_present_ = true;
     bool native_lock_trace_{};
-    bool native_ge_decode_yield_{};
+    bool native_ge_decode_yield_ = true;
     bool native_ge_idle_yield_{};
     bool native_split_guest_slot_{};
     bool native_keep_guest_recording_{};
     bool preserving_guest_recording_{};
     std::uint64_t guest_recording_trace_scene_{};
-    bool native_stage_ahead_{};
-    bool native_placement_ahead_{};
-    bool native_placement_output_{};
+    bool native_stage_ahead_ = true;
     std::array<std::uint64_t, 2> placement_output_until_{};
     bool ge_lock_is_flip_{};
     std::chrono::steady_clock::time_point ge_lock_requested_{};
@@ -739,7 +726,7 @@ private:
     bool native_lighting_timing_{};
     [[nodiscard]] std::uint32_t native_gpu_query_count() const noexcept {
         if (native_lighting_timing_) return kGpuTimestampCount + vk::LightingGpuTiming::query_count;
-        return native_pass_timing_ ? kGpuTimestampCount : (native_placement_output_ ? 4u : 2u);
+        return native_pass_timing_ ? kGpuTimestampCount : 2u;
     }
     VkQueryPool native_gpu_queries_ = VK_NULL_HANDLE;
     std::uint64_t native_gpu_mask_{};
@@ -771,6 +758,20 @@ private:
     int test_render_stall_ms_ = 0;
     bool pace_trace_ = false;
     bool frame_trace_ = false; // MHF_PACE_TRACE=2 adds per-frame lines
+    // Per-second pace summary: present intervals, last native area and native fallback reasons.
+    std::vector<std::uint32_t> pace_gaps_us_;
+    std::chrono::steady_clock::time_point pace_last_present_{};
+    unsigned pace_area_ = 0;
+    std::array<std::pair<const char *, unsigned>, 8> pace_fallbacks_{};
+    void count_pace_fallback(const char *reason) noexcept {
+        for (auto &[name, count] : pace_fallbacks_) {
+            if (name == reason || !name) {
+                name = reason;
+                ++count;
+                return;
+            }
+        }
+    }
     std::chrono::steady_clock::time_point last_present_wall_{};
     std::chrono::steady_clock::time_point pace_window_start_{};
     std::uint64_t pace_sim_ticks_ = 0;
@@ -826,12 +827,11 @@ private:
     std::uint64_t native_texture_timeline_{};
     bool native_admission_trace_{};
     bool native_draw_cpu_trace_{};
-    bool native_skin_reuse_{};
-    bool native_shadow_ahead_{};
+    bool native_skin_reuse_ = true;
     // Last observed readiness for the pending scene and its required signal.
     mutable std::uint64_t admission_trace_scene_{}, admission_trace_signal_{};
     mutable bool admission_trace_ready_{};
-    bool native_camera_probe_{}, native_camera_capture_{}, native_retain_scene_{}, native_root_motion_{};
+    bool native_camera_probe_ = true, native_camera_capture_{}, native_retain_scene_{}, native_root_motion_{};
     bool native_skin_capture_{};
     bool native_actor_motion_trace_{};
     std::chrono::microseconds native_test_period_{};

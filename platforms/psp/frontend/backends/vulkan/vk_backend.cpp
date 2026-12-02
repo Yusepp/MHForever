@@ -72,11 +72,10 @@ bool VkBackend::init() {
     if (const char *v = std::getenv("MHF_DEFER_BUSY_DISPLAY")) {
         defer_busy_display_ = v[0] == '1';
     }
-    if (const char *v = std::getenv("MHF_NATIVE_CAMERA_PROBE")) {
-        native_camera_probe_ = v[0] == '1';
-    }
+    // Native render clock: on unless MHF_NATIVE_RENDER=0. Frame Gen Off selects it at runtime.
+    if (const char *v = std::getenv("MHF_NATIVE_RENDER")) native_camera_probe_ = v[0] != '0';
     if (native_camera_probe_) {
-        if (const char *v = std::getenv("MHF_TRACE_NATIVE_ACTOR_MOTION")) native_actor_motion_trace_ = v[0] == '1';
+        native_actor_motion_trace_ = trace_enabled("motion");
         if (const char *v = std::getenv("MHF_TEST_NATIVE_FPS")) {
             const int fps = std::atoi(v);
             if (fps >= 31 && fps <= 240) {
@@ -95,9 +94,7 @@ bool VkBackend::init() {
                              game_texture_cache_limit_);
             }
         }
-        if (const char *v = std::getenv("MHF_NATIVE_RETAIN_SCENE")) native_retain_scene_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_ROOT_MOTION")) native_root_motion_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_CHANNEL_PARITY")) native_skin_capture_ = v[0] == '1';
+        native_retain_scene_ = native_root_motion_ = native_skin_capture_ = true;
         if (!native_frames_[0].init(ctx_)) {
             native_frames_[0].destroy(ctx_);
             std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
@@ -130,21 +127,15 @@ bool VkBackend::init() {
                          native_shadows_.sun.ready(), native_shadows_.rt.ready());
     }
     if (native_frames_[0].cmd) {
-        if (const char *v = std::getenv("MHF_NATIVE_EARLY_PRESENT")) native_early_present_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_LOCK_TRACE")) native_lock_trace_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_ADMISSION_TRACE")) native_admission_trace_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_DRAW_CPU_TRACE")) native_draw_cpu_trace_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_SKIN_REUSE")) native_skin_reuse_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_GE_DECODE_YIELD")) native_ge_decode_yield_ = v[0] == '1';
+        native_lock_trace_ = trace_enabled("lock");
+        native_admission_trace_ = trace_enabled("admission");
+        native_draw_cpu_trace_ = trace_enabled("cpu");
         if (const char *v = std::getenv("MHF_NATIVE_GE_IDLE_YIELD")) native_ge_idle_yield_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_SPLIT_GUEST_SLOT")) native_split_guest_slot_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_KEEP_GUEST_RECORDING"))
             native_keep_guest_recording_ = native_split_guest_slot_ && v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_STAGE_AHEAD")) native_stage_ahead_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_PLACEMENT_AHEAD")) native_placement_ahead_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_PLACEMENT_OUTPUT")) native_placement_output_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_PASS_TIMING")) native_pass_timing_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_LIGHTING_TIMING")) native_lighting_timing_ = v[0] == '1';
+        native_pass_timing_ = trace_enabled("passes");
+        native_lighting_timing_ = trace_enabled("lighting");
         if (const char *v = std::getenv("MHF_NATIVE_DEFER_GUEST_POST")) native_defer_guest_post_ = v[0] == '1';
         native_pass_timing_ |= native_lighting_timing_;
         if (frame_trace_ || native_pass_timing_) {
@@ -173,32 +164,18 @@ bool VkBackend::init() {
         } catch (const std::system_error &) {
             std::fprintf(stderr, "[vk] presentation worker failed to start, using inline presentation\n");
         }
-        if (const char *v = std::getenv("MHF_NATIVE_RENDER_WORKER"); v && v[0] == '1') {
-            if (const char *ahead = std::getenv("MHF_NATIVE_COMMAND_AHEAD"); ahead && ahead[0] == '1') {
-                if (!native_frames_[1].init(ctx_)) {
-                    native_frames_[1].destroy(ctx_);
-                    std::fprintf(stderr, "[vk] second native command slice unavailable, using one slice\n");
-                }
+        if (const char *ahead = std::getenv("MHF_NATIVE_COMMAND_AHEAD"); ahead && ahead[0] == '1') {
+            if (!native_frames_[1].init(ctx_)) {
+                native_frames_[1].destroy(ctx_);
+                std::fprintf(stderr, "[vk] second native command slice unavailable, using one slice\n");
             }
-            if (const char *shadow = std::getenv("MHF_NATIVE_SHADOW_AHEAD"); shadow && shadow[0] == '1' &&
-                native_frames_[1].cmd && !native_placement_ahead_ && native_shadows_.sun.ready()) {
-                native_shadow_ahead_ = true;
-                for (auto &frame : native_frames_) {
-                    const VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
-                                                            frame.pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY, 1};
-                    if (vkAllocateCommandBuffers(ctx_.device, &alloc, &frame.shadow_cmd) != VK_SUCCESS) {
-                        native_shadow_ahead_ = false;
-                        break;
-                    }
-                }
-            }
-            if (pace_trace_)
-                std::fprintf(stderr, "[vk][native-command-config] slices=%d\n", native_frames_[1].cmd ? 2 : 1);
-            try {
-                native_render_worker_ = std::jthread([this](std::stop_token stop) { native_render_worker_main(stop); });
-            } catch (const std::system_error &) {
-                std::fprintf(stderr, "[vk] native render worker failed to start, using GE recording\n");
-            }
+        }
+        if (pace_trace_)
+            std::fprintf(stderr, "[vk][native-command-config] slices=%d\n", native_frames_[1].cmd ? 2 : 1);
+        try {
+            native_render_worker_ = std::jthread([this](std::stop_token stop) { native_render_worker_main(stop); });
+        } catch (const std::system_error &) {
+            std::fprintf(stderr, "[vk] native render worker failed to start, using GE recording\n");
         }
     }
     pace_window_start_ = std::chrono::steady_clock::now();
@@ -411,13 +388,6 @@ void VkBackend::ensure_recording(std::source_location from) {
 
     if (!std::exchange(f.prepared, false)) {
         f.begin(ctx_);
-    } else if (f.shadow_scene != 0u && f.shadow_scene != blend_older_.scene) {
-        // The secondary belongs to a superseded scene. Neither buffer was submitted.
-        f.begin(ctx_);
-    } else if (f.placement_scene != 0 && f.placement_scene != blend_older_.scene) {
-        f.params.reset();
-        f.placement = {};
-        f.placement_scene = 0;
     }
     f.recording = true;
 }
@@ -3467,6 +3437,11 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         pacer_.on_overlay_present(last_present_wall_);
     if (pace_trace_) {
         ++pace_samples_[static_cast<std::size_t>(image.source.kind)];
+        if (pace_last_present_ != std::chrono::steady_clock::time_point{})
+            pace_gaps_us_.push_back(static_cast<std::uint32_t>(std::min<long long>(
+                std::chrono::duration_cast<std::chrono::microseconds>(last_present_wall_ - pace_last_present_).count(),
+                UINT32_MAX)));
+        pace_last_present_ = last_present_wall_;
     }
     if (frame_trace_) {
         const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -3989,13 +3964,12 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
     end_render_pass();
     FrameSlice &f = recording_frame();
     const std::size_t vbytes = verts.size() * sizeof(vk::ShadowVertex);
-    const bool prepared = native && recording_native_ && f.shadow_scene == blend_older_.scene && f.shadow_scene != 0u;
-    auto vsl = prepared ? f.shadow_vertices : f.vertices.allocate(vbytes, 16);
+    auto vsl = f.vertices.allocate(vbytes, 16);
     if (!vsl.ptr) {
         sun_shadows.invalidate();
         return;
     }
-    if (!prepared) std::memcpy(vsl.ptr, verts.data(), vbytes);
+    std::memcpy(vsl.ptr, verts.data(), vbytes);
     if (native && native->skin_actor) {
         auto *vertices = reinterpret_cast<vk::ShadowVertex *>(vsl.ptr);
         for (const auto &range : actor_ranges) {
@@ -4026,7 +4000,7 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
         }
     }
     const std::size_t nb = std::min<std::size_t>(batches.size(), 512u);
-    auto psl = prepared ? f.shadow_params : f.params.allocate(nb * sizeof(vk::ShadowDrawParams), 16);
+    auto psl = f.params.allocate(nb * sizeof(vk::ShadowDrawParams), 16);
     if (!psl.ptr) {
         sun_shadows.invalidate();
         return;
@@ -4035,10 +4009,10 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
     active_lighting().resolve_sun_dir_world(light_in, sun_dir);
     sun_shadows.render(recording_cmd(), descriptors_.set(), view_mat.data(), sun_dir, verts, batches,
                        f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb,
-                       prepared ? f.shadow_cmd : VK_NULL_HANDLE);
+                       VK_NULL_HANDLE);
     if (native && native_admission_trace_)
-        std::fprintf(stderr, "[vk][native-shadow-record] scene=%llu prepared=%d batches=%zu bytes=%zu record_us=%lld\n",
-                     static_cast<unsigned long long>(blend_older_.scene), prepared, nb, vbytes,
+        std::fprintf(stderr, "[vk][native-shadow-record] scene=%llu batches=%zu bytes=%zu record_us=%lld\n",
+                     static_cast<unsigned long long>(blend_older_.scene), nb, vbytes,
                      render_trace_us(std::chrono::steady_clock::now()) - render_trace_us(trace_start));
 }
 
@@ -4422,8 +4396,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     auto &images = scratch();
     const auto now = std::chrono::steady_clock::now();
     const auto *camera_delta = native ? &native->camera_delta : nullptr;
-    const bool own_placement_output = native_placement_output_ && native && recording_native_ && native_frames_[1].cmd;
-    const int placement_slot = own_placement_output ? static_cast<int>(native_frame_slot_) : effect_slot_ & 1;
+    const int placement_slot = effect_slot_ & 1;
     if (test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
         (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_)) {
         ++pace_stall_skips_;
@@ -4591,9 +4564,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     const auto placement_start = time_placement ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
     std::uint64_t skin_ns = 0, skin_eval_ns = 0, skin_upload_ns = 0;
-    const bool placement_ahead = native && f.placement_scene == blend_older_.scene && f.placement.ptr;
-    const auto tslice = placement_ahead ? std::exchange(f.placement, vk::MappedRingBuffer::Slice{})
-                                       : f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
+    const auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
     if (!tslice.ptr) {
         if (prof_.enabled) ++prof_.repeated_transform_frames;
         if (camera_delta) {
@@ -4695,17 +4666,15 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             }
             if (use_camera && !use_root) {
                 copy_camera_view(tr);
-            } else if (!placement_ahead || use_root) {
+            } else {
                 pack_3x4(used_world_to_eye, tr.mv_old);
                 pack_3x4(used_world_to_eye, tr.mv_new);
             }
-            if (!placement_ahead) {
-                std::copy_n(older.projection.data(), 16, tr.proj);
-                tr.pair_info[0] = pd.old_start;
-                tr.pair_info[1] = pd.new_start;
-                tr.pair_info[2] = 0u;
-                tr.pair_info[3] = pd.max_deform_bits;
-            }
+            std::copy_n(older.projection.data(), 16, tr.proj);
+            tr.pair_info[0] = pd.old_start;
+            tr.pair_info[1] = pd.new_start;
+            tr.pair_info[2] = 0u;
+            tr.pair_info[3] = pd.max_deform_bits;
         } else {
             if (pd.has_partner && pd.has_rigid) {
                 // Algebraically: (R(t) * view * world) * inv(world) == R(t) * view (avoids a 4x4 multiply).
@@ -4768,7 +4737,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         }
 
         const auto &vp = blend_older_.viewports[i];
-        if (!placement_ahead) set_placement_viewport(tr, vp);
+        set_placement_viewport(tr, vp);
         if (sampled_skin && older.skin_actor == blend_older_.skin_palette_actor) {
             ScopedTimer timer(time_draw_cpu, skin_ns);
             const auto start = pd.old_start;
@@ -4863,27 +4832,21 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                                                  : std::chrono::steady_clock::duration{};
     if (native && frame_trace_) {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(placement_elapsed);
-        std::fprintf(stderr, "[vk][native-placement] scene=%llu slot=%u prepared=%d finalize_us=%lld\n",
-                     static_cast<unsigned long long>(blend_older_.scene), native_frame_slot_, placement_ahead,
+        std::fprintf(stderr, "[vk][native-placement] scene=%llu slot=%u finalize_us=%lld\n",
+                     static_cast<unsigned long long>(blend_older_.scene), native_frame_slot_,
                      static_cast<long long>(us.count()));
     }
 
     // 2. GPU Compute: dual-stream per-vertex interpolation + Sutherland-Hodgman near-plane clipping!
     const std::uint32_t raw_count = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
     const VkDeviceAddress new_addr = cur_new_buf_ptr ? cur_new_buf_ptr->addr : 0;
-    if (time_gpu && (native_placement_output_ || time_passes))
+    if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
     interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.addr, new_addr, tslice.address, raw_count,
                                     scene_phase, skin_vertices ? skin_slice.address : 0u);
-    if (time_gpu && (native_placement_output_ || time_passes))
+    if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
     f.placement_output = placement_slot;
-    if (own_placement_output && frame_trace_) {
-        std::fprintf(stderr, "[vk][native-placement-output] scene=%llu slot=%d last_use=%llu other_use=%llu\n",
-                     static_cast<unsigned long long>(blend_older_.scene), placement_slot,
-                     static_cast<unsigned long long>(placement_output_until_[placement_slot]),
-                     static_cast<unsigned long long>(placement_output_until_[placement_slot ^ 1]));
-    }
     if (native && native->skin_pose && pace_trace_ && frame_number_ % 60u == 0u)
         std::fprintf(stderr, "[vk][native-pose-draw] scene=%llu posed_vertices=%u retained_vertices=%zu\n",
                      static_cast<unsigned long long>(blend_older_.scene), skin_vertices, skin_triangles.size() * 3u);
@@ -5590,13 +5553,13 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             std::fprintf(stderr,
                          "[vk][native-placement-cpu] seq=%llu scene=%llu total_us=%.2f transform_us=%.2f "
                          "skin_setup_us=%.2f skin_eval_us=%.2f skin_upload_us=%.2f vertices=%u upload_bytes=%zu "
-                         "draws=%zu prepared=%d\n",
+                         "draws=%zu\n",
                          static_cast<unsigned long long>(submit_sequence_),
                          static_cast<unsigned long long>(blend_older_.scene),
                          Us(placement_elapsed).count(),
                          (Us(placement_elapsed) - Us(std::chrono::nanoseconds(skin_ns + skin_upload_ns))).count(),
                          (skin_ns - skin_eval_ns) / 1000.0, skin_eval_ns / 1000.0, skin_upload_ns / 1000.0,
-                         skin_vertices, skin_vertices * sizeof(vk::SampledSkinVertex), ndraws, placement_ahead);
+                         skin_vertices, skin_vertices * sizeof(vk::SampledSkinVertex), ndraws);
             std::fprintf(stderr,
                          "[vk][native-draw-cpu] seq=%llu scene=%llu setup_us=%.2f loop_us=%.2f "
                          "state_us=%.2f emit_us=%.2f water_us=%.2f reflection_us=%.2f soft_depth_us=%.2f "
@@ -6044,11 +6007,32 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     if (pace_trace_ && pace_sim_ticks_ >= 30u) {
         const auto pnow = std::chrono::steady_clock::now();
         const double sec = std::chrono::duration<double>(pnow - pace_window_start_).count();
+        auto &gaps = pace_gaps_us_;
+        const auto gap_at = [&gaps](double q) -> std::uint32_t {
+            if (gaps.empty()) return 0u;
+            const auto nth = gaps.begin() + static_cast<std::ptrdiff_t>(q * static_cast<double>(gaps.size() - 1u));
+            std::nth_element(gaps.begin(), nth, gaps.end());
+            return *nth;
+        };
+        // Share of intervals within 0.8 ms of one or two 59.94 Hz refreshes: a sign of vsync-locked cadence.
+        const auto locked = std::count_if(gaps.begin(), gaps.end(), [](std::uint32_t gap) {
+            return (gap > 15883u && gap < 17483u) || (gap > 32567u && gap < 34167u);
+        });
+        const double harmonic = gaps.empty() ? 0.0 : static_cast<double>(locked) / static_cast<double>(gaps.size());
+        const char *fallback = nullptr;
+        unsigned fallback_count = 0;
+        for (const auto &[name, count] : pace_fallbacks_) {
+            if (name && count > fallback_count) {
+                fallback = name;
+                fallback_count = count;
+            }
+        }
         std::fprintf(stderr,
                      "[vk][pace] guestSceneFPS=%.2f queuedFPS=%.2f guestScenes=%llu presents=%llu multiTicks=%llu "
                      "stallSkips=%llu taggedDraws=%llu target=%d frame_gen=%d guest_presents=%u native_presents=%u "
                      "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u interp_rendered=%u unavailable_pairs=%u "
-                     "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu deferred_bytes=%zu\n",
+                     "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu deferred_bytes=%zu "
+                     "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
@@ -6064,8 +6048,11 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_samples_[static_cast<std::size_t>(SampleKind::Repeat)],
                      pace_samples_[static_cast<std::size_t>(SampleKind::Overlay)], pace_interp_rendered_,
                      pace_unblendable_, pace_acquire_retries_, pace_present_retries_,
-                     pace_raw_bytes_, pace_flat_bytes_, pace_deferred_bytes_);
+                     pace_raw_bytes_, pace_flat_bytes_, pace_deferred_bytes_, pace_area_,
+                     gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count);
         std::fflush(stderr);
+        pace_gaps_us_.clear();
+        pace_fallbacks_.fill({});
         pace_sim_ticks_ = 0;
         pace_presents_ = 0;
         pace_stall_skips_ = 0;

@@ -739,7 +739,7 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                   {(s.frameGen ?? 0) < 0
                     ? 'Auto adds 3D samples between the original game frames as capacity allows.'
                     : (s.frameGen ?? 0) === 0
-                    ? 'Off displays original game frames at about 30 FPS during gameplay.'
+                    ? 'Off renders real frames up to the frame-rate limit where the native render clock supports the scene, and about 30 FPS elsewhere.'
                     : `×${s.frameGen} — generates ${(s.frameGen ?? 2) - 1} additional interpolated 3D frame${(s.frameGen ?? 2) > 2 ? 's' : ''} per 30 Hz game tick (up to ${(s.frameGen ?? 2) * 30} fps).`}
                 </span>
               </div>

@@ -29,6 +29,7 @@
 #include "mhf/psp/generated.hpp"
 #include "mhf/psp/host.hpp"
 #include "mhf/psp/runtime.hpp"
+#include "mhf/psp/trace.hpp"
 #include "iso9660.hpp"
 #include "key_quests.hpp"
 #include "param_sfo.hpp"
@@ -101,6 +102,16 @@ namespace {
 using mhf::psp::Context;
 using mhf::psp::Runtime;
 namespace region = mhf::psp::generated::mhfu_region_data;
+
+// The native render clock samples camera and hunter poses; MHF_NATIVE_RENDER=0 turns it off.
+bool native_render_enabled() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("MHF_NATIVE_RENDER");
+        return !value || value[0] != '0';
+    }();
+    return enabled;
+}
+
 mhf::mhfu::Gathering g_gathering;
 void on_gathering_update(Runtime &rt, Context &ctx) {
     static const bool trace = std::getenv("MHF_PACE_TRACE") != nullptr;
@@ -1062,10 +1073,7 @@ void publish_render_actor_root(Runtime &rt, Context &ctx) {
             root.draw_tag = world_draw_tag(player, memory.load32(vtable + 12u));
     }
     if constexpr (kFucomplete) {
-        static const bool trace = [] {
-            const char *value = std::getenv("MHF_TRACE_NATIVE_ROOT_CONTACT");
-            return value && value[0] == '1';
-        }();
+        static const bool trace = mhf::psp::trace_enabled("contact");
         // These are the hunter collision query outputs also used by the water-contact trace.
         if (memory.contains(player + kHunterGroundHeight, 4u)) {
             const auto contact = memory.load32(player + kHunterContactRecord);
@@ -1405,10 +1413,7 @@ struct HunterRenderPose final : mhf::psp::RenderActorPose {
                               std::span<Bone> matrices) const override {
         if (requested.size() != matrices.size() || !std::isfinite(phase) || phase < 0.0f || phase > 1.0f)
             return false;
-        static const bool trace = [] {
-            const char *value = std::getenv("MHF_TRACE_NATIVE_POSE_FALLBACK");
-            return value && value[0] == '1';
-        }();
+        static const bool trace = mhf::psp::trace_enabled("fallback");
         const auto fallback = [&](const char *reason) {
             if (trace && phase < 1.0f) {
                 std::fprintf(stderr, "[mhfu][native-pose-fallback] flip=%llu reason=%s channels=%zu wraps=%u from=%.3f to=%.3f keyless_blocker=%s\n",
@@ -1470,11 +1475,7 @@ struct HunterRenderPose final : mhf::psp::RenderActorPose {
 
 std::shared_ptr<HunterRenderPose> capture_render_actor_pose(
     const psprecomp::GuestMemory &memory, const Context &ctx, const mhf::psp::RenderActorRoot &root) {
-    static const bool enabled = [] {
-        const char *value = std::getenv("MHF_NATIVE_CHANNEL_PARITY");
-        return value && value[0] == '1';
-    }();
-    if (!enabled || !memory.contains(ctx.gpr[6], 64u)) return {};
+    if (!native_render_enabled() || !memory.contains(ctx.gpr[6], 64u)) return {};
     const auto player = static_cast<std::uint32_t>(root.actor >> 32u);
     const auto flip = root.flip - 1u;
     auto pose = std::make_shared<HunterRenderPose>();
@@ -1849,10 +1850,7 @@ void publish_render_camera_inputs(Runtime &rt, Context &) {
         inputs.area = memory.load16(player + kRenderPlayerAreaOffset);
     }
     if (!inputs.area) return;
-    static const bool trace_menu = [] {
-        const auto *value = std::getenv("MHF_TRACE_NATIVE_WORLD_MENU");
-        return value && value[0] == '1';
-    }();
+    static const bool trace_menu = mhf::psp::trace_enabled("menu");
     if (trace_menu && region::mh_game_sys && region::mh_cockpit) {
         const bool open = mhf::mhfu::quest_menu_open(memory, memory.load32(*region::mh_game_sys),
                                                     memory.load32(*region::mh_cockpit));
@@ -3496,8 +3494,7 @@ int main(int argc, char **argv) {
                 if (previous) previous();
             };
             if constexpr (kFucomplete) {
-                const char *probe = std::getenv("MHF_NATIVE_CAMERA_PROBE");
-                if (!software && probe && probe[0] == '1' && region::mh_render_camera_ptr) {
+                if (!software && native_render_enabled() && region::mh_render_camera_ptr) {
                     g_render_camera_frontend = &frontend;
                     runtime.register_hook("mh_render_camera_inputs", &capture_render_camera_inputs);
                     runtime.register_hook("mh_render_camera_scene", &publish_render_camera_inputs);
@@ -3505,8 +3502,7 @@ int main(int argc, char **argv) {
                         runtime.register_hook("mh_render_actor_root", &publish_render_actor_root);
                         runtime.register_hook("mh_render_actor_palette", &tag_render_actor_palette);
                     }
-                    if (const char *parity = std::getenv("MHF_NATIVE_CHANNEL_PARITY");
-                        parity && parity[0] == '1' && region::mh_render_actor_channel) {
+                    if (region::mh_render_actor_channel) {
                         runtime.register_call_filter("mh_render_actor_channel_probe", &check_render_actor_channel);
                         runtime.register_hook("mh_render_actor_local", &check_render_actor_local);
                     }

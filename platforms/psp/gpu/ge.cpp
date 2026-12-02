@@ -185,9 +185,10 @@ Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &o
             }
         }
     } backend_list{*this, pc};
+    // Let the native render worker take the backend between draws (off with MHF_NATIVE_RENDER=0).
     static const bool decode_yield = [] {
-        const char *v = std::getenv("MHF_NATIVE_GE_DECODE_YIELD");
-        return v && v[0] == '1';
+        const char *v = std::getenv("MHF_NATIVE_RENDER");
+        return !v || v[0] != '0';
     }();
     backend_decode_yield_ = decode_yield && backend_ != nullptr;
     backend_decode_vertices_ = 0;

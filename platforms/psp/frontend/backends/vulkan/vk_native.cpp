@@ -82,6 +82,7 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
     const auto replaced = native_scene_pending_ ? blend_newer_.scene : 0u;
     const auto reject = [&](const char *reason) {
         discard_native_scene();
+        if (reason && pace_trace_) count_pace_fallback(reason);
         if (reason && native_camera_probe_ && pace_trace_ && guest_flip % 30u == 0u) {
             std::fprintf(stderr, "[vk][native-camera-check] flip=%llu world_list=%llu skipped=%s\n",
                          static_cast<unsigned long long>(guest_flip),
@@ -197,6 +198,7 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
     if (native_scene_pending_) blend_newer_.clear();
     std::swap(blend_newer_, cur_snap_);
     native_scene_pending_ = NativeScenePublication{std::move(window), now, guest_flip};
+    pace_area_ = native_scene_pending_->window.current.area;
     if (native_admission_trace_)
         std::fprintf(stderr, "[vk][native-admission] event=publish scene=%llu host_us=%lld area=%u\n",
                      static_cast<unsigned long long>(blend_newer_.scene), render_trace_us(std::chrono::steady_clock::now()),
@@ -913,10 +915,6 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
             if (native_lock_trace_) requested = acquired = Clock::now();
             continue;
         }
-        if (native_placement_ahead_ && has_scene && !ge_priority && !handoff && !graphics_failed_)
-            prepare_native_placement();
-        if (native_shadow_ahead_ && has_scene && !ge_priority && !handoff && !graphics_failed_)
-            prepare_native_shadows();
         const char *reason = "scene";
         const auto schedule = has_scene && (!ge_priority || native_ge_decode_yield_)
                                   ? display_wakeup(native_lock_trace_ ? &reason : nullptr) : std::nullopt;
@@ -1018,95 +1016,6 @@ void VkBackend::prepare_native_commands() {
                      static_cast<unsigned long long>(previous_signal), static_cast<unsigned long long>(completed),
                      static_cast<long long>(elapsed.count()),
                      static_cast<unsigned long long>(placement_output_until_[native_frame_slot_]));
-    }
-}
-
-void VkBackend::prepare_native_shadows() {
-    auto &frame = native_frames_[native_frame_slot_];
-    if (!frame.prepared || frame.recording || frame.shadow_scene || !native_scene_pending_ ||
-        !want_vk_effect(LiveSettings::kVkEffectSunShadows)) return;
-    const auto &scene = blend_newer_;
-    if (scene.shadow_verts.empty() || scene.shadow_batches.empty()) return;
-    const auto signal = native_frame_signal();
-    if (ctx_.query_timeline(ctx_.graphics_timeline) >= signal) return;
-
-    const auto start = native_admission_trace_ ? std::chrono::steady_clock::now()
-                                               : std::chrono::steady_clock::time_point{};
-    const auto bytes = scene.shadow_verts.size() * sizeof(vk::ShadowVertex);
-    const auto count = std::min<std::size_t>(scene.shadow_batches.size(), 512u);
-    const auto vertices = frame.vertices.allocate(bytes, 16);
-    const auto params = frame.params.allocate(count * sizeof(vk::ShadowDrawParams), 16);
-    if (!vertices.ptr || !params.ptr) {
-        frame.vertices.reset();
-        frame.params.reset();
-        return;
-    }
-    std::memcpy(vertices.ptr, scene.shadow_verts.data(), bytes);
-    const auto result = native_shadows_.sun.prepare_draws(frame.shadow_cmd, descriptors_.set(), scene.shadow_batches,
-        frame.vertices.buffer, vertices.offset, params.ptr, params.address, count);
-    if (result != VK_SUCCESS) {
-        fail_graphics("native shadow preparation", result);
-        return;
-    }
-    frame.shadow_scene = scene.scene;
-    frame.shadow_vertices = vertices;
-    frame.shadow_params = params;
-    if (native_admission_trace_)
-        std::fprintf(stderr, "[vk][native-shadow-ahead] scene=%llu signal=%llu prepare_us=%lld batches=%zu bytes=%zu\n",
-                     static_cast<unsigned long long>(scene.scene), static_cast<unsigned long long>(signal),
-                     render_trace_us(std::chrono::steady_clock::now()) - render_trace_us(start), count, bytes);
-}
-
-void VkBackend::prepare_native_placement() {
-    auto &frame = native_frames_[native_frame_slot_];
-    if (!frame.prepared || frame.recording) return;
-    const InterpSnapshot *scene = nullptr;
-    const auto *draws = &prepared_draws_;
-    if (native_scene_pending_) {
-        if (native_raw_ready_ && native_raw_scene_ == blend_newer_.scene) {
-            scene = &blend_newer_;
-            draws = &pending_native_draws_;
-        }
-    }
-    if (!scene && native_camera_window_) {
-        scene = &blend_older_;
-    }
-    if (!scene || frame.placement_scene == scene->scene || draws->size() != scene->summaries.size()) return;
-
-    // This command buffer is still empty, so a newer scene can replace the cached upload.
-    frame.params.reset();
-    frame.placement = {};
-    frame.placement_scene = scene->scene;
-    const auto bytes = scene->summaries.size() * sizeof(vk::DrawTransform);
-    if (bytes == 0 || bytes > frame.params.capacity) return;
-    const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    frame.placement = frame.params.allocate(bytes, 16);
-    if (!frame.placement.ptr) return;
-    auto *transforms = reinterpret_cast<vk::DrawTransform *>(frame.placement.ptr);
-    std::size_t active_draws = 0;
-    for (std::size_t i = 0; i < scene->summaries.size(); ++i) {
-        const auto &pd = (*draws)[i];
-        if (!pd.active) continue;
-        ++active_draws;
-        const auto &draw = scene->summaries[i];
-        auto &tr = transforms[i];
-        // Camera-eligible draws fill their matrices at the final render timestamp.
-        if (!draw.eligible) {
-            pack_3x4(draw.view, tr.mv_old);
-            pack_3x4(draw.view, tr.mv_new);
-        }
-        std::copy_n(draw.projection.data(), 16, tr.proj);
-        tr.pair_info[0] = pd.old_start;
-        tr.pair_info[1] = pd.new_start;
-        tr.pair_info[2] = 0u;
-        tr.pair_info[3] = pd.max_deform_bits;
-        set_placement_viewport(tr, scene->viewports[i]);
-    }
-    if (frame_trace_) {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
-        std::fprintf(stderr, "[vk][native-placement-ahead] scene=%llu slot=%u draws=%zu bytes=%zu prepare_us=%lld\n",
-                     static_cast<unsigned long long>(scene->scene), native_frame_slot_, active_draws, bytes,
-                     static_cast<long long>(elapsed.count()));
     }
 }
 

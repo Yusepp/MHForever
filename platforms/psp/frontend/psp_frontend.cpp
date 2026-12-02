@@ -90,6 +90,8 @@ struct Frontend::Impl {
     std::atomic<bool> menu_open{false};
     bool menu_confirming_quit{};
     bool snap_key_down{false};
+    bool mark_key_down{false};
+    unsigned marks{0};
     std::unique_ptr<overlay::MenuRenderer> menu_layouter; // the mouse needs to know where everything is drawn
     bool menu_requested{};
     bool guide_down{};
@@ -1309,7 +1311,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         if (mode == impl.frame_gen) fg_index = static_cast<int>(i);
     }
     fg.value = fg_index;
-    fg.detail = "Adds 3D samples between original game frames. Off displays the original frames at about 30 FPS.";
+    fg.detail = "Adds 3D samples between original game frames. Off renders real frames up to the frame-rate limit where the native render clock supports the scene, and about 30 FPS elsewhere.";
     overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate limit");
     int fps_index = 0;
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {
@@ -2552,6 +2554,13 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                     request_input_tape_snap(*runtime);
                 }
                 impl->snap_key_down = f10_now;
+                // F9 stamps the log so a moment in play (a menu, a stutter) can be found in the pace summary.
+                const bool f9_now = kb && kb[SDL_SCANCODE_F9];
+                if (f9_now && !impl->mark_key_down) {
+                    std::fprintf(stderr, "[mark] n=%u\n", ++impl->marks);
+                    std::fflush(stderr);
+                }
+                impl->mark_key_down = f9_now;
                 set_controller_state(*runtime, suppressed ? idle : state);
                 if (const std::uint64_t snap_id = take_input_tape_snap_request(*runtime); snap_id != 0u) {
                     impl->live.snap_request_frame.store(snap_id, std::memory_order_relaxed);
