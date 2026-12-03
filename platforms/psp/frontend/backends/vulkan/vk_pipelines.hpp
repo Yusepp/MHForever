@@ -75,7 +75,6 @@ struct GePipelineKey {
     std::uint8_t spec_textured{1};
     std::uint8_t spec_alpha_test{1};
     std::uint8_t spec_zrange{0};
-    std::uint8_t msaa_4x{0};
     std::uint8_t hdr_3d{0};
     std::uint8_t mat_write{1};
     std::uint8_t is_water{0};
@@ -92,7 +91,6 @@ struct GePipelineKey {
                                         (static_cast<std::uint64_t>(spec_textured & 1u) << 1u) |
                                         (static_cast<std::uint64_t>(spec_alpha_test & 1u) << 2u) |
                                         (static_cast<std::uint64_t>(spec_zrange & 1u) << 3u) |
-                                        (static_cast<std::uint64_t>(msaa_4x & 1u) << 4u) |
                                         (static_cast<std::uint64_t>(hdr_3d & 1u) << 5u) |
                                         (static_cast<std::uint64_t>(mat_write & 1u) << 6u) |
                                         (static_cast<std::uint64_t>(is_water & 1u) << 7u);

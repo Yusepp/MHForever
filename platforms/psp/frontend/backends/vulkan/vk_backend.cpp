@@ -19,7 +19,6 @@ bool VkBackend::init() {
         prof_.window_start = std::chrono::steady_clock::now();
     }
     if (!ctx_.init(window_)) return false;
-    live_->msaa_4x_supported.store(ctx_.caps.msaa_4x, std::memory_order_relaxed);
     live_->ray_query_supported.store(ctx_.caps.ray_query, std::memory_order_relaxed);
 
     auto [pw, ph] = window_size();
@@ -438,34 +437,11 @@ void VkBackend::end_render_pass() {
     if (!frame.in_render_pass) return;
     vkCmdEndRendering(frame.cmd);
     frame.in_render_pass = false;
-    frame.pass_msaa = false;
     frame.pass_hdr = false;
     frame.target_addr = UINT32_MAX;
 }
 
-bool VkBackend::ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color) {
-    auto &images = scratch();
-    if (!ctx_.caps.msaa_4x || pw == 0 || ph == 0) return false;
-    if (images.msaa_depth.image == VK_NULL_HANDLE || images.msaa_depth.width != pw || images.msaa_depth.height != ph) {
-        retire_image(images.msaa_depth);
-        if (!images.msaa_depth.create(ctx_, nullptr, pw, ph, VK_FORMAT_D32_SFLOAT,
-                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, 1,
-                                VK_SAMPLE_COUNT_4_BIT)) {
-            return false;
-        }
-    }
-    if (need_color && (images.msaa_color.image == VK_NULL_HANDLE || images.msaa_color.width != pw || images.msaa_color.height != ph)) {
-        retire_image(images.msaa_color);
-        if (!images.msaa_color.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
-                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                VK_SAMPLE_COUNT_4_BIT)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa) {
+bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph) {
     auto &images = scratch();
     if (pw == 0 || ph == 0) return false;
     if (images.hdr_color.image == VK_NULL_HANDLE || images.hdr_color.width != pw || images.hdr_color.height != ph) {
@@ -483,25 +459,6 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
-        }
-    }
-    if (need_msaa) {
-        if (!ensure_msaa_targets(pw, ph, false)) return false;
-        if (images.msaa_hdr_color.image == VK_NULL_HANDLE || images.msaa_hdr_color.width != pw || images.msaa_hdr_color.height != ph) {
-            retire_image(images.msaa_hdr_color);
-            if (!images.msaa_hdr_color.create(ctx_, nullptr, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                        VK_SAMPLE_COUNT_4_BIT)) {
-                return false;
-            }
-        }
-        if (images.msaa_mat_id.image == VK_NULL_HANDLE || images.msaa_mat_id.width != pw || images.msaa_mat_id.height != ph) {
-            retire_image(images.msaa_mat_id);
-            if (!images.msaa_mat_id.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8_UINT,
-                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                     VK_SAMPLE_COUNT_4_BIT)) {
-                return false;
-            }
         }
     }
     return images.hdr_color.bindless_slot != 0 && images.mat_id.view != VK_NULL_HANDLE;
@@ -595,17 +552,11 @@ static void sync_rendering_attachments(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd, &dependency);
 }
 
-void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr) {
+void VkBackend::begin_target_pass(RenderTarget &rt, bool use_hdr) {
     auto &images = scratch();
     ensure_recording();
-    if (use_msaa && !ensure_msaa_targets(rt.color.width, rt.color.height, !use_hdr)) {
-        use_msaa = false;
-    }
-    if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height, use_msaa)) {
-        use_hdr = false;
-        if (use_msaa) use_msaa = ensure_msaa_targets(rt.color.width, rt.color.height, true);
-    }
-    if (recording_frame().in_render_pass && recording_frame().target_addr == rt.address && recording_frame().pass_msaa == use_msaa &&
+    if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height)) use_hdr = false;
+    if (recording_frame().in_render_pass && recording_frame().target_addr == rt.address &&
         recording_frame().pass_hdr == use_hdr) {
         return;
     }
@@ -648,61 +599,13 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         const VkAttachmentLoadOp hdr_load = main_hdr_started_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        if (use_msaa) {
-            transition_resource(images.msaa_hdr_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            transition_resource(images.msaa_mat_id, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            transition_resource(images.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-            color_att.imageView = images.msaa_hdr_color.view;
-            color_att.loadOp = hdr_load;
-            color_att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-            color_att.resolveImageView = images.hdr_color.view;
-            color_att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            mat_att.imageView = images.msaa_mat_id.view;
-            mat_att.loadOp = hdr_load;
-            mat_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            mat_att.resolveImageView = images.mat_id.view;
-            mat_att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            depth_att.imageView = images.msaa_depth.view;
-            depth_att.loadOp = main_msaa_started_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-            depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            depth_att.resolveImageView = rt.depth.view;
-            depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-            main_msaa_started_ = true;
-        } else {
-            color_att.imageView = images.hdr_color.view;
-            color_att.loadOp = hdr_load;
-            mat_att.imageView = images.mat_id.view;
-            mat_att.loadOp = hdr_load;
-            depth_att.imageView = rt.depth.view;
-            depth_att.loadOp = first_use_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        }
+        color_att.imageView = images.hdr_color.view;
+        color_att.loadOp = hdr_load;
+        mat_att.imageView = images.mat_id.view;
+        mat_att.loadOp = hdr_load;
+        depth_att.imageView = rt.depth.view;
+        depth_att.loadOp = first_use_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         main_hdr_started_ = true;
-    } else if (use_msaa) {
-        transition_resource(images.msaa_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        transition_resource(images.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-        color_att.imageView = images.msaa_color.view;
-        color_att.loadOp = main_msaa_started_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        color_att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-        color_att.resolveImageView = rt.color.view;
-        color_att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        depth_att.imageView = images.msaa_depth.view;
-        depth_att.loadOp = main_msaa_started_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-        depth_att.resolveImageView = rt.depth.view;
-        depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        main_msaa_started_ = true;
     } else {
         color_att.imageView = rt.color.view;
         color_att.loadOp = first_use_color ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -727,7 +630,6 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
     VkViewport vp{0.0f, 0.0f, static_cast<float>(rt.color.width), static_cast<float>(rt.color.height), 0.0f, 1.0f};
     vkCmdSetViewport(recording_cmd(), 0, 1, &vp);
     recording_frame().in_render_pass = true;
-    recording_frame().pass_msaa = use_msaa;
     recording_frame().pass_hdr = use_hdr;
     recording_frame().target_addr = rt.address;
     rt.last_draw = frame_number_;
@@ -1129,7 +1031,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
 }
 
 bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h,
-                                   bool is_soft_particle, bool msaa_4x, bool hdr_3d, float jitter_ndc_x,
+                                   bool is_soft_particle, bool hdr_3d, float jitter_ndc_x,
                                    float jitter_ndc_y, float mip_lod_bias, VkDeviceAddress &out_params_addr,
                                    PassStateCache &cache, VkDeviceAddress water_params_addr, bool reflection_replay) {
     FrameSlice &f = recording_frame();
@@ -1261,7 +1163,6 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     const bool is_water_mat = (mat_cls_draw == MaterialClass::Water || mat_cls_draw == MaterialClass::ShallowWater);
     pkey.spec_alpha_test = (alpha_test || is_water_mat) ? 1u : 0u;
     pkey.spec_zrange = zrange ? 1u : 0u;
-    pkey.msaa_4x = msaa_4x ? 1u : 0u;
     pkey.hdr_3d = hdr_3d ? 1u : 0u;
 
     VkBool32 blend_en = VK_FALSE;
@@ -1523,16 +1424,14 @@ void VkBackend::draw_batch() {
 
     if (!clear && setup_.through && is_shown_target(setup_.target) && !frame_had_3d_) {
         // A menu (e.g. Character Select) can draw its 2D backdrop to the SDR framebuffer before a 3D model.
-        // Starting a separate HDR/MSAA color attachment for the model would discard that backdrop.
+        // Starting a separate HDR color attachment for the model would discard that backdrop.
         main_backdrop_target_ = setup_.target;
         main_hdr_started_ = false;
-        main_msaa_started_ = false;
     }
 
     const bool separate_3d_color = !main_rt_skipped && is_shown_target(setup_.target) &&
                                    setup_.target != main_backdrop_target_ &&
                                    !main_3d_finished_ && (!setup_.through || clear);
-    const bool use_main_msaa = false;
     const bool use_main_hdr = separate_3d_color && want_enhanced_3d_hdr();
     VkDeviceAddress water_params_addr = 0u;
     if (is_water_surf && want_modern_water && !main_rt_skipped && !main_3d_finished_) {
@@ -1584,7 +1483,7 @@ void VkBackend::draw_batch() {
                          setup_.target, rt.width, rt.height, is_shown_target(setup_.target), setup_.through,
                          clear, setup_.self_sampled, interp_can_blend_, main_rt_skipped, batch_.size());
         }
-        begin_target_pass(rt, use_main_msaa, use_main_hdr);
+        begin_target_pass(rt, use_main_hdr);
     } else {
         rt.last_draw = frame_number_;
     }
@@ -1667,7 +1566,7 @@ void VkBackend::draw_batch() {
 
         VkCommandBuffer cmd = recording_cmd();
         VkDeviceAddress params_addr = 0;
-        if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, recording_frame().pass_msaa, recording_frame().pass_hdr,
+        if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, recording_frame().pass_hdr,
                                 0.0f, 0.0f, 0.0f, params_addr, main_pass_state_, water_params_addr)) {
             batch_.clear();
             return;
@@ -3633,7 +3532,6 @@ void VkBackend::reset_main_raster_state() {
     main_depth_snapped_ = false;
     main_water_snapped_ = false;
     main_water_params_ = {};
-    main_msaa_started_ = false;
     main_hdr_started_ = false;
     main_backdrop_target_ = UINT32_MAX;
     main_3d_finished_ = false;
@@ -4858,9 +4756,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     // 3. Render interpolated 3D + 2D batches into interp_rt_ via Dynamic Rendering.
     const int aa = effective_aa_mode();
     const bool want_hdr = want_enhanced_3d_hdr();
-    bool pass_msaa = false;
-    bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph, pass_msaa);
-    if (want_hdr && !pass_hdr && pass_msaa) pass_msaa = ensure_msaa_targets(pw, ph, true);
+    bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph);
 
     // Update Partitioned RT BVH (static BLAS cached once per zone; dynamic character BLAS smoothly interpolated
     // every subframe at 120/180 Hz so hunter/monster shadows glide with zero 30 Hz vibration!), OR render the
@@ -5024,41 +4920,24 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
-    // If MSAA 4x is active and no mid-pass snapshot (soft particles or forward water) will suspend & resume
-    // this render pass, discard the 4x multisample tile after hardware resolve to save ~16-64 MB/subframe writeback!
-    bool msaa_needs_store = false;
-    if (pass_msaa) {
-        for (const auto &rb : blend_older_.batches) {
-            if (rb.setup.soft_billboard ||
-                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::Water ||
-                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::ShallowWater ||
-                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::CutoutPuddle) {
-                msaa_needs_store = true;
-                break;
-            }
-        }
-    }
-    const VkAttachmentStoreOp msaa_store_op =
-        (pass_msaa && !msaa_needs_store) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-
     std::array<VkRenderingAttachmentInfo, 2> color_atts{};
     color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_atts[0].storeOp = msaa_store_op;
+    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     color_atts[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
 
     color_atts[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_atts[1].storeOp = msaa_store_op;
+    color_atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     color_atts[1].clearValue.color.uint32[0] = 0u;
 
     VkRenderingAttachmentInfo depth_att{};
     depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depth_att.storeOp = msaa_store_op;
+    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     depth_att.clearValue.depthStencil = {1.0f, 0u};
 
     if (pass_hdr) {
@@ -5068,50 +4947,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         transition_resource(images.mat_id, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        if (pass_msaa) {
-            transition_resource(images.msaa_hdr_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            transition_resource(images.msaa_mat_id, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            transition_resource(images.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-            color_atts[0].imageView = images.msaa_hdr_color.view;
-            color_atts[0].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-            color_atts[0].resolveImageView = images.hdr_color.view;
-            color_atts[0].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            color_atts[1].imageView = images.msaa_mat_id.view;
-            color_atts[1].resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            color_atts[1].resolveImageView = images.mat_id.view;
-            color_atts[1].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            depth_att.imageView = images.msaa_depth.view;
-            depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            depth_att.resolveImageView = interp_rt_.depth.view;
-            depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        } else {
-            color_atts[0].imageView = images.hdr_color.view;
-            color_atts[1].imageView = images.mat_id.view;
-            depth_att.imageView = interp_rt_.depth.view;
-        }
-    } else if (pass_msaa) {
-        transition_resource(images.msaa_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        transition_resource(images.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-        color_atts[0].imageView = images.msaa_color.view;
-        color_atts[0].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-        color_atts[0].resolveImageView = interp_rt_.color.view;
-        color_atts[0].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        depth_att.imageView = images.msaa_depth.view;
-        depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-        depth_att.resolveImageView = interp_rt_.depth.view;
-        depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        color_atts[0].imageView = images.hdr_color.view;
+        color_atts[1].imageView = images.mat_id.view;
+        depth_att.imageView = interp_rt_.depth.view;
     } else {
         color_atts[0].imageView = interp_rt_.color.view;
         depth_att.imageView = interp_rt_.depth.view;
@@ -5164,7 +5002,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                                            native ? &blend_older_.scene_lights : nullptr);
     }
 
-    const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft, bool msaa,
+    const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft,
                                          VkDeviceAddress water_params_addr, bool reflection_replay) {
         VkDeviceAddress params_addr = 0;
         const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through;
@@ -5173,7 +5011,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         const float lod_b = apply_fsr_jitter ? active_lod_bias_ : 0.0f;
         {
             ScopedTimer timer(time_draw_cpu && !reflection_replay, draw_cpu.state_ns);
-            if (!bind_ge_draw_state(recording_cmd(), rb.setup, blend_older_.width, blend_older_.height, soft, msaa,
+            if (!bind_ge_draw_state(recording_cmd(), rb.setup, blend_older_.width, blend_older_.height, soft,
                                     pass_hdr, jx_ndc, jy_ndc, lod_b,
                                     params_addr, interp_state, water_params_addr, reflection_replay)) {
                 return;
@@ -5255,11 +5093,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, depth_stages, depth_access);
 
         auto reflection_colors = color_atts;
-        for (auto &att : reflection_colors) {
-            att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            att.resolveMode = VK_RESOLVE_MODE_NONE;
-            att.resolveImageView = VK_NULL_HANDLE;
-        }
+        for (auto &att : reflection_colors) att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         reflection_colors[0].imageView = images.water_bg_color.view;
         // The GE HDR pipeline requires its material attachment. Replay masks its writes.
         if (pass_hdr) {
@@ -5270,8 +5104,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         auto reflection_depth = depth_att;
         reflection_depth.imageView = images.water_bg_depth.view;
         reflection_depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        reflection_depth.resolveMode = VK_RESOLVE_MODE_NONE;
-        reflection_depth.resolveImageView = VK_NULL_HANDLE;
         auto reflection_pass = ri;
         reflection_pass.renderArea = {{0, 0}, {rw, rh}};
         reflection_pass.pColorAttachments = reflection_colors.data();
@@ -5293,7 +5125,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 material == MaterialClass::CutoutPuddle ||
                 material == MaterialClass::WaterSparkle || material == MaterialClass::HazeIgnore ||
                 material == MaterialClass::WeatherSheet || material == MaterialClass::Fire) continue;
-            draw_recorded_batch(later, false, false, false, 0, true);
+            draw_recorded_batch(later, false, false, 0, true);
         }
         vkCmdEndRendering(recording_cmd());
         transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -5413,7 +5245,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             if (!rb.setup.through) {
                 interp_saw_3d = true;
             } else if (interp_saw_3d && !interp_lit && !rb.setup.self_sampled) {
-                const bool need_boundary = pass_msaa || pass_hdr || use_fsr ||
+                const bool need_boundary = pass_hdr || use_fsr ||
                                            (active_lighting().ready() &&
                                             (live_->enhanced_lighting.load(std::memory_order_relaxed) ||
                                              aa != LiveSettings::kAaOff));
@@ -5431,14 +5263,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                             killcam_clean_native_ = killcam_clean_valid_;
                         }
                     }
-                    // Switch to 1x single-sample RGBA8 attachments for crisp 2D HUD draws!
-                    pass_msaa = false;
+                    // The 2D HUD draws into the single RGBA8 target.
                     pass_hdr = false;
                     ri.colorAttachmentCount = 1u;
-                    color_atts[0].resolveMode = VK_RESOLVE_MODE_NONE;
-                    color_atts[0].resolveImageView = VK_NULL_HANDLE;
-                    depth_att.resolveMode = VK_RESOLVE_MODE_NONE;
-                    depth_att.resolveImageView = VK_NULL_HANDLE;
                     if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
                                                         scene_phase, fsr_jx, fsr_jy, fsr_need_reset_)) {
                         interp_upscaled = true;
@@ -5488,7 +5315,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             }
         }
 
-        draw_recorded_batch(rb, clear, is_soft_particle, pass_msaa, water_params_addr, false);
+        draw_recorded_batch(rb, clear, is_soft_particle, water_params_addr, false);
     }
 
     vkCmdEndRendering(recording_cmd());

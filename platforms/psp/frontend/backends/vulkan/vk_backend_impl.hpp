@@ -220,7 +220,6 @@ struct FrameSlice {
     bool recording = false;
     const char *ordered_submit_reason = nullptr;
     bool in_render_pass = false;
-    bool pass_msaa = false;
     bool pass_hdr = false;
     std::uint32_t target_addr = UINT32_MAX;
 
@@ -247,7 +246,6 @@ struct FrameSlice {
         placement_output = -1;
         ordered_submit_reason = nullptr;
         in_render_pass = false;
-        pass_msaa = false;
         pass_hdr = false;
         target_addr = UINT32_MAX;
         const VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -267,11 +265,11 @@ struct FrameSlice {
 
 struct DisplayScratch {
     VkImageResource soft_depth_copy, water_bg_color, water_bg_depth, water_replay_mat;
-    VkImageResource msaa_color, msaa_depth, hdr_color, msaa_hdr_color, mat_id, msaa_mat_id;
+    VkImageResource hdr_color, mat_id;
 
     auto images() noexcept {
         return std::array{&soft_depth_copy, &water_bg_color, &water_bg_depth, &water_replay_mat,
-                          &msaa_color, &msaa_depth, &hdr_color, &msaa_hdr_color, &mat_id, &msaa_mat_id};
+                          &hdr_color, &mat_id};
     }
 };
 
@@ -342,7 +340,7 @@ private:
         return recording_native_ && native_shadows_.rt.ready() ? static_cast<int>(native_frame_slot_) : effect_slot_;
     }
     void end_render_pass();
-    void begin_target_pass(RenderTarget &rt, bool use_msaa = false, bool use_hdr = false);
+    void begin_target_pass(RenderTarget &rt, bool use_hdr = false);
     void transition_resource(VkImageResource &res, VkImageLayout new_layout,
                              VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);
     [[nodiscard]] int effective_aa_mode() const noexcept {
@@ -354,8 +352,7 @@ private:
         constexpr std::uint32_t kNonFxaaMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
         return (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & kNonFxaaMask) != 0u;
     }
-    bool ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color = true);
-    bool ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa);
+    bool ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph);
 
     RenderTarget &ensure_target(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t min_h);
     void apply_state(const gpu::Ge &ge);
@@ -500,7 +497,7 @@ private:
     PassStateCache main_pass_state_{};
 
     [[nodiscard]] bool bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w,
-                                          std::uint32_t rt_h, bool is_soft_particle, bool msaa_4x, bool hdr_3d,
+                                          std::uint32_t rt_h, bool is_soft_particle, bool hdr_3d,
                                           float jitter_ndc_x, float jitter_ndc_y, float mip_lod_bias,
                                           VkDeviceAddress &out_params_addr, PassStateCache &cache,
                                           VkDeviceAddress water_params_addr = 0, bool reflection_replay = false);
@@ -1029,7 +1026,6 @@ private:
     bool main_water_snapped_ = false;
     vk::RingRef main_water_params_; // the guest frame's water block, reallocated once its ring moved on
     unsigned stale_ring_refs_ = 0;
-    bool main_msaa_started_ = false;
     bool main_hdr_started_ = false;
     std::uint32_t main_backdrop_target_ = UINT32_MAX;
     bool main_3d_finished_ = false;

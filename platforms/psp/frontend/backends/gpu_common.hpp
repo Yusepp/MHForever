@@ -137,7 +137,6 @@ struct LiveSettings {
         return mode <= kAaOff ? kAaOff : mode == kAaFxaa ? kAaFxaa : kAaSmaa;
     }
     std::atomic<int> aa_mode{kAaFxaa};
-    std::atomic<bool> msaa_4x_supported{false};
     std::atomic<bool> ray_query_supported{false};
     // AMD FSR Vulkan upscaling (changed live in-game from the Graphics tab or via launcher/CLI):
     // fsr_mode:    0 = None (Native), 1 = Auto (FSR 4.1.2 / 3.1.6), 2 = FSR 4.1.2 Lite, 3 = FSR 3.1.6.
