@@ -45,9 +45,12 @@ layout(location = 2) in vec3 v_spec;
 layout(location = 3) in float v_fog;
 layout(location = 4) in vec3 v_normal;
 layout(location = 5) in float v_has_normal;
+layout(location = 6) in vec3 v_obj_motion;
 
 layout(location = 0) out vec4 o_color;
 layout(location = 1) out uint o_mat_id;
+// Native FSR pass only: eye-space object motion, masked to the draws that write o_mat_id.
+layout(location = 2) out vec4 o_obj_motion;
 
 bool alpha_compare(uint f, uint a, uint b) {
     if (f == 0u) return false;
@@ -119,6 +122,7 @@ vec3 blackbody_hdr(float heat, bool is_hdr) {
 }
 
 void main() {
+    o_obj_motion = vec4(v_obj_motion, 0.0);
     vec4 c = v_color;
     uint mat_id = 0u;
     if (kSpecClear == 0u) {

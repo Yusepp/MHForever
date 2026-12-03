@@ -264,10 +264,11 @@ struct FrameSlice {
 struct DisplayScratch {
     VkImageResource soft_depth_copy, water_bg_color, water_bg_depth, water_replay_mat;
     VkImageResource hdr_color, mat_id;
+    VkImageResource obj_motion; // native FSR pass: eye-space object displacement to the previous frame
 
     auto images() noexcept {
         return std::array{&soft_depth_copy, &water_bg_color, &water_bg_depth, &water_replay_mat,
-                          &hdr_color, &mat_id};
+                          &hdr_color, &mat_id, &obj_motion};
     }
 };
 
@@ -351,6 +352,7 @@ private:
         return (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & kNonFxaaMask) != 0u;
     }
     bool ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph);
+    bool ensure_obj_motion_target(std::uint32_t pw, std::uint32_t ph);
 
     RenderTarget &ensure_target(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t min_h);
     void apply_state(const gpu::Ge &ge);
@@ -478,7 +480,7 @@ private:
         bool has_blend_const = false;
         float blend_const[4]{};
         bool has_eds3 = false;
-        bool eds3_mrt = false;
+        std::uint32_t eds3_attachments = 0;
         VkBool32 blend_en = VK_FALSE;
         VkColorBlendEquationEXT blend_eq{};
         VkColorComponentFlags write_mask = 0;
@@ -488,6 +490,8 @@ private:
         void reset() noexcept { *this = PassStateCache{}; }
     };
     PassStateCache main_pass_state_{};
+    // While set, HDR GE pipelines carry the object motion attachment (native FSR scene pass).
+    bool obj_motion_pass_ = false;
 
     [[nodiscard]] bool bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w,
                                           std::uint32_t rt_h, bool is_soft_particle, bool hdr_3d,
@@ -875,6 +879,11 @@ private:
     float active_jitter_ndc_[2]{0.0f, 0.0f};
     float active_lod_bias_ = 0.0f;
     float fsr_prev_phase_ = 0.0f;
+    // Object motion: the previous native frame's scene and phase, and the attachment this frame's FSR reads.
+    std::uint64_t native_motion_scene_ = 0;
+    float native_motion_phase_ = 0.0f;
+    bool native_motion_paired_ = false;
+    std::uint32_t fsr_obj_motion_slot_ = 0;
     bool fsr_need_reset_ = true;
     // Native frames reproject FSR history with the camera change since the previous native frame,
     // not with the guest-tick camera motion. Empty reprojection on a native frame resets history.

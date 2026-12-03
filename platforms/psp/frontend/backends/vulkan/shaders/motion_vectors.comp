@@ -20,6 +20,7 @@ struct MotionParams {
     vec4 row1;          // prev_from_curr 3x4 row 1
     vec4 row2;          // prev_from_curr 3x4 row 2
     uvec4 slots;        // x = depth_slot, y = render_w, z = render_h, w = valid_motion (0 or 1)
+    uvec4 obj_slots;    // x = object motion slot (eye-space displacement to the previous frame, 0 = none)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer MotionParamsBuf {
@@ -62,6 +63,8 @@ void main() {
     } else {
         float z = linear_eye_z(p, d);
         vec4 view_curr = vec4(ndc_gl.x * p.proj_info.x * z, ndc_gl.y * p.proj_info.y * z, -z, 1.0);
+        // Moving objects: where this surface was last frame, seen by the current camera.
+        if (p.obj_slots.x != 0u) view_curr.xyz += texelFetch(u_textures[p.obj_slots.x], ip, 0).xyz;
         view_prev = vec3(dot(p.row0, view_curr), dot(p.row1, view_curr), dot(p.row2, view_curr));
     }
 

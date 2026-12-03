@@ -28,6 +28,7 @@ struct DrawTransform {
     vec4 vp_scale;    // x_scale, y_scale, z_scale, one-based sampled skin vertex offset
     vec4 vp_center;   // x_center - off_x, y_center - off_y, z_center, overlay_stretch
     uvec4 pair_info;  // x = older_raw_start, y = newer_raw_start, z = flags, w = floatBitsToUint(max_deform_dist)
+    vec4 mv_prev[3];  // 3x4 affine: this draw's previous-frame eye position from its current one (same camera)
 };
 
 struct GpuVertexOut {
@@ -51,6 +52,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Ou
     GpuVertexOut items[];
 };
 
+// Per output vertex: eye-space object displacement to the previous frame, as packed half floats.
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer OutMotionBuf {
+    uvec2 items[];
+};
+
 layout(push_constant) uniform PlacePush {
     RawVertexBuf raw_verts_old;
     RawVertexBuf raw_verts_new;
@@ -58,6 +64,9 @@ layout(push_constant) uniform PlacePush {
     OutVertexBuf out_verts;
     uint vertex_count;
     float phase;
+    OutMotionBuf out_motion; // written only when motion_on != 0; degenerate vertices are left unwritten
+    float motion_dphase;     // how much further back the previous frame sampled the vertex pairs
+    uint motion_on;
 } pc;
 
 const float kNearW = 1e-4;
@@ -99,6 +108,7 @@ struct ClipVert {
     vec4 spec;
     float fog;
     vec3 vnorm;
+    vec3 motion;
 };
 
 ClipVert mix_clip_vert(ClipVert a, ClipVert b, float t) {
@@ -109,6 +119,7 @@ ClipVert mix_clip_vert(ClipVert a, ClipVert b, float t) {
     o.spec = mix(a.spec, b.spec, t);
     o.fog = mix(a.fog, b.fog, t);
     o.vnorm = mix(a.vnorm, b.vnorm, t);
+    o.motion = mix(a.motion, b.motion, t);
     return o;
 }
 
@@ -132,6 +143,15 @@ GpuVertexOut project_vert(ClipVert cv, DrawTransform tr) {
     o.fog = cv.fog;
     o.normal_oct = pack_oct_normal(cv.vnorm);
     return o;
+}
+
+bool has_motion() {
+    return pc.motion_on != 0u;
+}
+
+void store_vert(uint index, ClipVert cv, DrawTransform tr) {
+    pc.out_verts.items[index] = project_vert(cv, tr);
+    if (has_motion()) pc.out_motion.items[index] = uvec2(packHalf2x16(cv.motion.xy), packHalf2x16(vec2(cv.motion.z, 0.0)));
 }
 
 GpuVertexOut degenerate_vert() {
@@ -184,6 +204,9 @@ void main() {
     for (uint k = 0u; k < 3u; ++k) {
         vec3 eye_p = use_deform ? mix(eye_old[k], eye_new[k], pc.phase) : eye_old[k];
         cv[k].clip = tr.proj * vec4(eye_p, 1.0);
+        // Paired vertices move along their pair; other draws by the draw's own previous-frame transform.
+        cv[k].motion = use_deform ? (eye_new[k] - eye_old[k]) * pc.motion_dphase
+                                  : mul_3x4(tr.mv_prev, eye_p) - eye_p;
         cv[k].uv = rvs[k].uv;
         cv[k].col = unpack_u8x4(rvs[k].color_rgba);
         cv[k].spec = unpack_u8x4(rvs[k].spec_rgba);
@@ -210,9 +233,9 @@ void main() {
     GpuVertexOut deg = degenerate_vert();
 
     if (in0 && in1 && in2) {
-        pc.out_verts.items[out_base + 0u] = project_vert(cv[0], tr);
-        pc.out_verts.items[out_base + 1u] = project_vert(cv[1], tr);
-        pc.out_verts.items[out_base + 2u] = project_vert(cv[2], tr);
+        store_vert(out_base + 0u, cv[0], tr);
+        store_vert(out_base + 1u, cv[1], tr);
+        store_vert(out_base + 2u, cv[2], tr);
         pc.out_verts.items[out_base + 3u] = deg;
         pc.out_verts.items[out_base + 4u] = deg;
         pc.out_verts.items[out_base + 5u] = deg;
@@ -243,9 +266,9 @@ void main() {
     }
 
     if (n >= 3u) {
-        pc.out_verts.items[out_base + 0u] = project_vert(poly[0], tr);
-        pc.out_verts.items[out_base + 1u] = project_vert(poly[1], tr);
-        pc.out_verts.items[out_base + 2u] = project_vert(poly[2], tr);
+        store_vert(out_base + 0u, poly[0], tr);
+        store_vert(out_base + 1u, poly[1], tr);
+        store_vert(out_base + 2u, poly[2], tr);
     } else {
         pc.out_verts.items[out_base + 0u] = deg;
         pc.out_verts.items[out_base + 1u] = deg;
@@ -253,9 +276,9 @@ void main() {
     }
 
     if (n == 4u) {
-        pc.out_verts.items[out_base + 3u] = project_vert(poly[0], tr);
-        pc.out_verts.items[out_base + 4u] = project_vert(poly[2], tr);
-        pc.out_verts.items[out_base + 5u] = project_vert(poly[3], tr);
+        store_vert(out_base + 3u, poly[0], tr);
+        store_vert(out_base + 4u, poly[2], tr);
+        store_vert(out_base + 5u, poly[3], tr);
     } else {
         pc.out_verts.items[out_base + 3u] = deg;
         pc.out_verts.items[out_base + 4u] = deg;

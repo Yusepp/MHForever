@@ -70,8 +70,9 @@ struct alignas(16) MotionVectorParams {
     float row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
     float row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
     std::uint32_t slots[4]{}; // x = depth_slot, y = render_w, z = render_h, w = valid_motion
+    std::uint32_t obj_slots[4]{}; // x = object motion slot (eye-space displacement to the previous frame, 0 = none)
 };
-static_assert(sizeof(MotionVectorParams) == 112);
+static_assert(sizeof(MotionVectorParams) == 128);
 
 class VkUpscaler {
 public:

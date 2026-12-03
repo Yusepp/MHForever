@@ -21,9 +21,16 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Dr
     DrawParams items[];
 };
 
+// Per vertex of the placed native stream: eye-space object displacement to the previous frame (packed halves).
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer MotionBuf {
+    uvec2 items[];
+};
+
 layout(push_constant) uniform DrawPush {
     DrawParamsBuf params;
     uint draw_idx;
+    uint motion_on;
+    MotionBuf motion;
 } pc;
 
 layout(location = 0) in vec4 a_pos;   // x, y in PSP pixels, z 0..65535, 1/w
@@ -39,6 +46,7 @@ layout(location = 2) out vec3 v_spec;
 layout(location = 3) out float v_fog;
 layout(location = 4) out vec3 v_normal;
 layout(location = 5) out float v_has_normal;
+layout(location = 6) out vec3 v_obj_motion;
 
 vec3 unpack_oct_normal(uint packed) {
     vec2 oct = unpackSnorm2x16(packed);
@@ -60,6 +68,11 @@ void main() {
     v_color = a_color;
     v_spec = a_spec.rgb;
     v_fog = a_fog;
+    v_obj_motion = vec3(0.0);
+    if (pc.motion_on != 0u) {
+        uvec2 m = pc.motion.items[gl_VertexIndex];
+        v_obj_motion = vec3(unpackHalf2x16(m.x), unpackHalf2x16(m.y).x);
+    }
     if (a_normal_oct != 0u) {
         v_normal = unpack_oct_normal(a_normal_oct);
         v_has_normal = 1.0;

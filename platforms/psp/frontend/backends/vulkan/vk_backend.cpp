@@ -452,6 +452,19 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph) {
     return images.hdr_color.bindless_slot != 0 && images.mat_id.view != VK_NULL_HANDLE;
 }
 
+bool VkBackend::ensure_obj_motion_target(std::uint32_t pw, std::uint32_t ph) {
+    auto &motion = scratch().obj_motion;
+    if (motion.image == VK_NULL_HANDLE || motion.width != pw || motion.height != ph) {
+        retire_image(motion);
+        if (!motion.create(ctx_, &descriptors_, pw, ph, pipelines_.obj_motion_format,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT)) {
+            return false;
+        }
+    }
+    return motion.bindless_slot != 0;
+}
+
 void VkBackend::transition_resource(VkImageResource &res, VkImageLayout new_layout,
                                     VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
     if (res.image == VK_NULL_HANDLE || res.layout == new_layout) return;
@@ -1145,6 +1158,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     pkey.spec_alpha_test = (alpha_test || is_water_mat) ? 1u : 0u;
     pkey.spec_zrange = zrange ? 1u : 0u;
     pkey.hdr_3d = hdr_3d ? 1u : 0u;
+    pkey.obj_motion = hdr_3d && obj_motion_pass_ && !reflection_replay ? 1u : 0u;
 
     VkBool32 blend_en = VK_FALSE;
     VkColorBlendEquationEXT blend_eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
@@ -1279,27 +1293,29 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
         cache.has_blend_const = true;
     }
     if (ctx_.caps.extended_dynamic_state3) {
-        const std::uint32_t att_n = hdr_3d ? 2u : 1u;
-        const bool mrt_changed = !cache.has_eds3 || (hdr_3d != cache.eds3_mrt);
+        const std::uint32_t att_n = hdr_3d ? (pkey.obj_motion ? 3u : 2u) : 1u;
+        const bool mrt_changed = !cache.has_eds3 || att_n != cache.eds3_attachments;
         if (mrt_changed || blend_en != cache.blend_en) {
-            const VkBool32 bens[2] = {blend_en, VK_FALSE};
+            const VkBool32 bens[3] = {blend_en, VK_FALSE, VK_FALSE};
             vkCmdSetColorBlendEnableEXT(cmd, 0, att_n, bens);
             cache.blend_en = blend_en;
         }
         if (mrt_changed || std::memcmp(&blend_eq, &cache.blend_eq, sizeof(blend_eq)) != 0) {
             const VkColorBlendEquationEXT id_eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
                                                 VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
-            const VkColorBlendEquationEXT eqs[2] = {blend_eq, id_eq};
+            const VkColorBlendEquationEXT eqs[3] = {blend_eq, id_eq, id_eq};
             vkCmdSetColorBlendEquationEXT(cmd, 0, att_n, eqs);
             cache.blend_eq = blend_eq;
         }
         if (mrt_changed || write_mask != cache.write_mask || (hdr_3d && mat_write_mask != cache.mat_write_mask)) {
-            const VkColorComponentFlags masks[2] = {write_mask, mat_write_mask};
+            const VkColorComponentFlags motion_mask = mat_write_mask != 0u ? (VK_COLOR_COMPONENT_R_BIT |
+                VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT) : 0u;
+            const VkColorComponentFlags masks[3] = {write_mask, mat_write_mask, motion_mask};
             vkCmdSetColorWriteMaskEXT(cmd, 0, att_n, masks);
             cache.write_mask = write_mask;
             cache.mat_write_mask = mat_write_mask;
         }
-        cache.eds3_mrt = hdr_3d;
+        cache.eds3_attachments = att_n;
         cache.has_eds3 = true;
     }
     return true;
@@ -3949,6 +3965,12 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                 mvp.row1[0] = prev_from_curr[1]; mvp.row1[1] = prev_from_curr[5]; mvp.row1[2] = prev_from_curr[9];  mvp.row1[3] = prev_from_curr[13];
                 mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
                 valid_mv = true;
+                auto &obj_motion = scratch().obj_motion;
+                if (fsr_obj_motion_slot_ != 0u && obj_motion.bindless_slot == fsr_obj_motion_slot_) {
+                    transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    mvp.obj_slots[0] = fsr_obj_motion_slot_;
+                }
             }
         } else if (!reset_history) {
             const float dt_phase = (scene_phase > 0.0f)
@@ -4260,6 +4282,19 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     }
     interp_rt_.address = blend_older_.shown_addr;
 
+    // FSR object motion: how much further back toward the previous scene the last native frame drew the paired
+    // objects. Frames of one scene differ by their phases; the next scene adds one whole step.
+    const bool want_obj_motion = native && use_fsr && native_prev_from_curr_.has_value();
+    float obj_motion_dphase = 0.0f;
+    if (want_obj_motion && native_back > 0.0f && native_motion_paired_) {
+        const std::uint64_t scenes = blend_older_.scene - native_motion_scene_;
+        if (scenes <= 1u)
+            obj_motion_dphase = std::clamp(phase + static_cast<float>(scenes) - native_motion_phase_, 0.0f, 1.0f);
+    }
+    native_motion_scene_ = blend_older_.scene;
+    native_motion_phase_ = phase;
+    native_motion_paired_ = native && native_back > 0.0f;
+
     float fsr_jx = 0.0f, fsr_jy = 0.0f;
     if (use_fsr) {
         upscaler_.jitter_offset(fsr_jitter_idx_++, fsr_render_w, disp_w, fsr_jx, fsr_jy);
@@ -4331,6 +4366,8 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         std::copy_n(cached_cam_mv, 12, tr.mv_old);
         std::copy_n(cached_cam_mv, 12, tr.mv_new);
     };
+    float identity_3x4[12];
+    pack_3x4(interpolation::identity(), identity_3x4);
 
     // Capture the EXACT interpolated world->view matrix & projection that `place_v2.comp` actually uses
     // to rasterize the terrain into `interp_rt_.depth` (eliminates any phase=0 vs phase>0 camera desync!).
@@ -4355,6 +4392,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
 
         const auto &older = blend_older_.summaries[i];
         vk::DrawTransform &tr = transforms[i];
+        std::copy_n(identity_3x4, 12, tr.mv_prev);
         interpolation::Matrix used_world_to_eye = older.view;
         interpolation::Matrix used_world_to_eye_new = older.view;
         bool used_has_new = false;
@@ -4380,6 +4418,18 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 used_world_to_eye = interpolation::multiply(cam_rt, object);
                 pack_3x4(used_world_to_eye, tr.mv_old);
                 pack_3x4(used_world_to_eye, tr.mv_new);
+                interpolation::Matrix eye_to_world{};
+                if (obj_motion_dphase > 0.0f && interpolation::affine_inverse(used_world_to_eye, eye_to_world)) {
+                    // The same object one frame earlier, under the current camera.
+                    const float back_prev = native_back + obj_motion_dphase;
+                    const auto object_prev = pd.has_rigid
+                        ? interpolation::multiply(interpolation::rigid_at(pd.rm, back_prev), older.view)
+                        : interpolation::multiply(
+                              interpolation::blend_affine(pd.eye_old, pd.eye_new, std::min(back_prev, 1.0f)),
+                              pd.inv_world_old);
+                    pack_3x4(interpolation::multiply(interpolation::multiply(cam_rt, object_prev), eye_to_world),
+                             tr.mv_prev);
+                }
             } else if (use_camera) {
                 copy_camera_view(tr);
             } else {
@@ -4498,7 +4548,8 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
     interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.addr, new_addr, tslice.address, raw_count,
-                                    native_back > 0.0f ? native_back : scene_phase);
+                                    native_back > 0.0f ? native_back : scene_phase, want_obj_motion,
+                                    obj_motion_dphase);
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
     f.placement_output = placement_slot;
@@ -4672,7 +4723,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
-    std::array<VkRenderingAttachmentInfo, 2> color_atts{};
+    const bool obj_motion = want_obj_motion && pass_hdr && ensure_obj_motion_target(pw, ph);
+    fsr_obj_motion_slot_ = obj_motion ? images.obj_motion.bindless_slot : 0u;
+    std::array<VkRenderingAttachmentInfo, 3> color_atts{};
     color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -4684,6 +4737,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     color_atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     color_atts[1].clearValue.color.uint32[0] = 0u;
+
+    color_atts[2] = color_atts[1];
+    color_atts[2].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
 
     VkRenderingAttachmentInfo depth_att{};
     depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -4702,13 +4758,24 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         color_atts[0].imageView = images.hdr_color.view;
         color_atts[1].imageView = images.mat_id.view;
         depth_att.imageView = interp_rt_.depth.view;
+        if (obj_motion) {
+            transition_resource(images.obj_motion, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            color_atts[2].imageView = images.obj_motion.view;
+        }
     } else {
         color_atts[0].imageView = interp_rt_.color.view;
         depth_att.imageView = interp_rt_.depth.view;
     }
 
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {pw, ph}}, 1, 0,
-                       pass_hdr ? 2u : 1u, color_atts.data(), &depth_att, nullptr};
+                       pass_hdr ? (obj_motion ? 3u : 2u) : 1u, color_atts.data(), &depth_att, nullptr};
+    struct ObjMotionPass {
+        bool &flag;
+        ~ObjMotionPass() { flag = false; }
+    } obj_motion_scope{obj_motion_pass_};
+    obj_motion_pass_ = obj_motion;
     sync_rendering_attachments(recording_cmd());
     vkCmdBeginRendering(recording_cmd(), &ri);
 
@@ -4796,6 +4863,10 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             first_vertex = rb.v_offset;
         }
         vk::DrawPush push{params_addr, 0u};
+        if (rb.use_gpu_raw && obj_motion_pass_ && !reflection_replay) {
+            push.motion_on = 1u;
+            push.motion_addr = interpolator_.out_motion_address(placement_slot);
+        }
         vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
         vkCmdDraw(recording_cmd(), draw_vcount, 1, first_vertex, 0);
@@ -4857,6 +4928,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         reflection_depth.imageView = images.water_bg_depth.view;
         reflection_depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         auto reflection_pass = ri;
+        reflection_pass.colorAttachmentCount = pass_hdr ? 2u : 1u; // replay pipelines carry no object motion
         reflection_pass.renderArea = {{0, 0}, {rw, rh}};
         reflection_pass.pColorAttachments = reflection_colors.data();
         reflection_pass.pDepthAttachment = &reflection_depth;
@@ -4937,6 +5009,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             interp_depth_snapped = true;
             color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            color_atts[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             sync_rendering_attachments(recording_cmd());
             vkCmdBeginRendering(recording_cmd(), &ri);
@@ -4958,6 +5031,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 timed_water = true;
                 color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                color_atts[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 sync_rendering_attachments(recording_cmd());
                 vkCmdBeginRendering(recording_cmd(), &ri);
@@ -5017,6 +5091,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                     }
                     // The 2D HUD draws into the single RGBA8 target.
                     pass_hdr = false;
+                    obj_motion_pass_ = false;
                     ri.colorAttachmentCount = 1u;
                     if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
                                                         scene_phase, fsr_jx, fsr_jy, fsr_need_reset_)) {

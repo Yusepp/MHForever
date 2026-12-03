@@ -193,7 +193,7 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     VkPipelineDepthStencilStateCreateInfo dss{};
     dss.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
 
-    std::array<VkPipelineColorBlendAttachmentState, 2> atts{};
+    std::array<VkPipelineColorBlendAttachmentState, 3> atts{};
     atts[0].blendEnable = key.blend_enable ? VK_TRUE : VK_FALSE;
     atts[0].srcColorBlendFactor = static_cast<VkBlendFactor>(key.src_factor);
     atts[0].dstColorBlendFactor = static_cast<VkBlendFactor>(key.dst_factor);
@@ -211,8 +211,12 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     atts[1].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     atts[1].alphaBlendOp = VK_BLEND_OP_ADD;
     atts[1].colorWriteMask = key.mat_write ? VK_COLOR_COMPONENT_R_BIT : 0u;
+    // Attachment 2 (obj_motion): eye-space object motion for FSR, written by the same surfaces as the material.
+    atts[2] = atts[1];
+    atts[2].colorWriteMask = key.mat_write ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT) : 0u;
 
-    const std::uint32_t att_count = key.hdr_3d ? 2u : 1u;
+    const std::uint32_t att_count = key.hdr_3d ? (key.obj_motion ? 3u : 2u) : 1u;
     VkPipelineColorBlendStateCreateInfo cb{};
     cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     cb.attachmentCount = att_count;
@@ -234,7 +238,8 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
                                         static_cast<std::uint32_t>(dyn.size()), dyn.data()};
 
-    const std::array<VkFormat, 2> color_fmts = {key.hdr_3d ? hdr_color_format : color_format, mat_id_format};
+    const std::array<VkFormat, 3> color_fmts = {key.hdr_3d ? hdr_color_format : color_format, mat_id_format,
+                                                obj_motion_format};
     VkPipelineRenderingCreateInfo rci{};
     rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rci.colorAttachmentCount = att_count;

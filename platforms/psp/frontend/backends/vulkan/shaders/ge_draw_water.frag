@@ -69,9 +69,12 @@ layout(location = 2) in vec3 v_spec;
 layout(location = 3) in float v_fog;
 layout(location = 4) in vec3 v_normal;
 layout(location = 5) in float v_has_normal;
+layout(location = 6) in vec3 v_obj_motion;
 
 layout(location = 0) out vec4 o_color;
 layout(location = 1) out uint o_mat_id;
+// Native FSR pass only: eye-space object motion, masked to the draws that write o_mat_id.
+layout(location = 2) out vec4 o_obj_motion;
 
 vec3 srgb_to_linear(vec3 c) {
     vec3 a = max(c, vec3(0.0));
@@ -169,6 +172,7 @@ bool alpha_compare(uint f, uint a, uint b) {
 const float kSkyReflection = 0.8;
 
 void main() {
+    o_obj_motion = vec4(v_obj_motion, 0.0);
     DrawParams p = pc.params.items[pc.draw_idx];
     uint mat_id = p.pbr_slots.w & 0xFu;
     bool shallow = (p.pbr_slots.z & 1u) != 0u;

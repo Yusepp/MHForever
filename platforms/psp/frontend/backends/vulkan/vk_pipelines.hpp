@@ -67,7 +67,10 @@ struct BlurPush {
 struct DrawPush {
     VkDeviceAddress params_addr{0};
     std::uint32_t draw_idx{0};
+    std::uint32_t motion_on{0};
+    VkDeviceAddress motion_addr{0}; // per-vertex object motion from place_v2, read when motion_on != 0
 };
+static_assert(sizeof(DrawPush) == 24);
 
 // Key for GE pipeline lookup. With EDS3 enabled, blend/mask fields are zeroed so at most ~12 pipelines exist total.
 struct GePipelineKey {
@@ -76,6 +79,7 @@ struct GePipelineKey {
     std::uint8_t spec_alpha_test{1};
     std::uint8_t spec_zrange{0};
     std::uint8_t hdr_3d{0};
+    std::uint8_t obj_motion{0}; // hdr_3d pass with a third (object motion) attachment
     std::uint8_t mat_write{1};
     std::uint8_t is_water{0};
     std::uint8_t spec_proc_mat{0};
@@ -91,6 +95,7 @@ struct GePipelineKey {
                                         (static_cast<std::uint64_t>(spec_textured & 1u) << 1u) |
                                         (static_cast<std::uint64_t>(spec_alpha_test & 1u) << 2u) |
                                         (static_cast<std::uint64_t>(spec_zrange & 1u) << 3u) |
+                                        (static_cast<std::uint64_t>(obj_motion & 1u) << 4u) |
                                         (static_cast<std::uint64_t>(hdr_3d & 1u) << 5u) |
                                         (static_cast<std::uint64_t>(mat_write & 1u) << 6u) |
                                         (static_cast<std::uint64_t>(is_water & 1u) << 7u);
@@ -117,6 +122,7 @@ struct Pipelines {
     // RGBA16F preserves destination alpha (needed for PSP DST_ALPHA / ONE_MINUS_DST_ALPHA cave-entrance masks).
     VkFormat hdr_color_format = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkFormat mat_id_format = VK_FORMAT_R8_UINT;
+    VkFormat obj_motion_format = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkFormat gbuf_format = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
 
