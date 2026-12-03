@@ -48,7 +48,6 @@ struct DisplayList {
     bool done{};
     std::uint64_t queued_flip{};
     std::shared_ptr<const std::vector<gpu::DrawCommandTag>> tags;
-    std::shared_ptr<const std::vector<gpu::BoneCommandTag>> bone_tags;
 };
 
 // A signal or finish raised by a list, waiting to be delivered to the game.
@@ -81,7 +80,6 @@ struct GeState {
     std::uint64_t tag_source{};
     std::uint32_t tagged_enqueue_caller{};
     std::vector<gpu::DrawCommandTag> draw_tags;
-    std::vector<gpu::BoneCommandTag> bone_tags;
     std::deque<int> queue; // lists not finished yet, in execution order
     std::vector<GeEvent> events;
     int next_list{1};
@@ -118,9 +116,7 @@ struct GeState {
         std::vector<GeEvent> raised;
         const auto result = renderer().run(list.pc, list.stall, [&](bool finish, std::uint32_t value) {
             raised.push_back({list.callback, finish, value, list.pc});
-        }, list.tags ? std::span<const gpu::DrawCommandTag>(*list.tags) : std::span<const gpu::DrawCommandTag>{},
-           list.bone_tags ? std::span<const gpu::BoneCommandTag>(*list.bone_tags)
-                          : std::span<const gpu::BoneCommandTag>{});
+        }, list.tags ? std::span<const gpu::DrawCommandTag>(*list.tags) : std::span<const gpu::DrawCommandTag>{});
         if (backend && list.tags && result.ended) backend->world_list_completed(list.queued_flip);
         hle::perf().ge_us += rt->now_us() - started;
         lock.lock();
@@ -334,15 +330,6 @@ void enqueue(Runtime &rt, Context &ctx, bool head) {
                 list.tags = std::make_shared<const std::vector<gpu::DrawCommandTag>>(s.draw_tags);
             s.draw_tags.clear();
         }
-        if (s.tagged_enqueue_caller == ctx.gpr[31] && s.tag_source == list.queued_flip && !s.bone_tags.empty()) {
-            std::sort(s.bone_tags.begin(), s.bone_tags.end(),
-                      [](const auto &a, const auto &b) { return a.address < b.address; });
-            const auto duplicate = std::adjacent_find(s.bone_tags.begin(), s.bone_tags.end(),
-                [](const auto &a, const auto &b) { return a.address == b.address; });
-            if (duplicate == s.bone_tags.end())
-                list.bone_tags = std::make_shared<const std::vector<gpu::BoneCommandTag>>(s.bone_tags);
-            s.bone_tags.clear();
-        }
         s.lists[id] = list;
         // A list added at the head runs next, but never interrupts the one already being drawn.
         if (head && s.queue.size() > 1) s.queue.insert(s.queue.begin() + 1, id);
@@ -471,26 +458,8 @@ void tag_gpu_draw_commands(Runtime &rt, std::uint64_t source, std::uint32_t enqu
         state.tag_source = source;
         state.tagged_enqueue_caller = enqueue_caller;
         state.draw_tags.clear();
-        state.bone_tags.clear();
     }
     if (state.draw_tags.size() < 256u) state.draw_tags.push_back({begin, end, tag});
-}
-
-void tag_gpu_bone_commands(Runtime &rt, std::uint64_t source, std::uint32_t enqueue_caller,
-                           std::uint32_t address, std::uint64_t actor, std::uint64_t draw_tag, unsigned slot,
-                           unsigned group_index, unsigned group_size, std::uint8_t node,
-                           const std::array<std::uint32_t, 12> &words) {
-    auto &state = ge(rt);
-    if (!state.backend_active.load(std::memory_order_relaxed) || !actor || !draw_tag || slot >= 8u ||
-        group_size == 0u || group_size > 8u || group_index >= group_size) return;
-    if (state.tag_source != source) {
-        state.tag_source = source;
-        state.tagged_enqueue_caller = enqueue_caller;
-        state.draw_tags.clear();
-        state.bone_tags.clear();
-    }
-    if (state.bone_tags.size() < 512u)
-        state.bone_tags.push_back({address, actor, draw_tag, slot, node, words});
 }
 
 bool gpu_backend_active(Runtime &rt) { return ge(rt).backend_active.load(); }

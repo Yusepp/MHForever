@@ -151,7 +151,6 @@ struct LiveSettings {
     SemanticSceneFrame semantic_frame{};
     SceneCamera scene_camera{};
     std::array<RenderCameraInput, 3> render_cameras{};
-    std::array<RenderActorRoot, 3> render_actor_roots{};
 };
 
 namespace gpu_common {

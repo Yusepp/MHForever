@@ -26,13 +26,6 @@ struct Matrix44 {
     std::array<float, 16> m{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 };
 
-struct WorldSkinVertex {
-    std::array<float, 3> position{}, normal{};
-};
-
-[[nodiscard]] WorldSkinVertex skin_world_vertex(const SkinVertexInput &input, const Matrix43 &world,
-                                               const std::array<const Matrix43 *, 8> &bones);
-
 struct Vertex {
     float x{}, y{}, z{}, w{1};  // clip space (or screen space in through mode)
     float u{}, v{};             // texture coordinates (normalized, or texels in through mode)
@@ -62,7 +55,7 @@ public:
     };
     // Executes commands from `pc` until END or until `stall` (0 = none) is reached.
     ListResult run(std::uint32_t pc, std::uint32_t stall, const ListEvent &on_event,
-                   std::span<const DrawCommandTag> tags = {}, std::span<const BoneCommandTag> bone_tags = {});
+                   std::span<const DrawCommandTag> tags = {});
 
     // Statistics for logs and tests.
     struct Stats {
@@ -250,16 +243,11 @@ private:
     static constexpr std::uint32_t kMaxLayers = 256u;
     std::vector<std::uint32_t> call_stack_;
     std::span<const DrawCommandTag> command_tags_;
-    std::span<const BoneCommandTag> bone_tags_;
-    const BoneCommandTag *bone_upload_{};
-    std::array<const BoneCommandTag *, 8> verified_bones_{};
     std::vector<std::uint64_t> call_tags_;
     std::uint64_t active_draw_tag_{};
     [[nodiscard]] std::uint64_t draw_tag_at(std::uint32_t pc) const;
     std::array<std::uint32_t, 256> clut_{};
     std::vector<Vertex> verts_; // draw_primitive's vertices, kept between draws so that a draw allocates nothing
-    std::vector<SkinVertexInput> skin_inputs_;
-    bool skin_draw_active_{};
     std::uint64_t state_generation_{1};
     Stats stats_;
 };

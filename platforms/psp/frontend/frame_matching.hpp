@@ -29,9 +29,6 @@ struct DrawSummary {
     std::uint8_t primitive{};
     std::uint32_t target{}; // the framebuffer drawn into
     std::uint64_t actor_tag{}; // Optional RT64-style deterministic actor/object tag (0 = heuristic fallback)
-    std::uint64_t skin_actor{};
-    std::array<std::uint8_t, 8> skin_nodes{};
-    unsigned skin_slots{};
     std::uint64_t key_hash{};
     std::array<float, 3> eye_translation{}; // the translation of view times world
     // The sum of the world positions of the draw's 3D triangles' points, and how many: where its geometry is. Instances

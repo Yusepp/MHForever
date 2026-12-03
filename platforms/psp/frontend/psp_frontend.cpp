@@ -592,12 +592,6 @@ void Frontend::set_render_camera(const RenderCameraInput &camera) {
     inputs[camera.flip % inputs.size()] = camera;
 }
 
-void Frontend::set_render_actor_root(const RenderActorRoot &root) {
-    std::lock_guard<std::mutex> lock(impl_->live.semantic_mutex);
-    auto &roots = impl_->live.render_actor_roots;
-    roots[root.flip % roots.size()] = root;
-}
-
 void Frontend::set_semantic_frame(const SemanticSceneFrame &frame) {
     std::lock_guard<std::mutex> lock(impl_->live.semantic_mutex);
     impl_->live.semantic_frame = frame;

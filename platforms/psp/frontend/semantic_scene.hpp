@@ -161,22 +161,4 @@ struct RenderCameraInput {
     bool has_look_at{};
 };
 
-class RenderActorPose {
-public:
-    using Bone = std::array<float, 12>;
-    virtual ~RenderActorPose() = default;
-    [[nodiscard]] virtual bool sample(float phase, std::span<const std::uint8_t> nodes,
-                                     std::span<Bone> matrices) const = 0;
-};
-
-struct RenderActorRoot {
-    std::uint64_t flip{};
-    std::uint64_t actor{};
-    std::uint64_t draw_tag{}; // Authoritative world draw scope, including equipment.
-    std::uint16_t area{};
-    bool on_collision_ground{};
-    std::array<float, 3> position{};
-    std::shared_ptr<const RenderActorPose> pose;
-};
-
 } // namespace mhf::psp

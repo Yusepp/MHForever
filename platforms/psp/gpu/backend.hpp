@@ -19,20 +19,6 @@ struct DrawCommandTag {
     std::uint64_t tag{};
 };
 
-struct BoneCommandTag {
-    std::uint32_t address{};
-    std::uint64_t actor{}, draw_tag{};
-    unsigned slot{};
-    std::uint8_t node{};
-    std::array<std::uint32_t, 12> words{};
-};
-
-struct SkinVertexInput {
-    std::array<float, 3> position{}, normal{};
-    std::array<float, 8> weights{};
-    bool has_normal{};
-};
-
 class Ge;
 struct Vertex;
 
@@ -49,9 +35,6 @@ struct DrawInfo {
     bool clear{};   // clear mode
     bool skip_interp{}; // RT64-style SkipAll flag: snap cleanly on cuts, teleports, or spawns
     std::uint64_t actor_tag{}; // Optional deterministic object/actor ID (0 = heuristic matching)
-    std::uint64_t skin_actor{}; // Owner verified against the active bone uploads.
-    std::array<std::uint8_t, 8> skin_nodes{};
-    unsigned skin_slots{};
     std::uint32_t target{}; // the framebuffer drawn into (its offset in VRAM)
     std::array<float, 12> world{}, view{};
     std::array<float, 16> projection{};
@@ -73,12 +56,6 @@ public:
         (void)b;
         (void)c;
     }
-    virtual void triangle_unclipped_skin(const Ge &ge, const Vertex &a, const Vertex &b, const Vertex &c,
-                                         const std::array<const SkinVertexInput *, 3> &skin) {
-        (void)skin;
-        triangle_unclipped(ge, a, b, c);
-    }
-    [[nodiscard]] virtual bool wants_skin_inputs() const { return false; }
     // A drawing command starts (called even when nothing of it reaches the screen).
     virtual void draw_started(const DrawInfo &draw) { (void)draw; }
     // Axis-aligned rectangle between two corners; color, depth and fog come from `b`.
