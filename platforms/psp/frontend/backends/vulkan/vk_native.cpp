@@ -336,7 +336,7 @@ bool VkBackend::activate_native_scene() {
     if (!ready) {
         blend_newer_.clear();
         native_camera_window_.reset();
-        if (ready_displays_.empty() && last_shown_slot_ != 0)
+        if (last_shown_slot_ != 0)
             present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
                              {SampleKind::Guest, last_shown_scene_});
         return false;
@@ -432,25 +432,6 @@ bool VkBackend::activate_native_scene() {
     return true;
 }
 
-const char *VkBackend::guest_recording_blocker() const {
-    // A published scene holds immutable texture leases and rejects RTT/killcam inputs.
-    // The guest may still own the next signal for staging, readback or retired resources.
-    if (!native_keep_guest_recording_ || !native_camera_capture_ || pacer_.decoupled()) return "mode";
-    if (const char *reason = frames_[frame_slot_].ordered_submit_reason) return reason;
-    if (pending_vram_rb_.active && pending_vram_rb_.timeline_value > ctx_.graphics_timeline_value) return "readback";
-    if (cur_snap_.unblendable || deferred_display_ || !ready_displays_.empty() || pending_present_) return "guest_fallback";
-    if (swapchain_dirty_ || test_texture_trim_pending_ || test_pack_trim_pending_) return "maintenance";
-    if ((lighting_.ready() && !native_lighting_) ||
-        (sun_shadows_.ready() && !native_shadows_.sun.ready()) ||
-        (rt_shadows_.ready() && !native_shadows_.rt.ready())) return "shared_effects";
-    if (live_->fsr_mode.load(std::memory_order_relaxed) != 0 ||
-        live_->snap_request_frame.load(std::memory_order_relaxed) != 0) return "post_settings";
-    if (overlay_) {
-        std::lock_guard lock(overlay_->mutex);
-        if (overlay_->visible && overlay_->continuous) return "menu_blur";
-    }
-    return nullptr;
-}
 
 void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) {
     if (!native_camera_window_ || now >= native_camera_window_->expires || now < present_retry_ ||
@@ -542,32 +523,14 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     auto &native_frame = native_frames_[native_frame_slot_];
     const auto previous_use = native_frame.timeline_value;
     if (native_frame.cmd != VK_NULL_HANDLE) {
-        // Phase zero may write the shared killcam capture. Leave it on the ordered path.
-        const bool guest_open = frames_[frame_slot_].recording;
-        preserving_guest_recording_ = guest_open && recording_on_native_worker_ && phase > 0.0f &&
-                                      native_raw_.buf != VK_NULL_HANDLE && !blend_older_.raw_verts.empty() &&
-                                      !blend_older_.unblendable && !guest_recording_blocker();
-        if (!preserving_guest_recording_) {
-            submit_recorded_without_present();
-            if (graphics_failed_) return;
-        }
+        submit_recorded_without_present();
+        if (graphics_failed_) return;
         recording_native_ = true;
     }
-    const bool guest_had_water = main_has_water_;
-    const std::array guest_jitter{active_jitter_ndc_[0], active_jitter_ndc_[1]};
-    const float guest_lod_bias = active_lod_bias_;
-    if (preserving_guest_recording_) main_has_water_ = false;
     const bool rendered = render_scene_sample(phase, true, &sample);
-    if (preserving_guest_recording_) {
-        main_has_water_ = guest_had_water;
-        active_jitter_ndc_[0] = guest_jitter[0];
-        active_jitter_ndc_[1] = guest_jitter[1];
-        active_lod_bias_ = guest_lod_bias;
-    }
     if (recording_native_) {
         submit_recorded_without_present();
         recording_native_ = false;
-        preserving_guest_recording_ = false;
         if (native_frames_[1].cmd && native_frame.timeline_value != previous_use) native_frame_slot_ ^= 1u;
     }
     if (rendered) {
@@ -730,27 +693,16 @@ void VkBackend::trace_native_object_motion(const NativeRenderSample &sample) con
 bool VkBackend::try_yield_vertex_decode() {
     // Let one handoff render the active capture without starving pending preparation.
     if (!native_ge_yield_due_ || !native_retain_scene_ || !native_camera_window_ ||
-        (native_scene_pending_ && (native_scene_pending_->used_active_handoff || !ready_displays_.empty())) ||
+        (native_scene_pending_ && native_scene_pending_->used_active_handoff) ||
         !native_worker_has_scene() || graphics_failed_ || swapchain_dirty_ ||
         test_pack_trim_pending_ || test_texture_trim_pending_ ||
         (!batch_.empty() && setup_.self_sampled) || (lighting_.ready() && !native_lighting_)) return false;
-    if (native_ge_idle_yield_ && !native_keep_guest_recording_ && frames_[frame_slot_].recording) return false;
 
     const auto now = std::chrono::steady_clock::now();
     if (now < *native_ge_yield_due_ || now < present_retry_ || now >= native_camera_window_->expires) return false;
     // Throttle host polling while the guest still owns the mutex.
     native_ge_yield_due_ = now + std::chrono::microseconds(500);
     if (!gpu_frame_slot_ready(true)) return false;
-    if (native_ge_idle_yield_ && frames_[frame_slot_].recording) {
-        if (const char *blocker = guest_recording_blocker()) {
-            if (native_keep_guest_recording_ && pace_trace_ && guest_recording_trace_scene_ != frame_number_) {
-                guest_recording_trace_scene_ = frame_number_;
-                std::fprintf(stderr, "[vk][native-guest-open-blocked] scene=%llu reason=%s\n",
-                             static_cast<unsigned long long>(frame_number_), blocker);
-            }
-            return false;
-        }
-    }
     const auto [width, height] = window_size();
     if (width <= 0 || height <= 0 || static_cast<std::uint32_t>(width) != swapchain_.extent.width ||
         static_cast<std::uint32_t>(height) != swapchain_.extent.height) return false;
@@ -812,17 +764,8 @@ void VkBackend::end_list_recording() {
     }
 }
 
-bool VkBackend::holds_guest_fallback() const noexcept {
-    if (!native_defer_guest_post_ || ready_displays_.empty() ||
-        !std::ranges::all_of(ready_displays_, &DeferredDisplay::native_trial)) return false;
-    const auto scene = ready_displays_.back().frame + 1u;
-    return (native_scene_pending_ && blend_newer_.scene == scene) ||
-           (native_camera_window_ && blend_older_.scene == scene);
-}
-
 bool VkBackend::native_worker_has_scene() const noexcept {
-    return (native_scene_pending_ || native_camera_window_) && !deferred_display_ &&
-           (ready_displays_.empty() || holds_guest_fallback()) && !pending_present_;
+    return (native_scene_pending_ || native_camera_window_) && !pending_present_;
 }
 
 void VkBackend::native_render_worker_main(std::stop_token stop) {

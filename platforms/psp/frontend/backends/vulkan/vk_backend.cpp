@@ -68,9 +68,6 @@ bool VkBackend::init() {
     if (const char *stall_env = std::getenv("MHF_TEST_GPU_STALL_MS")) {
         test_gpu_stall_ms_ = std::clamp(std::atoi(stall_env), 0, 2000);
     }
-    if (const char *v = std::getenv("MHF_DEFER_BUSY_DISPLAY")) {
-        defer_busy_display_ = v[0] == '1';
-    }
     // Native render clock: on unless MHF_NATIVE_RENDER=0. Frame Gen Off selects it at runtime.
     if (const char *v = std::getenv("MHF_NATIVE_RENDER")) native_camera_probe_ = v[0] != '0';
     if (native_camera_probe_) {
@@ -137,13 +134,8 @@ bool VkBackend::init() {
         if (const char *v = std::getenv("MHF_NATIVE_GUEST_LIGHTING")) native_guest_lighting_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_OBJECT_BLEND")) native_object_blend_ = v[0] != '0';
         if (const char *v = std::getenv("MHF_NATIVE_DISPLAY_SAMPLING")) native_display_sampling_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_GE_IDLE_YIELD")) native_ge_idle_yield_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_SPLIT_GUEST_SLOT")) native_split_guest_slot_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_KEEP_GUEST_RECORDING"))
-            native_keep_guest_recording_ = native_split_guest_slot_ && v[0] == '1';
         native_pass_timing_ = trace_enabled("passes");
         native_lighting_timing_ = trace_enabled("lighting");
-        if (const char *v = std::getenv("MHF_NATIVE_DEFER_GUEST_POST")) native_defer_guest_post_ = v[0] == '1';
         native_pass_timing_ |= native_lighting_timing_;
         if (frame_trace_ || native_pass_timing_) {
             std::uint32_t count = 0;
@@ -306,8 +298,6 @@ void VkBackend::retire_image(VkImageResource &res) {
     // Frame-gen snapshots (blend_older_ / blend_newer_) hold bindless texture slots across up to
     // Keep retired images alive across in-flight decoupled renders safely.
     const std::uint64_t margin = pacer_.decoupled() ? 24u : 7u;
-    if (native_keep_guest_recording_ && !recording_native_ && recording_frame().recording)
-        recording_frame().ordered_submit_reason = "image_retirement";
     const std::uint64_t retire_at = ctx_.graphics_timeline_value + margin;
     if (res.bindless_slot != 0) {
         if (res.bindless_slot == last_shown_slot_) last_shown_slot_ = 0;
@@ -342,8 +332,6 @@ vk::BindlessDescriptors::TextureSlots VkBackend::leased_scene_textures() const n
     if (!cur_snap_.unblendable) leased |= cur_snap_.texture_slots;
     if (native_scene_pending_) leased |= blend_newer_.texture_slots;
     if (native_camera_window_) leased |= blend_older_.texture_slots;
-    if (deferred_display_) leased |= deferred_display_->texture_slots;
-    for (const auto &display : ready_displays_) leased |= display.texture_slots;
     return leased;
 }
 
@@ -506,10 +494,6 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
     auto &rt = targets_[address];
     const std::uint32_t pw = w * static_cast<std::uint32_t>(scale_);
     const std::uint32_t ph = h * static_cast<std::uint32_t>(scale_);
-    if (rt.color.image != VK_NULL_HANDLE &&
-        (rt.color.width != pw || rt.color.height != ph || rt.format != format)) {
-        drain_deferred_displays();
-    }
     if (rt.color.image == VK_NULL_HANDLE || rt.color.width != pw || rt.color.height != ph) {
         retire_image(rt.color);
         retire_image(rt.depth);
@@ -798,8 +782,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 const std::uint32_t rt_bytes = rt.stride * rt.height * bpp;
                 if (off >= rt_addr && off < rt_addr + rt_bytes) {
                     if (native_camera_capture_) cur_snap_.unblendable = true;
-                    drain_deferred_displays();
-                    trace_stalled_target_use("texture", rt_addr, setup_.target);
+                                trace_stalled_target_use("texture", rt_addr, setup_.target);
                     const std::uint32_t rel_px = (off - rt_addr) / bpp;
                     const std::uint32_t oy = rel_px / rt.stride;
                     const std::uint32_t ox = rel_px % rt.stride;
@@ -918,8 +901,6 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                             [this]() -> VkCommandBuffer {
                                 ensure_recording();
                                 end_render_pass();
-                                // Pack staging retires on the next graphics signal.
-                                recording_frame().ordered_submit_reason = "pack_upload";
                                 return recording_cmd();
                             },
                             ctx_.graphics_timeline_value + 1u,
@@ -1341,10 +1322,7 @@ void VkBackend::draw_batch() {
     const auto R = [&](std::uint32_t reg) { return key_reg(setup_.key, reg); };
     const bool clear = (R(kClearMode) & 1u) != 0;
 
-    const bool deferred = !replaying_display_ && (defer_busy_display_ || native_defer_guest_post_) &&
-                          capture_deferred_batch(rt, clear);
-    const bool main_rt_skipped = deferred ||
-        (!replaying_display_ && !main_display_replayed_ && pacer_.decoupled() && interp_can_blend_);
+    const bool main_rt_skipped = pacer_.decoupled() && interp_can_blend_;
 
     if (!clear && is_shown_target(setup_.target)) {
         if (!setup_.through) {
@@ -1365,8 +1343,6 @@ void VkBackend::draw_batch() {
                     if (rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
                         ensure_recording();
                         end_render_pass();
-                        // Guest BVH scratch can retire on the next graphics signal.
-                        recording_frame().ordered_submit_reason = "bvh_scratch";
                         rt_shadows_.update_bvh(recording_cmd(), ctx_, effect_slot_, cur_rt_static_verts_,
                                                cur_rt_static_batches_, cur_rt_dyn_verts_, cur_view_mat_.data());
                         sun_shadows_.invalidate();
@@ -1395,7 +1371,7 @@ void VkBackend::draw_batch() {
                                       (((R(kBlendMode) >> 8u) & 0xFu) == 0u) &&
                                       (R(kZWriteDisable) & 1u) && is_shown_target(setup_.target) &&
                                       setup_.through && batch_.size() >= 24u;
-    if (!replaying_display_ && !clear && (mat_cls == MaterialClass::WeatherSheet || is_untex_rain_streak) &&
+    if (!clear && (mat_cls == MaterialClass::WeatherSheet || is_untex_rain_streak) &&
         want_vk_effect(LiveSettings::kVkEffectWeather)) {
         batch_.clear();
         cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
@@ -1491,7 +1467,7 @@ void VkBackend::draw_batch() {
     // Quest HUD detection, HUD scaling, and widescreen 2D aspect preservation (single tight pass).
     float hud_scale = 1.0f, hud_ax = 0.0f, hud_ay = 0.0f;
     float wide_scale = 1.0f, wide_ax = 240.0f;
-    if (!replaying_display_ && setup_.through && !clear && !setup_.self_sampled && is_shown_target(setup_.target)) {
+    if (setup_.through && !clear && !setup_.self_sampled && is_shown_target(setup_.target)) {
         float x1 = 1e9f, y1 = 1e9f, x2 = -1e9f, y2 = -1e9f;
         for (const GpuVertex &v : batch_) {
             x1 = std::min(x1, v.x);
@@ -1539,20 +1515,6 @@ void VkBackend::draw_batch() {
         }
     }
 
-    if (deferred && !replace_2d_fire) {
-        auto &display = *deferred_display_;
-        display.batches.push_back({setup_, static_cast<std::uint32_t>(display.vertices.size()),
-                                   static_cast<std::uint32_t>(batch_.size()), false});
-        display.vertices.insert(display.vertices.end(), batch_.begin(), batch_.end());
-        if (display.native_trial) {
-            const std::array slots{setup_.tex_slot, setup_.pbr_slots.normal_slot,
-                                   setup_.pbr_slots.rough_metal_slot, setup_.pbr_slots.emissive_slot};
-            for (const auto slot : slots)
-                if (slot != 0u) display.texture_slots.set(slot);
-        }
-        if (pace_trace_) pace_deferred_bytes_ += batch_.size() * sizeof(GpuVertex);
-    }
-
     if (!skip_main_3d_draw) {
         FrameSlice &f = recording_frame();
         const std::size_t vbytes = batch_.size() * sizeof(GpuVertex);
@@ -1579,12 +1541,7 @@ void VkBackend::draw_batch() {
         vkCmdPushConstants(cmd, pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
         vkCmdDraw(cmd, static_cast<std::uint32_t>(batch_.size()), 1, 0, 0);
-        rt.content_scene = replaying_display_ ? replaying_scene_ : frame_number_ + 1u;
-    }
-
-    if (replaying_display_) {
-        batch_.clear();
-        return;
+        rt.content_scene = frame_number_ + 1u;
     }
 
     if (captures_scene()) {
@@ -2036,7 +1993,7 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
     push_v(b);
     push_v(c);
     const auto shadow_end = cur_shadow_verts_.size();
-    if (shadow_end == shadow_begin || !native_camera_capture_ || replaying_display_ ||
+    if (shadow_end == shadow_begin || !native_camera_capture_ ||
         cur_draw_index_ >= cur_snap_.summaries.size()) return;
     std::uint32_t raw_start = UINT32_MAX;
     if (shadow_end - shadow_begin == 3u && cur_snap_.draw_raw_count[cur_draw_index_] >= 3u) {
@@ -2081,7 +2038,6 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
                                std::uint32_t width, std::uint32_t height, std::uint32_t bytes_per_pixel) {
     if (graphics_failed_) return;
     draw_batch();
-    drain_deferred_displays();
     frame_tex_cache_.clear();
     have_state_ = false;
     last_state_gen_ = 0;
@@ -2645,10 +2601,7 @@ void VkBackend::flush() {
         const char *v = std::getenv("MHF_VK_READBACK");
         return v != nullptr && v[0] == '1';
     }();
-    if (readback) {
-        drain_deferred_displays();
-        read_back();
-    }
+    if (readback) read_back();
 }
 
 void VkBackend::read_back() {
@@ -2808,13 +2761,7 @@ bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal)
     frame.timeline_value = signal;
     const int placement_output = std::exchange(frame.placement_output, -1);
     if (placement_output >= 0) placement_output_until_[placement_output] = signal;
-    // Keep the conservative dependency for effects that use the logical slot.
-    // Only the owner of the recorded command buffer updates its retirement.
-    if (native_split_guest_slot_) {
-        if (!preserving_guest_recording_) shared_effect_slot_until_[effect_slot_] = signal;
-    } else {
-        frames_[frame_slot_].timeline_value = signal;
-    }
+    frames_[frame_slot_].timeline_value = signal;
     return true;
 }
 
@@ -3020,11 +2967,6 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     if (swapchain_.handle == VK_NULL_HANDLE || swapchain_dirty_ ||
         static_cast<std::uint32_t>(pw) != swapchain_.extent.width ||
         static_cast<std::uint32_t>(ph) != swapchain_.extent.height) {
-        if (preserving_guest_recording_) {
-            submit_recorded_without_present();
-            swapchain_dirty_ = true;
-            return false;
-        }
         // Submit already-recorded 3D work & layout transitions before recreating the swapchain
         // so tracked VkImageResource::layout values stay 100% synchronized with GPU state!
         submit_recorded_without_present();
@@ -3041,10 +2983,6 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     // Overlay GPU work is confined to this presentation command buffer, including uploads.
     upload_overlay_if_needed();
     if (overlay_visible_ && overlay_continuous_) {
-        if (preserving_guest_recording_) {
-            submit_recorded_without_present();
-            return false;
-        }
         build_menu_blur(tex_slot, uv_max_x, uv_max_y);
         if (blur_src_slot_ != 0) {
             tex_slot = blur_src_slot_;
@@ -3071,10 +3009,6 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     }
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         submit_recorded_without_present();
-        if (preserving_guest_recording_) {
-            swapchain_dirty_ = true;
-            return false;
-        }
         if (swapchain_.recreate(ctx_, pw, ph)) {
             pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format);
             swapchain_dirty_ = false;
@@ -3245,14 +3179,6 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
             test_pack_trim_pending_ = false;
         }
     }
-    if (preserving_guest_recording_ && frame_trace_)
-        std::fprintf(stderr, "[vk][native-guest-open] seq=%llu slot=%d signal=%llu\n",
-                     static_cast<unsigned long long>(submit_sequence_ + 1u), frame_slot_,
-                     static_cast<unsigned long long>(sig));
-    if (native_split_guest_slot_ && recording_native_ && frame_trace_)
-        std::fprintf(stderr, "[vk][native-guest-slot] slot=%d effect_slot=%d guest_signal=%llu shared_signal=%llu\n",
-                     frame_slot_, effect_slot_, static_cast<unsigned long long>(frames_[frame_slot_].timeline_value),
-                     static_cast<unsigned long long>(shared_effect_slot_until_[effect_slot_]));
     advance_submission_slots();
     submitted_image_ = SubmittedImage{swap_img_idx, sig, frame_number_, pacer_.sim_tick_id(),
                                       std::chrono::steady_clock::now(), phase, source, ++submit_sequence_};
@@ -3466,64 +3392,6 @@ void VkBackend::present_ordinary(std::uint32_t slot, float uv_x, float uv_y, boo
     }
 }
 
-bool VkBackend::capture_deferred_batch(const RenderTarget &target, bool clear) {
-    // Reserve enough of a fresh vertex slice to replay the captured frame in one submission.
-    constexpr std::size_t kMaxDeferredVertices = kVertexRingBytes / (2 * sizeof(GpuVertex));
-    const bool same_display = deferred_display_ && deferred_display_->target == target.address;
-    if (same_display && !setup_.is_killcam &&
-        batch_.size() + deferred_display_->vertices.size() <= kMaxDeferredVertices) {
-        return true;
-    }
-    constexpr std::size_t kMaxDeferredFrames = 4;
-    if (!deferred_display_ && (pacer_.decoupled() || (native_retain_scene_ && native_camera_capture_)) &&
-        live_->quest_hud.load(std::memory_order_relaxed) &&
-        cur_snap_.batches.empty() && !cur_snap_.unblendable && !main_display_replayed_ &&
-        clear && setup_.through && shown_addrs_[0] != UINT32_MAX && is_shown_target(target.address) &&
-        batch_.size() <= kMaxDeferredVertices && !recording_frame().recording) {
-        const auto &key = setup_.key;
-        const auto scissor = key_reg(key, kScissor2);
-        // Only a complete color/depth clear can supersede earlier writes.
-        const auto same_corner = [&](std::size_t a, std::size_t b) {
-            return batch_[a].x == batch_[b].x && batch_[a].y == batch_[b].y;
-        };
-        const bool replaces_target = batch_.size() == 6 && (key_reg(key, kClearMode) & 0x700u) == 0x700u &&
-            (key_reg(key, kScissor1) & 0xFFFFFu) == 0 &&
-            (scissor & 0x3FFu) + 1 >= target.width && ((scissor >> 10u) & 0x3FFu) + 1 >= target.height &&
-            same_corner(0, 3) && same_corner(2, 4) &&
-            batch_[1].x == batch_[2].x && batch_[1].y == batch_[0].y &&
-            batch_[5].x == batch_[0].x && batch_[5].y == batch_[2].y &&
-            batch_[0].x <= 0 && batch_[0].y <= 0 &&
-            batch_[2].x >= static_cast<float>(target.width) && batch_[2].y >= static_cast<float>(target.height);
-        if (native_defer_guest_post_ && replaces_target) {
-            std::erase_if(ready_displays_, [&](const DeferredDisplay &old) {
-                if (!old.native_trial || old.target != target.address) return false;
-                if (frame_trace_)
-                    std::fprintf(stderr, "[vk][native-guest-post] event=overwrite frame=%llu target=%06x\n",
-                                 static_cast<unsigned long long>(old.frame), old.target);
-                return true;
-            });
-        }
-        const bool readback_due = target.last_vram_copy == 0u || frame_number_ + 1u - target.last_vram_copy >= 4u;
-        const bool native_trial = native_defer_guest_post_ && native_lighting_ && !pacer_.decoupled() &&
-                                  (native_camera_window_ || native_scene_pending_) && !readback_due;
-        const bool busy = defer_busy_display_ && (!ready_displays_.empty() || !gpu_frame_slot_ready());
-        if (ready_displays_.size() < kMaxDeferredFrames && (native_trial || busy)) {
-            auto &display = deferred_display_.emplace();
-            display.target = target.address;
-            display.frame = frame_number_;
-            display.replaces_target = replaces_target;
-            display.native_trial = native_trial;
-            if (frame_trace_) {
-                std::fprintf(stderr, "[vk][deferred-display] capture frame=%llu target=%06x overwrite=%d native_trial=%d\n",
-                             static_cast<unsigned long long>(frame_number_), target.address, replaces_target, native_trial);
-            }
-            return true;
-        }
-    }
-    drain_deferred_displays();
-    return false;
-}
-
 void VkBackend::reset_main_raster_state() {
     frame_had_3d_ = false;
     captured_clean_3d_ = false;
@@ -3537,116 +3405,9 @@ void VkBackend::reset_main_raster_state() {
     main_3d_finished_ = false;
 }
 
-void VkBackend::replay_deferred_display(DeferredDisplay &display, bool complete) {
-    if (display.native_trial && frame_trace_)
-        std::fprintf(stderr, "[vk][native-guest-post] event=replay frame=%llu target=%06x complete=%d\n",
-                     static_cast<unsigned long long>(display.frame), display.target, complete);
-    const auto target = targets_.find(display.target);
-    if (target == targets_.end()) return;
-
-    const auto swap_inputs = [&] {
-        std::swap(display.light, cur_light_in_);
-        std::swap(display.lights, cur_vfx_lights_);
-        std::swap(display.view, cur_view_mat_);
-        std::swap(display.has_view, has_cur_view_mat_);
-        std::swap(display.visual_time, active_visual_time_sec_);
-        if (display.native_trial) {
-            std::swap(display.shadow_verts, cur_shadow_verts_);
-            std::swap(display.shadow_batches, cur_shadow_batches_);
-            std::swap(display.rt_static_verts, cur_rt_static_verts_);
-            std::swap(display.rt_static_batches, cur_rt_static_batches_);
-            std::swap(display.rt_dyn_verts, cur_rt_dyn_verts_);
-        }
-    };
-    if (complete) swap_inputs();
-    const auto setup = setup_;
-    auto saved_batch = std::move(batch_);
-    reset_main_raster_state();
-    replaying_display_ = true;
-    replaying_scene_ = display.frame + 1u;
-    for (const auto &draw : display.batches) {
-        setup_ = draw.setup;
-        const auto first = display.vertices.begin() + draw.v_offset;
-        batch_.assign(first, first + draw.v_count);
-        draw_batch();
-    }
-    batch_ = std::move(saved_batch);
-    setup_ = setup;
-
-    if (!complete) {
-        replaying_display_ = false;
-        main_display_replayed_ = true;
-        return;
-    }
-
-    auto &rt = target->second;
-    if (frame_had_3d_ && !lit_3d_this_frame_) {
-        end_render_pass();
-        std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> lights{};
-        const auto count = has_cur_view_mat_ ? build_view_lights(cur_view_mat_, cur_vfx_lights_, lights) : 0u;
-        apply_post_3d(rt, cur_light_in_, main_hdr_started_, lights.data(), count);
-    }
-    replaying_display_ = false;
-    if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
-    end_render_pass();
-    copy_shown_to_vram(&rt);
-    if (rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-        ensure_recording();
-        transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    }
-    swap_inputs();
-    reset_main_raster_state();
-}
-
-void VkBackend::drain_deferred_displays(std::source_location from) {
-    if (ready_displays_.empty() && !deferred_display_) return;
-    if (frame_trace_) {
-        std::fprintf(stderr, "[vk][deferred-display] ordered frame=%llu complete=%zu partial=%d caller=%s line=%u\n",
-                     static_cast<unsigned long long>(frame_number_), ready_displays_.size(),
-                     deferred_display_.has_value(), from.function_name(), static_cast<unsigned>(from.line()));
-    }
-    for (auto &display : ready_displays_) {
-        replay_deferred_display(display, true);
-        submit_recorded_without_present();
-    }
-    ready_displays_.clear();
-    if (deferred_display_) {
-        replay_deferred_display(*deferred_display_, false);
-        deferred_display_.reset();
-    }
-}
-
-void VkBackend::present_deferred_display() {
-    auto &display = ready_displays_.front();
-    const auto addr = display.target;
-    const auto frame = display.frame;
-    replay_deferred_display(display, true);
-    ready_displays_.pop_front();
-    // Submit framebuffer updates in order. Only the newest complete frame is presented.
-    if (ready_displays_.empty()) {
-        if (const auto it = targets_.find(addr); it != targets_.end()) {
-            const auto &rt = it->second;
-            last_shown_slot_ = rt.color.bindless_slot;
-            last_shown_scene_ = rt.content_scene;
-            last_shown_uv_[0] = std::min(1.0f, 480.0f / static_cast<float>(rt.width));
-            last_shown_uv_[1] = std::min(1.0f, 272.0f / static_cast<float>(rt.height));
-            last_shown_linear_ = true;
-            if (frame_trace_) {
-                std::fprintf(stderr, "[vk][deferred-display] present frame=%llu target=%06x\n",
-                             static_cast<unsigned long long>(frame), addr);
-            }
-            present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
-                             {SampleKind::Guest, last_shown_scene_});
-        }
-    }
-    submit_recorded_without_present();
-}
-
 void VkBackend::apply_live_scale() {
     const int req = live_->scale.exchange(0, std::memory_order_relaxed);
     if (req >= 1 && req <= 10 && req != scale_) {
-        drain_deferred_displays();
         submit_recorded_without_present();
         if (pace_trace_) std::fprintf(stderr, "[vk][render-scale] previous=%d current=%d\n", scale_, req);
         scale_ = req;
@@ -3683,8 +3444,7 @@ void VkBackend::apply_live_fps() {
     const int fg_req = live_->frame_gen.exchange(-2, std::memory_order_relaxed);
     if (fg_req != -2) {
         if (fg_req == 0) {
-            drain_deferred_displays();
-            submit_recorded_without_present();
+                submit_recorded_without_present();
         }
         pacer_.set_frame_gen(fg_req);
         changed = true;
@@ -4066,10 +3826,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
         }
 
         vk::LightingFrameInput fin = in;
-        // Stateful lighting advances for the captured guest update during ordered replay.
-        fin.frame_index = replaying_display_ ? replaying_scene_ - 1u
-                          : recording_native_ && native_lighting_ ? blend_older_.scene
-                                                                 : frame_number_;
+        fin.frame_index = recording_native_ && native_lighting_ ? blend_older_.scene : frame_number_;
         fin.render_seq = active_render_seq_;
         float shadow_from_view[16]{};
         std::uint32_t shadow_slot = 0u;
@@ -4122,9 +3879,6 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                view_mat != nullptr ? view_mat->data() : nullptr, elapsed_sec,
                                mat_view, soft_dslot, had_water, lighting_timing)) {
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
-            if (native_defer_guest_post_ && !recording_native_ && !active_native_sample_ && frame_trace_)
-                std::fprintf(stderr, "[vk][native-guest-post] event=lighting frame=%llu replay=%d\n",
-                             static_cast<unsigned long long>(frame_number_), replaying_display_);
         }
     } else if (aa != vk::AaPass::None) {
         auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams), 16);
@@ -4374,7 +4128,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     if ((!interp_can_blend_ && !camera_delta) || blend_older_.raw_verts.empty() ||
         !old_raw || old_raw->buf == VK_NULL_HANDLE) {
         // Cut / 2D / movie screen: present latest rendered frame at target cadence so pacing stays smooth.
-        if (!preserving_guest_recording_ && last_shown_slot_ != 0) {
+        if (last_shown_slot_ != 0) {
             const bool presented = show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1],
                                                      last_shown_linear_, {SampleKind::Repeat, last_shown_scene_},
                                                      non_blocking, 1.0f);
@@ -4432,8 +4186,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_, kGpuFrameBegin);
     }
 
-    // Shared upscaler state stays on the ordered path during a live settings change.
-    if (!preserving_guest_recording_ && upscaler_.library_loaded()) {
+    if (upscaler_.library_loaded()) {
         const auto want_mode =
             static_cast<vk::UpscalerMode>(std::clamp(live_->fsr_mode.load(std::memory_order_relaxed), 0, 3));
         const auto want_qual =
@@ -4463,7 +4216,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         native_history_valid_ = false;
     }
 
-    const bool use_fsr = !preserving_guest_recording_ && upscaler_.active() &&
+    const bool use_fsr = upscaler_.active() &&
                          swapchain_.extent.width >= 480u && swapchain_.extent.height >= 272u;
     std::uint32_t disp_w = 0, disp_h = 0;
     std::uint32_t fsr_render_w = 0, fsr_render_h = 0;
@@ -5253,7 +5006,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                     finish_scene_lighting();
                     interp_lit = true;
                     // The killcam snapshot comes from the first lit native frame of each scene.
-                    if (phase <= 0.0f || (native && !preserving_guest_recording_ && killcam_native_scene_ != blend_older_.scene)) {
+                    if (phase <= 0.0f || (native && killcam_native_scene_ != blend_older_.scene)) {
                         capture_clean_3d_snapshot(interp_rt_);
                         if (native) {
                             // The game copies its own shown framebuffer for the killcam; match that address.
@@ -5374,11 +5127,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
 
     const float uv_x = std::min(1.0f, 480.0f / static_cast<float>(blend_older_.width));
     const float uv_y = std::min(1.0f, 272.0f / static_cast<float>(blend_older_.height));
-    if (!preserving_guest_recording_) {
-        maybe_save_vk_snapshot(interp_rt_.color,
-                               std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_),
-                               std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
-    }
+    maybe_save_vk_snapshot(interp_rt_.color,
+                           std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_),
+                           std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
     return present_scene(interp_rt_.color.bindless_slot, uv_x, uv_y);
 }
 
@@ -5396,35 +5147,6 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     draw_batch();
     const bool is_vram_addr = (address & 0x0F000000u) == 0x04000000u;
     const std::uint32_t off = (address & 0x1FFFFFFFu) & 0x001FFFFFu;
-    const bool deferred_flip = deferred_display_ && is_vram_addr && deferred_display_->target == off;
-    const bool native_deferred_flip = deferred_flip && deferred_display_->native_trial;
-    if (deferred_flip) {
-        auto &display = *deferred_display_;
-        display.light = cur_light_in_;
-        display.lights = cur_vfx_lights_;
-        display.view = cur_view_mat_;
-        display.has_view = has_cur_view_mat_;
-        display.visual_time = active_visual_time_sec_;
-        if (display.native_trial) {
-            // Complete fallback replay may happen after a newer GE scene is recorded.
-            display.shadow_verts = cur_shadow_verts_;
-            display.shadow_batches = cur_shadow_batches_;
-            display.rt_static_verts = cur_rt_static_verts_;
-            display.rt_static_batches = cur_rt_static_batches_;
-            display.rt_dyn_verts = cur_rt_dyn_verts_;
-        }
-        if (display.replaces_target) {
-            std::erase_if(ready_displays_, [off](const DeferredDisplay &previous) { return previous.target == off; });
-        }
-        if (frame_trace_) {
-            std::fprintf(stderr, "[vk][deferred-display] complete frame=%llu target=%06x batches=%zu\n",
-                         static_cast<unsigned long long>(display.frame), off, display.batches.size());
-        }
-        ready_displays_.push_back(std::move(display));
-        deferred_display_.reset();
-    } else {
-        drain_deferred_displays();
-    }
     have_state_ = false;
     last_state_gen_ = 0;
     ++frame_number_;
@@ -5451,12 +5173,10 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     }
     auto it = is_vram_addr ? targets_.find(off) : targets_.end();
     bool have_gpu_frame = (it != targets_.end() && it->second.color.image != VK_NULL_HANDLE && it->second.last_draw + 4 >= frame_number_);
-    const bool main_rt_was_skipped = pacer_.decoupled() && interp_can_blend_ && !main_display_replayed_;
+    const bool main_rt_was_skipped = pacer_.decoupled() && interp_can_blend_;
     const bool defer_shown_copy = have_gpu_frame && main_rt_was_skipped && interp_rt_.color.bindless_slot != 0u &&
                                   !recording_frame().recording && !gpu_frame_slot_ready();
-    if (deferred_flip) {
-        copy_shown_to_vram(nullptr);
-    } else if (have_gpu_frame) {
+    if (have_gpu_frame) {
         RenderTarget &rt = it->second;
         if (frame_had_3d_ && !lit_3d_this_frame_ && !main_rt_was_skipped) {
             const bool had_hdr = main_hdr_started_;
@@ -5651,9 +5371,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         // alpha in (0.0, 1.0] at the target FPS or uncapped host rate.
         const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
                                   (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
-        if (deferred_flip) {
-            ++pace_stall_skips_;
-        } else if (interp_can_blend_) {
+        if (interp_can_blend_) {
             render_scene_sample(0.0f, true);
         } else if (stall_active) {
             ++pace_stall_skips_;
@@ -5691,21 +5409,18 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     } else {
         pacer_.on_sim_tick(now, false);
         ++pace_sim_ticks_;
-        if (native_camera_capture_ && (!deferred_flip || native_deferred_flip) && have_gpu_frame && frame_had_3d_) {
+        if (native_camera_capture_ && have_gpu_frame && frame_had_3d_) {
             publish_native_scene(guest_flip, now);
         } else {
             discard_native_scene();
         }
-        if (native_deferred_flip && frame_trace_)
-            std::fprintf(stderr, "[vk][native-guest-post] event=flip frame=%llu admitted=%d\n",
-                         static_cast<unsigned long long>(frame_number_ - 1u), holds_guest_fallback());
         if (native_camera_capture_) {
             cur_snap_.clear();
             cur_raw_batch_start_ = 0;
         }
         const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
                                   (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
-        if (deferred_flip || stall_active) {
+        if (stall_active) {
             ++pace_stall_skips_;
         } else if (native_scene_pending_) {
             // The consumer activates the scene on its next render opportunity.
@@ -5770,7 +5485,6 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         }
     }
     reset_main_raster_state();
-    main_display_replayed_ = false;
     cur_light_in_ = vk::LightingFrameInput{};
     frame_tex_cache_.clear();
     if ((frame_number_ % 60u) == 0u) {
@@ -5832,7 +5546,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "[vk][pace] guestSceneFPS=%.2f queuedFPS=%.2f guestScenes=%llu presents=%llu multiTicks=%llu "
                      "stallSkips=%llu taggedDraws=%llu target=%d frame_gen=%d guest_presents=%u native_presents=%u "
                      "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u interp_rendered=%u unavailable_pairs=%u "
-                     "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu deferred_bytes=%zu "
+                     "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu "
                      "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
                      "predict_spread_us=%u content_spread_us=%u display_latency_us=%lld "
@@ -5853,7 +5567,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_samples_[static_cast<std::size_t>(SampleKind::Repeat)],
                      pace_samples_[static_cast<std::size_t>(SampleKind::Overlay)], pace_interp_rendered_,
                      pace_unblendable_, pace_acquire_retries_, pace_present_retries_,
-                     pace_raw_bytes_, pace_flat_bytes_, pace_deferred_bytes_, pace_area_,
+                     pace_raw_bytes_, pace_flat_bytes_, pace_area_,
                      gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
                      predict_spread, content_spread, static_cast<long long>(native_display_latency_ns_ / 1000),
@@ -5876,7 +5590,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         pace_tagged_draws_ = 0;
         pace_samples_.fill(0);
         pace_interp_rendered_ = pace_unblendable_ = pace_acquire_retries_ = pace_present_retries_ = 0;
-        pace_raw_bytes_ = pace_flat_bytes_ = pace_deferred_bytes_ = 0;
+        pace_raw_bytes_ = pace_flat_bytes_ = 0;
         pace_window_start_ = pnow;
     }
 
@@ -5976,10 +5690,6 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup(c
         reason("present_gpu");
         return now + std::chrono::microseconds(500);
     }
-    if (deferred_display_) return std::nullopt;
-    if (!ready_displays_.empty() && !holds_guest_fallback()) {
-        return gpu_frame_slot_ready() ? now : now + std::chrono::microseconds(500);
-    }
     if (pending_present_) {
         const auto slot_ready = gpu_frame_slot_ready() ? now : now + std::chrono::microseconds(500);
         return std::max(slot_ready, present_retry_);
@@ -5991,8 +5701,7 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup(c
     }
     if (native_scene_pending_) {
         const int active_slot = native_camera_window_ ? raw_old_slot_ : -1;
-        const bool can_render = native_camera_window_ && now < native_camera_window_->expires &&
-                                ready_displays_.empty();
+        const bool can_render = native_camera_window_ && now < native_camera_window_->expires;
         const bool ready = gpu_frame_slot_ready(true) &&
                            (can_render || native_render_worker_.joinable() ||
                             pick_ready_raw_slot(active_slot, -1) >= 0);
@@ -6035,11 +5744,6 @@ void VkBackend::service_display(bool native_only) {
     const auto now = std::chrono::steady_clock::now();
     present_ready_image(now);
     if (graphics_failed_ || submitted_image_) return;
-    if (deferred_display_) return;
-    if (!ready_displays_.empty() && !holds_guest_fallback()) {
-        if (gpu_frame_slot_ready()) present_deferred_display();
-        return;
-    }
     if (pending_present_) {
         const auto pending = *pending_present_;
         present_ordinary(pending.slot, pending.uv_x, pending.uv_y, pending.linear, pending.source);
@@ -6052,7 +5756,7 @@ void VkBackend::service_display(bool native_only) {
             render_native_camera(std::chrono::steady_clock::now());
             return;
         }
-        if (!native_camera_window_ || !ready_displays_.empty()) return;
+        if (!native_camera_window_) return;
     }
     if (native_camera_window_) {
         if (now < native_camera_window_->expires) {
@@ -6062,7 +5766,7 @@ void VkBackend::service_display(bool native_only) {
         const bool needs_fallback = native_camera_window_->last_phase < 0.0f;
         native_camera_window_.reset();
         native_test_deadline_ = {};
-        if (!native_scene_pending_ && needs_fallback && ready_displays_.empty() && last_shown_slot_ != 0) {
+        if (!native_scene_pending_ && needs_fallback && last_shown_slot_ != 0) {
             present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
                              {SampleKind::Guest, last_shown_scene_});
             return;

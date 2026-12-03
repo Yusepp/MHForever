@@ -218,7 +218,6 @@ struct FrameSlice {
     int placement_output = -1;
     bool prepared = false;
     bool recording = false;
-    const char *ordered_submit_reason = nullptr;
     bool in_render_pass = false;
     bool pass_hdr = false;
     std::uint32_t target_addr = UINT32_MAX;
@@ -244,7 +243,6 @@ struct FrameSlice {
         params.reset();
         staging.reset();
         placement_output = -1;
-        ordered_submit_reason = nullptr;
         in_render_pass = false;
         pass_hdr = false;
         target_addr = UINT32_MAX;
@@ -358,7 +356,6 @@ private:
     void apply_state(const gpu::Ge &ge);
     void draw_batch();
     void reset_main_raster_state();
-    void drain_deferred_displays(std::source_location from = std::source_location::current());
     void trace_stalled_target_use(const char *kind, std::uint32_t source, std::uint32_t destination);
     bool upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
     void upload_overlay_if_needed();
@@ -381,7 +378,6 @@ private:
     [[nodiscard]] bool stage_native_vertices(std::unique_lock<std::mutex> &lock);
     void prepare_native_commands();
     [[nodiscard]] bool native_worker_has_scene() const noexcept;
-    [[nodiscard]] bool holds_guest_fallback() const noexcept;
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     display_wakeup(const char **wait_reason = nullptr) const;
     void service_display(bool native_only = false);
@@ -423,17 +419,14 @@ private:
         return native_back_ > 0.0f && native_pair_scene_ != 0u && native_pair_prior_scene_ == native_pair_scene_;
     }
     void render_native_camera(std::chrono::steady_clock::time_point now);
-    [[nodiscard]] const char *guest_recording_blocker() const;
     [[nodiscard]] bool captures_scene() const { return pacer_.decoupled() || native_camera_capture_; }
     [[nodiscard]] bool gpu_frame_slot_ready(bool optional = false, int placement_slot = -1) const;
     [[nodiscard]] std::uint64_t guest_slot_signal() const noexcept {
-        return std::max(frames_[frame_slot_].timeline_value, shared_effect_slot_until_[effect_slot_]);
+        return frames_[frame_slot_].timeline_value;
     }
     void advance_submission_slots() noexcept {
-        if (!preserving_guest_recording_) effect_slot_ = (effect_slot_ + 1) % kFramesInFlight;
-        if (!native_split_guest_slot_ || !recording_native_) {
-            frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
-        }
+        effect_slot_ = (effect_slot_ + 1) % kFramesInFlight;
+        frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
     }
     [[nodiscard]] std::uint64_t native_frame_signal() const noexcept {
         return std::max(native_frames_[0].timeline_value, native_frames_[1].timeline_value);
@@ -532,27 +525,6 @@ private:
         std::uint32_t v_count = 0;
         bool use_gpu_raw = false;
     };
-    struct DeferredDisplay {
-        std::uint32_t target{};
-        std::uint64_t frame{};
-        std::vector<RecordedBatch> batches;
-        std::vector<GpuVertex> vertices;
-        interpolation::Matrix view{};
-        vk::LightingFrameInput light{};
-        std::vector<SemanticPointLight> lights;
-        std::vector<vk::ShadowVertex> shadow_verts;
-        std::vector<vk::ShadowBatch> shadow_batches;
-        std::vector<vk::RtVertex> rt_static_verts, rt_dyn_verts;
-        std::vector<vk::RtStaticBatch> rt_static_batches;
-        float visual_time{};
-        vk::BindlessDescriptors::TextureSlots texture_slots{};
-        bool has_view{};
-        bool replaces_target{};
-        bool native_trial{};
-    };
-    void replay_deferred_display(DeferredDisplay &display, bool complete);
-    bool capture_deferred_batch(const RenderTarget &target, bool clear);
-    void present_deferred_display();
     // A run of shadow vertices from one draw; raw_start is its raw triangle when the GE did not clip it.
     struct ShadowSource {
         std::uint32_t begin, end, draw, raw_start;
@@ -763,11 +735,6 @@ private:
     std::uint64_t display_work_generation_{};
     bool recording_on_native_worker_{};
     bool native_lock_trace_{};
-    bool native_ge_idle_yield_{};
-    bool native_split_guest_slot_{};
-    bool native_keep_guest_recording_{};
-    bool preserving_guest_recording_{};
-    std::uint64_t guest_recording_trace_scene_{};
     bool native_stage_ahead_ = true;
     std::array<std::uint64_t, 2> placement_output_until_{};
     bool ge_lock_is_flip_{};
@@ -799,13 +766,6 @@ private:
     std::uint32_t stall_batch_command_{};
     std::uint32_t stall_trace_target_{UINT32_MAX};
     unsigned stall_trace_uses_{};
-    bool defer_busy_display_{};
-    bool native_defer_guest_post_{};
-    bool replaying_display_{};
-    std::uint64_t replaying_scene_{};
-    bool main_display_replayed_{};
-    std::optional<DeferredDisplay> deferred_display_;
-    std::deque<DeferredDisplay> ready_displays_;
     int test_render_stall_ms_ = 0;
     bool pace_trace_ = false;
     bool frame_trace_ = false; // MHF_PACE_TRACE=2 adds per-frame lines
@@ -850,7 +810,7 @@ private:
     std::array<unsigned, static_cast<std::size_t>(SampleKind::Count)> pace_samples_{};
     unsigned pace_acquire_retries_{}, pace_present_retries_{}, pace_unblendable_{};
     unsigned pace_interp_rendered_{};
-    std::size_t pace_raw_bytes_{}, pace_flat_bytes_{}, pace_deferred_bytes_{};
+    std::size_t pace_raw_bytes_{}, pace_flat_bytes_{};
     std::uint64_t last_shown_scene_{}, last_interp_scene_{};
     struct NativeCameraWindow {
         RenderCameraInput previous, current;
@@ -950,7 +910,6 @@ private:
     void build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv_max_y);
 
     std::array<FrameSlice, kFramesInFlight> frames_{};
-    std::array<std::uint64_t, kFramesInFlight> shared_effect_slot_until_{};
     int frame_slot_ = 0;
     int effect_slot_ = 0;
     std::array<FrameSlice, 2> native_frames_{};
