@@ -2057,6 +2057,7 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
         stall_batch_list_ = ge.list_segment_address();
         stall_batch_command_ = ge.command_address();
     }
+    const auto shadow_begin = cur_shadow_verts_.size();
     auto push_v = [&](const gpu::Vertex &v) {
         GpuVertex g{};
         g.x = v.x;
@@ -2151,6 +2152,35 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
     push_v(a);
     push_v(b);
     push_v(c);
+    const auto shadow_end = cur_shadow_verts_.size();
+    if (shadow_end == shadow_begin || !native_camera_capture_ || replaying_display_ ||
+        cur_draw_index_ >= cur_snap_.summaries.size()) return;
+    std::uint32_t raw_start = UINT32_MAX;
+    if (shadow_end - shadow_begin == 3u && cur_snap_.draw_raw_count[cur_draw_index_] >= 3u) {
+        // The GE can clip a triangle before casting it. Only an exact match with the raw triangle captured just
+        // before it lets the shadow follow that triangle's vertices.
+        const auto start = cur_snap_.raw_verts.size() - 3u;
+        bool matches = true;
+        for (std::size_t i = 0; i < 3u; ++i) {
+            const auto &shadow = cur_shadow_verts_[shadow_begin + i];
+            const auto &raw = cur_snap_.raw_verts[start + i];
+            matches &= raw.draw_idx == cur_draw_index_ && shadow.x == raw.world_pos[0] &&
+                       shadow.y == raw.world_pos[1] && shadow.z == raw.world_pos[2];
+        }
+        if (matches) raw_start = static_cast<std::uint32_t>(start);
+    }
+    const auto draw = static_cast<std::uint32_t>(cur_draw_index_);
+    if (!cur_shadow_sources_.empty()) {
+        auto &last = cur_shadow_sources_.back();
+        const bool adjacent_raw = last.raw_start == UINT32_MAX ? raw_start == UINT32_MAX
+                                    : last.raw_start + (last.end - last.begin) == raw_start;
+        if (last.draw == draw && last.end == shadow_begin && adjacent_raw) {
+            last.end = static_cast<std::uint32_t>(shadow_end);
+            return;
+        }
+    }
+    cur_shadow_sources_.push_back({static_cast<std::uint32_t>(shadow_begin), static_cast<std::uint32_t>(shadow_end),
+                                   draw, raw_start});
 }
 
 void VkBackend::sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b) {
@@ -4059,6 +4089,7 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
         return;
     }
     std::memcpy(vsl.ptr, verts.data(), vbytes);
+    if (native) blend_native_shadow_casters(verts, reinterpret_cast<vk::ShadowVertex *>(vsl.ptr), *native);
     const std::size_t nb = std::min<std::size_t>(batches.size(), 512u);
     auto psl = f.params.allocate(nb * sizeof(vk::ShadowDrawParams), 16);
     if (!psl.ptr) {
@@ -4946,8 +4977,11 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 };
             };
             const auto &raw_old = blend_older_.raw_verts;
-            const auto &raw_new = blend_newer_.raw_verts;
-            const float inv_p = 1.0f - scene_phase;
+            // Native frames blend per-vertex pairs back toward the previous scene, as place_v2 does.
+            const bool native_pairs = native && native_prior_ready();
+            const auto &raw_new = native_pairs ? native_pair_prior_raw_ : blend_newer_.raw_verts;
+            const float pair_w = native ? native_back_ : scene_phase;
+            const float inv_p = 1.0f - pair_w;
             for (const DynRtXform &dx : interp_dyn_xforms_) {
                 const std::size_t i = dx.draw_idx;
                 const PreparedDraw &pd = prepared_draws_[i];
@@ -4974,7 +5008,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 const interpolation::Matrix m_old =
                     have_inv_view ? interpolation::multiply(inv_interp_view, dx.mv_old)
                                   : interpolation::identity();
-                const bool use_pair = !zero_phase && dx.has_new &&
+                const bool use_pair = (native ? native_pairs : !zero_phase) && dx.has_new &&
                                       static_cast<std::size_t>(pd.new_start) + vcnt <= raw_new.size();
                 const interpolation::Matrix m_new =
                     (use_pair && have_inv_view) ? interpolation::multiply(inv_interp_view, dx.mv_new)
@@ -4988,9 +5022,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                         const vk::RtVertex p1 = xform_pt(m_new, raw_new[pd.new_start + k].world_pos);
                         const float ddx = p1.x - p0.x, ddy = p1.y - p0.y, ddz = p1.z - p0.z;
                         if (ddx * ddx + ddy * ddy + ddz * ddz < 600.0f * 600.0f) {
-                            dst[k] = {p0.x * inv_p + p1.x * scene_phase,
-                                      p0.y * inv_p + p1.y * scene_phase,
-                                      p0.z * inv_p + p1.z * scene_phase};
+                            dst[k] = {p0.x * inv_p + p1.x * pair_w,
+                                      p0.y * inv_p + p1.y * pair_w,
+                                      p0.z * inv_p + p1.z * pair_w};
                         } else {
                             dst[k] = p0;
                         }
@@ -5725,6 +5759,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         cur_snap_.shown_addr = off;
         std::swap(cur_snap_.shadow_verts, cur_shadow_verts_);
         std::swap(cur_snap_.shadow_batches, cur_shadow_batches_);
+        std::swap(cur_snap_.shadow_sources, cur_shadow_sources_);
         std::swap(cur_snap_.rt_static_verts, cur_rt_static_verts_);
         std::swap(cur_snap_.rt_static_batches, cur_rt_static_batches_);
         std::swap(cur_snap_.rt_dyn_verts, cur_rt_dyn_verts_);
@@ -5921,6 +5956,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     cur_vfx_lights_.clear();
     cur_shadow_verts_.clear();
     cur_shadow_batches_.clear();
+    cur_shadow_sources_.clear();
     cur_rt_static_verts_.clear();
     cur_rt_static_batches_.clear();
     cur_rt_dyn_verts_.clear();

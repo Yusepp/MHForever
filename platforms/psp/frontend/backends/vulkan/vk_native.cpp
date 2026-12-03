@@ -329,13 +329,17 @@ bool VkBackend::activate_native_scene() {
         std::swap(native_raw_prev_, native_raw_);
         std::swap(native_raw_, native_raw_staging_);
         native_raw_prev_scene_ = native_pair_active_.scene;
-        if (native_actor_motion_trace_) native_pair_prior_raw_.swap(native_pair_active_.raw_verts);
         std::swap(native_pair_active_, native_pair_staged_);
         if (native_pair_active_.scene != blend_newer_.scene) native_pair_active_.scene = 0u;
     } else if (recording_on_native_worker_ && native_retain_scene_) {
         std::swap(native_raw_, native_raw_staging_);
     }
     std::swap(blend_older_, blend_newer_);
+    if (recording_on_native_worker_ && native_stage_ahead_) {
+        // The outgoing scene's vertices are the CPU side of native_raw_prev_ (no copy).
+        native_pair_prior_raw_.swap(blend_newer_.raw_verts);
+        native_pair_prior_scene_ = blend_newer_.scene;
+    }
     blend_newer_.clear();
     native_camera_window_ = publication->window;
     auto &retained = *native_camera_window_;
@@ -571,6 +575,83 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
                              now.time_since_epoch()).count()),
                          static_cast<double>(native_back_));
+        }
+    }
+}
+
+void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> vertices, vk::ShadowVertex *out,
+                                            const NativeRenderSample &native) const {
+    if (native_back_ <= 0.0f || native_pair_scene_ == 0u) return;
+    const auto &scene = blend_older_;
+    const bool prior = native_prior_ready();
+    const float back = native_back_;
+    const auto &to_world = native.inverse_camera; // the newest scene's eye space to the world
+    const auto place = [](const interpolation::Matrix &m, const float *p) {
+        std::array<float, 3> out;
+        for (std::size_t axis = 0; axis < 3u; ++axis)
+            out[axis] = m[axis] * p[0] + m[4u + axis] * p[1] + m[8u + axis] * p[2] + m[12u + axis];
+        return out;
+    };
+    const auto set = [out](std::size_t i, const vk::ShadowVertex &v, const std::array<float, 3> &p) {
+        out[i] = {p[0], p[1], p[2], v.u, v.v};
+    };
+    // Equal-sized skinned meshes vertex by vertex, where the shadow triangle is an unclipped raw triangle.
+    const auto blend_vertices = [&](const ShadowSource &source, const PreparedDraw &pd,
+                                    const interpolation::DrawSummary &draw) {
+        if (!pd.has_vertex_pair || !prior || source.raw_start == UINT32_MAX || source.raw_start < pd.old_start)
+            return false;
+        const std::size_t first = pd.new_start + (source.raw_start - pd.old_start);
+        if (first + (source.end - source.begin) > native_pair_prior_raw_.size()) return false;
+        constexpr float kMaxStep = 600.0f; // place_v2's guard for unique skinned meshes
+        for (auto i = source.begin; i < source.end; ++i) {
+            const auto &v = vertices[i];
+            const float p[3]{v.x, v.y, v.z};
+            auto eye = place(draw.view, p);
+            const auto then = place(pd.prev_view, native_pair_prior_raw_[first + i - source.begin].world_pos);
+            const float dx = then[0] - eye[0], dy = then[1] - eye[1], dz = then[2] - eye[2];
+            if (dx * dx + dy * dy + dz * dz < kMaxStep * kMaxStep)
+                for (std::size_t axis = 0; axis < 3u; ++axis) eye[axis] = std::lerp(eye[axis], then[axis], back);
+            set(i, v, place(to_world, eye.data()));
+        }
+        return true;
+    };
+    // Clipped shadow triangles and rigid parts follow the draw's own motion (one matrix per draw).
+    std::uint32_t cached_draw = UINT32_MAX;
+    interpolation::Matrix m;
+    const auto blend_transform = [&](const ShadowSource &source, const PreparedDraw &pd,
+                                     const interpolation::DrawSummary &draw) {
+        if (cached_draw != source.draw) {
+            interpolation::Matrix eye;
+            if (pd.has_rigid) eye = interpolation::multiply(interpolation::rigid_at(pd.rm, back), draw.view);
+            else if (pd.has_inv_world_old)
+                eye = interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, back),
+                                              pd.inv_world_old);
+            else return;
+            m = interpolation::multiply(to_world, eye);
+            cached_draw = source.draw;
+        }
+        for (auto i = source.begin; i < source.end; ++i) {
+            const auto &v = vertices[i];
+            const float p[3]{v.x, v.y, v.z};
+            set(i, v, place(m, p));
+        }
+    };
+    std::uint64_t traced_object = 0;
+    unsigned traced = 0;
+    for (const auto &source : scene.shadow_sources) {
+        if (source.draw >= prepared_draws_.size() || source.end > vertices.size()) continue;
+        const auto &pd = prepared_draws_[source.draw];
+        if (!pd.active || !pd.has_partner) continue;
+        const auto &draw = scene.summaries[source.draw];
+        if (!blend_vertices(source, pd, draw)) blend_transform(source, pd, draw);
+        if (native_actor_motion_trace_ && pd.unique_skin && traced < 24u && draw.key_hash != traced_object) {
+            traced_object = draw.key_hash;
+            ++traced;
+            const auto v = out[source.begin]; // trace only: reads back upload memory
+            std::fprintf(stderr, "[vk][native-shadow-motion] seq=%llu scene=%llu object=%llx back=%.3f "
+                                 "world=(%.4f,%.4f,%.4f)\n",
+                         static_cast<unsigned long long>(submit_sequence_), static_cast<unsigned long long>(scene.scene),
+                         static_cast<unsigned long long>(draw.key_hash), static_cast<double>(back), v.x, v.y, v.z);
         }
     }
 }
@@ -895,7 +976,6 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     prepare_native_draws(source, pending_native_draws_, log_endpoint && native_admission_trace_);
     if (native_pair_job_.valid()) native_pair_job_.wait(); // it reads the staged draws being replaced
     if (native_object_blend_) {
-        if (native_actor_motion_trace_) native_pair_staged_.raw_verts = source.raw_verts;
         native_pair_staged_.scene = scene;
         native_pair_staged_.summaries = source.summaries;
         native_pair_staged_.draw_raw_start = source.draw_raw_start;

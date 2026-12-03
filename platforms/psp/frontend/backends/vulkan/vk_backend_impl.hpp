@@ -432,6 +432,13 @@ private:
     void discard_native_scene() noexcept;
     [[nodiscard]] vk::BindlessDescriptors::TextureSlots leased_scene_textures() const noexcept;
     void trace_native_object_motion(const NativeRenderSample &sample) const;
+    // Moves paired objects' sun shadow casters to where this native frame draws them.
+    // Reads the casters from `vertices` and writes moved ones to `out` (write-combined upload memory: never read).
+    void blend_native_shadow_casters(std::span<const vk::ShadowVertex> vertices, vk::ShadowVertex *out,
+                                     const NativeRenderSample &native) const;
+    [[nodiscard]] bool native_prior_ready() const noexcept {
+        return native_back_ > 0.0f && native_pair_scene_ != 0u && native_pair_prior_scene_ == native_pair_scene_;
+    }
     void render_native_camera(std::chrono::steady_clock::time_point now);
     [[nodiscard]] const char *guest_recording_blocker() const;
     [[nodiscard]] bool captures_scene() const { return pacer_.decoupled() || native_camera_capture_; }
@@ -566,6 +573,10 @@ private:
     void replay_deferred_display(DeferredDisplay &display, bool complete);
     bool capture_deferred_batch(const RenderTarget &target, bool clear);
     void present_deferred_display();
+    // A run of shadow vertices from one draw; raw_start is its raw triangle when the GE did not clip it.
+    struct ShadowSource {
+        std::uint32_t begin, end, draw, raw_start;
+    };
     struct InterpSnapshot {
         std::uint64_t scene{};
         std::uint32_t shown_addr = 0;
@@ -582,6 +593,7 @@ private:
         vk::BindlessDescriptors::TextureSlots texture_slots{};
         std::vector<vk::ShadowVertex> shadow_verts;
         std::vector<vk::ShadowBatch> shadow_batches;
+        std::vector<ShadowSource> shadow_sources; // which draw (and raw triangle) each run of shadow_verts came from
         std::vector<vk::RtVertex> rt_static_verts;
         std::vector<vk::RtStaticBatch> rt_static_batches;
         std::vector<vk::RtVertex> rt_dyn_verts;
@@ -608,6 +620,7 @@ private:
             texture_slots.reset();
             shadow_verts.clear();
             shadow_batches.clear();
+            shadow_sources.clear();
             rt_static_verts.clear();
             rt_static_batches.clear();
             rt_dyn_verts.clear();
@@ -926,6 +939,7 @@ private:
     bool fsr_need_reset_ = true;
     std::vector<vk::ShadowVertex> cur_shadow_verts_;
     std::vector<vk::ShadowBatch> cur_shadow_batches_;
+    std::vector<ShadowSource> cur_shadow_sources_;
     std::vector<vk::RtVertex> cur_rt_static_verts_;
     std::vector<vk::RtStaticBatch> cur_rt_static_batches_;
     std::vector<vk::RtVertex> cur_rt_dyn_verts_;
@@ -1159,7 +1173,8 @@ private:
     bool native_object_blend_ = true; // MHF_NATIVE_OBJECT_BLEND=0 turns it off
     std::unordered_map<std::uint64_t, std::uint32_t> native_key_counts_;
     std::array<unsigned, 3> native_pair_counts_{}; // eligible, paired, vertex-paired draws of the last pairing
-    std::vector<vk::RawGpuVertex> native_pair_prior_raw_; // CPU copy of native_raw_prev_ (motion trace only)
+    std::vector<vk::RawGpuVertex> native_pair_prior_raw_; // CPU side of native_raw_prev_ (shadows, motion trace)
+    std::uint64_t native_pair_prior_scene_{};
     float native_back_ = 0.0f;                     // the last native frame's blend weight toward the previous scene
     unsigned pace_pair_eligible_ = 0, pace_pair_matched_ = 0, pace_pair_vertex_ = 0, pace_pair_late_ = 0;
     std::vector<std::pair<std::uint32_t, PreparedDraw>> native_pair_results_; // draw index, partner fields
