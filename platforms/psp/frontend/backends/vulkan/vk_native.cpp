@@ -160,6 +160,12 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
     const auto reject = [&](const char *reason) {
         native_last_publish_ok_ = false;
         discard_native_scene();
+        // The newest guest frame cannot be drawn natively (cut, area change, loading, feedback...), so the
+        // retained scene is outdated: it ends with its own window instead of staying drawable, with its texture
+        // and buffer leases, while the guest moves on.
+        if (native_camera_window_)
+            native_camera_window_->expires = std::min(native_camera_window_->expires,
+                                                      std::max(native_camera_window_->end, now));
         if (reason && pace_trace_) count_pace_fallback(reason);
         if (reason && native_camera_probe_ && pace_trace_ && guest_flip % 30u == 0u) {
             std::fprintf(stderr, "[vk][native-camera-check] flip=%llu world_list=%llu skipped=%s\n",

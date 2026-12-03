@@ -1178,6 +1178,29 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                             want_vk_effect(LiveSettings::kVkEffectVolumetricFog))
                                ? 1.0f
                                : 0.0f;
+    // Every block a draw points at must live in the ring being recorded; anything else would be read by the GPU
+    // after its ring was reset (GPU page fault). Drop it and report instead.
+    if (water_params_addr != 0u && !f.params.holds(water_params_addr, sizeof(vk::WaterFrameParams))) {
+        if (stale_ring_refs_++ < 8u) {
+            const auto owner = [&]() -> const char * {
+                const auto in = [&](const vk::MappedRingBuffer &ring) {
+                    return water_params_addr >= ring.device_address &&
+                           water_params_addr < ring.device_address + ring.capacity;
+                };
+                if (in(frames_[0].params)) return &f == &frames_[0] ? "guest0-current" : "guest0";
+                if (in(frames_[1].params)) return &f == &frames_[1] ? "guest1-current" : "guest1";
+                if (in(native_frames_[0].params)) return &f == &native_frames_[0] ? "native0-current" : "native0";
+                if (in(native_frames_[1].params)) return &f == &native_frames_[1] ? "native1-current" : "native1";
+                return "unknown";
+            }();
+            std::fprintf(stderr, "[vk][stale-ring] water params %llx outside the recording ring (scene=%llu native=%d "
+                                 "owner=%s reflection=%d offset=%zu)\n",
+                         static_cast<unsigned long long>(water_params_addr),
+                         static_cast<unsigned long long>(frame_number_), recording_native_, owner, reflection_replay,
+                         f.params.offset);
+        }
+        water_params_addr = 0u;
+    }
     const bool use_forward_water = (water_params_addr != 0u) && !clear && !setup.through;
     // Forward procedural materials (Glacial Ice parallax, Fire, Lava) stay active even when deferred IceCave is bypassed.
     const bool want_pbr_mat = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
@@ -1529,8 +1552,12 @@ void VkBackend::draw_batch() {
             main_water_snapped_ = snapshot_water_bg(rt, use_main_hdr);
         }
         if (main_water_snapped_) {
-            if (main_water_params_addr_ == 0u) {
-                auto wslice = recording_frame().params.allocate(sizeof(vk::WaterFrameParams), 16);
+            // Starting a command buffer resets its rings: begin it before allocating, not later in begin_target_pass.
+            ensure_recording();
+            auto &params = recording_frame().params;
+            water_params_addr = main_water_params_.in(params);
+            if (water_params_addr == 0u) {
+                auto wslice = params.allocate(sizeof(vk::WaterFrameParams), 16);
                 if (wslice.ptr) {
                     vk::WaterFrameParams wp{};
                     const float vp_w = static_cast<float>(std::min(480u, rt.width) * static_cast<std::uint32_t>(scale_));
@@ -1542,10 +1569,10 @@ void VkBackend::draw_batch() {
                                                       vp_w, vp_h, elapsed_sec,
                                                       scratch().water_bg_color.bindless_slot, scratch().water_bg_depth.bindless_slot);
                     std::memcpy(wslice.ptr, &wp, sizeof(wp));
-                    main_water_params_addr_ = wslice.address;
+                    main_water_params_ = {&params, params.generation, wslice.address};
+                    water_params_addr = wslice.address;
                 }
             }
-            water_params_addr = main_water_params_addr_;
         }
     }
     // When 120+ Hz frame-gen is actively presenting interp_rt_, skip rasterizing the discarded 5th pass
@@ -3648,7 +3675,7 @@ void VkBackend::reset_main_raster_state() {
     guest_unlit_ = false;
     main_depth_snapped_ = false;
     main_water_snapped_ = false;
-    main_water_params_addr_ = 0u;
+    main_water_params_ = {};
     main_msaa_started_ = false;
     main_hdr_started_ = false;
     main_backdrop_target_ = UINT32_MAX;
@@ -5314,7 +5341,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     bool interp_upscaled = false;
     bool interp_depth_snapped = false;
     bool interp_water_snapped = false;
-    VkDeviceAddress interp_water_params_addr = 0u;
+    vk::RingRef interp_water_params{};
     const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
                                    !active_lighting().active_is_snowy_peak();
 
@@ -5546,8 +5573,10 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 last_vb = VK_NULL_HANDLE;
             }
             if (interp_water_snapped) {
-                if (interp_water_params_addr == 0u) {
-                    auto wslice = f.params.allocate(sizeof(vk::WaterFrameParams), 16);
+                auto &params = recording_frame().params;
+                water_params_addr = interp_water_params.in(params);
+                if (water_params_addr == 0u) {
+                    auto wslice = params.allocate(sizeof(vk::WaterFrameParams), 16);
                     if (wslice.ptr) {
                         vk::WaterFrameParams wp{};
                         const float vp_w = use_fsr
@@ -5562,10 +5591,10 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                                                           vp_w, vp_h, elapsed_sec,
                                                           images.water_bg_color.bindless_slot, images.water_bg_depth.bindless_slot);
                         std::memcpy(wslice.ptr, &wp, sizeof(wp));
-                        interp_water_params_addr = wslice.address;
+                        interp_water_params = {&params, params.generation, wslice.address};
+                        water_params_addr = wslice.address;
                     }
                 }
-                water_params_addr = interp_water_params_addr;
             }
         }
 

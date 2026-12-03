@@ -451,8 +451,6 @@ private:
         if (!preserving_guest_recording_) effect_slot_ = (effect_slot_ + 1) % kFramesInFlight;
         if (!native_split_guest_slot_ || !recording_native_) {
             frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
-            // A mid-frame submit (native worker) moves the guest to the other slot, whose rings reset on reuse.
-            main_water_params_addr_ = 0u;
         }
     }
     [[nodiscard]] std::uint64_t native_frame_signal() const noexcept {
@@ -1078,7 +1076,8 @@ private:
     VkImageResource overlay_tex_;
     bool main_depth_snapped_ = false;
     bool main_water_snapped_ = false;
-    VkDeviceAddress main_water_params_addr_ = 0;
+    vk::RingRef main_water_params_; // the guest frame's water block, reallocated once its ring moved on
+    unsigned stale_ring_refs_ = 0;
     bool main_msaa_started_ = false;
     bool main_hdr_started_ = false;
     std::uint32_t main_backdrop_target_ = UINT32_MAX;
