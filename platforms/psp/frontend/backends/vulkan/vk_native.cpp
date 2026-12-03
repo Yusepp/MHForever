@@ -194,9 +194,6 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
         const auto &cameras = live_->render_cameras;
         window.current = cameras[source % cameras.size()];
         window.previous = cameras[(source - 1u) % cameras.size()];
-        const auto &roots = live_->render_actor_roots;
-        window.current_root = roots[source % roots.size()];
-        window.previous_root = roots[(source - 1u) % roots.size()];
         cur_snap_.scene_lights = live_->semantic_frame;
     }
     const auto &current = window.current;
@@ -230,13 +227,6 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
     }
     if (!endpoint_ok || !scene_ok || !interpolation::affine_inverse(current.view, window.inverse_current))
         return reject(nullptr);
-    const auto &root = window.current_root;
-    if (root.flip == source && root.area == current.area && root.actor) {
-        window.root_draws = std::count_if(cur_snap_.summaries.begin(), cur_snap_.summaries.end(), [&](const auto &draw) {
-            return draw.eligible && draw.skin_actor == root.actor;
-        });
-    }
-
     window.endpoint_only = !continuous;
     if (continuous) {
         interpolation::RigidMotion motion{};
@@ -293,82 +283,6 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
                      static_cast<unsigned long long>(blend_newer_.scene), static_cast<unsigned long long>(guest_flip),
                      static_cast<unsigned long long>(replaced), blend_newer_.texture_slots.count(),
                      static_cast<unsigned long long>(native_camera_window_ ? blend_older_.scene : 0u));
-}
-
-VkBackend::NativePoseEndpoint::NativePoseEndpoint(const NativeCameraWindow &window, const InterpSnapshot &scene) {
-    const auto &root = window.current_root;
-    if (root.pose && scene.skin_palette_actor == root.actor && !scene.skin_palette_conflict &&
-        !scene.skin_triangles.empty()) {
-        pose = root.pose;
-        palette_nodes = scene.skin_palette_nodes;
-    }
-}
-
-void VkBackend::NativePoseEndpoint::sample() {
-    if (!pose) return;
-    for (unsigned node = 0; node < nodes.size(); ++node) {
-        if (palette_nodes.test(node)) nodes[count++] = static_cast<std::uint8_t>(node);
-    }
-    sampled = pose->sample(1.0f, std::span(nodes).first(count), std::span(matrices).first(count));
-}
-
-void VkBackend::NativePoseEndpoint::apply(NativeCameraWindow &window, const InterpSnapshot &scene, bool trace) const {
-    if (!pose) return;
-    bool matches = sampled;
-    for (unsigned i = 0; matches && i < count; ++i)
-        matches = matrices[i] == scene.skin_palette[nodes[i]].m;
-    if (matches) {
-        std::copy_n(nodes.data(), count, window.pose_nodes.data());
-        window.pose_node_count = count;
-    }
-    if (trace)
-        std::fprintf(stderr, "[vk][native-pose-source] scene=%llu nodes=%u endpoint_ok=%d\n",
-                     static_cast<unsigned long long>(scene.scene), count, matches);
-}
-
-void VkBackend::check_native_actor_coverage(NativeCameraWindow &window, const InterpSnapshot &scene, bool trace) {
-    const auto &root = window.current_root;
-    if (!root.actor || !root.draw_tag) return;
-    std::size_t covered = 0, unbound_skin = 0, unbound_rigid = 0;
-    auto triangle = scene.skin_triangles.begin();
-    for (std::size_t i = 0; i < scene.summaries.size(); ++i) {
-        const auto &draw = scene.summaries[i];
-        if (!draw.eligible || (draw.actor_tag != root.draw_tag && draw.skin_actor != root.actor)) continue;
-        const auto count = scene.draw_raw_count[i];
-        if (count == 0u && draw.primitive >= 3u && draw.primitive <= 5u) continue;
-        const auto start = scene.draw_raw_start[i];
-        while (triangle != scene.skin_triangles.end() && triangle->raw_start < start) ++triangle;
-        const auto first = triangle;
-        while (triangle != scene.skin_triangles.end() && triangle->raw_start < start + count) ++triangle;
-        const bool full = first != triangle && static_cast<std::size_t>(triangle - first) * 3u == count &&
-                          first->raw_start == start && (triangle - 1)->raw_start == start + count - 3u;
-        bool has_palette = draw.skin_slots != 0u;
-        for (unsigned slot = 0; has_palette && slot < draw.skin_nodes.size(); ++slot) {
-            if ((draw.skin_slots & (1u << slot)) != 0u)
-                has_palette = scene.skin_palette_nodes.test(draw.skin_nodes[slot]);
-        }
-        if (draw.skinned && draw.skin_actor == root.actor && draw.actor_tag == root.draw_tag && full && has_palette) {
-            ++covered;
-        } else if (draw.skinned) {
-            ++unbound_skin;
-        } else {
-            ++unbound_rigid;
-        }
-    }
-    window.actor_coverage = covered != 0u && unbound_skin == 0u && unbound_rigid == 0u;
-    window.shadow_coverage = std::ranges::none_of(scene.actor_shadow_ranges, [&](const auto &range) {
-        if (range.actor != root.actor) return false;
-        if (range.raw_start == UINT32_MAX || range.draw >= scene.summaries.size() ||
-            !scene.summaries[range.draw].eligible) return true;
-        const auto start = scene.draw_raw_start[range.draw];
-        const auto count = scene.draw_raw_count[range.draw];
-        return range.raw_start < start || range.raw_start - start + range.end - range.begin > count;
-    });
-    if (trace)
-        std::fprintf(stderr, "[vk][native-actor-scope] scene=%llu covered=%zu unbound_skin=%zu unbound_rigid=%zu "
-                             "complete=%d shadow_complete=%d\n",
-                     static_cast<unsigned long long>(scene.scene), covered, unbound_skin, unbound_rigid,
-                     window.actor_coverage, window.shadow_coverage);
 }
 
 bool VkBackend::activate_native_scene() {
@@ -454,10 +368,6 @@ bool VkBackend::activate_native_scene() {
     } else {
         prepare_native_draws(scene, prepared_draws_);
         native_pair_scene_ = 0u;
-        NativePoseEndpoint endpoint(retained, scene);
-        endpoint.sample();
-        endpoint.apply(retained, scene, pace_trace_ && guest_flip % 30u == 0u);
-        if (native_skin_capture_) check_native_actor_coverage(retained, scene, pace_trace_ && guest_flip % 30u == 0u);
     }
     if (native_shadows_.area != retained.current.area) {
         native_shadows_.area = retained.current.area;
@@ -473,8 +383,6 @@ bool VkBackend::activate_native_scene() {
         }
         native_lighting_->set_scene_environment(scene.lighting_zone, scene.light_in);
     }
-    if (!recording_on_native_worker_ && pace_trace_ && native_skin_capture_ && guest_flip % 30u == 0u)
-        trace_native_skin_parity(scene);
     if (native_admission_trace_)
         std::fprintf(stderr, "[vk][native-admission] event=activate scene=%llu host_us=%lld\n",
                      static_cast<unsigned long long>(scene.scene), render_trace_us(std::chrono::steady_clock::now()));
@@ -487,57 +395,6 @@ bool VkBackend::activate_native_scene() {
                      static_cast<long long>(age.count()), native_lighting_ != nullptr, scene.lighting_zone);
     }
     return true;
-}
-
-void VkBackend::trace_native_skin_parity(const InterpSnapshot &scene) {
-    unsigned matched = 0, mismatches = 0, missing = 0;
-    float max_position_error = 0.0f;
-    float max_normal_error = 0.0f;
-    std::uint32_t last_draw = UINT32_MAX;
-    gpu::Matrix43 world;
-    std::array<const gpu::Matrix43 *, 8> bones{};
-    bool bound = false;
-    for (const auto &triangle : scene.skin_triangles) {
-        const auto draw_index = scene.raw_verts[triangle.raw_start].draw_idx;
-        if (draw_index != last_draw) {
-            last_draw = draw_index;
-            const auto &draw = scene.summaries[draw_index];
-            bound = draw.skin_actor == scene.skin_palette_actor && !scene.skin_palette_conflict;
-            for (unsigned column = 0; column < 4u; ++column) {
-                std::copy_n(draw.world.begin() + column * 4u, 3u, world.m.begin() + column * 3u);
-            }
-            for (unsigned slot = 0; slot < bones.size(); ++slot) {
-                const auto node = draw.skin_nodes[slot];
-                bones[slot] = nullptr;
-                if ((draw.skin_slots & (1u << slot)) == 0u) continue;
-                if (scene.skin_palette_nodes.test(node)) bones[slot] = &scene.skin_palette[node];
-                else bound = false;
-            }
-        }
-        if (!bound) {
-            missing += 3u;
-            continue;
-        }
-        for (unsigned vertex = 0; vertex < 3u; ++vertex) {
-            const auto &native = scene.raw_verts[triangle.raw_start + vertex];
-            const auto pose = gpu::skin_world_vertex(triangle.vertices[vertex], world, bones);
-            bool same = true;
-            for (unsigned axis = 0; axis < 3u; ++axis) {
-                const float position_error = std::abs(native.world_pos[axis] - pose.position[axis]);
-                const float normal_error = std::abs(native.world_normal[axis] - pose.normal[axis]);
-                same &= position_error <= 0.01f && normal_error <= 0.002f;
-                max_position_error = std::max(max_position_error, position_error);
-                max_normal_error = std::max(max_normal_error, normal_error);
-            }
-            if (same) ++matched;
-            else ++mismatches;
-        }
-    }
-    std::fprintf(stderr, "[vk][native-skin] scene=%llu bones=%zu matched=%u mismatches=%u missing=%u "
-                         "position_error=%.6f normal_error=%.6f conflict=%d\n",
-                 static_cast<unsigned long long>(scene.scene), scene.skin_palette_nodes.count(),
-                 matched, mismatches, missing, static_cast<double>(max_position_error),
-                 static_cast<double>(max_normal_error), scene.skin_palette_conflict);
 }
 
 const char *VkBackend::guest_recording_blocker() const {
@@ -643,68 +500,6 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         window.inverse_current,
         *view,
     };
-    const auto &root = window.current_root;
-    const auto &prior_root = window.previous_root;
-    const bool root_matches = root.flip == window.current.flip && root.area == window.current.area;
-    const bool root_pair = !window.endpoint_only && root_matches && prior_root.flip == window.previous.flip &&
-                           prior_root.area == root.area && prior_root.actor == root.actor;
-    const float root_dx = prior_root.position[0] - root.position[0];
-    const float root_dy = prior_root.position[1] - root.position[1];
-    const float root_dz = prior_root.position[2] - root.position[2];
-    const float root_distance = std::hypot(root_dx, root_dz);
-    // Verified contact at both endpoints allows smooth travel along a slope.
-    // Stationary height changes and steps steeper than 1:1 keep the old guard.
-    const bool ground_follow = root_pair && native_root_motion_ && root.on_collision_ground &&
-                               prior_root.on_collision_ground && root_distance > 0.0f &&
-                               std::abs(root_dy) <= root_distance;
-    const bool root_sample = root_pair && root_distance <= 120.0f &&
-                             (ground_follow || std::abs(root_dy) <= 5.0f);
-    const float root_offset = root_sample ? root_distance * (1.0f - phase) : 0.0f;
-    std::array<RenderActorPose::Bone, 256> skin_pose;
-    const char *pose_status;
-    if (native_object_blend_ == 2) {
-        pose_status = "generic"; // the hunter is paired like every other object
-    } else if (!native_skin_capture_) {
-        pose_status = "disabled";
-    } else if (window.endpoint_only || phase >= 1.0f) {
-        pose_status = "endpoint";
-    } else if (!root_pair) {
-        pose_status = "root_pair";
-    } else if (!root_sample) {
-        pose_status = "root_discontinuity";
-    } else if (!root.pose) {
-        pose_status = "pose_input";
-    } else if (!window.pose_node_count) {
-        pose_status = "palette";
-    } else if (!window.actor_coverage) {
-        pose_status = "draw_coverage";
-    } else if (!window.shadow_coverage) {
-        pose_status = "shadow_coverage";
-    } else {
-        pose_status = "evaluator";
-        const auto nodes = std::span(window.pose_nodes).first(window.pose_node_count);
-        std::array<RenderActorPose::Bone, 256> matrices;
-        if (root.pose->sample(phase, nodes, std::span(matrices).first(nodes.size()))) {
-            for (unsigned i = 0; i < nodes.size(); ++i) skin_pose[nodes[i]] = matrices[i];
-            sample.skin_pose = skin_pose.data();
-            sample.skin_actor = root.actor;
-            pose_status = "sampled";
-        }
-    }
-    // A held skeleton can still travel with the verified root as one actor.
-    // Keep the entire actor held if any draw or shadow falls outside that scope.
-    const bool root_coverage = !native_skin_capture_ || (window.actor_coverage && window.shadow_coverage);
-    if (native_object_blend_ != 2 && native_root_motion_ && window.root_draws && root_offset > 0.0f && root_coverage) {
-        sample.skin_actor = root.actor;
-        sample.root_delta = {root_dx * (1.0f - phase), ground_follow ? root_dy * (1.0f - phase) : 0.0f,
-                             root_dz * (1.0f - phase)};
-        // A draw's GE view may also carry an actor-local rotation. Transform
-        // the world-space root step with the sampled camera alone.
-        for (unsigned row = 0; row < 3u; ++row)
-            sample.eye_root_delta[row] = (*view)[row] * sample.root_delta[0] +
-                                         (*view)[4u + row] * sample.root_delta[1] +
-                                         (*view)[8u + row] * sample.root_delta[2];
-    }
     auto &native_frame = native_frames_[native_frame_slot_];
     const auto previous_use = native_frame.timeline_value;
     if (native_frame.cmd != VK_NULL_HANDLE) {
@@ -723,7 +518,6 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     const std::array guest_jitter{active_jitter_ndc_[0], active_jitter_ndc_[1]};
     const float guest_lod_bias = active_lod_bias_;
     if (preserving_guest_recording_) main_has_water_ = false;
-    const bool had_pose = sample.skin_pose != nullptr;
     const bool rendered = render_scene_sample(phase, true, &sample);
     if (preserving_guest_recording_) {
         main_has_water_ = guest_had_water;
@@ -731,7 +525,6 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         active_jitter_ndc_[1] = guest_jitter[1];
         active_lod_bias_ = guest_lod_bias;
     }
-    if (had_pose && !sample.skin_pose) pose_status = "upload_space";
     if (recording_native_) {
         submit_recorded_without_present();
         recording_native_ = false;
@@ -739,10 +532,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         if (native_frames_[1].cmd && native_frame.timeline_value != previous_use) native_frame_slot_ ^= 1u;
     }
     if (rendered) {
-        if (native_actor_motion_trace_) {
-            trace_native_actor_motion(sample);
-            trace_native_object_motion(sample);
-        }
+        if (native_actor_motion_trace_) trace_native_object_motion(sample);
         if (native_test_period_.count()) {
             const auto deadline = native_test_deadline_ == std::chrono::steady_clock::time_point{}
                                       ? now : native_test_deadline_;
@@ -765,9 +555,8 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         if (frame_trace_) {
             std::fprintf(stderr, "[vk][native-camera] seq=%llu scene=%llu source_flip=%llu phase=%.5f held=%d "
                                  "retained=%d past_window=%d visual_sec=%.6f sample_age_us=%lld visual_delay_us=%lld "
-                                 "root_match=%d root_sample=%d root_offset=%.3f root_draws=%zu root_applied=%d skin_triangles=%zu pose_sample=%d "
                                  "view_z=(%.6f,%.6f,%.6f) view_t=(%.3f,%.3f,%.3f) cpu_record_us=%lld pending_scene=%llu "
-                                 "pose_status=%s request_us=%lld root_xz=(%.3f,%.3f) root_dy=%.3f ground_follow=%d root_y_offset=%.3f\n",
+                                 "request_us=%lld back=%.3f\n",
                          static_cast<unsigned long long>(submit_sequence_),
                          static_cast<unsigned long long>(blend_older_.scene),
                          static_cast<unsigned long long>(window.current.flip), static_cast<double>(phase), held,
@@ -775,18 +564,13 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
                              now - window.start).count()),
                          static_cast<long long>(delay.count()),
-                         root_matches, root_sample, static_cast<double>(root_offset), window.root_draws,
-                         sample.root_delta[0] != 0.0f || sample.root_delta[2] != 0.0f,
-                         blend_older_.skin_triangles.size(), sample.skin_pose != nullptr,
                          (*view)[2], (*view)[6], (*view)[10], (*view)[12], (*view)[13], (*view)[14],
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::steady_clock::now() - cpu_start).count()),
                          static_cast<unsigned long long>(native_scene_pending_ ? blend_newer_.scene : 0u),
-                         pose_status,
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
                              now.time_since_epoch()).count()),
-                         root.position[0] + sample.root_delta[0], root.position[2] + sample.root_delta[2],
-                         static_cast<double>(root_dy), ground_follow, static_cast<double>(sample.root_delta[1]));
+                         static_cast<double>(native_back_));
         }
     }
 }
@@ -802,7 +586,6 @@ void VkBackend::trace_native_object_motion(const NativeRenderSample &sample) con
         const auto &pd = prepared_draws_[i];
         const auto &draw = scene.summaries[i];
         if (!pd.active || !draw.eligible || !draw.skinned || !pd.has_partner) continue;
-        if (sample.skin_actor && draw.skin_actor == sample.skin_actor) continue;
         if (!pd.unique_skin) continue;
         const auto &raw = scene.raw_verts[pd.old_start];
         const auto apply = [](const interpolation::Matrix &m, const float *p) {
@@ -825,63 +608,6 @@ void VkBackend::trace_native_object_motion(const NativeRenderSample &sample) con
                      static_cast<unsigned long long>(draw.key_hash), static_cast<double>(blend ? native_back_ : 0.0f),
                      world[0], world[1], world[2]);
         ++traced;
-    }
-}
-
-void VkBackend::trace_native_actor_motion(const NativeRenderSample &sample) const {
-    const auto &scene = blend_older_;
-    const auto &triangles = scene.skin_triangles;
-    if (triangles.empty()) return;
-    interpolation::Matrix inverse_delta;
-    if (!interpolation::affine_inverse(sample.camera_delta, inverse_delta)) return;
-    const auto inverse_view = interpolation::multiply(sample.inverse_camera, inverse_delta);
-
-    // Sample a spread of the actual placement inputs, including guest vertices
-    // on held frames. Identity includes the mesh and the bind-space vertex.
-    constexpr std::size_t kPoints = 16;
-    const auto count = std::min(kPoints, triangles.size());
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto &triangle = triangles[i * triangles.size() / count];
-        const auto &raw = scene.raw_verts[triangle.raw_start];
-        const auto &draw = scene.summaries[raw.draw_idx];
-        if (!draw.eligible || draw.skin_actor != scene.skin_palette_actor) continue;
-
-        auto id = draw.key_hash;
-        const auto hash = [&id](float value) {
-            id = (id ^ std::bit_cast<std::uint32_t>(value)) * 1099511628211ull;
-        };
-        for (auto v : triangle.vertices[0].position) hash(v);
-        for (auto v : triangle.vertices[0].weights) hash(v);
-
-        std::array<float, 3> pos{raw.world_pos[0], raw.world_pos[1], raw.world_pos[2]};
-        if (sample.skin_pose && skin_draw_offsets_[raw.draw_idx]) {
-            const auto idx = skin_draw_offsets_[raw.draw_idx] - 1u +
-                             triangle.raw_start - scene.draw_raw_start[raw.draw_idx];
-            pos = sampled_skin_cpu_[idx].position;
-        }
-        // Some equipment draws fold placement into the GE view matrix. Undo
-        // the scene camera after applying that view to compare in world space.
-        const auto world = interpolation::multiply(sample.inverse_camera, draw.view);
-        const auto transform = [&world](const float *p) {
-            std::array<float, 3> out;
-            for (std::size_t axis = 0; axis < out.size(); ++axis)
-                out[axis] = world[axis] * p[0] + world[4u + axis] * p[1] +
-                            world[8u + axis] * p[2] + world[12u + axis];
-            return out;
-        };
-        pos = transform(pos.data());
-        if (draw.skin_actor == sample.skin_actor) {
-            for (std::size_t axis = 0; axis < pos.size(); ++axis)
-                pos[axis] += inverse_view[axis] * sample.eye_root_delta[0] +
-                             inverse_view[4u + axis] * sample.eye_root_delta[1] +
-                             inverse_view[8u + axis] * sample.eye_root_delta[2];
-        }
-        const auto guest = transform(raw.world_pos);
-        std::fprintf(stderr, "[vk][native-actor-motion] seq=%llu actor=%llx point=%llx "
-                             "world=(%.4f,%.4f,%.4f) guest=(%.4f,%.4f,%.4f)\n",
-                     static_cast<unsigned long long>(submit_sequence_),
-                     static_cast<unsigned long long>(draw.skin_actor), static_cast<unsigned long long>(id),
-                     pos[0], pos[1], pos[2], guest[0], guest[1], guest[2]);
     }
 }
 
@@ -1147,8 +873,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     // Scene identity and texture leases stay in the shared pending snapshot.
     auto &source = native_stage_inputs_;
     source.scene = scene;
-    NativeCameraWindow coverage = native_scene_pending_->window;
-    NativePoseEndpoint endpoint(coverage, blend_newer_);
+    const NativeCameraWindow window = native_scene_pending_->window;
     const bool log_endpoint = pace_trace_ && native_scene_pending_->guest_flip % 30u == 0u;
     const bool log_sample = log_endpoint || (frame_trace_ && native_stage_ahead_);
     const auto swap_inputs = [&] {
@@ -1156,20 +881,8 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         source.summaries.swap(blend_newer_.summaries);
         source.draw_raw_start.swap(blend_newer_.draw_raw_start);
         source.draw_raw_count.swap(blend_newer_.draw_raw_count);
-        if (native_skin_capture_) {
-            source.skin_triangles.swap(blend_newer_.skin_triangles);
-            source.actor_shadow_ranges.swap(blend_newer_.actor_shadow_ranges);
-        }
     };
     swap_inputs();
-    if (native_skin_capture_) {
-        source.skin_palette_nodes = blend_newer_.skin_palette_nodes;
-        if (log_endpoint) {
-            source.skin_palette = blend_newer_.skin_palette;
-            source.skin_palette_actor = blend_newer_.skin_palette_actor;
-            source.skin_palette_conflict = blend_newer_.skin_palette_conflict;
-        }
-    }
     const auto stage_release = native_lock_trace_ ? std::chrono::steady_clock::now() : stage_begin;
     lock.unlock();
     if (native_lock_trace_ && stage_release - stage_begin >= std::chrono::microseconds(100)) {
@@ -1188,15 +901,8 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         native_pair_staged_.draw_raw_start = source.draw_raw_start;
         native_pair_staged_.draw_raw_count = source.draw_raw_count;
     }
-    endpoint.sample();
-    const auto prepared = (pace_trace_ || native_lock_trace_ || native_admission_trace_)
-                              ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (native_skin_capture_) check_native_actor_coverage(coverage, source, log_endpoint);
-    const auto covered = (log_endpoint || native_admission_trace_) && native_skin_capture_
-                             ? std::chrono::steady_clock::now() : prepared;
-    if (log_endpoint && native_skin_capture_) trace_native_skin_parity(source);
-    const auto checked = log_endpoint && native_skin_capture_ ? std::chrono::steady_clock::now() : covered;
-    const auto staged = checked;
+    const auto staged = (pace_trace_ || native_lock_trace_ || native_admission_trace_)
+                            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lock.lock();
     const auto resumed = (native_lock_trace_ || native_admission_trace_) ? std::chrono::steady_clock::now()
                                                                         : std::chrono::steady_clock::time_point{};
@@ -1211,15 +917,11 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     // Pairing runs beside the worker; activation, about a guest tick later, collects it.
     if (current && native_object_blend_) native_pair_launched_ = std::chrono::steady_clock::now();
     if (current && native_object_blend_)
-        native_pair_job_ = std::async(std::launch::async, [this, coverage] {
-            return pair_native_draws(native_pair_staged_, coverage);
+        native_pair_job_ = std::async(std::launch::async, [this, window] {
+            return pair_native_draws(native_pair_staged_, window);
         });
     if (current) {
         swap_inputs();
-        auto &window = native_scene_pending_->window;
-        window.actor_coverage = coverage.actor_coverage;
-        window.shadow_coverage = coverage.shadow_coverage;
-        endpoint.apply(window, blend_newer_, log_endpoint);
         native_raw_ready_ = true;
     }
     if (native_admission_trace_)
@@ -1232,14 +934,12 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     if (pace_trace_) pace_raw_bytes_ += bytes;
     if (log_sample || (frame_trace_ && !current)) {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(copied - start).count();
-        const auto prep_us = std::chrono::duration_cast<std::chrono::microseconds>(prepared - copied).count();
+        const auto prep_us = std::chrono::duration_cast<std::chrono::microseconds>(staged - copied).count();
         std::fprintf(stderr, "[vk][native-raw-stage] scene=%llu bytes=%zu unlocked_copy_us=%lld superseded=%d "
-                             "ahead=%d gpu_busy=%d raw_capacity=%zu unlocked_prep_us=%lld unlocked_coverage_us=%lld unlocked_parity_us=%lld\n",
+                             "ahead=%d gpu_busy=%d raw_capacity=%zu unlocked_prep_us=%lld\n",
                      static_cast<unsigned long long>(scene), bytes, static_cast<long long>(us), !current,
                      native_stage_ahead_, gpu_busy, native_raw_.cap + native_raw_staging_.cap,
-                     static_cast<long long>(prep_us),
-                     static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(covered - prepared).count()),
-                     static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(checked - covered).count()));
+                     static_cast<long long>(prep_us));
     }
     return current && !ge_waiting_for_render_.load(std::memory_order_relaxed);
 }

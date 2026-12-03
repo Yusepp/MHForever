@@ -290,9 +290,6 @@ public:
 
     void triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override;
     void triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override;
-    void triangle_unclipped_skin(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c,
-                                 const std::array<const gpu::SkinVertexInput *, 3> &skin) override;
-    [[nodiscard]] bool wants_skin_inputs() const override { return native_skin_capture_ && native_camera_capture_; }
     void draw_started(const gpu::DrawInfo &draw) override;
     void sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b) override;
     void block_transfer(std::uint32_t src, std::uint32_t src_stride, std::uint32_t sx, std::uint32_t sy,
@@ -428,17 +425,12 @@ private:
         double visual_time_sec;
         const interpolation::Matrix &inverse_camera;
         const interpolation::Matrix &sampled_view;
-        std::uint64_t skin_actor{};
-        std::array<float, 3> root_delta{}, eye_root_delta{};
-        const RenderActorPose::Bone *skin_pose{};
     };
     bool render_scene_sample(float phase, bool non_blocking, NativeRenderSample *native = nullptr);
     void publish_native_scene(std::uint64_t guest_flip, std::chrono::steady_clock::time_point now);
     bool activate_native_scene();
     void discard_native_scene() noexcept;
     [[nodiscard]] vk::BindlessDescriptors::TextureSlots leased_scene_textures() const noexcept;
-    static void trace_native_skin_parity(const InterpSnapshot &scene);
-    void trace_native_actor_motion(const NativeRenderSample &sample) const;
     void trace_native_object_motion(const NativeRenderSample &sample) const;
     void render_native_camera(std::chrono::steady_clock::time_point now);
     [[nodiscard]] const char *guest_recording_blocker() const;
@@ -468,19 +460,10 @@ private:
     bool run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
                               std::uint32_t disp_w, std::uint32_t disp_h, float scene_phase,
                               float jx, float jy, bool reset_history);
-    struct ActorShadowRange {
-        std::uint64_t actor;
-        std::size_t begin, end;
-        std::uint32_t draw;
-        std::uint32_t raw_start;
-    };
     void render_sun_shadow_pass(const interpolation::Matrix &view_mat, const vk::LightingFrameInput &light_in,
                                 const std::vector<vk::ShadowVertex> &verts,
                                 const std::vector<vk::ShadowBatch> &batches,
-                                std::span<const ActorShadowRange> actor_ranges = {},
-                                const NativeRenderSample *native = nullptr,
-                                std::span<const std::uint32_t> skin_draw_offsets = {},
-                                std::span<const vk::SampledSkinVertex> sampled_skin = {});
+                                const NativeRenderSample *native = nullptr);
     std::uint32_t build_view_lights(const interpolation::Matrix &view_mat,
                                     const std::vector<SemanticPointLight> &vfx_lights,
                                     std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> &out_lights,
@@ -584,10 +567,6 @@ private:
     bool capture_deferred_batch(const RenderTarget &target, bool clear);
     void present_deferred_display();
     struct InterpSnapshot {
-        struct SkinTriangle {
-            std::size_t raw_start;
-            std::array<gpu::SkinVertexInput, 3> vertices;
-        };
         std::uint64_t scene{};
         std::uint32_t shown_addr = 0;
         std::uint32_t width = 512, height = 272;
@@ -598,17 +577,11 @@ private:
         std::vector<std::uint32_t> draw_raw_count;
         std::vector<std::uint8_t> draw_rt_flags; // bit0 = rt_caster, bit1 = dynamic (skinned or non-identity world)
         std::vector<vk::RawGpuVertex> raw_verts;
-        std::vector<SkinTriangle> skin_triangles;
-        std::array<gpu::Matrix43, 256> skin_palette;
-        std::bitset<256> skin_palette_nodes;
-        std::uint64_t skin_palette_actor{};
-        bool skin_palette_conflict{};
         std::vector<GpuVertex> flat_verts;
         std::vector<RecordedBatch> batches;
         vk::BindlessDescriptors::TextureSlots texture_slots{};
         std::vector<vk::ShadowVertex> shadow_verts;
         std::vector<vk::ShadowBatch> shadow_batches;
-        std::vector<ActorShadowRange> actor_shadow_ranges;
         std::vector<vk::RtVertex> rt_static_verts;
         std::vector<vk::RtStaticBatch> rt_static_batches;
         std::vector<vk::RtVertex> rt_dyn_verts;
@@ -630,16 +603,11 @@ private:
             draw_raw_count.clear();
             draw_rt_flags.clear();
             raw_verts.clear();
-            skin_triangles.clear();
-            skin_palette_nodes.reset();
-            skin_palette_actor = 0;
-            skin_palette_conflict = false;
             flat_verts.clear();
             batches.clear();
             texture_slots.reset();
             shadow_verts.clear();
             shadow_batches.clear();
-            actor_shadow_ranges.clear();
             rt_static_verts.clear();
             rt_static_batches.clear();
             rt_dyn_verts.clear();
@@ -895,15 +863,9 @@ private:
     std::uint64_t last_shown_scene_{}, last_interp_scene_{};
     struct NativeCameraWindow {
         RenderCameraInput previous, current;
-        RenderActorRoot previous_root, current_root;
         interpolation::Matrix inverse_current;
         std::chrono::steady_clock::time_point start, end, expires;
         float last_phase = -1.0f;
-        std::size_t root_draws = 0;
-        std::array<std::uint8_t, 256> pose_nodes{};
-        unsigned pose_node_count = 0;
-        bool actor_coverage = false;
-        bool shadow_coverage = false;
         bool stationary = false;
         bool endpoint_only = false;
     };
@@ -913,21 +875,8 @@ private:
         std::uint64_t guest_flip;
         bool used_active_handoff = false;
     };
-    void check_native_actor_coverage(NativeCameraWindow &window, const InterpSnapshot &scene, bool trace);
     // Pairs the scene's draws with the active (previous) scene's; returns the paired scene or 0.
     std::uint64_t pair_native_draws(const InterpSnapshot &scene, const NativeCameraWindow &window);
-    struct NativePoseEndpoint {
-        NativePoseEndpoint(const NativeCameraWindow &window, const InterpSnapshot &scene);
-        void sample();
-        void apply(NativeCameraWindow &window, const InterpSnapshot &scene, bool trace) const;
-
-        std::shared_ptr<const RenderActorPose> pose;
-        std::bitset<256> palette_nodes;
-        std::array<std::uint8_t, 256> nodes;
-        std::array<RenderActorPose::Bone, 256> matrices;
-        unsigned count = 0;
-        bool sampled = false;
-    };
     // In native mode blend_newer_ is the one pending scene. Frame generation owns
     // that storage in its mode. blend_older_ stays paired with the active camera.
     std::optional<NativeScenePublication> native_scene_pending_;
@@ -939,8 +888,7 @@ private:
     // Last observed readiness for the pending scene and its required signal.
     mutable std::uint64_t admission_trace_scene_{}, admission_trace_signal_{};
     mutable bool admission_trace_ready_{};
-    bool native_camera_probe_ = true, native_camera_capture_{}, native_retain_scene_{}, native_root_motion_{};
-    bool native_skin_capture_{};
+    bool native_camera_probe_ = true, native_camera_capture_{}, native_retain_scene_{};
     bool native_actor_motion_trace_{};
     std::chrono::microseconds native_test_period_{};
     std::chrono::steady_clock::time_point native_test_deadline_{};
@@ -988,8 +936,6 @@ private:
         bool has_new = false;
     };
     std::vector<vk::RtVertex> interp_rt_dyn_verts_;
-    std::vector<vk::SampledSkinVertex> sampled_skin_cpu_;
-    std::vector<std::uint32_t> skin_draw_offsets_;
     std::vector<DynRtXform> interp_dyn_xforms_;
     std::uint32_t cur_shadow_batch_start_ = 0u;
     std::uint32_t cur_rt_static_batch_start_ = 0u;
@@ -1210,7 +1156,7 @@ private:
     InterpSnapshot native_pair_staged_, native_pair_active_;
     interpolation::Matcher native_matcher_;
     std::uint64_t native_pair_scene_{};
-    int native_object_blend_ = 1; // MHF_NATIVE_OBJECT_BLEND: 0 off, 1 all but the sampled hunter, 2 the hunter too
+    bool native_object_blend_ = true; // MHF_NATIVE_OBJECT_BLEND=0 turns it off
     std::unordered_map<std::uint64_t, std::uint32_t> native_key_counts_;
     std::array<unsigned, 3> native_pair_counts_{}; // eligible, paired, vertex-paired draws of the last pairing
     std::vector<vk::RawGpuVertex> native_pair_prior_raw_; // CPU copy of native_raw_prev_ (motion trace only)

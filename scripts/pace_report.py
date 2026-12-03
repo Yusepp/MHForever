@@ -7,7 +7,8 @@ lines of MHF_PACE_TRACE=2 (`[vk][queue-present]`, `[vk][native-camera]`, `[vk][n
 
     python3 scripts/pace_report.py game.log [--mark-seconds 5] [--check]
 
---check exits 1 when a skin checkpoint fails or a validation error (VUID) not in --allow-vuid appears.
+--check exits 1 when fewer than --min-pairs of the 3D draws are matched between guest frames (object blending),
+a skin checkpoint fails, or a validation error (VUID) not in --allow-vuid appears.
 """
 import argparse
 import collections
@@ -56,10 +57,11 @@ def main():
     ap.add_argument('--mark-seconds', type=int, default=5)
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--allow-vuid', action='append', default=[], help='known validation ID ignored by --check')
+    ap.add_argument('--min-pairs', type=float, default=95.0, help='percent of 3D draws --check requires matched')
     opts = ap.parse_args()
 
     seconds, marks = [], []
-    present_us, skin, poses, waits = [], [], collections.Counter(), collections.Counter()
+    present_us, skin, waits = [], [], collections.Counter()
     scanouts, refresh_ns, display_stage = [], 0, False
     gpu_us, record_us, vuids = [], [], collections.Counter()
     with open(opts.log, errors='replace') as log:
@@ -81,7 +83,6 @@ def main():
                 skin.append(fields(line))
             elif line.startswith('[vk][native-camera] '):
                 f = fields(line)
-                poses[f.get('pose_status', '?')] += 1
                 if 'cpu_record_us' in f:
                     record_us.append(int(f['cpu_record_us']))
             elif line.startswith('[vk][native-gpu] '):
@@ -132,8 +133,6 @@ def main():
     if gpu_us or record_us:
         print(f'cost     gpu {statistics.median(gpu_us) if gpu_us else 0:.0f} us  '
               f'cpu record {statistics.median(record_us) if record_us else 0:.0f} us')
-    if poses:
-        print('pose     ' + '  '.join(f'{k} {v}' for k, v in poses.most_common()))
     if waits:
         print('waits    ' + '  '.join(f'{k} {v / 1e6:.1f}s' for k, v in waits.most_common()))
     if skin:
@@ -143,14 +142,16 @@ def main():
     if any('unlit_guest' in s for s in seconds):
         print(f'unlit    {unlit} guest frames shown without enhanced lighting')
     eligible = sum(int(s.get('pair_eligible', '0')) for s in seconds)
+    pairs_low = False
     if eligible:
         matched = sum(int(s.get('pair_matched', '0')) for s in seconds)
         vertex = sum(int(s.get('pair_vertex', '0')) for s in seconds)
         late = sum(int(s.get('pair_late', '0')) for s in seconds)
         print(f'pairs    {100 * matched / eligible:5.1f}% of 3D draws matched ({100 * vertex / eligible:4.1f}% per vertex)'
               f'  {late} scene activations waited for pairing')
+        pairs_low = 100 * matched / eligible < opts.min_pairs
     print('vuids    ' + ('  '.join(f'{k} x{v}' for k, v in vuids.most_common()) or 'none'))
-    if opts.check and (failing or set(vuids) - set(opts.allow_vuid)):
+    if opts.check and (failing or pairs_low or set(vuids) - set(opts.allow_vuid)):
         sys.exit(1)
 
 

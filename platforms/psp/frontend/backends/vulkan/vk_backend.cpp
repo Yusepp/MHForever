@@ -94,7 +94,7 @@ bool VkBackend::init() {
                              game_texture_cache_limit_);
             }
         }
-        native_retain_scene_ = native_root_motion_ = native_skin_capture_ = true;
+        native_retain_scene_ = true;
         if (!native_frames_[0].init(ctx_)) {
             native_frames_[0].destroy(ctx_);
             std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
@@ -136,7 +136,7 @@ bool VkBackend::init() {
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
         if (const char *v = std::getenv("MHF_NATIVE_GUEST_LIGHTING")) native_guest_lighting_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_NATIVE_OBJECT_BLEND")) native_object_blend_ = std::clamp(v[0] - '0', 0, 2);
+        if (const char *v = std::getenv("MHF_NATIVE_OBJECT_BLEND")) native_object_blend_ = v[0] != '0';
         if (const char *v = std::getenv("MHF_NATIVE_DISPLAY_SAMPLING")) native_display_sampling_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_GE_IDLE_YIELD")) native_ge_idle_yield_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_SPLIT_GUEST_SLOT")) native_split_guest_slot_ = v[0] == '1';
@@ -2051,34 +2051,8 @@ void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
     cur_snap_.draw_raw_count.back() += 3u;
 }
 
-void VkBackend::triangle_unclipped_skin(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b,
-                                        const gpu::Vertex &c,
-                                        const std::array<const gpu::SkinVertexInput *, 3> &skin) {
-    const auto start = cur_snap_.raw_verts.size();
-    triangle_unclipped(ge, a, b, c);
-    constexpr std::size_t kMaxSkinTriangles = 16'000u;
-    if (cur_snap_.raw_verts.size() != start + 3u || cur_snap_.skin_triangles.size() >= kMaxSkinTriangles) return;
-    cur_snap_.skin_triangles.push_back({start, {*skin[0], *skin[1], *skin[2]}});
-    if (start != cur_snap_.draw_raw_start.back()) return;
-    const auto &draw = cur_snap_.summaries.back();
-    if (cur_snap_.skin_palette_actor && cur_snap_.skin_palette_actor != draw.skin_actor)
-        cur_snap_.skin_palette_conflict = true;
-    cur_snap_.skin_palette_actor = draw.skin_actor;
-    for (unsigned slot = 0; slot < draw.skin_nodes.size(); ++slot) {
-        if ((draw.skin_slots & (1u << slot)) == 0u) continue;
-        const auto node = draw.skin_nodes[slot];
-        auto &matrix = cur_snap_.skin_palette[node];
-        const auto &value = ge.bone_matrix(slot);
-        if (cur_snap_.skin_palette_nodes.test(node) && matrix.m != value.m)
-            cur_snap_.skin_palette_conflict = true;
-        matrix = value;
-        cur_snap_.skin_palette_nodes.set(node);
-    }
-}
-
 void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
     apply_state(ge);
-    const auto shadow_begin = cur_shadow_verts_.size();
     if (stall_trace_until_.time_since_epoch().count() != 0 && batch_.empty()) {
         stall_batch_list_ = ge.list_segment_address();
         stall_batch_command_ = ge.command_address();
@@ -2177,37 +2151,6 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
     push_v(a);
     push_v(b);
     push_v(c);
-    const auto shadow_end = cur_shadow_verts_.size();
-    if (shadow_end == shadow_begin || (!native_root_motion_ && !native_skin_capture_) ||
-        !native_camera_capture_ || replaying_display_ ||
-        cur_draw_index_ >= cur_snap_.summaries.size()) return;
-    const auto actor = cur_snap_.summaries[cur_draw_index_].skin_actor;
-    if (!actor) return;
-    std::uint32_t raw_start = UINT32_MAX;
-    if (native_skin_capture_ && shadow_end - shadow_begin == 3u && cur_snap_.draw_raw_count[cur_draw_index_] >= 3u) {
-        const auto start = cur_snap_.raw_verts.size() - 3u;
-        // The guest can clip a triangle before casting it. Only accept an exact
-        // correspondence to the raw triangle captured immediately before rasterization.
-        bool matches = true;
-        for (std::size_t i = 0; i < 3u; ++i) {
-            const auto &shadow = cur_shadow_verts_[shadow_begin + i];
-            const auto &raw = cur_snap_.raw_verts[start + i];
-            matches &= raw.draw_idx == cur_draw_index_ && shadow.x == raw.world_pos[0] &&
-                       shadow.y == raw.world_pos[1] && shadow.z == raw.world_pos[2];
-        }
-        if (matches) raw_start = static_cast<std::uint32_t>(start);
-    }
-    auto &ranges = cur_snap_.actor_shadow_ranges;
-    if (!ranges.empty()) {
-        auto &last = ranges.back();
-        const bool adjacent_raw = last.raw_start == UINT32_MAX ? raw_start == UINT32_MAX
-                                    : last.raw_start + (last.end - last.begin) == raw_start;
-        if (last.actor == actor && last.draw == cur_draw_index_ && last.end == shadow_begin && adjacent_raw) {
-            last.end = shadow_end;
-            return;
-        }
-    }
-    ranges.push_back({actor, shadow_begin, shadow_end, cur_draw_index_, raw_start});
 }
 
 void VkBackend::sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b) {
@@ -4097,10 +4040,7 @@ std::uint32_t VkBackend::build_view_lights(
 void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, const vk::LightingFrameInput &light_in,
                                        const std::vector<vk::ShadowVertex> &verts,
                                        const std::vector<vk::ShadowBatch> &batches,
-                                       std::span<const ActorShadowRange> actor_ranges,
-                                       const NativeRenderSample *native,
-                                       std::span<const std::uint32_t> skin_draw_offsets,
-                                       std::span<const vk::SampledSkinVertex> sampled_skin) {
+                                       const NativeRenderSample *native) {
     auto &sun_shadows = active_sun_shadows();
     if (!sun_shadows.ready() || !want_vk_effect(LiveSettings::kVkEffectSunShadows) || active_lighting().active_is_cave() ||
         verts.empty() || batches.empty()) {
@@ -4119,35 +4059,6 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
         return;
     }
     std::memcpy(vsl.ptr, verts.data(), vbytes);
-    if (native && native->skin_actor) {
-        auto *vertices = reinterpret_cast<vk::ShadowVertex *>(vsl.ptr);
-        for (const auto &range : actor_ranges) {
-            if (range.actor != native->skin_actor || range.end > verts.size() ||
-                range.draw >= blend_older_.summaries.size()) continue;
-            const auto &draw = blend_older_.summaries[range.draw];
-            const auto world = interpolation::multiply(native->inverse_camera, draw.view);
-            const auto place = [&](vk::ShadowVertex &vertex, float x, float y, float z) {
-                vertex.x = world[0] * x + world[4] * y + world[8] * z + world[12] + native->root_delta[0];
-                vertex.y = world[1] * x + world[5] * y + world[9] * z + world[13] + native->root_delta[1];
-                vertex.z = world[2] * x + world[6] * y + world[10] * z + world[14] + native->root_delta[2];
-            };
-            if (!sampled_skin.empty()) {
-                if (range.draw >= skin_draw_offsets.size() || range.raw_start == UINT32_MAX) continue;
-                const auto base = static_cast<std::size_t>(skin_draw_offsets[range.draw]);
-                if (base == 0u) continue;
-                const auto first = base - 1u + range.raw_start - blend_older_.draw_raw_start[range.draw];
-                if (first + range.end - range.begin > sampled_skin.size()) continue;
-                for (std::size_t i = range.begin; i < range.end; ++i) {
-                    const auto &position = sampled_skin[first + i - range.begin].position;
-                    place(vertices[i], position[0], position[1], position[2]);
-                }
-                continue;
-            }
-            for (auto i = range.begin; i < range.end; ++i) {
-                place(vertices[i], verts[i].x, verts[i].y, verts[i].z);
-            }
-        }
-    }
     const std::size_t nb = std::min<std::size_t>(batches.size(), 512u);
     auto psl = f.params.allocate(nb * sizeof(vk::ShadowDrawParams), 16);
     if (!psl.ptr) {
@@ -4719,7 +4630,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     const bool time_placement = time_draw_cpu || (native && frame_trace_);
     const auto placement_start = time_placement ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
-    std::uint64_t skin_ns = 0, skin_eval_ns = 0, skin_upload_ns = 0;
     const auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
     if (!tslice.ptr) {
         if (prof_.enabled) ++prof_.repeated_transform_frames;
@@ -4767,30 +4677,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     const bool collect_rt_dyn = rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
     interp_dyn_xforms_.clear();
     const auto &rt_flags = blend_older_.draw_rt_flags;
-    const auto &skin_triangles = blend_older_.skin_triangles;
-    vk::MappedRingBuffer::Slice skin_slice{};
-    std::span<std::uint32_t> skin_draw_offsets;
-    vk::SampledSkinVertex *sampled_skin = nullptr;
-    if (native && native->skin_pose) {
-        ScopedTimer timer(time_draw_cpu, skin_ns);
-        const auto vertex_count = skin_triangles.size() * 3u;
-        skin_slice = f.params.allocate(vertex_count * sizeof(vk::SampledSkinVertex), 16);
-        if (!skin_slice.ptr) {
-            native->skin_pose = nullptr;
-            native->skin_actor = 0;
-            native->root_delta = {};
-        } else {
-            // Both shadow paths read these vertices on the CPU. Keep the
-            // working copy cached and use the mapped arena only for the upload.
-            sampled_skin_cpu_.resize(vertex_count);
-            skin_draw_offsets_.assign(ndraws, 0u);
-            sampled_skin = sampled_skin_cpu_.data();
-            skin_draw_offsets = skin_draw_offsets_;
-        }
-    }
-    std::size_t skin_cursor = 0;
-    unsigned skin_vertices = 0;
-
     const bool trace_fog_draws = prof_.enabled && frame_number_ % 60u == 0u &&
                                  want_vk_effect(LiveSettings::kVkEffectFroxelFog);
     std::size_t largest_scene_draw = 0u;
@@ -4807,18 +4693,11 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         bool used_has_new = false;
         if (zero_phase) {
             const bool use_camera = camera_delta && older.eligible;
-            const bool use_root = native && native->skin_actor && older.skin_actor == native->skin_actor;
             if (use_camera) {
                 cache_camera_view(older.view);
                 used_world_to_eye = cached_cam_product;
             }
-            if (use_root) {
-                for (unsigned row = 0; row < 3u; ++row) {
-                    used_world_to_eye[12u + row] += native->eye_root_delta[row];
-                }
-            }
-            const bool sampled_actor = native && native->skin_actor && older.skin_actor == native->skin_actor;
-            const bool blend_object = use_camera && native_back > 0.0f && pd.has_partner && !sampled_actor;
+            const bool blend_object = use_camera && native_back > 0.0f && pd.has_partner;
             tr.pair_info[2] = 0u;
             if (blend_object && pd.has_vertex_pair) {
                 used_world_to_eye_new = interpolation::multiply(cam_rt, pd.prev_view);
@@ -4834,7 +4713,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 used_world_to_eye = interpolation::multiply(cam_rt, object);
                 pack_3x4(used_world_to_eye, tr.mv_old);
                 pack_3x4(used_world_to_eye, tr.mv_new);
-            } else if (use_camera && !use_root) {
+            } else if (use_camera) {
                 copy_camera_view(tr);
             } else {
                 pack_3x4(used_world_to_eye, tr.mv_old);
@@ -4907,48 +4786,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
 
         const auto &vp = blend_older_.viewports[i];
         set_placement_viewport(tr, vp);
-        if (sampled_skin && older.skin_actor == blend_older_.skin_palette_actor) {
-            ScopedTimer timer(time_draw_cpu, skin_ns);
-            const auto start = pd.old_start;
-            const auto count = blend_older_.draw_raw_count[i];
-            while (skin_cursor < skin_triangles.size() && skin_triangles[skin_cursor].raw_start < start)
-                ++skin_cursor;
-            const auto first = skin_cursor;
-            while (skin_cursor < skin_triangles.size() && skin_triangles[skin_cursor].raw_start < start + count)
-                ++skin_cursor;
-            const auto triangles = std::span(skin_triangles).subspan(first, skin_cursor - first);
-            if (!triangles.empty() && triangles.size() * 3u == count && triangles.front().raw_start == start &&
-                triangles.back().raw_start == start + count - 3u) {
-                gpu::Matrix43 world;
-                for (unsigned col = 0; col < 4u; ++col)
-                    std::copy_n(older.world.begin() + col * 4u, 3u, world.m.begin() + col * 3u);
-                std::array<gpu::Matrix43, 8> matrices;
-                std::array<const gpu::Matrix43 *, 8> bones{};
-                bool bound = true;
-                for (unsigned slot = 0; slot < bones.size(); ++slot) {
-                    if ((older.skin_slots & (1u << slot)) == 0u) continue;
-                    const auto node = older.skin_nodes[slot];
-                    if (!blend_older_.skin_palette_nodes.test(node)) {
-                        bound = false;
-                        break;
-                    }
-                    matrices[slot].m = native->skin_pose[node];
-                    bones[slot] = &matrices[slot];
-                }
-                if (bound) {
-                    skin_draw_offsets[i] = skin_vertices + 1u;
-                    tr.vp_scale[3] = static_cast<float>(skin_draw_offsets[i]);
-                    ScopedTimer eval_timer(time_draw_cpu, skin_eval_ns);
-                    for (const auto &triangle : triangles) {
-                        for (const auto &v : triangle.vertices) {
-                            const auto pose = gpu::skin_world_vertex(v, world, bones);
-                            sampled_skin[skin_vertices++] = {pose.position, pose.normal};
-                        }
-                    }
-                }
-            }
-        }
-
         // Pick the largest static perspective terrain draw's exact world->eye matrix (skips skybox / small props!).
         if (!older.skinned && older.perspective && pd.has_inv_world_old &&
             std::fabs(vp[0]) >= 100.0f && std::fabs(vp[1]) >= 50.0f) {
@@ -4976,11 +4813,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         }
     }
 
-    if (skin_vertices != 0u) {
-        ScopedTimer timer(time_draw_cpu, skin_upload_ns);
-        std::memcpy(skin_slice.ptr, sampled_skin, skin_vertices * sizeof(vk::SampledSkinVertex));
-    }
-
     const auto placement_elapsed = time_placement ? std::chrono::steady_clock::now() - placement_start
                                                  : std::chrono::steady_clock::duration{};
     if (native && frame_trace_) {
@@ -4996,14 +4828,10 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
     interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.addr, new_addr, tslice.address, raw_count,
-                                    native_back > 0.0f ? native_back : scene_phase,
-                                    skin_vertices ? skin_slice.address : 0u);
+                                    native_back > 0.0f ? native_back : scene_phase);
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
     f.placement_output = placement_slot;
-    if (native && native->skin_pose && pace_trace_ && frame_number_ % 60u == 0u)
-        std::fprintf(stderr, "[vk][native-pose-draw] scene=%llu posed_vertices=%u retained_vertices=%zu\n",
-                     static_cast<unsigned long long>(blend_older_.scene), skin_vertices, skin_triangles.size() * 3u);
     cur_old_buf.last_gpu_timeline = ctx_.graphics_timeline_value + 1u;
     if (cur_new_buf_ptr) cur_new_buf_ptr->last_gpu_timeline = ctx_.graphics_timeline_value + 1u;
 
@@ -5102,8 +4930,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     }
     mark_pass(kGpuShadowBegin);
     if (have_interp_view) {
-        const bool update_native_sun = native &&
-            (native_root_motion_ || native_skin_capture_ || (isolated_sun && native_shadows_.sun_scene != blend_older_.scene));
+        const bool update_native_sun = native != nullptr; // the sun shadow map follows every native view
         if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
             // Build per-draw interpolated Dynamic BLAS from CPU-cached `interp_dyn_xforms_` (ZERO WC GPU reads!)
             // in exact lockstep with `place_v2.comp` — includes both skinned characters AND small rigid weapons/props
@@ -5169,12 +4996,8 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                         }
                     }
                 } else {
-                    const auto skin_start = skin_draw_offsets.empty() ? 0u : skin_draw_offsets[i];
-                    for (std::uint32_t k = 0u; k < vcnt; ++k) {
-                        const float *pos = skin_start ? sampled_skin[skin_start - 1u + k].position.data()
-                                                      : raw_old[pd.old_start + k].world_pos;
-                        dst[k] = xform_pt(m_old, pos);
-                    }
+                    for (std::uint32_t k = 0u; k < vcnt; ++k)
+                        dst[k] = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
                 }
             }
             const std::vector<vk::RtVertex> &dyn_ref =
@@ -5188,8 +5011,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         } else if (phase <= 0.0f || update_native_sun) {
             rt_shadows.invalidate();
             render_sun_shadow_pass(interp_view, interp_light_in, blend_older_.shadow_verts, blend_older_.shadow_batches,
-                                   blend_older_.actor_shadow_ranges, native, skin_draw_offsets,
-                                   {sampled_skin, skin_vertices});
+                                   native);
             if (isolated_sun) native_shadows_.sun_scene = blend_older_.scene;
         }
     }
@@ -5709,15 +5531,10 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         if (time_draw_cpu && submit_sequence_ != seq) {
             using Us = std::chrono::duration<double, std::micro>;
             std::fprintf(stderr,
-                         "[vk][native-placement-cpu] seq=%llu scene=%llu total_us=%.2f transform_us=%.2f "
-                         "skin_setup_us=%.2f skin_eval_us=%.2f skin_upload_us=%.2f vertices=%u upload_bytes=%zu "
-                         "draws=%zu\n",
+                         "[vk][native-placement-cpu] seq=%llu scene=%llu total_us=%.2f draws=%zu\n",
                          static_cast<unsigned long long>(submit_sequence_),
                          static_cast<unsigned long long>(blend_older_.scene),
-                         Us(placement_elapsed).count(),
-                         (Us(placement_elapsed) - Us(std::chrono::nanoseconds(skin_ns + skin_upload_ns))).count(),
-                         (skin_ns - skin_eval_ns) / 1000.0, skin_eval_ns / 1000.0, skin_upload_ns / 1000.0,
-                         skin_vertices, skin_vertices * sizeof(vk::SampledSkinVertex), ndraws);
+                         Us(placement_elapsed).count(), ndraws);
             std::fprintf(stderr,
                          "[vk][native-draw-cpu] seq=%llu scene=%llu setup_us=%.2f loop_us=%.2f "
                          "state_us=%.2f emit_us=%.2f water_us=%.2f reflection_us=%.2f soft_depth_us=%.2f "
