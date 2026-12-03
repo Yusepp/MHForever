@@ -384,10 +384,12 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE; // premultiplied emission-absorption
                 cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
                 cba.colorBlendOp = VK_BLEND_OP_ADD;
-                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                // Accumulate premultiplied coverage too: the half-res result is composited with the same "over".
+                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
                 cba.alphaBlendOp = VK_BLEND_OP_ADD;
-                cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
                 VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
                 cb.attachmentCount = 1;
                 cb.pAttachments = &cba;
@@ -395,7 +397,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
                 dyn.dynamicStateCount = 2;
                 dyn.pDynamicStates = dyn_states;
-                const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                const VkFormat color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
                 VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
                 rci.colorAttachmentCount = 1;
                 rci.pColorAttachmentFormats = &color_fmt;
@@ -412,6 +414,23 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 gpci.pDynamicState = &dyn;
                 gpci.layout = weather_layout_;
                 vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &vol_fire_pipe_);
+
+                // Upsampling composite of the half-res fire over the full-res target (old direct-draw blend).
+                VkShaderModule cvs_full = ctx.create_shader_module(shaders::kVolFireCompositeVertSpv);
+                VkShaderModule cfs_full = ctx.create_shader_module(shaders::kVolFireCompositeFragSpv);
+                if (cvs_full != VK_NULL_HANDLE && cfs_full != VK_NULL_HANDLE) {
+                    stages[0].module = cvs_full;
+                    stages[1].module = cfs_full;
+                    rs.cullMode = VK_CULL_MODE_NONE;
+                    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                    const VkFormat target_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                    rci.pColorAttachmentFormats = &target_fmt;
+                    vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &vol_fire_composite_pipe_);
+                }
+                if (cvs_full != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cvs_full, nullptr);
+                if (cfs_full != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cfs_full, nullptr);
             }
             if (fvs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, fvs, nullptr);
             if (ffs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, ffs, nullptr);
@@ -489,6 +508,13 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         noise3d_stage_buf_ = VK_NULL_HANDLE;
         noise3d_stage_alloc_ = VK_NULL_HANDLE;
     }
+    fire_noise_tex_.destroy(ctx, desc);
+    if (fire_noise_stage_buf_ != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(ctx.allocator, fire_noise_stage_buf_, fire_noise_stage_alloc_);
+        fire_noise_stage_buf_ = VK_NULL_HANDLE;
+        fire_noise_stage_alloc_ = VK_NULL_HANDLE;
+    }
+    fire_half_tex_.destroy(ctx, desc);
     exposure_initialized_ = false;
     exposure_reset_ = true;
     taa_hist_[0].destroy(ctx, desc);
@@ -518,6 +544,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(weather_pipe_);
     kill_pipe(combat_vfx_pipe_);
     kill_pipe(vol_fire_pipe_);
+    kill_pipe(vol_fire_composite_pipe_);
     scene_set_views_.fill(VK_NULL_HANDLE);
     if (weather_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx.device, weather_layout_, nullptr);
@@ -815,6 +842,43 @@ bool LightingPipeline::ensure_lit_tmp(const Context &ctx, BindlessDescriptors &d
                              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
     vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
     return lit_tmp_tex_.slot != 0;
+}
+
+bool LightingPipeline::ensure_fire_half(const Context &ctx, BindlessDescriptors &desc,
+                                        std::uint32_t w, std::uint32_t h) {
+    if (fire_half_tex_.image != VK_NULL_HANDLE && fire_half_tex_.w == w && fire_half_tex_.h == h) return true;
+    if (fire_half_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
+    fire_half_tex_.destroy(ctx, desc);
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ici.extent = {w, h, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VmaAllocationCreateInfo vaci{};
+    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &fire_half_tex_.image, &fire_half_tex_.alloc, nullptr) != VK_SUCCESS)
+        return false;
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr};
+    ivci.image = fire_half_tex_.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx.device, &ivci, nullptr, &fire_half_tex_.view) != VK_SUCCESS) {
+        fire_half_tex_.destroy(ctx, desc);
+        return false;
+    }
+    fire_half_tex_.w = w;
+    fire_half_tex_.h = h;
+    fire_half_tex_.slot = desc.allocate_texture(ctx, fire_half_tex_.view);
+    if (fire_half_tex_.slot == 0u) {
+        fire_half_tex_.destroy(ctx, desc);
+        return false;
+    }
+    return true;
 }
 
 bool LightingPipeline::ensure_taa_targets(const Context &ctx, BindlessDescriptors &desc,
@@ -1353,28 +1417,7 @@ bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, B
         return mixf(mixf(c00, c10, ty), mixf(c01, c11, ty), tz);
     };
 
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, kBytes,
-                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VmaAllocationCreateInfo bvaci{};
-    bvaci.usage = VMA_MEMORY_USAGE_AUTO;
-    bvaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    bvaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VmaAllocationInfo binfo{};
-    if (noise3d_stage_buf_ != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx.allocator, noise3d_stage_buf_, noise3d_stage_alloc_);
-        noise3d_stage_buf_ = VK_NULL_HANDLE;
-        noise3d_stage_alloc_ = VK_NULL_HANDLE;
-    }
-    if (vmaCreateBuffer(ctx.allocator, &bci, &bvaci, &noise3d_stage_buf_, &noise3d_stage_alloc_, &binfo) != VK_SUCCESS ||
-        !binfo.pMappedData) {
-        if (noise3d_stage_buf_ != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(ctx.allocator, noise3d_stage_buf_, noise3d_stage_alloc_);
-            noise3d_stage_buf_ = VK_NULL_HANDLE;
-            noise3d_stage_alloc_ = VK_NULL_HANDLE;
-        }
-        return false;
-    }
-    auto *dst = static_cast<std::uint8_t *>(binfo.pMappedData);
+    std::vector<std::uint8_t> dst(kBytes);
     for (std::uint32_t z = 0u; z < kN; ++z) {
         const std::uint32_t tx = (z % kCols) * kN;
         const std::uint32_t ty = (z / kCols) * kN;
@@ -1393,10 +1436,72 @@ bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, B
         }
     }
 
+    return upload_static_texture(cmd, ctx, desc, noise3d_tex_, noise3d_stage_buf_, noise3d_stage_alloc_,
+                                 VK_FORMAT_R8_UNORM, kAtlasW, kAtlasH, dst);
+}
+
+bool LightingPipeline::ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
+    if (fire_noise_tex_.image != VK_NULL_HANDLE && fire_noise_tex_.slot != 0u) return true;
+    // Lattice values for vol_fire.frag's smooth value noise: one bilinear fetch returns the
+    // x/y-interpolated values of slices z and z+1, so the shader only mixes the two by f.z.
+    constexpr std::uint32_t kN = 32u;
+    constexpr std::uint32_t kTile = kN + 1u;
+    constexpr std::uint32_t kCols = 8u;
+    constexpr std::uint32_t kAtlasW = kTile * kCols;
+    constexpr std::uint32_t kAtlasH = kTile * (kN / kCols);
+    auto lattice = [](std::uint32_t x, std::uint32_t y, std::uint32_t z) noexcept -> std::uint8_t {
+        std::uint32_t h = (x % kN) * 73856093u ^ (y % kN) * 19349663u ^ (z % kN) * 83492791u;
+        h = (h ^ (h >> 16u)) * 0x7feb352du;
+        h = (h ^ (h >> 15u)) * 0x846ca68bu;
+        return static_cast<std::uint8_t>((h ^ (h >> 16u)) & 0xFFu);
+    };
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(kAtlasW) * kAtlasH * 2u);
+    for (std::uint32_t z = 0u; z < kN; ++z) {
+        const std::uint32_t ox = (z % kCols) * kTile;
+        const std::uint32_t oy = (z / kCols) * kTile;
+        for (std::uint32_t y = 0u; y < kTile; ++y) {
+            for (std::uint32_t x = 0u; x < kTile; ++x) {
+                const std::size_t i = (static_cast<std::size_t>(oy + y) * kAtlasW + ox + x) * 2u;
+                bytes[i] = lattice(x, y, z);
+                bytes[i + 1u] = lattice(x, y, z + 1u);
+            }
+        }
+    }
+    return upload_static_texture(cmd, ctx, desc, fire_noise_tex_, fire_noise_stage_buf_, fire_noise_stage_alloc_,
+                                 VK_FORMAT_R8G8_UNORM, kAtlasW, kAtlasH, bytes);
+}
+
+bool LightingPipeline::upload_static_texture(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
+                                             Target2D &tex, VkBuffer &stage_buf, VmaAllocation &stage_alloc,
+                                             VkFormat format, std::uint32_t w, std::uint32_t h,
+                                             const std::vector<std::uint8_t> &bytes) {
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes.size(),
+                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    VmaAllocationCreateInfo bvaci{};
+    bvaci.usage = VMA_MEMORY_USAGE_AUTO;
+    bvaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    bvaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VmaAllocationInfo binfo{};
+    if (stage_buf != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(ctx.allocator, stage_buf, stage_alloc);
+        stage_buf = VK_NULL_HANDLE;
+        stage_alloc = VK_NULL_HANDLE;
+    }
+    if (vmaCreateBuffer(ctx.allocator, &bci, &bvaci, &stage_buf, &stage_alloc, &binfo) != VK_SUCCESS ||
+        !binfo.pMappedData) {
+        if (stage_buf != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(ctx.allocator, stage_buf, stage_alloc);
+            stage_buf = VK_NULL_HANDLE;
+            stage_alloc = VK_NULL_HANDLE;
+        }
+        return false;
+    }
+    std::memcpy(binfo.pMappedData, bytes.data(), bytes.size());
+
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr};
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8_UNORM;
-    ici.extent = {kAtlasW, kAtlasH, 1};
+    ici.format = format;
+    ici.extent = {w, h, 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1404,38 +1509,39 @@ bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, B
     ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     VmaAllocationCreateInfo ivaci{};
     ivaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &ivaci, &noise3d_tex_.image, &noise3d_tex_.alloc, nullptr) != VK_SUCCESS) {
+    if (vmaCreateImage(ctx.allocator, &ici, &ivaci, &tex.image, &tex.alloc, nullptr) != VK_SUCCESS) {
         return false;
     }
     VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr};
-    ivci.image = noise3d_tex_.image;
+    ivci.image = tex.image;
     ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R8_UNORM;
+    ivci.format = format;
     ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &noise3d_tex_.view) != VK_SUCCESS) {
-        noise3d_tex_.destroy(ctx, desc);
+    if (vkCreateImageView(ctx.device, &ivci, nullptr, &tex.view) != VK_SUCCESS) {
+        tex.destroy(ctx, desc);
         return false;
     }
-    noise3d_tex_.w = kAtlasW;
-    noise3d_tex_.h = kAtlasH;
-    noise3d_tex_.slot = desc.allocate_texture(ctx, noise3d_tex_.view);
-    if (noise3d_tex_.slot == 0u) {
-        noise3d_tex_.destroy(ctx, desc);
+    tex.w = w;
+    tex.h = h;
+    tex.slot = desc.allocate_texture(ctx, tex.view);
+    if (tex.slot == 0u) {
+        tex.destroy(ctx, desc);
         return false;
     }
 
-    Context::cmd_transition_image(cmd, noise3d_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+    Context::cmd_transition_image(cmd, tex.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                   VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {kAtlasW, kAtlasH, 1};
-    vkCmdCopyBufferToImage(cmd, noise3d_stage_buf_, noise3d_tex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    Context::cmd_transition_image(cmd, noise3d_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+    region.imageExtent = {w, h, 1};
+    vkCmdCopyBufferToImage(cmd, stage_buf, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    Context::cmd_transition_image(cmd, tex.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     return true;
 }
 
@@ -1452,6 +1558,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (!ready() || !params_cpu_ptr || params_bda == 0 || scene_depth_slot == 0 || scene_color_slot == 0) return false;
     if (!ensure_targets(ctx, desc, scene_w, scene_h)) return false;
     ensure_noise3d(cmd, ctx, desc);
+    ensure_fire_noise(cmd, ctx, desc);
     ensure_fallback_mat(cmd);
     froxel_.ensure_fallback(cmd);
     if (exposure_reset_) froxel_.reset_history();
@@ -2114,8 +2221,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
     }
     const bool run_combat_pass = (active_hit_count > 0u);
+    const std::uint32_t fire_w = std::max((scene_w + 1u) / 2u, 1u);
+    const std::uint32_t fire_h = std::max((scene_h + 1u) / 2u, 1u);
     const std::uint32_t vol_fire_count =
-        (want_pbr && fog_view != nullptr && vol_fire_pipe_ != VK_NULL_HANDLE)
+        (want_pbr && fog_view != nullptr && in.fire_volume_count > 0u && vol_fire_pipe_ != VK_NULL_HANDLE &&
+         vol_fire_composite_pipe_ != VK_NULL_HANDLE && fire_noise_tex_.slot != 0u &&
+         ensure_fire_half(ctx, desc, fire_w, fire_h))
             ? std::min<std::uint32_t>(in.fire_volume_count, static_cast<std::uint32_t>(LightingFrameInput::kMaxFireVolumes))
             : 0u;
     const bool run_vol_fire_pass = (vol_fire_count > 0u);
@@ -2135,9 +2246,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             std::memcpy(vfp.vz_and_size, base.vz_and_size, sizeof(vfp.vz_and_size));
             vfp.time_and_count[0] = elapsed_sec;
             vfp.time_and_count[1] = static_cast<float>(vol_fire_count);
+            vfp.time_and_count[2] = static_cast<float>(fire_w);
+            vfp.time_and_count[3] = static_cast<float>(fire_h);
             vfp.slots[0] = scene_depth_slot;
-            vfp.slots[1] = noise3d_tex_.slot;
+            vfp.slots[1] = fire_noise_tex_.slot;
             vfp.slots[2] = base.aux_slots[1];
+            vfp.slots[3] = fire_half_tex_.slot;
             for (std::uint32_t fi = 0u; fi < vol_fire_count; ++fi) {
                 const auto &fv = in.fire_volumes[fi];
                 vfp.fire_pos_rad[fi][0] = fv.x;
@@ -2223,6 +2337,41 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
 
         timing.mark(cmd, LightingGpuTiming::Weather, false, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        const VkDeviceAddress fire_addr = params_bda + kSlotVolFire * sizeof(LightingComputeParams);
+        if (run_vol_fire_pass) {
+            // Ray-march the fire at half resolution; the overlay pass below composites it.
+            timing.mark(cmd, LightingGpuTiming::Fire, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
+            Context::cmd_transition_image(cmd, fire_half_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            VkRenderingAttachmentInfo fire_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            fire_att.imageView = fire_half_tex_.view;
+            fire_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            fire_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            fire_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo fri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            fri.renderArea = {{0, 0}, {fire_w, fire_h}};
+            fri.layerCount = 1;
+            fri.colorAttachmentCount = 1;
+            fri.pColorAttachments = &fire_att;
+            vkCmdBeginRendering(cmd, &fri);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, weather_layout_, 0, 1, &bindless_set, 0, nullptr);
+            const VkViewport fvp{0.0f, 0.0f, static_cast<float>(fire_w), static_cast<float>(fire_h), 0.0f, 1.0f};
+            const VkRect2D fsc{{0, 0}, {fire_w, fire_h}};
+            vkCmdSetViewport(cmd, 0, 1, &fvp);
+            vkCmdSetScissor(cmd, 0, 1, &fsc);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vol_fire_pipe_);
+            vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(fire_addr), &fire_addr);
+            vkCmdDraw(cmd, 36u, vol_fire_count, 0u, 0u);
+            vkCmdEndRendering(cmd);
+            Context::cmd_transition_image(cmd, fire_half_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
         Context::cmd_transition_image(cmd, target_img, VK_IMAGE_ASPECT_COLOR_BIT,
                                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -2246,12 +2395,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
         if (run_vol_fire_pass) {
-            timing.mark(cmd, LightingGpuTiming::Fire, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vol_fire_pipe_);
-            const VkDeviceAddress faddr = params_bda + kSlotVolFire * sizeof(LightingComputeParams);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vol_fire_composite_pipe_);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(faddr), &faddr);
-            vkCmdDraw(cmd, 36u, vol_fire_count, 0u, 0u);
+                               0, sizeof(fire_addr), &fire_addr);
+            vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
             timing.mark(cmd, LightingGpuTiming::Fire, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
         }
         if (run_weather_pass && inst_count > 0u) {

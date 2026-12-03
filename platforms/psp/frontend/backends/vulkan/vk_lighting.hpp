@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace mhf::psp::vk {
 
@@ -119,8 +120,8 @@ struct alignas(16) VolFireParams {
     float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float proj_info[4]{};
     float vz_and_size[4]{};
-    float time_and_count[4]{};    // x = elapsed_sec (120 Hz), y = float(fire_count), z = 0, w = 0
-    std::uint32_t slots[4]{};     // x = depth_slot, y = noise3d_slot, z = linear_sampler, w = 0
+    float time_and_count[4]{};    // x = elapsed_sec (120 Hz), y = float(fire_count), zw = half-res fire target size
+    std::uint32_t slots[4]{};     // x = depth_slot, y = fire_noise_slot, z = linear_sampler, w = fire_half_slot
     float fire_pos_rad[16][4]{};  // xyz = world base center (cm), w = radius_xz (cm)
     float fire_heights[4][4]{};   // 16 packed heights (cm)
 };
@@ -311,6 +312,8 @@ private:
     bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
+    bool ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
+    bool ensure_fire_half(const Context &ctx, BindlessDescriptors &desc, std::uint32_t w, std::uint32_t h);
     bool ensure_taa_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     VkDescriptorSet get_or_bind_scene_set(const Context &ctx, VkImageView scene_color_view);
     VkDescriptorSet get_or_bind_mat_set(const Context &ctx, VkImageView mat_id_view);
@@ -325,6 +328,10 @@ private:
         std::uint32_t w = 0, h = 0;
         void destroy(const Context &ctx, BindlessDescriptors &desc);
     };
+
+    bool upload_static_texture(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, Target2D &tex,
+                               VkBuffer &stage_buf, VmaAllocation &stage_alloc, VkFormat format,
+                               std::uint32_t w, std::uint32_t h, const std::vector<std::uint8_t> &bytes);
 
     static constexpr std::size_t kSceneSetCount = 16;
 
@@ -368,6 +375,7 @@ private:
     VkPipeline weather_pipe_ = VK_NULL_HANDLE;
     VkPipeline combat_vfx_pipe_ = VK_NULL_HANDLE;
     VkPipeline vol_fire_pipe_ = VK_NULL_HANDLE;
+    VkPipeline vol_fire_composite_pipe_ = VK_NULL_HANDLE;
 
     static constexpr std::uint32_t kSnowGridSize = 512u;
     static constexpr float kSnowWorldSize = 2400.0f; // 24m x 24m rolling snow heightfield (4.6875 cm/texel)
@@ -393,6 +401,11 @@ private:
     Target2D noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
     VkBuffer noise3d_stage_buf_ = VK_NULL_HANDLE;
     VmaAllocation noise3d_stage_alloc_ = VK_NULL_HANDLE;
+    // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
+    Target2D fire_noise_tex_;
+    VkBuffer fire_noise_stage_buf_ = VK_NULL_HANDLE;
+    VmaAllocation fire_noise_stage_alloc_ = VK_NULL_HANDLE;
+    Target2D fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
     bool ssgi_alternate_ = false;

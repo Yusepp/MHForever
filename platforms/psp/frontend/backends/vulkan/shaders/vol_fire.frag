@@ -33,6 +33,9 @@ layout(push_constant) uniform VolFirePush {
 } pc;
 
 layout(location = 0) flat in uint v_fire_idx;
+
+uint g_noise_slot;
+uint g_sampler_slot;
 layout(location = 0) out vec4 o_color;
 
 float ign(vec2 p) {
@@ -45,16 +48,18 @@ float hash31(vec3 p) {
     return fract((p.x + p.y) * p.z);
 }
 
+// Smooth value noise on a 32-periodic lattice. The RG8 atlas holds 32 z-slices of 33x33 texels
+// (one wrap texel); R = slice z, G = slice z+1, so one bilinear fetch at the smoothstep-warped
+// position gives both x/y-interpolated slices and only the z blend remains.
 float noise3(vec3 p) {
     vec3 i = floor(p);
     vec3 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    return mix(
-        mix(mix(hash31(i + vec3(0.0, 0.0, 0.0)), hash31(i + vec3(1.0, 0.0, 0.0)), f.x),
-            mix(hash31(i + vec3(0.0, 1.0, 0.0)), hash31(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
-        mix(mix(hash31(i + vec3(0.0, 0.0, 1.0)), hash31(i + vec3(1.0, 0.0, 1.0)), f.x),
-            mix(hash31(i + vec3(0.0, 1.0, 1.0)), hash31(i + vec3(1.0, 1.0, 1.0)), f.x), f.y),
-        f.z);
+    vec3 c = mod(i, 32.0);
+    vec2 tile = vec2(mod(c.z, 8.0), floor(c.z * 0.125)) * 33.0;
+    vec2 uv = (tile + c.xy + f.xy + 0.5) * vec2(1.0 / 264.0, 1.0 / 132.0);
+    vec2 v = textureLod(sampler2D(u_textures[g_noise_slot], u_samplers[g_sampler_slot]), uv, 0.0).rg;
+    return mix(v.x, v.y, f.z);
 }
 
 float fbm3(vec3 p) {
@@ -213,6 +218,8 @@ float linear_eye_z(VolFireParams p, float d) {
 
 void main() {
     VolFireParams p = pc.buf.p;
+    g_noise_slot = p.slots.y;
+    g_sampler_slot = p.slots.z;
     uint fi = v_fire_idx;
     if (fi >= 16u) discard;
 
@@ -223,7 +230,7 @@ void main() {
     vec3 base_w = pr.xyz - vec3(0.0, h_world * 0.03, 0.0);
     bool is_candle = (pr.w < 9.0);
 
-    vec2 uv = gl_FragCoord.xy / max(p.vz_and_size.zw, vec2(1.0));
+    vec2 uv = gl_FragCoord.xy / max(p.time_and_count.zw, vec2(1.0)); // half-res fire target size
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 ray_psp = normalize(vec3(ndc.x * p.proj_info.x, -ndc.y * p.proj_info.y, -1.0));
     vec3 cam_w = p.inv_view[3].xyz;
@@ -243,7 +250,8 @@ void main() {
     uint dslot = p.slots.x;
     if (dslot != 0u) {
         ivec2 dsz = textureSize(u_textures[dslot], 0);
-        ivec2 dip = clamp(ivec2(gl_FragCoord.xy), ivec2(0), dsz - ivec2(1));
+        // Rendered at half resolution: map the pixel center onto the full-res depth.
+        ivec2 dip = clamp(ivec2(uv * vec2(dsz)), ivec2(0), dsz - ivec2(1));
         float d_scene = texelFetch(u_textures[dslot], dip, 0).r;
         if (d_scene < 0.99992 && d_scene > 0.00001) {
             float scene_z = linear_eye_z(p, d_scene);

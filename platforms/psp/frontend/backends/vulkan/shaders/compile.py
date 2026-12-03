@@ -48,6 +48,8 @@ SHADERS = [
     ("kCombatVfxFragSpv", "combat_vfx.frag"),
     ("kVolFireVertSpv", "vol_fire.vert"),
     ("kVolFireFragSpv", "vol_fire.frag"),
+    ("kVolFireCompositeVertSpv", "vol_fire_composite.vert"),
+    ("kVolFireCompositeFragSpv", "vol_fire_composite.frag"),
     ("kMotionVectorsCompSpv", "motion_vectors.comp"),
 ]
 
