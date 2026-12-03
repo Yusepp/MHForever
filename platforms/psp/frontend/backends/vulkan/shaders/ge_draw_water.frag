@@ -5,7 +5,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 
-// Preserve the GE water shading and add reflections only where the scene trace hits.
+// Preserve the GE water shading and add reflections: the scene where the screen-space trace hits, the area's sky
+// where it misses (a screen-space ray cannot see what is off screen, such as the sky when the camera looks down).
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 0, binding = 1) uniform sampler u_samplers[];
@@ -163,6 +164,9 @@ bool alpha_compare(uint f, uint a, uint b) {
     if (f == 6u) return a > b;
     return a >= b;
 }
+
+// Strength of the sky in a screen-space miss at grazing angles: below 1 so MHFU's water colour still shows through.
+const float kSkyReflection = 0.8;
 
 void main() {
     DrawParams p = pc.params.items[pc.draw_idx];
@@ -393,7 +397,20 @@ void main() {
         }
     }
 
-    float reflection_weight = clamp(fresnel * ssr_conf, 0.0, 0.82);
+    // Sky fallback for open water: the reflected ray's elevation picks between the area's horizon and zenith tint.
+    float sky_conf = 0.0;
+    vec3 sky_lin = wf.sky_horizon.rgb;
+    if (!cutout_puddle) {
+        vec3 sky_ray = reflect(-V, normalize(mix(U, N_water, 0.12)));
+        float elevation = dot(sky_ray, U);
+        sky_lin = mix(wf.sky_horizon.rgb, wf.sky_zenith.rgb, smoothstep(0.0, 0.7, elevation));
+        // Physical (Schlick, water F0 = 0.02) strength: the sky shows on distant, grazing water and barely below
+        // the camera, where the game's own water colour stays.
+        float sky_fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+        sky_conf = (1.0 - ssr_conf) * kSkyReflection * sky_fresnel * smoothstep(-0.05, 0.05, elevation);
+    }
+    vec3 reflected = (ssr_col * fresnel * ssr_conf + sky_lin * sky_conf) / max(fresnel * ssr_conf + sky_conf, 1e-4);
+    float reflection_weight = clamp(fresnel * ssr_conf + sky_conf, 0.0, 0.82);
 
     if (cutout_puddle) {
         // Inside an alpha-cutout puddle hole: blend dynamic SSR reflections (hunter, monsters, pillars) + 3D ripples
@@ -425,7 +442,7 @@ void main() {
         base_water_lin = mix(base_water_lin, stormy, wf.storm_night_mood * 0.92);
         base_water_lin *= mix(1.0, 0.76, wf.storm_night_mood);
     }
-    vec3 water_lin = mix(base_water_lin, ssr_col, reflection_weight);
+    vec3 water_lin = mix(base_water_lin, reflected, reflection_weight);
     // Crisp, glassy expanding footstep & raindrop ripple ring highlight (SDR-safe, readable even in dark night rain).
     if (ripple_crest > 0.008) {
         vec3 ring_col = mix(vec3(0.42, 0.46, 0.50), wf.sky_horizon.rgb * 1.10, 0.35);
