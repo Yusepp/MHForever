@@ -942,6 +942,13 @@ private:
     float active_lod_bias_ = 0.0f;
     float fsr_prev_phase_ = 0.0f;
     bool fsr_need_reset_ = true;
+    // Native frames reproject TAA/FSR history with the camera change since the previous native frame,
+    // not with the guest-tick camera motion. Empty reprojection on a native frame resets history.
+    interpolation::Matrix native_history_view_{};
+    bool native_history_valid_ = false;
+    bool native_reprojecting_ = false;
+    std::optional<interpolation::Matrix> native_prev_from_curr_;
+    std::chrono::steady_clock::time_point native_fsr_last_{};
     std::vector<vk::ShadowVertex> cur_shadow_verts_;
     std::vector<vk::ShadowBatch> cur_shadow_batches_;
     std::vector<ShadowSource> cur_shadow_sources_;

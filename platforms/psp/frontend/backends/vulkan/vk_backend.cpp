@@ -4339,7 +4339,16 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
         mvp.slots[2] = render_h;
 
         bool valid_mv = false;
-        if (!reset_history) {
+        if (native_reprojecting_) {
+            reset_history = reset_history || !native_prev_from_curr_;
+            if (!reset_history) {
+                const auto &prev_from_curr = *native_prev_from_curr_;
+                mvp.row0[0] = prev_from_curr[0]; mvp.row0[1] = prev_from_curr[4]; mvp.row0[2] = prev_from_curr[8];  mvp.row0[3] = prev_from_curr[12];
+                mvp.row1[0] = prev_from_curr[1]; mvp.row1[1] = prev_from_curr[5]; mvp.row1[2] = prev_from_curr[9];  mvp.row1[3] = prev_from_curr[13];
+                mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
+                valid_mv = true;
+            }
+        } else if (!reset_history) {
             const float dt_phase = (scene_phase > 0.0f)
                                        ? (fsr_prev_phase_ - scene_phase)
                                        : -(1.0f - fsr_prev_phase_);
@@ -4374,7 +4383,14 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                 z_far = f_cand;
             }
         }
-        const float sub_ms = (pacer_.fps_limit() > 0) ? (1000.0f / static_cast<float>(pacer_.fps_limit())) : 8.333f;
+        float sub_ms = (pacer_.fps_limit() > 0) ? (1000.0f / static_cast<float>(pacer_.fps_limit())) : 8.333f;
+        if (native_reprojecting_) {
+            // Native frames arrive at a variable rate: give FSR the measured interval.
+            const auto now = std::chrono::steady_clock::now();
+            if (!reset_history && native_fsr_last_ != std::chrono::steady_clock::time_point{})
+                sub_ms = std::clamp(std::chrono::duration<float, std::milli>(now - native_fsr_last_).count(), 1.0f, 50.0f);
+            native_fsr_last_ = now;
+        }
 
         vk::UpscalerDispatchInput uin{};
         uin.cmd = recording_cmd();
@@ -4579,6 +4595,24 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             upscaler_.set_quality(want_qual);
             fsr_need_reset_ = true;
         }
+    }
+
+    native_reprojecting_ = native != nullptr;
+    native_prev_from_curr_.reset();
+    if (native) {
+        interpolation::Matrix inverse_view;
+        if (native_history_valid_ && interpolation::affine_inverse(native->sampled_view, inverse_view)) {
+            const auto prev_from_curr = interpolation::multiply(native_history_view_, inverse_view);
+            const interpolation::CutThresholds cut{};
+            const auto angle = interpolation::rotation_angle_degrees(native_history_view_, native->sampled_view);
+            const auto distance = std::hypot(prev_from_curr[12], prev_from_curr[13], prev_from_curr[14]);
+            if (angle <= cut.max_camera_angle_degrees && distance <= cut.max_camera_distance)
+                native_prev_from_curr_ = prev_from_curr;
+        }
+        native_history_view_ = native->sampled_view;
+        native_history_valid_ = true;
+    } else {
+        native_history_valid_ = false;
     }
 
     const bool use_fsr = !preserving_guest_recording_ && upscaler_.active() &&
@@ -4893,7 +4927,12 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         taa_jitter_ndc[1] = jy * 2.0f / static_cast<float>(ph);
         taa_jitter_uv[0] = jx / static_cast<float>(std::max(sw, 1u));
         taa_jitter_uv[1] = jy / static_cast<float>(std::max(sh, 1u));
-        if (taa_have_prev_) {
+        if (native) {
+            if (taa_have_prev_ && native_prev_from_curr_) {
+                pack_3x4(*native_prev_from_curr_, taa_prev_from_curr);
+                taa_valid_reproj = true;
+            }
+        } else if (taa_have_prev_) {
             if (phase > 0.0f && last_cam_motion_.valid) {
                 const float dt = scene_phase - taa_prev_phase_;
                 const interpolation::Matrix pfc = interpolation::rigid_at(last_cam_motion_, -dt);
@@ -5356,7 +5395,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         mark_pass(kGpuPostBegin);
         const vk::LightingGpuTiming timing{
             time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE, kGpuTimestampCount};
-        apply_post_3d(interp_rt_, interp_light_in, taa_prev_from_curr, taa_valid_reproj, false,
+        apply_post_3d(interp_rt_, interp_light_in, taa_prev_from_curr, taa_valid_reproj, native && !native_prev_from_curr_,
                       taa_jitter_uv, pass_hdr, interp_vlights.data(), interp_vl_count,
                       have_interp_view ? &interp_view : nullptr, /*force_skip_aa=*/use_fsr, timing);
         mark_pass(kGpuPostEnd);

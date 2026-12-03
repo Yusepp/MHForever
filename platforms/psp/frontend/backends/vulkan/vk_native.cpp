@@ -192,8 +192,6 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
     if (cur_snap_.unblendable) return reject("feedback");
     if (cur_snap_.raw_verts.empty() || cur_snap_.raw_verts.size() > interpolator_.max_in_vertices())
         return reject("geometry");
-    if (effective_aa_mode() == LiveSettings::kAaTaa || live_->fsr_mode.load(std::memory_order_relaxed) != 0)
-        return reject("post_settings");
     if (overlay_) {
         std::lock_guard lock(overlay_->mutex);
         if (overlay_->visible && overlay_->continuous) return reject("overlay");
