@@ -1435,18 +1435,16 @@ void VkBackend::draw_batch() {
                 main_taa_jitter_set_ = true;
             }
         } else if (frame_had_3d_ && !setup_.self_sampled) {
-            // Native rendering presents this scene with its own lighting; the guest copy stays unlit
-            // (as the PSP drew it) for framebuffer feedback and readbacks.
-            if (!lit_3d_this_frame_ && !main_rt_skipped && native_presents_guest_scenes()) {
-                lit_3d_this_frame_ = true;
-                guest_unlit_ = true;
-            }
+            // Native rendering presents this scene with its own lighting. The guest copy still gets tone
+            // mapping and basic shading so framebuffer readers (killcam, menus) see a correct image, but skips
+            // the costly screen-space, fog, bloom and shadow work.
+            if (!lit_3d_this_frame_) guest_unlit_ = !main_rt_skipped && native_presents_guest_scenes();
             // Skip redundant 5th post-3D pass on main_rt when frame-gen is actively presenting interp_rt_!
             if (!lit_3d_this_frame_ && !main_rt_skipped) {
                 const bool had_hdr = main_hdr_started_;
                 end_render_pass();
                 std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
-                if (has_cur_view_mat_ && !pacer_.decoupled()) {
+                if (has_cur_view_mat_ && !pacer_.decoupled() && !guest_unlit_) {
                     if (rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
                         ensure_recording();
                         end_render_pass();
@@ -1463,8 +1461,14 @@ void VkBackend::draw_batch() {
                 const std::uint32_t vl_count = has_cur_view_mat_
                                                    ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                    : 0u;
+                constexpr std::uint32_t kReducedEffects = LiveSettings::kVkEffectWeather |
+                                                          LiveSettings::kVkEffectPbrMaterials |
+                                                          LiveSettings::kVkEffectSpecular |
+                                                          LiveSettings::kVkEffectVignette;
+                if (guest_unlit_) lighting_.set_effect_limit(kReducedEffects);
                 apply_post_3d(rt, cur_light_in_, nullptr, false, false, main_taa_jitter_uv_, had_hdr,
                               vlights.data(), vl_count, has_cur_view_mat_ ? &cur_view_mat_ : nullptr);
+                lighting_.set_effect_limit(~0u);
                 lit_3d_this_frame_ = true;
             }
             main_3d_finished_ = true;
@@ -1519,12 +1523,8 @@ void VkBackend::draw_batch() {
     const bool separate_3d_color = !main_rt_skipped && is_shown_target(setup_.target) &&
                                    setup_.target != main_backdrop_target_ &&
                                    !main_3d_finished_ && (!setup_.through || clear);
-    // When native rendering replaces this frame its lighting is skipped, so draw the 3D straight into the
-    // shown target (no HDR or MSAA buffer that only lighting would resolve): readers such as the killcam
-    // copy then see a complete, unlit frame.
-    const bool guest_direct = !main_hdr_started_ && !main_msaa_started_ && native_presents_guest_scenes();
-    const bool use_main_msaa = separate_3d_color && !guest_direct && (aa == LiveSettings::kAaMsaa4x);
-    const bool use_main_hdr = separate_3d_color && !guest_direct && want_enhanced_3d_hdr();
+    const bool use_main_msaa = separate_3d_color && (aa == LiveSettings::kAaMsaa4x);
+    const bool use_main_hdr = separate_3d_color && want_enhanced_3d_hdr();
     VkDeviceAddress water_params_addr = 0u;
     if (is_water_surf && want_modern_water && !main_rt_skipped && !main_3d_finished_) {
         if (!main_water_snapped_) {

@@ -215,6 +215,8 @@ public:
     // Native display renders several times per game frame: refresh SSGI (soft indirect bounce) every other
     // dispatch and reuse the previous result in between.
     void set_ssgi_alternate(bool alternate) noexcept { ssgi_alternate_ = alternate; }
+    // Restricts the effects a dispatch may run (LiveSettings::kVkEffect* bits); ~0u = everything enabled.
+    void set_effect_limit(std::uint32_t allowed) noexcept { effect_limit_ = allowed; }
     void set_scene_environment(int zone, const LightingFrameInput &in) noexcept;
 
     // Runs enabled lighting/atmosphere compute passes on `scene_color` using `kParamSlotsPerDispatch`
@@ -383,6 +385,7 @@ private:
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
     bool ssgi_alternate_ = false;
+    std::uint32_t effect_limit_ = ~0u;
     bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets
     bool ssgi_parity_ = false;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
