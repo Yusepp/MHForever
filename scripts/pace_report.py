@@ -142,6 +142,13 @@ def main():
     unlit = sum(int(s.get('unlit_guest', '0')) for s in seconds)
     if any('unlit_guest' in s for s in seconds):
         print(f'unlit    {unlit} guest frames shown without enhanced lighting')
+    eligible = sum(int(s.get('pair_eligible', '0')) for s in seconds)
+    if eligible:
+        matched = sum(int(s.get('pair_matched', '0')) for s in seconds)
+        vertex = sum(int(s.get('pair_vertex', '0')) for s in seconds)
+        late = sum(int(s.get('pair_late', '0')) for s in seconds)
+        print(f'pairs    {100 * matched / eligible:5.1f}% of 3D draws matched ({100 * vertex / eligible:4.1f}% per vertex)'
+              f'  {late} scene activations waited for pairing')
     print('vuids    ' + ('  '.join(f'{k} x{v}' for k, v in vuids.most_common()) or 'none'))
     if opts.check and (failing or set(vuids) - set(opts.allow_vuid)):
         sys.exit(1)

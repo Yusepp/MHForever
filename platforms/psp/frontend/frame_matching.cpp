@@ -171,206 +171,215 @@ const Matching &Matcher::match(
         ++out.matched;
     }
 
-    // How the camera moved: the game keeps the view matrix almost fixed and puts the camera into every world matrix,
-    // so the camera shows in how each matched draw moved in eye space (view times world). Yakumo takes the median turn
-    // of the pairs; MHFU draws its ground as one mesh many times, and those draws, paired in drawing order before
-    // pair_nearest_instances, all turn alike but many are shifted, so the median could be one of them. As pokke does
-    // (theguyser/pokke, profiles/mhp2g/host/gpu/frame_interpolation.cpp, MIT): the candidates are the motions of
-    // meshes drawn once in both frames (they pair for certain) when there are enough, else of all pairs, plus no
-    // motion at all; every object (one pair of eye matrices) votes for each candidate that moves points in front of
-    // the eye where its own motion does, with as many votes as it has pairs of draws; the most votes win and, with as
-    // many, the one nearest the previous camera's motion (a camera does not stop and start between two frames), else
-    // the smaller one.
-    const auto eye = [](const DrawSummary &d) { return multiply(d.view, d.world); };
-    const auto single = [&](std::size_t i) {
-        const std::int32_t at = older_slot_[i];
-        return at >= 0 && slots_[static_cast<std::size_t>(at)].newer_count == 1u &&
-               slots_[static_cast<std::size_t>(at)].older_count == 1u;
-    };
-    // An object is one pair of eye matrices, however many draws share it (a character or a piece of ground is drawn
-    // in many pieces under one matrix): each is asked once, so the cost follows the objects, not the draws. Its vote
-    // weighs the square root of its pairs of draws: a town drawn as a few objects of thousands of draws outweighs the
-    // walking hunters and the hunter's own pieces, which with one vote each could choose a camera that moves the town off
-    // its path; and no single object outweighs a room of them. In a house or the village cave one object of 1144 draws
-    // (stuck to the view outdoors) moves its own way, and counting every draw it outvoted the room's 967 in four objects.
-    objects_.clear();
-    std::size_t pairs = 0;
-    {
-        std::size_t cap = 64u;
-        const std::size_t need = std::max<std::size_t>(16u, older.size() * 2u);
-        while (cap < need) cap <<= 1u;
-        seen_table_.assign(cap, SeenSlot{});
-        const std::size_t seen_mask = cap - 1u;
-        for (std::size_t i = 0; i < older.size(); ++i) {
-            if (out.newer_of[i] < 0) continue;
-            ++pairs;
-            const DrawSummary &to = newer[static_cast<std::size_t>(out.newer_of[i])];
-            const Matrix before = eye(older[i]), after = eye(to);
-            std::uint64_t h = 1469598103934665603ull;
-            for (const Matrix *m : {&before, &after}) {
-                for (const float f : *m) h = (h ^ std::bit_cast<std::uint32_t>(f)) * 1099511628211ull;
-            }
-            std::size_t slot = static_cast<std::size_t>(h ^ (h >> 32u)) & seen_mask;
-            bool found = false;
-            while (seen_table_[slot].used) {
-                if (seen_table_[slot].hash == h) {
-                    const std::int32_t o = seen_table_[slot].object;
-                    if (o >= 0) ++objects_[static_cast<std::size_t>(o)].draws;
-                    found = true;
-                    break;
+    if (thresholds.known_camera != nullptr) {
+        // The caller knows how the camera moved (the native render clock reads the game's camera): no vote.
+        out.camera_found = true;
+        out.camera = *thresholds.known_camera;
+        out.camera_angle_degrees = rotation_angle_degrees(identity(), out.camera);
+        out.camera_distance = std::sqrt(out.camera[12] * out.camera[12] + out.camera[13] * out.camera[13] +
+                                        out.camera[14] * out.camera[14]);
+    } else {
+        // How the camera moved: the game keeps the view matrix almost fixed and puts the camera into every world matrix,
+        // so the camera shows in how each matched draw moved in eye space (view times world). Yakumo takes the median turn
+        // of the pairs; MHFU draws its ground as one mesh many times, and those draws, paired in drawing order before
+        // pair_nearest_instances, all turn alike but many are shifted, so the median could be one of them. As pokke does
+        // (theguyser/pokke, profiles/mhp2g/host/gpu/frame_interpolation.cpp, MIT): the candidates are the motions of
+        // meshes drawn once in both frames (they pair for certain) when there are enough, else of all pairs, plus no
+        // motion at all; every object (one pair of eye matrices) votes for each candidate that moves points in front of
+        // the eye where its own motion does, with as many votes as it has pairs of draws; the most votes win and, with as
+        // many, the one nearest the previous camera's motion (a camera does not stop and start between two frames), else
+        // the smaller one.
+        const auto eye = [](const DrawSummary &d) { return multiply(d.view, d.world); };
+        const auto single = [&](std::size_t i) {
+            const std::int32_t at = older_slot_[i];
+            return at >= 0 && slots_[static_cast<std::size_t>(at)].newer_count == 1u &&
+                   slots_[static_cast<std::size_t>(at)].older_count == 1u;
+        };
+        // An object is one pair of eye matrices, however many draws share it (a character or a piece of ground is drawn
+        // in many pieces under one matrix): each is asked once, so the cost follows the objects, not the draws. Its vote
+        // weighs the square root of its pairs of draws: a town drawn as a few objects of thousands of draws outweighs the
+        // walking hunters and the hunter's own pieces, which with one vote each could choose a camera that moves the town off
+        // its path; and no single object outweighs a room of them. In a house or the village cave one object of 1144 draws
+        // (stuck to the view outdoors) moves its own way, and counting every draw it outvoted the room's 967 in four objects.
+        objects_.clear();
+        std::size_t pairs = 0;
+        {
+            std::size_t cap = 64u;
+            const std::size_t need = std::max<std::size_t>(16u, older.size() * 2u);
+            while (cap < need) cap <<= 1u;
+            seen_table_.assign(cap, SeenSlot{});
+            const std::size_t seen_mask = cap - 1u;
+            for (std::size_t i = 0; i < older.size(); ++i) {
+                if (out.newer_of[i] < 0) continue;
+                ++pairs;
+                const DrawSummary &to = newer[static_cast<std::size_t>(out.newer_of[i])];
+                const Matrix before = eye(older[i]), after = eye(to);
+                std::uint64_t h = 1469598103934665603ull;
+                for (const Matrix *m : {&before, &after}) {
+                    for (const float f : *m) h = (h ^ std::bit_cast<std::uint32_t>(f)) * 1099511628211ull;
                 }
-                slot = (slot + 1u) & seen_mask;
-            }
-            if (found) continue;
-            seen_table_[slot].used = true;
-            seen_table_[slot].hash = h;
-            Matrix before_inverse{};
-            if (!affine_inverse(before, before_inverse)) {
-                seen_table_[slot].object = -1;
-                continue;
-            }
-            seen_table_[slot].object = static_cast<std::int32_t>(objects_.size());
-            objects_.push_back({multiply(after, before_inverse), single(i), 1u});
-        }
-    }
-    // Objects drawn once in both frames pair for certain; the instances of a mesh drawn many times (MHFU's ground) are
-    // paired in drawing order at this point, and when the game draws another piece first they are all shifted alike,
-    // a crowd agreeing on a wrong motion. So the candidates and the voters are the objects drawn once when there are
-    // enough of them (else every object), plus no motion at all and the change of the view matrix (where a game keeps
-    // its camera's turn).
-    motion_candidates_.clear();
-    voters_.clear();
-    {
-        singles_.clear();
-        all_objects_.clear();
-        for (const Object &o : objects_) {
-            all_objects_.push_back(&o);
-            if (o.single) singles_.push_back(&o);
-        }
-        const std::vector<const Object *> &trusted = singles_.size() >= 3u ? singles_ : all_objects_;
-        for (std::size_t k = 0, step = std::max<std::size_t>(1u, trusted.size() / 63u); k < trusted.size(); k += step) {
-            motion_candidates_.push_back(trusted[k]->motion);
-        }
-        motion_candidates_.push_back(identity());
-        for (std::size_t i = 0; i < older.size(); ++i) {
-            if (out.newer_of[i] < 0) continue;
-            Matrix view_inverse{};
-            if (affine_inverse(older[i].view, view_inverse)) {
-                motion_candidates_.push_back(multiply(newer[static_cast<std::size_t>(out.newer_of[i])].view, view_inverse));
-            }
-            break;
-        }
-        for (std::size_t k = 0, step = std::max<std::size_t>(1u, trusted.size() / 512u); k < trusted.size(); k += step) {
-            const auto weight = static_cast<std::uint32_t>(std::lround(std::sqrt(static_cast<double>(trusted[k]->draws))));
-            voters_.push_back({trusted[k]->motion, std::max(weight, 1u)});
-        }
-        out.objects = static_cast<std::uint32_t>(objects_.size());
-    }
-    const auto &candidates = motion_candidates_;
-    const auto &voters = voters_;
-    if (pairs != 0u && !voters.empty()) {
-        static constexpr std::array<std::array<float, 3>, 5> kProbes{{{0, 0, -150}, {-200, 0, -400}, {200, 0, -400},
-                                                                      {0, -150, -300}, {0, 150, -800}}};
-        static const std::array<float, 5> kProbeTolSq = [] {
-            std::array<float, 5> out_sq{};
-            for (std::size_t k = 0; k < 5u; ++k) {
-                const auto &p = kProbes[k];
-                const float tol = 0.5f + 0.002f * std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
-                out_sq[k] = tol * tol;
-            }
-            return out_sq;
-        }();
-        const auto apply = [](const Matrix &m, const std::array<float, 3> &p) noexcept {
-            return std::array<float, 3>{m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-                                        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-                                        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]};
-        };
-        const auto apart_sq = [](const std::array<float, 3> &a, const std::array<float, 3> &b) noexcept {
-            const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
-            return dx * dx + dy * dy + dz * dz;
-        };
-        const auto apart = [](const std::array<float, 3> &a, const std::array<float, 3> &b) noexcept {
-            const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
-            return std::sqrt(dx * dx + dy * dy + dz * dz);
-        };
-
-        // Precompute transformed probes once per voter (and once for previous_camera_) so the
-        // candidate x voter loop avoids ~65x redundant matrix-vector products and ~330k sqrt()s.
-        voter_probes_.resize(voters.size());
-        for (std::size_t v = 0; v < voters.size(); ++v) {
-            for (std::size_t k = 0; k < 5u; ++k) voter_probes_[v][k] = apply(voters[v].motion, kProbes[k]);
-        }
-        std::array<std::array<float, 3>, 5> prev_pts{};
-        if (has_previous_camera_) {
-            for (std::size_t k = 0; k < 5u; ++k) prev_pts[k] = apply(previous_camera_, kProbes[k]);
-        }
-
-        const Matrix *best = nullptr;
-        std::size_t best_votes = 0;
-        float best_size = 0;
-        for (const Matrix &candidate : candidates) {
-            std::array<std::array<float, 3>, 5> cand_pts{};
-            for (std::size_t k = 0; k < 5u; ++k) cand_pts[k] = apply(candidate, kProbes[k]);
-            std::size_t votes = 0;
-            for (std::size_t v = 0; v < voters.size(); ++v) {
-                const auto &vp = voter_probes_[v];
-                bool agrees = true;
-                for (std::size_t k = 0; k < 5u; ++k) {
-                    if (apart_sq(cand_pts[k], vp[k]) > kProbeTolSq[k]) {
-                        agrees = false;
+                std::size_t slot = static_cast<std::size_t>(h ^ (h >> 32u)) & seen_mask;
+                bool found = false;
+                while (seen_table_[slot].used) {
+                    if (seen_table_[slot].hash == h) {
+                        const std::int32_t o = seen_table_[slot].object;
+                        if (o >= 0) ++objects_[static_cast<std::size_t>(o)].draws;
+                        found = true;
                         break;
                     }
+                    slot = (slot + 1u) & seen_mask;
                 }
-                votes += agrees ? voters[v].votes : 0u;
-            }
-            float size = 0;
-            if (has_previous_camera_) {
-                for (std::size_t k = 0; k < 5u; ++k) size += apart(cand_pts[k], prev_pts[k]);
-            } else {
-                size = rotation_angle_degrees(identity(), candidate) +
-                       std::sqrt(candidate[12] * candidate[12] + candidate[13] * candidate[13] + candidate[14] * candidate[14]);
-            }
-            if (best == nullptr || votes > best_votes || (votes == best_votes && size < best_size)) {
-                best = &candidate;
-                best_votes = votes;
-                best_size = size;
+                if (found) continue;
+                seen_table_[slot].used = true;
+                seen_table_[slot].hash = h;
+                Matrix before_inverse{};
+                if (!affine_inverse(before, before_inverse)) {
+                    seen_table_[slot].object = -1;
+                    continue;
+                }
+                seen_table_[slot].object = static_cast<std::int32_t>(objects_.size());
+                objects_.push_back({multiply(after, before_inverse), single(i), 1u});
             }
         }
-        if (thresholds.diagnose) {
-            // Every object asked (instances too): which candidate the crowd follows, and how many follow the chosen one.
-            const auto crowd = [&](const Matrix &candidate) {
+        // Objects drawn once in both frames pair for certain; the instances of a mesh drawn many times (MHFU's ground) are
+        // paired in drawing order at this point, and when the game draws another piece first they are all shifted alike,
+        // a crowd agreeing on a wrong motion. So the candidates and the voters are the objects drawn once when there are
+        // enough of them (else every object), plus no motion at all and the change of the view matrix (where a game keeps
+        // its camera's turn).
+        motion_candidates_.clear();
+        voters_.clear();
+        {
+            singles_.clear();
+            all_objects_.clear();
+            for (const Object &o : objects_) {
+                all_objects_.push_back(&o);
+                if (o.single) singles_.push_back(&o);
+            }
+            const std::vector<const Object *> &trusted = singles_.size() >= 3u ? singles_ : all_objects_;
+            for (std::size_t k = 0, step = std::max<std::size_t>(1u, trusted.size() / 63u); k < trusted.size(); k += step) {
+                motion_candidates_.push_back(trusted[k]->motion);
+            }
+            motion_candidates_.push_back(identity());
+            for (std::size_t i = 0; i < older.size(); ++i) {
+                if (out.newer_of[i] < 0) continue;
+                Matrix view_inverse{};
+                if (affine_inverse(older[i].view, view_inverse)) {
+                    motion_candidates_.push_back(multiply(newer[static_cast<std::size_t>(out.newer_of[i])].view, view_inverse));
+                }
+                break;
+            }
+            for (std::size_t k = 0, step = std::max<std::size_t>(1u, trusted.size() / 512u); k < trusted.size(); k += step) {
+                const auto weight = static_cast<std::uint32_t>(std::lround(std::sqrt(static_cast<double>(trusted[k]->draws))));
+                voters_.push_back({trusted[k]->motion, std::max(weight, 1u)});
+            }
+            out.objects = static_cast<std::uint32_t>(objects_.size());
+        }
+        const auto &candidates = motion_candidates_;
+        const auto &voters = voters_;
+        if (pairs != 0u && !voters.empty()) {
+            static constexpr std::array<std::array<float, 3>, 5> kProbes{{{0, 0, -150}, {-200, 0, -400}, {200, 0, -400},
+                                                                          {0, -150, -300}, {0, 150, -800}}};
+            static const std::array<float, 5> kProbeTolSq = [] {
+                std::array<float, 5> out_sq{};
+                for (std::size_t k = 0; k < 5u; ++k) {
+                    const auto &p = kProbes[k];
+                    const float tol = 0.5f + 0.002f * std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+                    out_sq[k] = tol * tol;
+                }
+                return out_sq;
+            }();
+            const auto apply = [](const Matrix &m, const std::array<float, 3> &p) noexcept {
+                return std::array<float, 3>{m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+                                            m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+                                            m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]};
+            };
+            const auto apart_sq = [](const std::array<float, 3> &a, const std::array<float, 3> &b) noexcept {
+                const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+                return dx * dx + dy * dy + dz * dz;
+            };
+            const auto apart = [](const std::array<float, 3> &a, const std::array<float, 3> &b) noexcept {
+                const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+                return std::sqrt(dx * dx + dy * dy + dz * dz);
+            };
+
+            // Precompute transformed probes once per voter (and once for previous_camera_) so the
+            // candidate x voter loop avoids ~65x redundant matrix-vector products and ~330k sqrt()s.
+            voter_probes_.resize(voters.size());
+            for (std::size_t v = 0; v < voters.size(); ++v) {
+                for (std::size_t k = 0; k < 5u; ++k) voter_probes_[v][k] = apply(voters[v].motion, kProbes[k]);
+            }
+            std::array<std::array<float, 3>, 5> prev_pts{};
+            if (has_previous_camera_) {
+                for (std::size_t k = 0; k < 5u; ++k) prev_pts[k] = apply(previous_camera_, kProbes[k]);
+            }
+
+            const Matrix *best = nullptr;
+            std::size_t best_votes = 0;
+            float best_size = 0;
+            for (const Matrix &candidate : candidates) {
                 std::array<std::array<float, 3>, 5> cand_pts{};
                 for (std::size_t k = 0; k < 5u; ++k) cand_pts[k] = apply(candidate, kProbes[k]);
-                std::uint32_t votes = 0;
-                for (std::size_t k = 0, step = std::max<std::size_t>(1u, objects_.size() / 512u); k < objects_.size(); k += step) {
+                std::size_t votes = 0;
+                for (std::size_t v = 0; v < voters.size(); ++v) {
+                    const auto &vp = voter_probes_[v];
                     bool agrees = true;
-                    for (std::size_t p = 0; p < 5u; ++p) {
-                        if (apart_sq(cand_pts[p], apply(objects_[k].motion, kProbes[p])) > kProbeTolSq[p]) {
+                    for (std::size_t k = 0; k < 5u; ++k) {
+                        if (apart_sq(cand_pts[k], vp[k]) > kProbeTolSq[k]) {
                             agrees = false;
                             break;
                         }
                     }
-                    votes += agrees ? 1u : 0u;
+                    votes += agrees ? voters[v].votes : 0u;
                 }
-                return votes;
-            };
-            out.crowd_voters = static_cast<std::uint32_t>((objects_.size() + std::max<std::size_t>(1u, objects_.size() / 512u) - 1u) /
-                                                          std::max<std::size_t>(1u, objects_.size() / 512u));
-            out.camera_crowd_votes = crowd(*best);
-            out.crowd_votes = out.camera_crowd_votes;
-            for (const Matrix &candidate : candidates) out.crowd_votes = std::max(out.crowd_votes, crowd(candidate));
-            out.camera_off_crowd = out.crowd_votes > out.camera_crowd_votes;
+                float size = 0;
+                if (has_previous_camera_) {
+                    for (std::size_t k = 0; k < 5u; ++k) size += apart(cand_pts[k], prev_pts[k]);
+                } else {
+                    size = rotation_angle_degrees(identity(), candidate) +
+                           std::sqrt(candidate[12] * candidate[12] + candidate[13] * candidate[13] + candidate[14] * candidate[14]);
+                }
+                if (best == nullptr || votes > best_votes || (votes == best_votes && size < best_size)) {
+                    best = &candidate;
+                    best_votes = votes;
+                    best_size = size;
+                }
+            }
+            if (thresholds.diagnose) {
+                // Every object asked (instances too): which candidate the crowd follows, and how many follow the chosen one.
+                const auto crowd = [&](const Matrix &candidate) {
+                    std::array<std::array<float, 3>, 5> cand_pts{};
+                    for (std::size_t k = 0; k < 5u; ++k) cand_pts[k] = apply(candidate, kProbes[k]);
+                    std::uint32_t votes = 0;
+                    for (std::size_t k = 0, step = std::max<std::size_t>(1u, objects_.size() / 512u); k < objects_.size(); k += step) {
+                        bool agrees = true;
+                        for (std::size_t p = 0; p < 5u; ++p) {
+                            if (apart_sq(cand_pts[p], apply(objects_[k].motion, kProbes[p])) > kProbeTolSq[p]) {
+                                agrees = false;
+                                break;
+                            }
+                        }
+                        votes += agrees ? 1u : 0u;
+                    }
+                    return votes;
+                };
+                out.crowd_voters = static_cast<std::uint32_t>((objects_.size() + std::max<std::size_t>(1u, objects_.size() / 512u) - 1u) /
+                                                              std::max<std::size_t>(1u, objects_.size() / 512u));
+                out.camera_crowd_votes = crowd(*best);
+                out.crowd_votes = out.camera_crowd_votes;
+                for (const Matrix &candidate : candidates) out.crowd_votes = std::max(out.crowd_votes, crowd(candidate));
+                out.camera_off_crowd = out.crowd_votes > out.camera_crowd_votes;
+            }
+            out.camera_found = true;
+            out.camera = *best;
+            out.camera_votes = static_cast<std::uint32_t>(best_votes);
+            out.camera_voters = 0;
+            for (const Voter &voter : voters) out.camera_voters += voter.votes;
+            out.camera_angle_degrees = rotation_angle_degrees(identity(), out.camera);
+            out.camera_distance = std::sqrt(out.camera[12] * out.camera[12] + out.camera[13] * out.camera[13] +
+                                            out.camera[14] * out.camera[14]);
+            previous_camera_ = out.camera;
+            has_previous_camera_ = true;
         }
-        out.camera_found = true;
-        out.camera = *best;
-        out.camera_votes = static_cast<std::uint32_t>(best_votes);
-        out.camera_voters = 0;
-        for (const Voter &voter : voters) out.camera_voters += voter.votes;
-        out.camera_angle_degrees = rotation_angle_degrees(identity(), out.camera);
-        out.camera_distance = std::sqrt(out.camera[12] * out.camera[12] + out.camera[13] * out.camera[13] +
-                                        out.camera[14] * out.camera[14]);
-        previous_camera_ = out.camera;
-        has_previous_camera_ = true;
     }
 
     if (out.camera_found && thresholds.nearest_instances) pair_nearest_instances(older, newer, thresholds);

@@ -136,6 +136,7 @@ bool VkBackend::init() {
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
         if (const char *v = std::getenv("MHF_NATIVE_GUEST_LIGHTING")) native_guest_lighting_ = v[0] == '1';
+        if (const char *v = std::getenv("MHF_NATIVE_OBJECT_BLEND")) native_object_blend_ = std::clamp(v[0] - '0', 0, 2);
         if (const char *v = std::getenv("MHF_NATIVE_DISPLAY_SAMPLING")) native_display_sampling_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_GE_IDLE_YIELD")) native_ge_idle_yield_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_SPLIT_GUEST_SLOT")) native_split_guest_slot_ = v[0] == '1';
@@ -271,6 +272,7 @@ void VkBackend::shutdown() {
     for (auto &slot : raw_ring_) destroy_snap_buf(slot);
     destroy_snap_buf(native_raw_);
     destroy_snap_buf(native_raw_staging_);
+    destroy_snap_buf(native_raw_prev_);
 
     pack_streamer_.shutdown(ctx_, descriptors_);
     native_shadows_.rt.shutdown(ctx_, descriptors_);
@@ -4548,6 +4550,13 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     }
     SnapRawBuf &cur_old_buf = *old_raw;
     SnapRawBuf *cur_new_buf_ptr = (raw_new_slot_ >= 0) ? &raw_ring_[raw_new_slot_] : nullptr;
+    // Native objects are drawn back from the newest scene toward their previous-scene partners by this weight.
+    const float native_back = camera_delta && recording_on_native_worker_ && native_pair_scene_ != 0u &&
+                                      native_pair_scene_ == native_raw_prev_scene_ &&
+                                      native_raw_prev_.buf != VK_NULL_HANDLE
+                                  ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
+    if (native_back > 0.0f) cur_new_buf_ptr = &native_raw_prev_;
+    if (camera_delta) native_back_ = native_back;
     const FrameClocks clocks = pacer_.clocks_at(now, false, phase);
     struct AnimPhaseScope {
         float &dst_phase;
@@ -4781,7 +4790,24 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                     used_world_to_eye[12u + row] += native->eye_root_delta[row];
                 }
             }
-            if (use_camera && !use_root) {
+            const bool sampled_actor = native && native->skin_actor && older.skin_actor == native->skin_actor;
+            const bool blend_object = use_camera && native_back > 0.0f && pd.has_partner && !sampled_actor;
+            tr.pair_info[2] = 0u;
+            if (blend_object && pd.has_vertex_pair) {
+                used_world_to_eye_new = interpolation::multiply(cam_rt, pd.prev_view);
+                used_has_new = true;
+                pack_3x4(used_world_to_eye, tr.mv_old);
+                pack_3x4(used_world_to_eye_new, tr.mv_new);
+                tr.pair_info[2] = 1u;
+            } else if (blend_object && (pd.has_rigid || pd.has_inv_world_old)) {
+                const auto object = pd.has_rigid
+                    ? interpolation::multiply(interpolation::rigid_at(pd.rm, native_back), older.view)
+                    : interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, native_back),
+                                              pd.inv_world_old);
+                used_world_to_eye = interpolation::multiply(cam_rt, object);
+                pack_3x4(used_world_to_eye, tr.mv_old);
+                pack_3x4(used_world_to_eye, tr.mv_new);
+            } else if (use_camera && !use_root) {
                 copy_camera_view(tr);
             } else {
                 pack_3x4(used_world_to_eye, tr.mv_old);
@@ -4790,7 +4816,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             std::copy_n(older.projection.data(), 16, tr.proj);
             tr.pair_info[0] = pd.old_start;
             tr.pair_info[1] = pd.new_start;
-            tr.pair_info[2] = 0u;
             tr.pair_info[3] = pd.max_deform_bits;
         } else {
             if (pd.has_partner && pd.has_rigid) {
@@ -4944,7 +4969,8 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
     interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.addr, new_addr, tslice.address, raw_count,
-                                    scene_phase, skin_vertices ? skin_slice.address : 0u);
+                                    native_back > 0.0f ? native_back : scene_phase,
+                                    skin_vertices ? skin_slice.address : 0u);
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
     f.placement_output = placement_slot;
@@ -6158,7 +6184,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
                      "predict_spread_us=%u content_spread_us=%u display_latency_us=%lld "
-                     "wait_shared=%u wait_native=%u wait_other=%u guest_gpu_ms=%.1f\n",
+                     "wait_shared=%u wait_native=%u wait_other=%u guest_gpu_ms=%.1f "
+                     "pair_eligible=%u pair_matched=%u pair_vertex=%u pair_late=%u\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
@@ -6178,7 +6205,9 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
                      predict_spread, content_spread, static_cast<long long>(native_display_latency_ns_ / 1000),
-                     pace_wait_shared_, pace_wait_native_, pace_wait_other_, guest_gpu_ms_);
+                     pace_wait_shared_, pace_wait_native_, pace_wait_other_, guest_gpu_ms_,
+                     pace_pair_eligible_, pace_pair_matched_, pace_pair_vertex_, pace_pair_late_);
+        pace_pair_eligible_ = pace_pair_matched_ = pace_pair_vertex_ = pace_pair_late_ = 0;
         guest_gpu_ms_ = 0.0;
         pace_wait_shared_ = pace_wait_native_ = pace_wait_other_ = 0;
         pace_predict_err_us_.clear();

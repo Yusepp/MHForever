@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 #include <source_location>
 #include <system_error>
@@ -438,6 +439,7 @@ private:
     [[nodiscard]] vk::BindlessDescriptors::TextureSlots leased_scene_textures() const noexcept;
     static void trace_native_skin_parity(const InterpSnapshot &scene);
     void trace_native_actor_motion(const NativeRenderSample &sample) const;
+    void trace_native_object_motion(const NativeRenderSample &sample) const;
     void render_native_camera(std::chrono::steady_clock::time_point now);
     [[nodiscard]] const char *guest_recording_blocker() const;
     [[nodiscard]] bool captures_scene() const { return pacer_.decoupled() || native_camera_capture_; }
@@ -914,6 +916,8 @@ private:
         bool used_active_handoff = false;
     };
     void check_native_actor_coverage(NativeCameraWindow &window, const InterpSnapshot &scene, bool trace);
+    // Pairs the scene's draws with the active (previous) scene's; returns the paired scene or 0.
+    std::uint64_t pair_native_draws(const InterpSnapshot &scene, const NativeCameraWindow &window);
     struct NativePoseEndpoint {
         NativePoseEndpoint(const NativeCameraWindow &window, const InterpSnapshot &scene);
         void sample();
@@ -1200,6 +1204,22 @@ private:
     InterpSnapshot native_stage_inputs_;
     std::uint64_t native_raw_scene_{};
     bool native_raw_ready_{};
+    // Object blending: the previous scene's raw vertices stay on the GPU while the next scene is drawn, and the
+    // worker keeps the draws of the staged and the active raw buffers to pair the next scene with.
+    SnapRawBuf native_raw_prev_;
+    std::uint64_t native_raw_prev_scene_{};
+    InterpSnapshot native_pair_staged_, native_pair_active_;
+    interpolation::Matcher native_matcher_;
+    std::uint64_t native_pair_scene_{};
+    int native_object_blend_ = 1; // MHF_NATIVE_OBJECT_BLEND: 0 off, 1 all but the sampled hunter, 2 the hunter too
+    std::unordered_map<std::uint64_t, std::uint32_t> native_key_counts_;
+    std::array<unsigned, 3> native_pair_counts_{}; // eligible, paired, vertex-paired draws of the last pairing
+    std::vector<vk::RawGpuVertex> native_pair_prior_raw_; // CPU copy of native_raw_prev_ (motion trace only)
+    float native_back_ = 0.0f;                     // the last native frame's blend weight toward the previous scene
+    unsigned pace_pair_eligible_ = 0, pace_pair_matched_ = 0, pace_pair_vertex_ = 0, pace_pair_late_ = 0;
+    std::vector<std::pair<std::uint32_t, PreparedDraw>> native_pair_results_; // draw index, partner fields
+    std::chrono::steady_clock::time_point native_pair_launched_{}, native_pair_deferred_{};
+    std::future<std::uint64_t> native_pair_job_; // last: waits for the job before the members it reads go
     int raw_old_slot_ = -1;
     int raw_new_slot_ = -1;
     int raw_next_slot_ = 0;
@@ -1221,6 +1241,10 @@ private:
         interpolation::Matrix inv_world_old{};
         interpolation::Matrix inv_world_new{};
         interpolation::RigidMotion rm{};
+        // Native pairs run backwards: eye_old is the current draw, eye_new its previous-scene partner and prev_view
+        // the partner's view, both carried into the current camera's eye space.
+        interpolation::Matrix prev_view{};
+        bool unique_skin = false; // the only skinned instance of its mesh in both scenes
     };
     std::vector<PreparedDraw> prepared_draws_;
     std::vector<PreparedDraw> pending_native_draws_;

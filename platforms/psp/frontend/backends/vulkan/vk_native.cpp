@@ -35,6 +35,83 @@ void VkBackend::prepare_native_draws(const InterpSnapshot &scene, std::vector<Pr
                      camera_eligible, active - camera_eligible);
 }
 
+// Pairs each eligible draw with the same draw in the active scene, the guest frame before it, so a native frame
+// can draw it between the two: rigid parts by their blended transform, equal-sized skinned meshes vertex by
+// vertex. Draws without a believable partner (spawned, swapped, teleported, resized) hold at the newest frame.
+// Runs as a background job (native_pair_job_) between staging and activation; only the job touches the matcher.
+std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const NativeCameraWindow &window) {
+    const auto &previous = native_pair_active_;
+    native_pair_counts_ = {};
+    native_pair_results_.clear();
+    if (!native_object_blend_ || window.endpoint_only || previous.scene + 1u != scene.scene ||
+        previous.summaries.empty()) {
+        native_matcher_.forget_motion();
+        return 0;
+    }
+    for (std::size_t i = 0; i < scene.summaries.size(); ++i)
+        native_pair_counts_[0] += scene.draw_raw_count[i] != 0u && scene.summaries[i].eligible;
+    interpolation::Matrix inverse_previous;
+    if (!interpolation::affine_inverse(window.previous.view, inverse_previous)) return 0;
+    // Carries the previous frame's eye space into the current one.
+    const auto camera = interpolation::multiply(window.current.view, inverse_previous);
+    interpolation::CutThresholds thresholds{};
+    thresholds.known_camera = &camera;
+    const auto &matching = native_matcher_.match(previous.summaries, scene.summaries, thresholds);
+    if (matching.cut) return 0;
+
+    // One skinned instance of a mesh in both frames (monsters, the hunter, weapons) may deform further in a
+    // tick than instanced herds, which keep the tighter guard against pairing neighbours.
+    native_key_counts_.clear();
+    for (const auto &draw : previous.summaries)
+        if (draw.skinned) native_key_counts_[draw.key_hash] += 1u;
+    for (const auto &draw : scene.summaries)
+        if (draw.skinned) native_key_counts_[draw.key_hash] += 0x10000u;
+    for (std::size_t old = 0; old < matching.newer_of.size(); ++old) {
+        const auto partner = matching.newer_of[old];
+        if (partner < 0 || static_cast<std::size_t>(partner) >= scene.summaries.size()) continue;
+        const auto i = static_cast<std::size_t>(partner);
+        const auto &current = scene.summaries[i];
+        const auto &prior = previous.summaries[old];
+        if (scene.draw_raw_count[i] == 0u || !current.eligible || current.skip_interp || prior.skip_interp) continue;
+        ++native_pair_counts_[1];
+        const auto count = scene.draw_raw_count[i];
+        const bool vertex_pair = current.skinned && old < previous.draw_raw_count.size() &&
+                                 previous.draw_raw_count[old] == count;
+        // Scenery that stood still already follows the sampled camera; its origin shows it cheaply.
+        if (!vertex_pair) {
+            const auto &from = prior.eye_translation;
+            bool still = true;
+            for (std::size_t row = 0; still && row < 3u; ++row) {
+                const float predicted = camera[row] * from[0] + camera[4u + row] * from[1] +
+                                        camera[8u + row] * from[2] + camera[12u + row];
+                still = std::fabs(predicted - current.eye_translation[row]) <= 1e-2f;
+            }
+            if (still) continue;
+        }
+        const auto prev_view = interpolation::multiply(camera, prior.view);
+        const auto eye_new = interpolation::multiply(prev_view, prior.world);
+        const auto eye_old = interpolation::multiply(current.view, current.world);
+        if (!vertex_pair && std::ranges::equal(eye_old, eye_new, [](float a, float b) {
+                return std::fabs(a - b) <= 1e-3f * std::max(1.0f, std::fabs(b));
+            })) continue;
+        auto &draw = native_pair_results_.emplace_back(static_cast<std::uint32_t>(i), PreparedDraw{}).second;
+        draw.partner = old;
+        draw.has_partner = true;
+        draw.eye_old = eye_old;
+        draw.eye_new = eye_new;
+        draw.prev_view = prev_view;
+        draw.has_rigid = interpolation::rigid_between(draw.eye_old, draw.eye_new, draw.rm);
+        if (vertex_pair) {
+            draw.new_start = previous.draw_raw_start[old];
+            draw.has_vertex_pair = true;
+            ++native_pair_counts_[2];
+            const auto keys = native_key_counts_.find(current.key_hash);
+            draw.unique_skin = keys != native_key_counts_.end() && keys->second == 0x00010001u;
+        }
+    }
+    return previous.scene;
+}
+
 // A view evaluation from immutable eye, target and up inputs. Validate its
 // endpoints against the game camera before applying it to a GE scene.
 static std::optional<interpolation::Matrix> evaluate_render_camera(
@@ -289,6 +366,16 @@ void VkBackend::check_native_actor_coverage(NativeCameraWindow &window, const In
 }
 
 bool VkBackend::activate_native_scene() {
+    // The active scene's endpoint is where the pending one starts: keep drawing it while the pairing job finishes
+    // (staging usually precedes activation by about a millisecond), up to a few milliseconds.
+    if (recording_on_native_worker_ && native_pair_job_.valid() && native_camera_window_ &&
+        std::chrono::steady_clock::now() < native_camera_window_->expires &&
+        std::chrono::steady_clock::now() - native_pair_launched_ < std::chrono::milliseconds(3) &&
+        native_pair_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        if (pace_trace_ && native_pair_deferred_ != native_pair_launched_) ++pace_pair_late_;
+        native_pair_deferred_ = native_pair_launched_;
+        return false;
+    }
     const int slot = recording_on_native_worker_ ? -1
                                                 : pick_ready_raw_slot(native_camera_window_ ? raw_old_slot_ : -1, -1);
     if (recording_on_native_worker_ ? native_raw_scene_ != blend_newer_.scene : slot < 0) return false;
@@ -306,8 +393,28 @@ bool VkBackend::activate_native_scene() {
     raw_old_slot_ = slot;
     raw_new_slot_ = -1;
     if (slot >= 0) raw_next_slot_ = (slot + 1) % 3;
-    if (recording_on_native_worker_ && (native_retain_scene_ || native_stage_ahead_))
+    std::uint64_t paired_scene = 0u;
+    if (native_pair_job_.valid()) {
+        paired_scene = native_pair_job_.get();
+        if (native_pair_staged_.scene != blend_newer_.scene) paired_scene = 0u;
+        if (paired_scene && pace_trace_) {
+            pace_pair_eligible_ += native_pair_counts_[0];
+            pace_pair_matched_ += native_pair_counts_[1];
+            pace_pair_vertex_ += native_pair_counts_[2];
+        }
+    }
+    if (recording_on_native_worker_ && native_stage_ahead_) {
+        // Rotate: the active raw buffer becomes the previous scene's, the staged one active, and the oldest one
+        // (no longer read once its last frame retires) the next staging buffer.
+        std::swap(native_raw_prev_, native_raw_);
         std::swap(native_raw_, native_raw_staging_);
+        native_raw_prev_scene_ = native_pair_active_.scene;
+        if (native_actor_motion_trace_) native_pair_prior_raw_.swap(native_pair_active_.raw_verts);
+        std::swap(native_pair_active_, native_pair_staged_);
+        if (native_pair_active_.scene != blend_newer_.scene) native_pair_active_.scene = 0u;
+    } else if (recording_on_native_worker_ && native_retain_scene_) {
+        std::swap(native_raw_, native_raw_staging_);
+    }
     std::swap(blend_older_, blend_newer_);
     blend_newer_.clear();
     native_camera_window_ = publication->window;
@@ -316,8 +423,31 @@ bool VkBackend::activate_native_scene() {
     const auto &scene = blend_older_;
     if (recording_on_native_worker_) {
         prepared_draws_.swap(pending_native_draws_);
+        native_pair_scene_ = paired_scene;
+        if (paired_scene) {
+            const auto shared = std::bit_cast<std::uint32_t>(kMaxDeformShared);
+            const auto unique = std::bit_cast<std::uint32_t>(600.0f); // as frame generation's unique skinned meshes
+            for (auto &[index, pair] : native_pair_results_) {
+                if (index >= prepared_draws_.size() || !prepared_draws_[index].active) continue;
+                auto &draw = prepared_draws_[index];
+                draw.partner = pair.partner;
+                draw.has_partner = true;
+                draw.has_rigid = pair.has_rigid;
+                draw.rm = pair.rm;
+                draw.eye_old = pair.eye_old;
+                draw.eye_new = pair.eye_new;
+                draw.prev_view = pair.prev_view;
+                draw.has_vertex_pair = pair.has_vertex_pair;
+                draw.unique_skin = pair.unique_skin;
+                if (pair.has_vertex_pair) {
+                    draw.new_start = pair.new_start;
+                    draw.max_deform_bits = pair.unique_skin ? unique : shared;
+                }
+            }
+        }
     } else {
         prepare_native_draws(scene, prepared_draws_);
+        native_pair_scene_ = 0u;
         NativePoseEndpoint endpoint(retained, scene);
         endpoint.sample();
         endpoint.apply(retained, scene, pace_trace_ && guest_flip % 30u == 0u);
@@ -526,7 +656,9 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     const float root_offset = root_sample ? root_distance * (1.0f - phase) : 0.0f;
     std::array<RenderActorPose::Bone, 256> skin_pose;
     const char *pose_status;
-    if (!native_skin_capture_) {
+    if (native_object_blend_ == 2) {
+        pose_status = "generic"; // the hunter is paired like every other object
+    } else if (!native_skin_capture_) {
         pose_status = "disabled";
     } else if (window.endpoint_only || phase >= 1.0f) {
         pose_status = "endpoint";
@@ -556,7 +688,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     // A held skeleton can still travel with the verified root as one actor.
     // Keep the entire actor held if any draw or shadow falls outside that scope.
     const bool root_coverage = !native_skin_capture_ || (window.actor_coverage && window.shadow_coverage);
-    if (native_root_motion_ && window.root_draws && root_offset > 0.0f && root_coverage) {
+    if (native_object_blend_ != 2 && native_root_motion_ && window.root_draws && root_offset > 0.0f && root_coverage) {
         sample.skin_actor = root.actor;
         sample.root_delta = {root_dx * (1.0f - phase), ground_follow ? root_dy * (1.0f - phase) : 0.0f,
                              root_dz * (1.0f - phase)};
@@ -601,7 +733,10 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         if (native_frames_[1].cmd && native_frame.timeline_value != previous_use) native_frame_slot_ ^= 1u;
     }
     if (rendered) {
-        if (native_actor_motion_trace_) trace_native_actor_motion(sample);
+        if (native_actor_motion_trace_) {
+            trace_native_actor_motion(sample);
+            trace_native_object_motion(sample);
+        }
         if (native_test_period_.count()) {
             const auto deadline = native_test_deadline_ == std::chrono::steady_clock::time_point{}
                                       ? now : native_test_deadline_;
@@ -647,6 +782,43 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                          root.position[0] + sample.root_delta[0], root.position[2] + sample.root_delta[2],
                          static_cast<double>(root_dy), ground_follow, static_cast<double>(sample.root_delta[1]));
         }
+    }
+}
+
+// World positions of the first vertex of each unique paired object as this native frame draws it, with the
+// camera taken out: a held object steps once per guest tick, a blended one moves on every native frame.
+void VkBackend::trace_native_object_motion(const NativeRenderSample &sample) const {
+    const auto &scene = blend_older_;
+    const auto &previous = native_pair_active_.scene == scene.scene ? native_raw_prev_scene_ : 0u;
+    const bool blend = native_back_ > 0.0f && previous != 0u;
+    unsigned traced = 0;
+    for (std::size_t i = 0; i < scene.summaries.size() && i < prepared_draws_.size() && traced < 24u; ++i) {
+        const auto &pd = prepared_draws_[i];
+        const auto &draw = scene.summaries[i];
+        if (!pd.active || !draw.eligible || !draw.skinned || !pd.has_partner) continue;
+        if (sample.skin_actor && draw.skin_actor == sample.skin_actor) continue;
+        if (!pd.unique_skin) continue;
+        const auto &raw = scene.raw_verts[pd.old_start];
+        const auto apply = [](const interpolation::Matrix &m, const float *p) {
+            std::array<float, 3> out;
+            for (std::size_t axis = 0; axis < 3u; ++axis)
+                out[axis] = m[axis] * p[0] + m[4u + axis] * p[1] + m[8u + axis] * p[2] + m[12u + axis];
+            return out;
+        };
+        auto eye = apply(draw.view, raw.world_pos);
+        if (blend && pd.has_vertex_pair && pd.new_start < native_pair_prior_raw_.size()) {
+            const auto prior = apply(pd.prev_view, native_pair_prior_raw_[pd.new_start].world_pos);
+            for (std::size_t axis = 0; axis < 3u; ++axis) eye[axis] = std::lerp(eye[axis], prior[axis], native_back_);
+        } else if (blend && pd.has_rigid) {
+            eye = apply(interpolation::rigid_at(pd.rm, native_back_), eye.data());
+        }
+        const auto world = apply(sample.inverse_camera, eye.data());
+        std::fprintf(stderr, "[vk][native-object-motion] seq=%llu scene=%llu object=%llx back=%.3f "
+                             "world=(%.4f,%.4f,%.4f)\n",
+                     static_cast<unsigned long long>(submit_sequence_), static_cast<unsigned long long>(scene.scene),
+                     static_cast<unsigned long long>(draw.key_hash), static_cast<double>(blend ? native_back_ : 0.0f),
+                     world[0], world[1], world[2]);
+        ++traced;
     }
 }
 
@@ -1002,6 +1174,14 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     std::memcpy(dst.mapped, source.raw_verts.data(), bytes);
     const auto copied = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     prepare_native_draws(source, pending_native_draws_, log_endpoint && native_admission_trace_);
+    if (native_pair_job_.valid()) native_pair_job_.wait(); // it reads the staged draws being replaced
+    if (native_object_blend_) {
+        if (native_actor_motion_trace_) native_pair_staged_.raw_verts = source.raw_verts;
+        native_pair_staged_.scene = scene;
+        native_pair_staged_.summaries = source.summaries;
+        native_pair_staged_.draw_raw_start = source.draw_raw_start;
+        native_pair_staged_.draw_raw_count = source.draw_raw_count;
+    }
     endpoint.sample();
     const auto prepared = (pace_trace_ || native_lock_trace_ || native_admission_trace_)
                               ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1022,6 +1202,12 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     }
 
     const bool current = native_scene_pending_ && blend_newer_.scene == scene;
+    // Pairing runs beside the worker; activation, about a guest tick later, collects it.
+    if (current && native_object_blend_) native_pair_launched_ = std::chrono::steady_clock::now();
+    if (current && native_object_blend_)
+        native_pair_job_ = std::async(std::launch::async, [this, coverage] {
+            return pair_native_draws(native_pair_staged_, coverage);
+        });
     if (current) {
         swap_inputs();
         auto &window = native_scene_pending_->window;

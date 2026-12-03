@@ -99,6 +99,8 @@ struct CutThresholds {
     std::uint32_t max_nearest_instances{256u}; // Freedom draws up to 93 falling petals, and its herds, as one mesh
     // Also count every object's agreement with the candidates (Matching::camera_off_crowd), for the log only.
     bool diagnose{false};
+    // The camera's motion in eye space when the caller knows it: replaces the vote.
+    const Matrix *known_camera{};
 };
 
 class Matcher {
