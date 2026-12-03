@@ -1519,8 +1519,12 @@ void VkBackend::draw_batch() {
     const bool separate_3d_color = !main_rt_skipped && is_shown_target(setup_.target) &&
                                    setup_.target != main_backdrop_target_ &&
                                    !main_3d_finished_ && (!setup_.through || clear);
-    const bool use_main_msaa = separate_3d_color && (aa == LiveSettings::kAaMsaa4x);
-    const bool use_main_hdr = separate_3d_color && want_enhanced_3d_hdr();
+    // When native rendering replaces this frame its lighting is skipped, so draw the 3D straight into the
+    // shown target (no HDR or MSAA buffer that only lighting would resolve): readers such as the killcam
+    // copy then see a complete, unlit frame.
+    const bool guest_direct = !main_hdr_started_ && !main_msaa_started_ && native_presents_guest_scenes();
+    const bool use_main_msaa = separate_3d_color && !guest_direct && (aa == LiveSettings::kAaMsaa4x);
+    const bool use_main_hdr = separate_3d_color && !guest_direct && want_enhanced_3d_hdr();
     VkDeviceAddress water_params_addr = 0u;
     if (is_water_surf && want_modern_water && !main_rt_skipped && !main_3d_finished_) {
         if (!main_water_snapped_) {
@@ -5539,7 +5543,11 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                     // The killcam snapshot comes from the first lit native frame of each scene.
                     if (phase <= 0.0f || (native && !preserving_guest_recording_ && killcam_native_scene_ != blend_older_.scene)) {
                         capture_clean_3d_snapshot(interp_rt_);
-                        if (native) killcam_native_scene_ = blend_older_.scene;
+                        if (native) {
+                            // The game copies its own shown framebuffer for the killcam; match that address.
+                            killcam_native_scene_ = blend_older_.scene;
+                            if (killcam_clean_valid_) killcam_clean_target_ = blend_older_.shown_addr;
+                        }
                     }
                     // Switch to 1x single-sample RGBA8 attachments for crisp 2D HUD draws!
                     pass_msaa = false;
