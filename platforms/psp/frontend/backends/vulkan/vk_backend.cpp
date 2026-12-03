@@ -842,6 +842,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
             cur_light_in_.light0_dir[1] = f24(ge.reg(0x64u));
             cur_light_in_.light0_dir[2] = f24(ge.reg(0x65u));
             cur_light_in_.has_light0 = true;
+            cur_light_in_.light0_world = false;
         }
         if (!clear && (ge.reg(kFogEnable) & 1u) != 0) {
             const bool translucent = (ge.reg(kAlphaBlendEnable) & 1u) != 0;
@@ -5766,6 +5767,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         cur_snap_.view_mat = cur_view_mat_;
         cur_snap_.has_view_mat = has_cur_view_mat_;
         cur_snap_.light_in = cur_light_in_;
+        // Native frames replace view_rot with the sampled camera: fix light 0 in the world with this frame's own.
+        vk::to_world_light0(cur_snap_.light_in);
         cur_snap_.vfx_lights = cur_vfx_lights_;
         cur_shadow_verts_.clear();
         cur_shadow_batches_.clear();

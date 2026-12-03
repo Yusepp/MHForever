@@ -1168,9 +1168,11 @@ void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float
         wy = std::sin(elev);
         wz = ce * std::cos(azim);
     } else if (in.has_light0) {
-        wx = in.light0_dir[0];
-        wy = in.light0_dir[1];
-        wz = in.light0_dir[2];
+        LightingFrameInput world = in;
+        to_world_light0(world);
+        wx = world.light0_dir[0];
+        wy = world.light0_dir[1];
+        wz = world.light0_dir[2];
     }
     const float wlen = std::sqrt(wx * wx + wy * wy + wz * wz);
     if (wlen > 1e-4f) { wx /= wlen; wy /= wlen; wz /= wlen; }

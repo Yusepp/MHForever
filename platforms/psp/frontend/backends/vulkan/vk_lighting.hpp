@@ -176,9 +176,13 @@ struct LightingFrameInput {
     bool has_view_rot = false;
     float vz_scale = 32767.5f;
     float vz_center = 32767.5f;
-    float light0_dir[3]{0.35f, 0.78f, 0.52f}; // live PSP GE directional light 0 (world space)
+    // Live GE directional light 0. MHFU keeps it in camera space (the camera sits in its world matrices, so it turns
+    // with the camera); to_world_light0 turns it into the world with view_rot.
+    float light0_dir[3]{0.35f, 0.78f, 0.52f};
     bool has_light0 = false;
+    bool light0_world = false;
     float psp_fog_rgb[3]{0.72f, 0.78f, 0.86f};
+
     float psp_fog_intensity = 0.0f; // live PSP fog density at mid-range (0 = clear area, 1 = dense/surging fog)
     bool has_psp_fog = false;
     float translucent_fog_signal = 0.0f;
@@ -190,6 +194,15 @@ struct LightingFrameInput {
     FireVolume fire_volumes[kMaxFireVolumes]{};
     std::uint32_t fire_volume_count = 0u;
 };
+
+// light0_dir to world space: transpose(view_rot) * light0 (view_rot is the world -> view rotation).
+inline void to_world_light0(LightingFrameInput &in) noexcept {
+    if (!in.has_light0 || in.light0_world || !in.has_view_rot) return;
+    const float l[3]{in.light0_dir[0], in.light0_dir[1], in.light0_dir[2]};
+    for (unsigned axis = 0; axis < 3u; ++axis)
+        in.light0_dir[axis] = in.view_rot[axis] * l[0] + in.view_rot[3u + axis] * l[1] + in.view_rot[6u + axis] * l[2];
+    in.light0_world = true;
+}
 
 class LightingPipeline {
 public:
