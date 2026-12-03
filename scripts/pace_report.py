@@ -130,6 +130,9 @@ def main():
     if skin:
         print(f'skin     {len(skin) - len(failing)}/{len(skin)} checkpoints'
               + (f'  ({len(held)} held by palette conflict)' if held else ''))
+    unlit = sum(int(s.get('unlit_guest', '0')) for s in seconds)
+    if any('unlit_guest' in s for s in seconds):
+        print(f'unlit    {unlit} guest frames shown without enhanced lighting')
     print('vuids    ' + ('  '.join(f'{k} x{v}' for k, v in vuids.most_common()) or 'none'))
     if opts.check and (failing or set(vuids) - set(opts.allow_vuid)):
         sys.exit(1)

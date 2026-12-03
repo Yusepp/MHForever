@@ -81,6 +81,7 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
                                                        : native_camera_window_;
     const auto replaced = native_scene_pending_ ? blend_newer_.scene : 0u;
     const auto reject = [&](const char *reason) {
+        native_last_publish_ok_ = false;
         discard_native_scene();
         if (reason && pace_trace_) count_pace_fallback(reason);
         if (reason && native_camera_probe_ && pace_trace_ && guest_flip % 30u == 0u) {
@@ -199,6 +200,7 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
     std::swap(blend_newer_, cur_snap_);
     native_scene_pending_ = NativeScenePublication{std::move(window), now, guest_flip};
     pace_area_ = native_scene_pending_->window.current.area;
+    native_last_publish_ok_ = true;
     if (native_admission_trace_)
         std::fprintf(stderr, "[vk][native-admission] event=publish scene=%llu host_us=%lld area=%u\n",
                      static_cast<unsigned long long>(blend_newer_.scene), render_trace_us(std::chrono::steady_clock::now()),

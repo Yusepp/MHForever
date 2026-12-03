@@ -1060,8 +1060,12 @@ private:
     bool lit_3d_this_frame_ = false;
     bool guest_unlit_ = false;          // this guest frame skipped enhanced lighting for native display
     bool native_guest_lighting_ = false; // MHF_NATIVE_GUEST_LIGHTING=1: light guest frames anyway (A/B)
+    bool native_last_publish_ok_ = false; // the latest guest scene was admitted for native display
+    // Guest frames that native rendering will replace: the previous scene was admitted, this one has no
+    // framebuffer feedback (killcam, self-sampling) and no host overlay covers it, so it will not be shown.
     [[nodiscard]] bool native_presents_guest_scenes() const noexcept {
-        return !native_guest_lighting_ && native_camera_capture_ && native_camera_window_.has_value() &&
+        return !native_guest_lighting_ && native_camera_capture_ && native_last_publish_ok_ &&
+               !cur_snap_.unblendable && !(overlay_visible_ && overlay_continuous_) && native_camera_window_.has_value() &&
                std::chrono::steady_clock::now() < native_camera_window_->expires;
     }
     vk::LightingFrameInput cur_light_in_{};
