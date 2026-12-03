@@ -2326,6 +2326,11 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
         pending_vram_rb_.active = false;
         if (vram_rb_mapped_ != nullptr) {
             vmaInvalidateAllocation(ctx_.allocator, vram_rb_alloc_, 0, VK_WHOLE_SIZE);
+            // A clean snapshot's alpha holds renderer data; the game's copy of a shown frame is opaque.
+            if (p.has_killcam_hires) {
+                auto *px = static_cast<std::uint8_t *>(vram_rb_mapped_);
+                for (std::uint32_t i = 0; i < kW * kH; ++i) px[i * 4u + 3u] = 255u;
+            }
             const auto *rgba = static_cast<const std::uint8_t *>(vram_rb_mapped_);
             const std::uint32_t bpp = p.format == 3u ? 4u : 2u;
             for (std::uint32_t y = 0; y < p.height; ++y) {
@@ -2403,7 +2408,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
             retire_image(killcam_staging_);
             killcam_staging_.create(ctx_, &descriptors_, src_w, src_h, VK_FORMAT_R8G8B8A8_UNORM,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                    VK_IMAGE_ASPECT_COLOR_BIT);
+                                    VK_IMAGE_ASPECT_COLOR_BIT, 1u, VK_SAMPLE_COUNT_1_BIT, true);
         }
         if (killcam_staging_.image != VK_NULL_HANDLE) {
             transition_resource(killcam_clean_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2519,7 +2524,8 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
         if (ks.image.image == VK_NULL_HANDLE || ks.image.width != pin_w || ks.image.height != pin_h) {
             retire_image(ks.image);
             ks.image.create(ctx_, &descriptors_, pin_w, pin_h, VK_FORMAT_R8G8B8A8_UNORM,
-                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                            1u, VK_SAMPLE_COUNT_1_BIT, true);
         }
         if (ks.image.image != VK_NULL_HANDLE) {
             transition_resource(src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2583,6 +2589,10 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     ctx_.wait_timeline(ctx_.graphics_timeline, sig);
 
     vmaInvalidateAllocation(ctx_.allocator, rb_alloc, 0, VK_WHOLE_SIZE);
+    if (use_clean) {
+        auto *px = static_cast<std::uint8_t *>(rb_info.pMappedData);
+        for (std::uint32_t i = 0; i < width * height; ++i) px[i * 4u + 3u] = 255u;
+    }
     const auto *rgba = static_cast<const std::uint8_t *>(rb_info.pMappedData);
     for (std::uint32_t y = 0; y < height; ++y) {
         std::uint8_t *row = memory_.raw_pointer(dst + ((dy + y) * dst_stride + dx) * bpp, width * bpp);

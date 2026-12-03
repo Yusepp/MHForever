@@ -91,7 +91,7 @@ struct VkImageResource {
 
     bool create(const vk::Context &ctx, vk::BindlessDescriptors *desc, std::uint32_t w, std::uint32_t h,
                 VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags asp, std::uint32_t mips = 1,
-                VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
+                VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool opaque_alpha = false) {
         width = w;
         height = h;
         format = fmt;
@@ -120,6 +120,8 @@ struct VkImageResource {
         ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         ivci.format = fmt;
         ivci.subresourceRange = {asp, 0, mips, 0, 1};
+        // Sampled as a displayed picture (killcam): the stored alpha holds renderer data, not coverage.
+        if (opaque_alpha) ivci.components.a = VK_COMPONENT_SWIZZLE_ONE;
         if (vkCreateImageView(ctx.device, &ivci, nullptr, &view) != VK_SUCCESS) {
             vmaDestroyImage(ctx.allocator, image, alloc);
             image = VK_NULL_HANDLE;
