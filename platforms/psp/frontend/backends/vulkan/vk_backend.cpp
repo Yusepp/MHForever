@@ -1435,16 +1435,18 @@ void VkBackend::draw_batch() {
                 main_taa_jitter_set_ = true;
             }
         } else if (frame_had_3d_ && !setup_.self_sampled) {
-            // Native rendering presents this scene with its own lighting. The guest copy still gets tone
-            // mapping and basic shading so framebuffer readers (killcam, menus) see a correct image, but skips
-            // the costly screen-space, fog, bloom and shadow work.
-            if (!lit_3d_this_frame_) guest_unlit_ = !main_rt_skipped && native_presents_guest_scenes();
+            // Native rendering presents this scene with its own lighting, so the guest copy skips it. Its
+            // framebuffer readers (killcam copies, VRAM readbacks) use the lit native snapshot instead.
+            if (!lit_3d_this_frame_ && !main_rt_skipped && native_presents_guest_scenes()) {
+                lit_3d_this_frame_ = true;
+                guest_unlit_ = true;
+            }
             // Skip redundant 5th post-3D pass on main_rt when frame-gen is actively presenting interp_rt_!
             if (!lit_3d_this_frame_ && !main_rt_skipped) {
                 const bool had_hdr = main_hdr_started_;
                 end_render_pass();
                 std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
-                if (has_cur_view_mat_ && !pacer_.decoupled() && !guest_unlit_) {
+                if (has_cur_view_mat_ && !pacer_.decoupled()) {
                     if (rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
                         ensure_recording();
                         end_render_pass();
@@ -1461,14 +1463,8 @@ void VkBackend::draw_batch() {
                 const std::uint32_t vl_count = has_cur_view_mat_
                                                    ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                    : 0u;
-                constexpr std::uint32_t kReducedEffects = LiveSettings::kVkEffectWeather |
-                                                          LiveSettings::kVkEffectPbrMaterials |
-                                                          LiveSettings::kVkEffectSpecular |
-                                                          LiveSettings::kVkEffectVignette;
-                if (guest_unlit_) lighting_.set_effect_limit(kReducedEffects);
                 apply_post_3d(rt, cur_light_in_, nullptr, false, false, main_taa_jitter_uv_, had_hdr,
                               vlights.data(), vl_count, has_cur_view_mat_ ? &cur_view_mat_ : nullptr);
-                lighting_.set_effect_limit(~0u);
                 lit_3d_this_frame_ = true;
             }
             main_3d_finished_ = true;
@@ -2382,7 +2378,9 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     if (vram_rb_img_.image == VK_NULL_HANDLE || vram_rb_buf_ == VK_NULL_HANDLE) return;
 
     // Prefer the HUD-free clean 3D snapshot when available so the killcam never bakes in the HUD!
-    const bool use_clean = captured_clean_3d_ && killcam_clean_.image != VK_NULL_HANDLE;
+    // A guest frame replaced by native rendering skipped its lighting: read the lit native snapshot.
+    const bool use_clean = (captured_clean_3d_ || (guest_unlit_ && killcam_clean_native_ && killcam_clean_valid_)) &&
+                           killcam_clean_.image != VK_NULL_HANDLE;
     VkImageResource &src_img = use_clean ? killcam_clean_ : shown->color;
     const std::uint32_t src_w = use_clean ? killcam_clean_.width : std::min(kW, shown->width) * static_cast<std::uint32_t>(scale_);
     const std::uint32_t src_h = use_clean ? killcam_clean_.height : std::min(kH, shown->height) * static_cast<std::uint32_t>(scale_);

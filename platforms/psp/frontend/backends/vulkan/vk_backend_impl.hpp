@@ -1138,7 +1138,7 @@ private:
     bool frame_had_3d_ = false;
     bool captured_clean_3d_ = false;
     bool lit_3d_this_frame_ = false;
-    bool guest_unlit_ = false;          // this guest frame got reduced lighting because native display replaces it
+    bool guest_unlit_ = false;          // this guest frame skipped lighting because native display replaces it
     std::uint64_t killcam_native_scene_ = 0; // scene of the last native killcam snapshot
     bool killcam_clean_native_ = false;      // killcam_clean_ came from a native frame
     bool native_guest_lighting_ = false; // MHF_NATIVE_GUEST_LIGHTING=1: light guest frames anyway (A/B)

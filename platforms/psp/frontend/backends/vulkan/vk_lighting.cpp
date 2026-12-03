@@ -1103,8 +1103,7 @@ void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, Weat
     out_kind = WeatherKind::None;
     out_intensity = 0.0f;
     out_flash = 0.0f;
-    const std::uint32_t mask = (live_ ? live_->vulkan_effects_mask.load(std::memory_order_relaxed)
-                                      : LiveSettings::kVkEffectAll) & effect_limit_;
+    const std::uint32_t mask = live_ ? live_->vulkan_effects_mask.load(std::memory_order_relaxed) : LiveSettings::kVkEffectAll;
     if ((mask & LiveSettings::kVkEffectWeather) == 0u) return;
     if (active_is_cave_ && active_biome_ != BiomeKind::Volcano) return;
 
@@ -1458,8 +1457,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     VkDescriptorSet scene_set = get_or_bind_scene_set(ctx, scene_color_view);
     VkDescriptorSet mat_set = get_or_bind_mat_set(ctx, mat_id_view);
 
-    const std::uint32_t mask = (live_ ? live_->vulkan_effects_mask.load(std::memory_order_relaxed)
-                                      : LiveSettings::kVkEffectAll) & effect_limit_;
+    const std::uint32_t mask = live_ ? live_->vulkan_effects_mask.load(std::memory_order_relaxed) : LiveSettings::kVkEffectAll;
     const bool want_ao      = (mask & LiveSettings::kVkEffectAo) != 0u;
     const bool want_contact = (mask & LiveSettings::kVkEffectContactShadows) != 0u;
     const bool want_vol     = (mask & LiveSettings::kVkEffectVolumetricFog) != 0u;
