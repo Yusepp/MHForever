@@ -185,20 +185,6 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     valid_ = false;
 }
 
-VkResult SunShadowMap::prepare_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
-                                     const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
-                                     void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const {
-    VkCommandBufferInheritanceRenderingInfo rendering{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};
-    rendering.depthAttachmentFormat = VK_FORMAT_D16_UNORM;
-    rendering.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkCommandBufferInheritanceInfo inheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, &rendering};
-    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, &inheritance};
-    if (const auto result = vkBeginCommandBuffer(cmd, &begin); result != VK_SUCCESS) return result;
-    record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
-    return vkEndCommandBuffer(cmd);
-}
-
 void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
                                const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
                                void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const {
@@ -233,8 +219,7 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
                           const float view_mat[16], const float sun_dir_world[3],
                           const std::vector<ShadowVertex> &verts, const std::vector<ShadowBatch> &batches,
                           VkBuffer vb_handle, VkDeviceSize vb_offset,
-                          void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches,
-                          VkCommandBuffer prepared_draws) {
+                          void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) {
     if (!ready() || verts.empty() || batches.empty() || !params_cpu || params_bda == 0) {
         valid_ = false;
         return false;
@@ -281,7 +266,6 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
 
     const float half_xy = 1450.0f; // 29m x 29m crisp shadow coverage around hunter & monster
     const float half_z  = 2400.0f; // 48m depth range along sun ray
-    world_span_ = 2.0f * half_z;
 
     // Texel-snap center along right & up axes to prevent shadow crawling when moving!
     const float texel_world = (2.0f * half_xy) / static_cast<float>(kMapSize);
@@ -348,13 +332,8 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         if (batches[i].v_count != 0u)
             std::memcpy(dst_params[i].shadow_vp, shadow_vp_, sizeof(shadow_vp_));
     }
-    if (prepared_draws) ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
     vkCmdBeginRendering(cmd, &ri);
-    if (prepared_draws) {
-        vkCmdExecuteCommands(cmd, 1, &prepared_draws);
-    } else {
-        record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
-    }
+    record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
 
     vkCmdEndRendering(cmd);
 

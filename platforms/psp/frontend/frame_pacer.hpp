@@ -211,7 +211,6 @@ public:
     [[nodiscard]] double visual_time_sec() const noexcept { return last_visual_time_sec_; }
     [[nodiscard]] long long tick_period_us() const noexcept { return tick_period_us_; }
     [[nodiscard]] std::uint32_t presents_in_tick() const noexcept { return presents_in_tick_; }
-    [[nodiscard]] float last_alpha() const noexcept { return last_alpha_; }
 
     void reset() noexcept {
         has_tick_time_ = false;

@@ -91,8 +91,6 @@ public:
     [[nodiscard]] VkImage mv_image() const noexcept { return mv_image_; }
     [[nodiscard]] UpscalerMode mode() const noexcept { return mode_; }
     [[nodiscard]] UpscalerQuality quality() const noexcept { return quality_; }
-    [[nodiscard]] const std::string &provider_name() const noexcept { return provider_name_; }
-    [[nodiscard]] std::uint64_t provider_id() const noexcept { return provider_id_; }
     [[nodiscard]] float sharpness() const noexcept { return sharpness_; }
 
     void set_mode(UpscalerMode m) noexcept {
@@ -102,7 +100,6 @@ public:
         }
     }
     void set_quality(UpscalerQuality q) noexcept { quality_ = q; }
-    void set_sharpness(float s) noexcept { sharpness_ = s; }
 
     // Computes recommended internal 3D render dimensions for the given display size and quality preset.
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> render_resolution(

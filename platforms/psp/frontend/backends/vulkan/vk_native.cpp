@@ -868,10 +868,8 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
             continue;
         }
         const char *reason = "scene";
-        const auto schedule = has_scene && (!ge_priority || native_ge_decode_yield_)
-                                  ? display_wakeup(native_lock_trace_ ? &reason : nullptr) : std::nullopt;
-        if (native_ge_decode_yield_)
-            native_ge_yield_due_ = native_camera_window_ ? schedule : std::nullopt;
+        const auto schedule = has_scene ? display_wakeup(native_lock_trace_ ? &reason : nullptr) : std::nullopt;
+        native_ge_yield_due_ = native_camera_window_ ? schedule : std::nullopt;
         const auto due = ge_priority ? std::nullopt : schedule;
         if (ge_priority) reason = "ge_priority";
         if (!due || *due > Clock::now()) {

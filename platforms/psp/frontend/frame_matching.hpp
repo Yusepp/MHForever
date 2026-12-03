@@ -60,7 +60,6 @@ struct Matching {
     std::uint32_t eligible_older{}, eligible_newer{}, matched{};
     std::uint32_t rejected{}, rejected_shared{}; // pairs given up (moved too far on their own), and of a shared mesh
     std::uint32_t repaired{};                    // instances given a nearer partner than drawing order's
-    std::uint32_t too_many_instances{};          // meshes with more instances than the cap: left in drawing order
     float max_own_motion{}, max_rejected_motion{};
     // How the camera moved, as the motion of eye space: for scenery that stands still, newer eye = camera * older eye.
     bool camera_found{};
@@ -74,7 +73,6 @@ struct Matching {
     float camera_angle_degrees{}, camera_distance{};
     Matrix camera{};
     const char *cut{}; // why the two frames must not be blended, or null
-    bool continued{};  // blended only because the motion continues the previous pair's
 };
 
 // Thresholds for telling a camera cut or a scene change from motion.
@@ -191,7 +189,6 @@ inline constexpr float kMaxScrollStep = 0.1f;
     const float step = to > from ? to - from : from - to;
     return step < max_scroll;
 }
-[[nodiscard]] float blend_offset(float from, float to, float t, float max_scroll = kMaxScrollStep) noexcept;
 
 // A rigid motion taken apart so that it can be followed part of the way: a turn about an axis through a centre, and a
 // slide along that axis. Following a camera that orbits its target a fraction of the way keeps every point on its

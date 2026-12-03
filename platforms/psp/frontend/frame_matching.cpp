@@ -434,9 +434,6 @@ const Matching &Matcher::match(
         out.cut = "camera moved";
     }
     if (out.cut != nullptr) has_previous_camera_ = false;
-    out.continued = out.cut == nullptr && out.camera_found &&
-        (out.camera_angle_degrees > thresholds.max_camera_angle_degrees ||
-            out.camera_distance > thresholds.max_camera_distance);
     previous_blended_ = out.cut == nullptr;
     previous_angle_degrees_ = out.camera_found ? out.camera_angle_degrees : 0.0f;
     previous_distance_ = out.camera_found ? out.camera_distance : 0.0f;
@@ -489,10 +486,8 @@ void Matcher::pair_nearest_instances(
         done_slot_[static_cast<std::size_t>(at)] = 1u;
         const Slot &slot = slots_[static_cast<std::size_t>(at)];
         if (slot.newer_count < 2u && slot.older_count < 2u) continue;
-        if (slot.newer_count > thresholds.max_nearest_instances || slot.older_count > thresholds.max_nearest_instances) {
-            ++out.too_many_instances;
-            continue;
-        }
+        // Meshes with more instances than the cap stay in drawing order.
+        if (slot.newer_count > thresholds.max_nearest_instances || slot.older_count > thresholds.max_nearest_instances) continue;
         // Most instances are scenery that stands still, drawn in the same
         // order every frame: when every pair in drawing order is where the
         // camera's motion puts it, that order is kept without a search.
@@ -701,10 +696,6 @@ float rotation_angle_degrees(const Matrix &a, const Matrix &b) noexcept {
     }
     const float cosine = std::clamp((trace - 1.0f) * 0.5f, -1.0f, 1.0f);
     return std::acos(cosine) * 180.0f / kPi;
-}
-
-float blend_offset(float from, float to, float t, float max_scroll) noexcept {
-    return scrolls(from, to, max_scroll) ? from + (to - from) * t : from;
 }
 
 bool affine_inverse(const Matrix &m, Matrix &out) noexcept {

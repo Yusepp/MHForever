@@ -78,10 +78,6 @@ struct LiveSettings {
     // Clean-room deterministic texture-identity -> MaterialClass registry (supplied by the game host).
     std::vector<MaterialRegistryEntry> material_registry;
     std::atomic<float> shadow_strength{0.5f};
-    // What casts, set by the backend as it goes in and out of caves: objects up to shadow_max_object long (world units), and
-    // inside the scenery slender pieces up to shadow_max_piece (0: none).
-    std::atomic<float> shadow_max_object{39450.0f};
-    std::atomic<float> shadow_max_piece{39450.0f};
     // HUD size in percent (100: as the game draws it): in quests, the HUD shrinks into the corners it sits in.
     std::atomic<int> hud_size{100};
     // Widescreen (enhancement, off by default): the game's 3D is drawn at the window's shape and the picture stretched

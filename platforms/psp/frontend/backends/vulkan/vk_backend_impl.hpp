@@ -762,9 +762,7 @@ private:
     std::atomic<bool> ge_waiting_for_render_{false};
     std::uint64_t display_work_generation_{};
     bool recording_on_native_worker_{};
-    bool native_early_present_ = true;
     bool native_lock_trace_{};
-    bool native_ge_decode_yield_ = true;
     bool native_ge_idle_yield_{};
     bool native_split_guest_slot_{};
     bool native_keep_guest_recording_{};
@@ -998,11 +996,9 @@ private:
     bool main_has_water_ = false;
     // Forensic water draw-call tracer (gated strictly on MHF_VK_TRACE_WATER=1; 0 overhead when off).
     struct WaterTraceState {
-        bool enabled = false;
         bool active_frame = false;
         int last_zone = -2;
         unsigned game_area = 0;
-        bool highlight_cave_layer = false;
         int stable_frames = 0;
         int frames_left = 0;
         std::uint32_t batch_idx = 0;

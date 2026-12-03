@@ -527,15 +527,6 @@ bool Context::init(SDL_Window *win) {
                           f2.features.shaderStorageImageWriteWithoutFormat == VK_TRUE);
 
     caps.depth_clamp = avail_f2.features.depthClamp == VK_TRUE;
-    caps.independent_blend = avail_f2.features.independentBlend == VK_TRUE;
-    caps.storage_image_ext_formats = avail_f2.features.shaderStorageImageExtendedFormats == VK_TRUE;
-    if (caps.storage_image_ext_formats) {
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &fp);
-        constexpr VkFormatFeatureFlags kWant =
-            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        caps.b10g11r11_storage = (fp.optimalTilingFeatures & kWant) == kWant;
-    }
 
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};

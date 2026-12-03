@@ -39,9 +39,6 @@ struct Capabilities {
     bool present_timing = false;        // VK_EXT_present_timing (needs a supporting surface too)
     bool ray_query = false;
     bool depth_clamp = false;
-    bool independent_blend = false;
-    bool storage_image_ext_formats = false;
-    bool b10g11r11_storage = false;
     bool fsr4_features = false;
     bool cooperative_matrix = false;
     std::string device_name;

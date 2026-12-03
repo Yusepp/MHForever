@@ -519,7 +519,6 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         origin_z = static_cast<float>(new_cell_z) * kTexelCm;
 
         const float dt = 1.0f / 30.0f;
-        last_elapsed_sec_ = elapsed_sec;
         last_fluid_frame_idx_ = frame_idx;
 
         const int fcur = fluid_ping_;

@@ -3336,7 +3336,7 @@ void VkBackend::present_worker_main(std::stop_token stop) {
 }
 
 bool VkBackend::may_queue_native_present_early() const noexcept {
-    return native_early_present_ && present_worker_.joinable() && pacer_.fps_limit() == 0 &&
+    return present_worker_.joinable() && pacer_.fps_limit() == 0 &&
            submitted_image_ && submitted_image_->source.kind == SampleKind::NativeCamera;
 }
 
@@ -3975,8 +3975,7 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
     float sun_dir[3]{};
     active_lighting().resolve_sun_dir_world(light_in, sun_dir);
     sun_shadows.render(recording_cmd(), descriptors_.set(), view_mat.data(), sun_dir, verts, batches,
-                       f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb,
-                       VK_NULL_HANDLE);
+                       f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb);
     if (native && native_admission_trace_)
         std::fprintf(stderr, "[vk][native-shadow-record] scene=%llu batches=%zu bytes=%zu record_us=%lld\n",
                      static_cast<unsigned long long>(blend_older_.scene), nb, vbytes,
@@ -5746,13 +5745,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             const char *v = std::getenv("MHF_VK_TRACE_WATER");
             return v != nullptr && v[0] == '1';
         }();
-        static const bool s_highlight_cave_layer = [] {
-            const char *v = std::getenv("MHF_VK_HIGHLIGHT_CAVE_LAYER");
-            return v != nullptr && v[0] == '1';
-        }();
-        wtrace_.enabled = s_wtrace;
-        wtrace_.highlight_cave_layer = s_highlight_cave_layer;
-        if (s_wtrace || s_highlight_cave_layer) {
+        if (s_wtrace) {
             const int z = lighting_.active_zone();
             unsigned area = 0;
             {
@@ -5770,7 +5763,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                     wtrace_.frames_left = 2; // 2 consecutive frames to observe UV scrolling!
                 }
             }
-            wtrace_.active_frame = s_wtrace && wtrace_.frames_left > 0;
+            wtrace_.active_frame = wtrace_.frames_left > 0;
             if (wtrace_.frames_left > 0) --wtrace_.frames_left;
             wtrace_.batch_idx = 0;
             wtrace_.reset_batch();
