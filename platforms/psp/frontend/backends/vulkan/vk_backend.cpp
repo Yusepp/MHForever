@@ -104,6 +104,9 @@ bool VkBackend::init() {
                 native_lighting_->shutdown(ctx_, descriptors_);
                 native_lighting_.reset();
                 std::fprintf(stderr, "[vk] native lighting allocation failed, using shared lighting history\n");
+            } else {
+                const char *every = std::getenv("MHF_NATIVE_SSGI_EVERY_FRAME");
+                native_lighting_->set_ssgi_alternate(!(every && every[0] == '1'));
             }
         }
         if (native_frames_[0].cmd) {
@@ -182,6 +185,22 @@ bool VkBackend::init() {
             std::fprintf(stderr, "[vk] native render worker failed to start, using GE recording\n");
         }
     }
+    if (pace_trace_) {
+        std::uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, families.data());
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(ctx_.physical_device, &props);
+        const auto bits = ctx_.families.graphics < count ? families[ctx_.families.graphics].timestampValidBits : 0u;
+        const VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 4u, 0};
+        if (bits != 0 && vkCreateQueryPool(ctx_.device, &info, nullptr, &guest_gpu_queries_) == VK_SUCCESS) {
+            native_gpu_mask_ = UINT64_MAX >> (64u - bits);
+            guest_gpu_ns_per_tick_ = props.limits.timestampPeriod;
+        } else {
+            guest_gpu_queries_ = VK_NULL_HANDLE;
+        }
+    }
     pace_window_start_ = std::chrono::steady_clock::now();
     const char *fg_label = pacer_.frame_gen() < 0 ? "Auto" : (pacer_.frame_gen() == 0 ? "Off" : "Fixed");
     if (pacer_.fps_limit() == 0) {
@@ -208,6 +227,7 @@ void VkBackend::shutdown() {
     ctx_.wait_idle();
     if (test_gpu_gate_) vkDestroySemaphore(ctx_.device, test_gpu_gate_, nullptr);
     if (native_gpu_queries_) vkDestroyQueryPool(ctx_.device, native_gpu_queries_, nullptr);
+    if (guest_gpu_queries_) vkDestroyQueryPool(ctx_.device, guest_gpu_queries_, nullptr);
 
     for (auto &[addr, rt] : targets_) {
         rt.color.destroy_immediate(ctx_, &descriptors_);
@@ -394,6 +414,21 @@ void VkBackend::ensure_recording(std::source_location from) {
         f.begin(ctx_);
     }
     f.recording = true;
+    if (guest_gpu_queries_ && !recording_native_) {
+        const auto slot = static_cast<std::uint32_t>(frame_slot_ & 1);
+        if (guest_query_done_[slot]) {
+            // The slot's previous submission retired above, so its timestamps are available.
+            std::array<std::uint64_t, 2> ticks{};
+            if (vkGetQueryPoolResults(ctx_.device, guest_gpu_queries_, slot * 2u, 2u, sizeof(ticks), ticks.data(),
+                                      sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                guest_gpu_ms_ += static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) *
+                                 guest_gpu_ns_per_tick_ / 1e6;
+            guest_query_done_[slot] = false;
+        }
+        vkCmdResetQueryPool(f.cmd, guest_gpu_queries_, slot * 2u, 2u);
+        vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, guest_gpu_queries_, slot * 2u);
+        guest_query_open_[slot] = true;
+    }
 }
 
 void VkBackend::end_render_pass() {
@@ -2510,6 +2545,7 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     vkCmdCopyImageToBuffer(recording_cmd(), tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            rb_buf, 1, &region);
 
+    end_guest_gpu_timing();
     vkEndCommandBuffer(recording_cmd());
     recording_frame().recording = false;
     const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
@@ -2735,7 +2771,8 @@ void VkBackend::read_back() {
         vkCmdCopyImageToBuffer(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                rb_buf, 1, &region);
 
-        vkEndCommandBuffer(recording_cmd());
+        end_guest_gpu_timing();
+    vkEndCommandBuffer(recording_cmd());
         recording_frame().recording = false;
 
         const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
@@ -2879,6 +2916,7 @@ bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal)
 void VkBackend::submit_recorded_without_present() {
     if (graphics_failed_ || !recording_frame().recording) return;
     end_render_pass();
+    end_guest_gpu_timing();
     vkEndCommandBuffer(recording_cmd());
     recording_frame().recording = false;
 
@@ -3235,6 +3273,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
 
 bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source, std::optional<float> phase) {
     FrameSlice &f = recording_frame();
+    end_guest_gpu_timing();
     vkEndCommandBuffer(recording_cmd());
     recording_frame().recording = false;
 
@@ -3769,13 +3808,22 @@ void VkBackend::apply_live_fps() {
 
 bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
     auto needed = guest_slot_signal();
-    if (optional || recording_native_) needed = std::max(needed, native_frame_signal());
+    // With two native command slots only the slot about to be reused must have retired.
+    if (optional || recording_native_)
+        needed = std::max(needed, native_frames_[1].cmd ? native_frames_[native_frame_slot_].timeline_value
+                                                        : native_frame_signal());
     if (optional) needed = std::max(needed, optional_submission_);
     if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
     if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
     if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS) return false;
     const bool ready = completed >= needed;
+    // Which submission a not-ready native frame waits on: shared slots (guest or effects) or its own frames.
+    if (pace_trace_ && optional && !ready) {
+        if (completed < guest_slot_signal()) ++pace_wait_shared_;
+        else if (completed < native_frame_signal()) ++pace_wait_native_;
+        else ++pace_wait_other_;
+    }
     const auto scene = native_scene_pending_ ? blend_newer_.scene : (native_camera_window_ ? blend_older_.scene : 0u);
     if (native_admission_trace_ && optional && scene &&
         (admission_trace_scene_ != scene || admission_trace_signal_ != needed ||
@@ -6084,7 +6132,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu deferred_bytes=%zu "
                      "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
-                     "predict_spread_us=%u content_spread_us=%u display_latency_us=%lld\n",
+                     "predict_spread_us=%u content_spread_us=%u display_latency_us=%lld "
+                     "wait_shared=%u wait_native=%u wait_other=%u guest_gpu_ms=%.1f\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
@@ -6103,7 +6152,10 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_raw_bytes_, pace_flat_bytes_, pace_deferred_bytes_, pace_area_,
                      gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
-                     predict_spread, content_spread, static_cast<long long>(native_display_latency_ns_ / 1000));
+                     predict_spread, content_spread, static_cast<long long>(native_display_latency_ns_ / 1000),
+                     pace_wait_shared_, pace_wait_native_, pace_wait_other_, guest_gpu_ms_);
+        guest_gpu_ms_ = 0.0;
+        pace_wait_shared_ = pace_wait_native_ = pace_wait_other_ = 0;
         pace_predict_err_us_.clear();
         pace_content_us_.clear();
         pace_unlit_guest_ = 0;

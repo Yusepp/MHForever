@@ -716,6 +716,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         needs_recreate(bloom_blur_tex_, qw, qh) || needs_recreate(ssgi_tex_, qw, qh) ||
         needs_recreate(ssgi_blur_tex_, qw, qh) || needs_recreate(exposure_tex_, 1u, 1u);
     if (!any_recreate) return true;
+    ssgi_valid_ = false;
 
     const std::array existing{gtao_tex_.image, gtao_blur_tex_.image, vol_tex_.image, bloom_tex_.image,
                               bloom_blur_tex_.image, ssgi_tex_.image, ssgi_blur_tex_.image, exposure_tex_.image};
@@ -1462,6 +1463,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool want_vol     = (mask & LiveSettings::kVkEffectVolumetricFog) != 0u;
     const bool want_bloom   = (mask & LiveSettings::kVkEffectBloom) != 0u;
     const bool want_ssgi    = (mask & LiveSettings::kVkEffectSsgi) != 0u;
+    // On skipped dispatches ssgi_blur_tex_ keeps the previous result in SHADER_READ_ONLY layout.
+    if (!want_ssgi) ssgi_valid_ = false;
+    const bool run_ssgi = want_ssgi && (!ssgi_alternate_ || !ssgi_valid_ || (ssgi_parity_ = !ssgi_parity_));
     const bool want_spec    = (mask & LiveSettings::kVkEffectSpecular) != 0u;
     const bool want_fxaa    = run_fxaa;
     const bool want_vig     = (mask & LiveSettings::kVkEffectVignette) != 0u;
@@ -1696,7 +1700,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (run_2d_vol)     queue_to_general(vol_tex_.image);
     if (need_bloom_src) queue_to_general(bloom_tex_.image);
     if (want_bloom)     queue_to_general(bloom_blur_tex_.image);
-    if (want_ssgi) {
+    if (run_ssgi) {
         queue_to_general(ssgi_tex_.image);
         queue_to_general(ssgi_blur_tex_.image);
     }
@@ -1817,7 +1821,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         run_pass(pipe, set, w, h, idx);
         timing.mark(cmd, pass, true);
     };
-    const bool run_gather = need_gtao_pass || run_2d_vol || need_bloom_src || want_ssgi;
+    const bool run_gather = need_gtao_pass || run_2d_vol || need_bloom_src || run_ssgi;
     if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, false);
     if (need_gtao_pass)
         run_timed_gather(LightingGpuTiming::Gtao, gtao_pipe_, gtao_set_, gtao_tex_.w, gtao_tex_.h, kPassGtao);
@@ -1825,7 +1829,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         run_timed_gather(LightingGpuTiming::Volumetric2d, vol_pipe_, vol_set_, vol_tex_.w, vol_tex_.h, kPassVol);
     if (need_bloom_src)
         run_timed_gather(LightingGpuTiming::BloomExtract, bloom_pipe_, bloom_set_, bloom_tex_.w, bloom_tex_.h, kPassBloom);
-    if (want_ssgi)
+    if (run_ssgi)
         run_timed_gather(LightingGpuTiming::Ssgi, ssgi_pipe_, ssgi_set_, ssgi_tex_.w, ssgi_tex_.h, kPassSsgi);
     if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, true);
     if (run_exposure) {
@@ -1844,14 +1848,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // Stage 2: Bilateral GTAO/ContactShadow denoise + Kawase Bloom/SSGI blur.
     if (need_gtao_pass) queue_to_read(gtao_tex_.image);
     if (need_bloom_src) queue_to_read(bloom_tex_.image);
-    if (want_ssgi)      queue_to_read(ssgi_tex_.image);
+    if (run_ssgi)       queue_to_read(ssgi_tex_.image);
     if (run_exposure)   queue_to_read(exposure_tex_.image);
     flush_barriers();
-    const bool run_denoise = need_gtao_pass || want_bloom || want_ssgi;
+    const bool run_denoise = need_gtao_pass || want_bloom || run_ssgi;
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, false);
     if (need_gtao_pass) run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.w, gtao_blur_tex_.h, kPassGtaoDenoise);
     if (want_bloom)     run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.w, bloom_blur_tex_.h, kPassBloomBlur);
-    if (want_ssgi) {
+    if (run_ssgi) {
         run_pass(glow_blur_pipe_, ssgi_blur_set_, ssgi_blur_tex_.w, ssgi_blur_tex_.h, kPassSsgiBlur);
     }
 
@@ -1861,8 +1865,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (need_gtao_pass) queue_to_read(gtao_blur_tex_.image);
     if (run_2d_vol)     queue_to_read(vol_tex_.image);
     if (want_bloom)     queue_to_read(bloom_blur_tex_.image);
-    if (want_ssgi) {
+    if (run_ssgi) {
         queue_to_read(ssgi_blur_tex_.image);
+        ssgi_valid_ = true;
     }
 
     // Interactive Deformable Snow Heightfield (512x512 R16F, 24m x 24m, stepped once per 30 Hz game frame):

@@ -338,8 +338,8 @@ private:
         return recording_native_ && native_shadows_.rt.ready() ? native_shadows_.rt : rt_shadows_;
     }
     [[nodiscard]] int active_rt_slot() const noexcept {
-        // The isolated native stream has one GPU submission in flight.
-        return recording_native_ && native_shadows_.rt.ready() ? 0 : effect_slot_;
+        // The isolated native stream uses its command slot, so two native frames never share BVH buffers.
+        return recording_native_ && native_shadows_.rt.ready() ? static_cast<int>(native_frame_slot_) : effect_slot_;
     }
     void end_render_pass();
     void begin_target_pass(RenderTarget &rt, bool use_msaa = false, bool use_hdr = false);
@@ -853,6 +853,19 @@ private:
     std::vector<std::uint32_t> pace_scanout_gaps_us_;
     std::uint64_t pace_last_scanout_ns_ = 0;
     unsigned pace_unlit_guest_ = 0;
+    mutable unsigned pace_wait_shared_ = 0, pace_wait_native_ = 0, pace_wait_other_ = 0;
+    // GPU time of guest command buffers (pace summary): two timestamps per guest frame slot.
+    VkQueryPool guest_gpu_queries_ = VK_NULL_HANDLE;
+    std::array<bool, 2> guest_query_open_{}, guest_query_done_{};
+    double guest_gpu_ms_ = 0.0;
+    float guest_gpu_ns_per_tick_ = 1.0f;
+    void end_guest_gpu_timing() {
+        if (!guest_gpu_queries_ || recording_native_ || !guest_query_open_[frame_slot_ & 1]) return;
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, guest_gpu_queries_,
+                             static_cast<std::uint32_t>(frame_slot_ & 1) * 2u + 1u);
+        guest_query_open_[frame_slot_ & 1] = false;
+        guest_query_done_[frame_slot_ & 1] = true;
+    }
     std::chrono::steady_clock::time_point pace_last_present_{};
     unsigned pace_area_ = 0;
     std::array<std::pair<const char *, unsigned>, 8> pace_fallbacks_{};

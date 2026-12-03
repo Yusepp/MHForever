@@ -212,6 +212,9 @@ public:
                                std::uint32_t *out_data_hash = nullptr,
                                std::uint32_t *out_clut_hash = nullptr);
     void end_frame_zone_vote() noexcept;
+    // Native display renders several times per game frame: refresh SSGI (soft indirect bounce) every other
+    // dispatch and reuse the previous result in between.
+    void set_ssgi_alternate(bool alternate) noexcept { ssgi_alternate_ = alternate; }
     void set_scene_environment(int zone, const LightingFrameInput &in) noexcept;
 
     // Runs enabled lighting/atmosphere compute passes on `scene_color` using `kParamSlotsPerDispatch`
@@ -379,6 +382,9 @@ private:
     VmaAllocation noise3d_stage_alloc_ = VK_NULL_HANDLE;
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
+    bool ssgi_alternate_ = false;
+    bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets
+    bool ssgi_parity_ = false;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
     std::array<Target2D, 2> taa_hist_{}; // full-res RGBA8 ping-pong TAA history
     int taa_hist_idx_ = 0;
