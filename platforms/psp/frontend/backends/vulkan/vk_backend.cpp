@@ -4751,7 +4751,10 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 pack_3x4(used_world_to_eye, tr.mv_old);
                 pack_3x4(used_world_to_eye, tr.mv_new);
             }
-            std::copy_n(older.projection.data(), 16, tr.proj);
+            const bool zoomed = use_camera && native && native->current_projection &&
+                std::equal(older.projection.begin(), older.projection.end(), native->current_projection->begin(),
+                           [](float a, float b) { return std::fabs(a - b) <= 0.0001f * std::max(1.0f, std::fabs(b)); });
+            std::copy_n(zoomed ? native->sampled_projection.data() : older.projection.data(), 16, tr.proj);
             tr.pair_info[0] = pd.old_start;
             tr.pair_info[1] = pd.new_start;
             tr.pair_info[3] = pd.max_deform_bits;
@@ -4836,7 +4839,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             if (has_cam_pos && (!has_exact_terrain_view || vc > exact_terrain_vcount)) {
                 has_exact_terrain_view = true;
                 exact_terrain_view = used_world_to_eye;
-                std::copy_n(zero_phase ? older.projection.data() : tr.proj, 16, exact_terrain_proj);
+                std::copy_n(tr.proj, 16, exact_terrain_proj); // tr.proj holds the sampled zoom projection when there is one
                 exact_terrain_vz_scale = vp[2];
                 exact_terrain_vz_center = vp[5];
                 exact_terrain_vcount = vc;

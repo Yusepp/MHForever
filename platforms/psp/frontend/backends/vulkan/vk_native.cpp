@@ -146,6 +146,21 @@ static std::optional<interpolation::Matrix> evaluate_render_camera(
     return view;
 }
 
+// The game's dialog framing zooms by changing the perspective scale between ticks. Such a pair
+// stays interpolable: everything but the x/y scale matches and the scale changes moderately.
+static bool perspective_zoom_between(const std::array<float, 16> &older, const std::array<float, 16> &newer) {
+    const auto perspective = [](const std::array<float, 16> &m) {
+        return std::fabs(m[11] + 1.0f) < 1e-4f && std::fabs(m[15]) < 1e-4f && m[0] > 0.0f && m[5] > 0.0f;
+    };
+    if (!perspective(older) || !perspective(newer)) return false;
+    for (std::size_t i = 0; i < newer.size(); ++i) {
+        if (i == 0u || i == 5u) continue;
+        if (!(std::fabs(older[i] - newer[i]) <= 1e-4f * std::max(1.0f, std::fabs(newer[i])))) return false;
+    }
+    const float x = newer[0] / older[0], y = newer[5] / older[5];
+    return x > 0.8f && x < 1.25f && y > 0.8f && y < 1.25f;
+}
+
 void VkBackend::discard_native_scene() noexcept {
     if (native_scene_pending_) blend_newer_.clear();
     native_scene_pending_.reset();
@@ -217,13 +232,28 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
     };
     const bool endpoint_ok = !current.has_look_at || view_matches(current);
     const bool scene_ok = std::any_of(cur_snap_.summaries.begin(), cur_snap_.summaries.end(), projection_matches);
+    window.projection_blend = current.projection != previous.projection &&
+                              perspective_zoom_between(previous.projection, current.projection);
     const bool continuous = current.has_look_at && previous.has_look_at && previous.flip + 1u == source &&
                             current.area == previous.area && current.camera == previous.camera &&
-                            current.projection == previous.projection && view_matches(previous);
+                            (current.projection == previous.projection || window.projection_blend) &&
+                            view_matches(previous);
     if (pace_trace_ && guest_flip % 30u == 0u) {
         std::fprintf(stderr, "[vk][native-camera-check] flip=%llu area=%u endpoint=%d projection=%d look_at=%d continuous=%d\n",
                      static_cast<unsigned long long>(guest_flip), static_cast<unsigned>(current.area),
                      endpoint_ok, scene_ok, current.has_look_at, continuous);
+    }
+    if (frame_trace_ && (!continuous || window.projection_blend)) {
+        unsigned changed = 0u;
+        for (std::size_t i = 0; i < current.projection.size(); ++i)
+            if (current.projection[i] != previous.projection[i]) changed |= 1u << i;
+        std::fprintf(stderr, "[vk][native-camera-break] flip=%llu continuous=%d look_at=%d/%d adjacent=%d area=%d "
+                             "camera=%d projection_changed=%04x zoom=%d previous_view=%d target_dist=%.1f\n",
+                     static_cast<unsigned long long>(guest_flip), continuous, current.has_look_at,
+                     previous.has_look_at, previous.flip + 1u == source, current.area == previous.area,
+                     current.camera == previous.camera, changed, window.projection_blend, view_matches(previous),
+                     std::hypot(previous.eye[0] - previous.target[0], previous.eye[1] - previous.target[1],
+                                previous.eye[2] - previous.target[2]));
     }
     if (!endpoint_ok || !scene_ok || !interpolation::affine_inverse(current.view, window.inverse_current))
         return reject(nullptr);
@@ -234,6 +264,9 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
         const auto angle = interpolation::rotation_angle_degrees(previous.view, current.view);
         const auto distance = std::hypot(motion.translation[0], motion.translation[1], motion.translation[2]);
         const interpolation::CutThresholds cut{};
+        if (frame_trace_ && (angle > cut.max_camera_angle_degrees || distance > cut.max_camera_distance))
+            std::fprintf(stderr, "[vk][native-camera-cut] flip=%llu angle=%.2f distance=%.1f\n",
+                         static_cast<unsigned long long>(guest_flip), angle, distance);
         if (angle > cut.max_camera_angle_degrees || distance > cut.max_camera_distance) return reject("cut");
         window.stationary = angle < 0.005f && distance < 0.05f;
     }
@@ -259,7 +292,7 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
         auto &active = *native_camera_window_;
         if (native_retain_scene_ && active.current.flip + 1u == current.flip &&
             active.current.area == current.area && active.current.camera == current.camera &&
-            active.current.projection == current.projection &&
+            (active.current.projection == current.projection || window.projection_blend) &&
             blend_older_.width == cur_snap_.width && blend_older_.height == cur_snap_.height &&
             blend_older_.lighting_zone == cur_snap_.lighting_zone) {
             // Hold at most through the adjacent window. Superseding that pending
@@ -504,6 +537,11 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         window.inverse_current,
         *view,
     };
+    if (window.projection_blend && !at_endpoint) {
+        sample.current_projection = &window.current.projection;
+        for (std::size_t i = 0; i < sample.sampled_projection.size(); ++i)
+            sample.sampled_projection[i] = std::lerp(window.previous.projection[i], window.current.projection[i], phase);
+    }
     auto &native_frame = native_frames_[native_frame_slot_];
     const auto previous_use = native_frame.timeline_value;
     if (native_frame.cmd != VK_NULL_HANDLE) {

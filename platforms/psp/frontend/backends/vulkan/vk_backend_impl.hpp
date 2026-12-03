@@ -425,6 +425,10 @@ private:
         double visual_time_sec;
         const interpolation::Matrix &inverse_camera;
         const interpolation::Matrix &sampled_view;
+        // Camera zooms (dialog framing) change the projection between ticks: draws that use the
+        // newest camera projection are drawn with this sampled one instead.
+        const std::array<float, 16> *current_projection = nullptr;
+        std::array<float, 16> sampled_projection{};
     };
     bool render_scene_sample(float phase, bool non_blocking, NativeRenderSample *native = nullptr);
     void publish_native_scene(std::uint64_t guest_flip, std::chrono::steady_clock::time_point now);
@@ -881,6 +885,7 @@ private:
         float last_phase = -1.0f;
         bool stationary = false;
         bool endpoint_only = false;
+        bool projection_blend = false; // a perspective zoom between the endpoints
     };
     struct NativeScenePublication {
         NativeCameraWindow window;
