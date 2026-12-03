@@ -3,9 +3,9 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 
-// Full-resolution Pre-HUD Edge-Aware Anti-Aliasing (FXAA 3.11 Quality-Lite):
-// Smooths jagged 3D silhouettes (weapon blades, bowguns, fences, armor trim, branches)
-// strictly BEFORE 2D HUD draws so UI icons and HD text remain 100% razor-sharp!
+// Pre-HUD FXAA 3.11 Quality (Timothy Lottes, FXAA_PC, quality preset 39) on the tonemapped scene,
+// strictly BEFORE 2D HUD draws so UI icons and text stay sharp. Luma comes from the gamma RGB because
+// alpha carries renderer data; that alpha is passed through unchanged.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -26,7 +26,7 @@ struct LightingParams {
     vec4 ground_bounce;
     vec4 spec_contact;
     uvec4 tex_slots;    // x = color_slot, y = depth_slot, z = gtao_slot, w = vol_slot
-    uvec4 aux_slots;    // x = lit_src_slot, y = linear_sampler, z = out_w, w = out_h
+    uvec4 aux_slots;    // x = lit_src_slot (exactly out_w x out_h), y = linear clamp sampler, z = out_w, w = out_h
     uvec4 ext_slots;    // x = ssgi_slot, y = gtao_raw_slot, z = biome_id, w = flags
 };
 
@@ -38,76 +38,136 @@ layout(push_constant) uniform LightingPush {
     LightingParamsBuf buf;
 } pc;
 
+// FXAA 3.11 "high quality" tuning: 1/8 relative and 1/16 absolute contrast thresholds, 0.75 subpixel removal.
+const float kEdgeThreshold = 0.125;
+const float kEdgeThresholdMin = 0.0625;
+const float kSubpix = 0.75;
+// FXAA_QUALITY__PRESET 39: end-of-edge search step lengths in pixels.
+const int kSearchSteps = 12;
+const float kStep[kSearchSteps] = float[](1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+
+uint g_src;
+uint g_samp;
+ivec2 g_max;
+
 float luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
-vec4 sample_src(uint slot, uint samp, vec2 uv) {
-    return texture(sampler2D(u_textures[slot],
-                             u_samplers[samp]),
-                   clamp(uv, vec2(0.0005), vec2(0.9995)));
+// Exact texel (FxaaTexTop/FxaaTexOff at a pixel centre), clamped to the image like CLAMP_TO_EDGE.
+vec4 fetch(ivec2 p) {
+    return texelFetch(sampler2D(u_textures[g_src], u_samplers[g_samp]), clamp(p, ivec2(0), g_max), 0);
+}
+
+float fetch_luma(ivec2 p) {
+    return luma(fetch(p).rgb);
+}
+
+// Bilinear lookup for the edge search and the final resample.
+vec4 sample_bilinear(vec2 uv) {
+    return textureLod(sampler2D(u_textures[g_src], u_samplers[g_samp]), uv, 0.0);
 }
 
 void main() {
-    LightingParams p = pc.buf.p;
-    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 sz = ivec2(p.aux_slots.zw);
+    const LightingParams p = pc.buf.p;
+    const ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 sz = ivec2(p.aux_slots.zw);
     if (ip.x >= sz.x || ip.y >= sz.y) return;
+    g_src = p.aux_slots.x;
+    g_samp = p.aux_slots.y;
+    g_max = sz - 1;
+    const vec2 rcp_frame = 1.0 / vec2(sz);
 
-    vec2 inv_sz = 1.0 / vec2(sz);
-    vec2 uv = (vec2(ip) + 0.5) * inv_sz;
-    uint src = p.aux_slots.x;
-    uint samp = p.aux_slots.y;
+    const vec4 rgbaM = fetch(ip);
+    const float lumaM = luma(rgbaM.rgb);
+    float lumaS = fetch_luma(ip + ivec2(0, 1));
+    float lumaE = fetch_luma(ip + ivec2(1, 0));
+    float lumaN = fetch_luma(ip + ivec2(0, -1));
+    float lumaW = fetch_luma(ip + ivec2(-1, 0));
 
-    vec4 cM = sample_src(src, samp, uv);
-    if ((p.ext_slots.w & 4u) == 0u) {
-        imageStore(u_aa_out, ip, cM);
-        return;
-    }
-    float lM = luma(cM.rgb);
-    float lN = luma(sample_src(src, samp, uv + vec2(0.0, -inv_sz.y)).rgb);
-    float lS = luma(sample_src(src, samp, uv + vec2(0.0,  inv_sz.y)).rgb);
-    float lW = luma(sample_src(src, samp, uv + vec2(-inv_sz.x, 0.0)).rgb);
-    float lE = luma(sample_src(src, samp, uv + vec2( inv_sz.x, 0.0)).rgb);
-
-    float lMin = min(lM, min(min(lN, lS), min(lW, lE)));
-    float lMax = max(lM, max(max(lN, lS), max(lW, lE)));
-    float range = lMax - lMin;
-
-    // Early out on flat / low-contrast regions (preserves crisp HD texture detail!).
-    if (range < max(0.045, lMax * 0.125)) {
-        imageStore(u_aa_out, ip, cM);
+    const float rangeMax = max(max(lumaN, lumaW), max(lumaE, max(lumaS, lumaM)));
+    const float rangeMin = min(min(lumaN, lumaW), min(lumaE, min(lumaS, lumaM)));
+    const float range = rangeMax - rangeMin;
+    if (range < max(kEdgeThresholdMin, rangeMax * kEdgeThreshold)) {
+        imageStore(u_aa_out, ip, rgbaM);
         return;
     }
 
-    float lNW = luma(sample_src(src, samp, uv + vec2(-inv_sz.x, -inv_sz.y)).rgb);
-    float lNE = luma(sample_src(src, samp, uv + vec2( inv_sz.x, -inv_sz.y)).rgb);
-    float lSW = luma(sample_src(src, samp, uv + vec2(-inv_sz.x,  inv_sz.y)).rgb);
-    float lSE = luma(sample_src(src, samp, uv + vec2( inv_sz.x,  inv_sz.y)).rgb);
+    const float lumaNW = fetch_luma(ip + ivec2(-1, -1));
+    const float lumaSE = fetch_luma(ip + ivec2(1, 1));
+    const float lumaNE = fetch_luma(ip + ivec2(1, -1));
+    const float lumaSW = fetch_luma(ip + ivec2(-1, 1));
 
-    float lL = 0.25 * (lN + lS + lW + lE);
-    float subpix = clamp(abs(lL - lM) / range, 0.0, 1.0);
-    subpix = smoothstep(0.0, 1.0, subpix);
-    subpix = subpix * subpix * 0.65;
+    const float lumaNS = lumaN + lumaS;
+    const float lumaWE = lumaW + lumaE;
+    const float lumaNESE = lumaNE + lumaSE;
+    const float lumaNWNE = lumaNW + lumaNE;
+    const float lumaNWSW = lumaNW + lumaSW;
+    const float lumaSWSE = lumaSW + lumaSE;
+    const float edgeHorz = abs(-2.0 * lumaW + lumaNWSW) + 2.0 * abs(-2.0 * lumaM + lumaNS) +
+                           abs(-2.0 * lumaE + lumaNESE);
+    const float edgeVert = abs(-2.0 * lumaS + lumaSWSE) + 2.0 * abs(-2.0 * lumaM + lumaWE) +
+                           abs(-2.0 * lumaN + lumaNWNE);
+    const bool horzSpan = edgeHorz >= edgeVert;
 
-    float edgeH = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);
-    float edgeV = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);
-    bool isH = (edgeH >= edgeV);
+    // Sub-pixel aliasing amount from the 3x3 low-pass versus the centre.
+    const float subpixA = (lumaNS + lumaWE) * 2.0 + lumaNWSW + lumaNESE;
+    const float subpixB = subpixA * (1.0 / 12.0) - lumaM;
+    const float subpixC = clamp(abs(subpixB) / range, 0.0, 1.0);
+    const float subpixF = (-2.0 * subpixC + 3.0) * subpixC * subpixC;
+    const float subpixH = subpixF * subpixF * kSubpix;
 
-    float l1 = isH ? lN : lW;
-    float l2 = isH ? lS : lE;
-    float grad1 = abs(l1 - lM);
-    float grad2 = abs(l2 - lM);
-    float step_sign = (grad1 >= grad2) ? -1.0 : 1.0;
+    // Pick the neighbour pair across the edge with the steeper gradient.
+    if (!horzSpan) {
+        lumaN = lumaW;
+        lumaS = lumaE;
+    }
+    float lengthSign = horzSpan ? rcp_frame.y : rcp_frame.x;
+    const float gradientN = lumaN - lumaM;
+    const float gradientS = lumaS - lumaM;
+    const bool pairN = abs(gradientN) >= abs(gradientS);
+    const float gradientScaled = max(abs(gradientN), abs(gradientS)) * 0.25;
+    if (pairN) lengthSign = -lengthSign;
+    const float lumaNN = (pairN ? lumaN : lumaS) + lumaM;
+    const bool lumaMLTZero = lumaM - lumaNN * 0.5 < 0.0;
 
-    vec2 step_uv = isH ? vec2(0.0, inv_sz.y * step_sign) : vec2(inv_sz.x * step_sign, 0.0);
-    vec2 tang_uv = isH ? vec2(inv_sz.x, 0.0) : vec2(0.0, inv_sz.y);
+    // Walk both directions along the edge from the half-pixel boundary until the averaged luma leaves it.
+    const vec2 posM = (vec2(ip) + 0.5) * rcp_frame;
+    vec2 posB = posM;
+    if (horzSpan) posB.y += lengthSign * 0.5;
+    else posB.x += lengthSign * 0.5;
+    const vec2 offNP = horzSpan ? vec2(rcp_frame.x, 0.0) : vec2(0.0, rcp_frame.y);
+    vec2 posN = posB - offNP * kStep[0];
+    vec2 posP = posB + offNP * kStep[0];
+    float lumaEndN = luma(sample_bilinear(posN).rgb) - lumaNN * 0.5;
+    float lumaEndP = luma(sample_bilinear(posP).rgb) - lumaNN * 0.5;
+    bool doneN = abs(lumaEndN) >= gradientScaled;
+    bool doneP = abs(lumaEndP) >= gradientScaled;
+    if (!doneN) posN -= offNP * kStep[1];
+    if (!doneP) posP += offNP * kStep[1];
+    // As in the reference, an unfinished side keeps the last step as an unsampled overshoot.
+    for (int i = 2; i < kSearchSteps && !(doneN && doneP); ++i) {
+        if (!doneN) {
+            lumaEndN = luma(sample_bilinear(posN).rgb) - lumaNN * 0.5;
+            doneN = abs(lumaEndN) >= gradientScaled;
+            if (!doneN) posN -= offNP * kStep[i];
+        }
+        if (!doneP) {
+            lumaEndP = luma(sample_bilinear(posP).rgb) - lumaNN * 0.5;
+            doneP = abs(lumaEndP) >= gradientScaled;
+            if (!doneP) posP += offNP * kStep[i];
+        }
+    }
 
-    // 2-tap directional span blend along the detected edge.
-    vec3 blend_a = sample_src(src, samp, uv + step_uv * subpix).rgb;
-    vec3 blend_b = 0.5 * (sample_src(src, samp, uv + step_uv * 0.5 + tang_uv * 0.5).rgb +
-                          sample_src(src, samp, uv + step_uv * 0.5 - tang_uv * 0.5).rgb);
-    float lB = luma(blend_b);
-    vec3 out_rgb = (lB < lMin || lB > lMax) ? blend_a : mix(blend_a, blend_b, 0.45);
-    imageStore(u_aa_out, ip, vec4(out_rgb, cM.a));
+    // Blend toward the edge by how close this pixel is to the nearer end, if that end closes the span correctly.
+    const float dstN = horzSpan ? posM.x - posN.x : posM.y - posN.y;
+    const float dstP = horzSpan ? posP.x - posM.x : posP.y - posM.y;
+    const bool directionN = dstN < dstP;
+    const bool goodSpan = ((directionN ? lumaEndN : lumaEndP) < 0.0) != lumaMLTZero;
+    const float pixelOffset = goodSpan ? 0.5 - min(dstN, dstP) / (dstN + dstP) : 0.0;
+    const float offset = max(pixelOffset, subpixH);
+    vec2 posF = posM;
+    if (horzSpan) posF.y += offset * lengthSign;
+    else posF.x += offset * lengthSign;
+    imageStore(u_aa_out, ip, vec4(sample_bilinear(posF).rgb, rgbaM.a));
 }

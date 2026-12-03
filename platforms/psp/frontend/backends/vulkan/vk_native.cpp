@@ -443,8 +443,7 @@ const char *VkBackend::guest_recording_blocker() const {
     if ((lighting_.ready() && !native_lighting_) ||
         (sun_shadows_.ready() && !native_shadows_.sun.ready()) ||
         (rt_shadows_.ready() && !native_shadows_.rt.ready())) return "shared_effects";
-    if (effective_aa_mode() == LiveSettings::kAaTaa ||
-        live_->fsr_mode.load(std::memory_order_relaxed) != 0 ||
+    if (live_->fsr_mode.load(std::memory_order_relaxed) != 0 ||
         live_->snap_request_frame.load(std::memory_order_relaxed) != 0) return "post_settings";
     if (overlay_) {
         std::lock_guard lock(overlay_->mutex);
@@ -492,10 +491,10 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                 };
                 std::fprintf(stderr, "[vk][native-gpu-lighting] seq=%llu froxel_us=%.2f gather_us=%.2f exposure_us=%.2f "
                                      "denoise_us=%.2f composite_us=%.2f weather_vfx_us=%.2f fire_us=%.2f "
-                                     "weather_particles_us=%.2f fxaa_us=%.2f\n",
+                                     "weather_particles_us=%.2f aa_us=%.2f\n",
                              seq, pass_us(Timing::Froxel), pass_us(Timing::Gather), pass_us(Timing::Exposure),
                              pass_us(Timing::Denoise), pass_us(Timing::Composite), pass_us(Timing::Weather),
-                             pass_us(Timing::Fire), pass_us(Timing::WeatherParticles), pass_us(Timing::Fxaa));
+                             pass_us(Timing::Fire), pass_us(Timing::WeatherParticles), pass_us(Timing::Aa));
                 std::fprintf(stderr, "[vk][native-gpu-gather] seq=%llu gtao_us=%.2f vol2d_us=%.2f "
                                      "bloom_extract_us=%.2f ssgi_us=%.2f\n",
                              seq, pass_us(Timing::Gtao), pass_us(Timing::Volumetric2d),

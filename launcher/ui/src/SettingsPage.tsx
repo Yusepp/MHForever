@@ -48,20 +48,22 @@ function ToggleRow({ label, help, on, onToggle, prose }: {
   );
 }
 
-function Segmented<T extends string | number>({ label, value, options, onSelect, hidePill }: {
+function Segmented<T extends string | number>({ label, value, options, onSelect, hidePill, disabled }: {
   label: string;
   value: T;
   options: readonly { value: T; label: string }[];
   onSelect: (value: T) => void;
   hidePill?: boolean;
+  disabled?: boolean;
 }) {
   const index = Math.max(0, options.findIndex((o) => o.value === value));
   return (
-    <div className="seg wide" role="radiogroup" aria-label={label} style={{ '--n': options.length } as CSSProperties}>
+    <div className={disabled ? 'seg wide disabled' : 'seg wide'} role="radiogroup" aria-label={label} aria-disabled={disabled}
+      style={{ '--n': options.length } as CSSProperties}>
       {!hidePill && <span className="pill" style={{ transform: `translateX(${index * 100}%)` }} />}
       {options.map((o) => (
-        <button key={String(o.value)} className={value === o.value ? 'on' : ''} role="radio" aria-checked={value === o.value}
-          onClick={() => onSelect(o.value)}>{o.label}</button>
+        <button key={String(o.value)} className={value === o.value && !disabled ? 'on' : ''} role="radio" aria-checked={value === o.value}
+          disabled={disabled} onClick={() => onSelect(o.value)}>{o.label}</button>
       ))}
     </div>
   );
@@ -609,8 +611,14 @@ const vkPresetMasks: Record<Exclude<GraphicsPreset, 'custom'>, {
   },
 };
 
-function detectGraphicsPreset(s: Settings): GraphicsPreset {
+// 0 = Off, 1 = FXAA, 2 = SMAA; older saved 2 (MSAA 4x) and 3 (TAA) select SMAA, as in the game.
+function aaModeOf(s: Settings): number {
   const aa = s.aaMode ?? 1;
+  return aa <= 0 ? 0 : aa === 1 ? 1 : 2;
+}
+
+function detectGraphicsPreset(s: Settings): GraphicsPreset {
+  const aa = aaModeOf(s);
   if (!s.enhancedLighting) return aa === 0 ? 'original' : 'custom';
   for (const name of ['medium', 'high', 'ultra'] as const) {
     const p = vkPresetMasks[name];
@@ -658,7 +666,7 @@ const presetDescriptions: Record<GraphicsPreset, string> = {
   original: 'Classic PSP presentation with modern resolution scaling and no post-processing.',
   medium: 'Balanced Vulkan lighting, shadows, water, weather, and combat VFX with FXAA.',
   high: 'Full modern Vulkan renderer with SSGI, PBR, froxel volumetrics, and FXAA.',
-  ultra: 'Everything enabled with MSAA 4× and VK_KHR_ray_query hardware ray-traced shadows.',
+  ultra: 'Everything enabled with SMAA and VK_KHR_ray_query hardware ray-traced shadows.',
   custom: 'Custom mix of anti-aliasing and Vulkan rendering features.',
 };
 
@@ -882,23 +890,24 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 <div className="slabel">
                   <b>Anti-aliasing</b>
                   <span>
-                    {(s.aaMode ?? 1) === 0
+                    {(s.fsrMode ?? 0) !== 0
+                      ? 'FSR anti-aliases while it upscales — turn FSR off to choose a method.'
+                      : aaModeOf(s) === 0
                       ? 'Off — sharpest native pixels with zero smoothing.'
-                      : (s.aaMode ?? 1) === 1
-                      ? 'FXAA — fast post-process edge smoothing applied before the 2D HUD.'
-                      : (s.aaMode ?? 1) === 2
-                      ? 'MSAA 4× — 4× hardware multisampling on 3D geometry edges.'
-                      : 'TAA — temporal anti-aliasing with subpixel jitter and reprojection.'}
+                      : aaModeOf(s) === 1
+                      ? 'FXAA — fast edge smoothing before the 2D HUD; slightly softens textures.'
+                      : 'SMAA — reconstructs edge shapes before the 2D HUD; keeps textures sharp.'}
                   </span>
                 </div>
                 <Segmented
                   label="Anti-aliasing"
-                  value={s.aaMode ?? 1}
+                  value={aaModeOf(s)}
+                  disabled={(s.fsrMode ?? 0) !== 0}
+                  hidePill={(s.fsrMode ?? 0) !== 0}
                   options={[
                     { value: 0, label: 'Off' },
                     { value: 1, label: 'FXAA' },
-                    { value: 2, label: 'MSAA 4×' },
-                    { value: 3, label: 'TAA' },
+                    { value: 2, label: 'SMAA' },
                   ]}
                   onSelect={(aaMode) => onChange({ aaMode })}
                 />

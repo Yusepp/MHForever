@@ -135,21 +135,20 @@ struct FireVolume {
     float height = 60.0f;
 };
 
-struct alignas(16) TaaComputeParams {
-    float proj_info[4]{};       // x = 1/p00, y = 1/p11, z = p10, w = p14
-    float vz_and_size[4]{};     // x = vz_scale, y = vz_center, z = scene_w, w = scene_h
-    float prev_from_curr0[4]{}; // row 0 of rigid prev_from_curr view transform
-    float prev_from_curr1[4]{}; // row 1
-    float prev_from_curr2[4]{}; // row 2
-    float jitter_info[4]{};     // xy = curr_jitter_uv, zw = prev_jitter_uv
-    std::uint32_t slots[4]{};   // x = curr_color_slot, y = history_slot, z = depth_slot, w = linear_sampler
-    std::uint32_t flags[4]{};   // x = out_w, y = out_h, z = reset_history, w = valid_reproj
+// Shared by the three SMAA 1x passes (shaders/smaa_common.glsl).
+struct alignas(16) SmaaComputeParams {
+    std::uint32_t slots[4]{};    // x = color, y = edges, z = blend weights, w = area texture
+    std::uint32_t samplers[4]{}; // x = search texture, y = linear clamp sampler, z = point clamp sampler, w = 0
+    std::uint32_t size[4]{};     // xy = pass size in pixels
 };
-static_assert(sizeof(TaaComputeParams) == 128);
+static_assert(sizeof(SmaaComputeParams) == 48);
+
+// Pre-HUD anti-aliasing pass run on the tonemapped scene.
+enum class AaPass : std::uint8_t { None, Fxaa, Smaa };
 
 struct LightingGpuTiming {
     enum Pass : std::uint32_t {
-        Froxel, Gather, Exposure, Denoise, Composite, Weather, Fire, WeatherParticles, Fxaa,
+        Froxel, Gather, Exposure, Denoise, Composite, Weather, Fire, WeatherParticles, Aa,
         Gtao, Volumetric2d, BloomExtract, Ssgi, Count
     };
     VkQueryPool pool = VK_NULL_HANDLE;
@@ -217,7 +216,8 @@ public:
                ssgi_pipe_ != VK_NULL_HANDLE && glow_blur_pipe_ != VK_NULL_HANDLE &&
                comp_pipe_ != VK_NULL_HANDLE &&
                comp_inplace_pipe_ != VK_NULL_HANDLE && exposure_pipe_ != VK_NULL_HANDLE &&
-               fxaa_pipe_ != VK_NULL_HANDLE && taa_pipe_ != VK_NULL_HANDLE;
+               fxaa_pipe_ != VK_NULL_HANDLE && smaa_edges_pipe_ != VK_NULL_HANDLE &&
+               smaa_weights_pipe_ != VK_NULL_HANDLE && smaa_blend_pipe_ != VK_NULL_HANDLE;
     }
 
     // Zone & material detection: resolves PPSSPP (data, clut) key once per unique `content_hash` (cached O(1)).
@@ -239,7 +239,7 @@ public:
                   VkImage scene_color, VkImageView scene_color_view, std::uint32_t scene_color_slot,
                   std::uint32_t scene_depth_slot, std::uint32_t scene_w, std::uint32_t scene_h,
                   const LightingFrameInput &in,
-                  void *params_cpu_ptr, VkDeviceAddress params_bda, bool run_fxaa = true,
+                  void *params_cpu_ptr, VkDeviceAddress params_bda, AaPass aa = AaPass::Fxaa,
                   std::uint32_t hdr_input_slot = 0, std::uint32_t gbuf_normal_slot = 0,
                   VkDeviceAddress lights_bda = 0, std::uint32_t light_count = 0,
                   std::uint32_t shadow_map_slot = 0, const float *shadow_from_view = nullptr,
@@ -248,28 +248,17 @@ public:
                   std::uint32_t soft_depth_slot = 0, bool has_water_draws = false,
                   LightingGpuTiming timing = {});
 
-    // Standalone pre-HUD FXAA 3.11 pass (used when Enhanced Lighting is OFF and AA Mode == FXAA).
+    // Standalone pre-HUD FXAA or SMAA pass (used when Enhanced Lighting is off for this frame).
     // Expects `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; leaves it in VK_IMAGE_LAYOUT_GENERAL.
-    bool dispatch_fxaa_only(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
-                            VkImage scene_color, VkImageView scene_color_view,
-                            std::uint32_t scene_w, std::uint32_t scene_h,
-                            void *params_cpu_ptr, VkDeviceAddress params_bda);
+    // `params_cpu_ptr` / `params_bda` hold one LightingComputeParams slot.
+    bool dispatch_aa_only(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, AaPass aa,
+                          VkImage scene_color, VkImageView scene_color_view,
+                          std::uint32_t scene_w, std::uint32_t scene_h,
+                          void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing = {});
 
-    // Pre-HUD Temporal Anti-Aliasing (TAA) resolve pass (works with or without Enhanced Lighting).
-    // Expects `scene_color` and `scene_depth` in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    // leaves `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.
-    bool dispatch_taa(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
-                      VkImage scene_color, std::uint32_t scene_color_slot, std::uint32_t scene_depth_slot,
-                      std::uint32_t scene_w, std::uint32_t scene_h, const LightingFrameInput &in,
-                      const float prev_from_curr_3x4[12], bool valid_reproj, bool reset_history,
-                      const float curr_jitter_uv[2], const float prev_jitter_uv[2],
-                      void *params_cpu_ptr, VkDeviceAddress params_bda);
-
-    void reset_taa_history() noexcept { taa_hist_valid_ = false; }
     void reset_exposure() noexcept { exposure_reset_ = true; }
     void reset_froxel_history() noexcept { froxel_.reset_history(); froxel_has_valid_ = false; }
     void reset_display_history() noexcept {
-        reset_taa_history();
         reset_exposure();
         reset_froxel_history();
     }
@@ -314,7 +303,12 @@ private:
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_fire_half(const Context &ctx, BindlessDescriptors &desc, std::uint32_t w, std::uint32_t h);
-    bool ensure_taa_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
+    bool ensure_smaa_targets(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
+                             std::uint32_t full_w, std::uint32_t full_h);
+    // Runs the three SMAA passes from `color_slot` (sampled, exactly w x h) into the storage set `out_set`.
+    // The caller has made the color readable; `params_*` hold one LightingComputeParams slot.
+    void run_smaa(VkCommandBuffer cmd, BindlessDescriptors &desc, std::uint32_t color_slot, VkDescriptorSet out_set,
+                  std::uint32_t w, std::uint32_t h, void *params_cpu_ptr, VkDeviceAddress params_bda);
     VkDescriptorSet get_or_bind_scene_set(const Context &ctx, VkImageView scene_color_view);
     VkDescriptorSet get_or_bind_mat_set(const Context &ctx, VkImageView mat_id_view);
     void ensure_fallback_mat(VkCommandBuffer cmd);
@@ -346,7 +340,8 @@ private:
     VkDescriptorSet ssgi_blur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet lit_tmp_set_ = VK_NULL_HANDLE;
     VkDescriptorSet exposure_set_ = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, 2> taa_hist_sets_{};
+    VkDescriptorSet smaa_edges_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet smaa_weights_set_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> snow_sets_{};
     std::array<VkDescriptorSet, kSceneSetCount> scene_sets_{};
     std::array<VkImageView, kSceneSetCount> scene_set_views_{};
@@ -370,7 +365,9 @@ private:
     VkPipeline comp_inplace_pipe_ = VK_NULL_HANDLE;
     VkPipeline exposure_pipe_ = VK_NULL_HANDLE;
     VkPipeline fxaa_pipe_ = VK_NULL_HANDLE;
-    VkPipeline taa_pipe_ = VK_NULL_HANDLE;
+    VkPipeline smaa_edges_pipe_ = VK_NULL_HANDLE;
+    VkPipeline smaa_weights_pipe_ = VK_NULL_HANDLE;
+    VkPipeline smaa_blend_pipe_ = VK_NULL_HANDLE;
     VkPipeline snow_deform_pipe_ = VK_NULL_HANDLE;
     VkPipeline weather_pipe_ = VK_NULL_HANDLE;
     VkPipeline combat_vfx_pipe_ = VK_NULL_HANDLE;
@@ -396,7 +393,7 @@ private:
     Target2D bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
     Target2D ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
     Target2D ssgi_blur_tex_;  // quarter-res RGBA16F (Kawase-smoothed indirect bounce.rgb)
-    Target2D lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA input; lazily allocated)
+    Target2D lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
     Target2D exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
     Target2D noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
     VkBuffer noise3d_stage_buf_ = VK_NULL_HANDLE;
@@ -412,9 +409,14 @@ private:
     bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets
     bool ssgi_parity_ = false;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
-    std::array<Target2D, 2> taa_hist_{}; // full-res RGBA8 ping-pong TAA history
-    int taa_hist_idx_ = 0;
-    bool taa_hist_valid_ = false;
+    Target2D smaa_edges_tex_;   // full-res RGBA8 SMAA edges (rg used)
+    Target2D smaa_weights_tex_; // full-res RGBA8 SMAA blending weights
+    Target2D smaa_area_tex_;    // 160x560 RG8 SMAA area lookup (third_party/smaa/AreaTex.h)
+    Target2D smaa_search_tex_;  // 64x16 R8 SMAA search lookup (third_party/smaa/SearchTex.h)
+    VkBuffer smaa_area_stage_buf_ = VK_NULL_HANDLE;
+    VmaAllocation smaa_area_stage_alloc_ = VK_NULL_HANDLE;
+    VkBuffer smaa_search_stage_buf_ = VK_NULL_HANDLE;
+    VmaAllocation smaa_search_stage_alloc_ = VK_NULL_HANDLE;
 
     const LiveSettings *live_ = nullptr;
     // Zone & biome classification tables (populated once from LiveSettings).

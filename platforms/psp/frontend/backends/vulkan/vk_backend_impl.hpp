@@ -346,10 +346,7 @@ private:
     void transition_resource(VkImageResource &res, VkImageLayout new_layout,
                              VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);
     [[nodiscard]] int effective_aa_mode() const noexcept {
-        int m = live_->aa_mode.load(std::memory_order_relaxed);
-        if (m == LiveSettings::kAaMsaa4x && !ctx_.caps.msaa_4x) m = LiveSettings::kAaFxaa;
-        if (preserving_guest_recording_ && m == LiveSettings::kAaTaa) m = LiveSettings::kAaFxaa;
-        return std::clamp(m, static_cast<int>(LiveSettings::kAaOff), static_cast<int>(LiveSettings::kAaTaa));
+        return LiveSettings::normalize_aa_mode(live_->aa_mode.load(std::memory_order_relaxed));
     }
     [[nodiscard]] bool want_enhanced_3d_hdr() const noexcept {
         if (!active_lighting().ready() || !live_->enhanced_lighting.load(std::memory_order_relaxed) ||
@@ -359,21 +356,6 @@ private:
     }
     bool ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color = true);
     bool ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa);
-    static void get_taa_jitter(std::uint64_t idx, float &jx, float &jy) noexcept {
-        static constexpr float kHalton23[8][2] = {
-            { 0.000000f, -0.166667f},
-            {-0.250000f,  0.166667f},
-            { 0.250000f, -0.388889f},
-            {-0.375000f, -0.055556f},
-            { 0.125000f,  0.277778f},
-            {-0.125000f, -0.277778f},
-            { 0.375000f,  0.055556f},
-            {-0.437500f,  0.388889f},
-        };
-        const std::size_t s = static_cast<std::size_t>(idx & 7u);
-        jx = kHalton23[s][0];
-        jy = kHalton23[s][1];
-    }
 
     RenderTarget &ensure_target(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t min_h);
     void apply_state(const gpu::Ge &ge);
@@ -461,10 +443,7 @@ private:
     }
     [[nodiscard]] bool raw_slot_ready(int slot) const;
     [[nodiscard]] int pick_ready_raw_slot(int exclude_a, int exclude_b) const;
-    void apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in,
-                       const float *taa_prev_from_curr = nullptr, bool taa_valid_reproj = false,
-                       bool taa_reset = false, const float *curr_jitter_uv = nullptr,
-                       bool use_hdr = false,
+    void apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr = false,
                        const vk::ViewPointLight *view_lights = nullptr, std::uint32_t view_light_count = 0,
                        const interpolation::Matrix *view_mat = nullptr, bool force_skip_aa = false,
                        vk::LightingGpuTiming lighting_timing = {});
@@ -942,7 +921,7 @@ private:
     float active_lod_bias_ = 0.0f;
     float fsr_prev_phase_ = 0.0f;
     bool fsr_need_reset_ = true;
-    // Native frames reproject TAA/FSR history with the camera change since the previous native frame,
+    // Native frames reproject FSR history with the camera change since the previous native frame,
     // not with the guest-tick camera motion. Empty reprojection on a native frame resets history.
     interpolation::Matrix native_history_view_{};
     bool native_history_valid_ = false;
@@ -1054,14 +1033,6 @@ private:
     bool main_hdr_started_ = false;
     std::uint32_t main_backdrop_target_ = UINT32_MAX;
     bool main_3d_finished_ = false;
-    std::uint64_t taa_sample_idx_ = 0;
-    float taa_prev_phase_ = 0.0f;
-    bool taa_have_prev_ = false;
-    float taa_prev_jitter_uv_[2]{0.0f, 0.0f};
-    float main_taa_jitter_uv_[2]{0.0f, 0.0f};
-    float main_taa_jitter_ndc_[2]{0.0f, 0.0f};
-    bool main_taa_jitter_set_ = false;
-    int last_aa_mode_ = -1;
     std::uint64_t overlay_gen_ = 0;
     std::uint64_t overlay_shown_at_ms_ = 0;
     bool overlay_visible_ = false;

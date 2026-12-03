@@ -1444,22 +1444,10 @@ void VkBackend::draw_batch() {
                           capture_deferred_batch(rt, clear);
     const bool main_rt_skipped = deferred ||
         (!replaying_display_ && !main_display_replayed_ && pacer_.decoupled() && interp_can_blend_);
-    const int aa = effective_aa_mode();
 
     if (!clear && is_shown_target(setup_.target)) {
         if (!setup_.through) {
             frame_had_3d_ = true;
-            if (!main_rt_skipped && aa == LiveSettings::kAaTaa && !main_taa_jitter_set_) {
-                float jx = 0.0f, jy = 0.0f;
-                get_taa_jitter(taa_sample_idx_++, jx, jy);
-                const std::uint32_t sw = std::min(480u, rt.width) * static_cast<std::uint32_t>(scale_);
-                const std::uint32_t sh = std::min(272u, rt.height) * static_cast<std::uint32_t>(scale_);
-                main_taa_jitter_ndc_[0] = jx * 2.0f / static_cast<float>(rt.color.width);
-                main_taa_jitter_ndc_[1] = jy * 2.0f / static_cast<float>(rt.color.height);
-                main_taa_jitter_uv_[0] = jx / static_cast<float>(std::max(sw, 1u));
-                main_taa_jitter_uv_[1] = jy / static_cast<float>(std::max(sh, 1u));
-                main_taa_jitter_set_ = true;
-            }
         } else if (frame_had_3d_ && !setup_.self_sampled) {
             // Native rendering presents this scene with its own lighting, so the guest copy skips it. Its
             // framebuffer readers (killcam copies, VRAM readbacks) use the lit native snapshot instead.
@@ -1489,8 +1477,7 @@ void VkBackend::draw_batch() {
                 const std::uint32_t vl_count = has_cur_view_mat_
                                                    ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                    : 0u;
-                apply_post_3d(rt, cur_light_in_, nullptr, false, false, main_taa_jitter_uv_, had_hdr,
-                              vlights.data(), vl_count, has_cur_view_mat_ ? &cur_view_mat_ : nullptr);
+                apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count, has_cur_view_mat_ ? &cur_view_mat_ : nullptr);
                 lit_3d_this_frame_ = true;
             }
             main_3d_finished_ = true;
@@ -1545,7 +1532,7 @@ void VkBackend::draw_batch() {
     const bool separate_3d_color = !main_rt_skipped && is_shown_target(setup_.target) &&
                                    setup_.target != main_backdrop_target_ &&
                                    !main_3d_finished_ && (!setup_.through || clear);
-    const bool use_main_msaa = separate_3d_color && (aa == LiveSettings::kAaMsaa4x);
+    const bool use_main_msaa = false;
     const bool use_main_hdr = separate_3d_color && want_enhanced_3d_hdr();
     VkDeviceAddress water_params_addr = 0u;
     if (is_water_surf && want_modern_water && !main_rt_skipped && !main_3d_finished_) {
@@ -1680,12 +1667,8 @@ void VkBackend::draw_batch() {
 
         VkCommandBuffer cmd = recording_cmd();
         VkDeviceAddress params_addr = 0;
-        const bool apply_main_taa_jitter = main_taa_jitter_set_ && !clear && !setup_.through && is_shown_target(setup_.target);
         if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, recording_frame().pass_msaa, recording_frame().pass_hdr,
-                                apply_main_taa_jitter ? main_taa_jitter_ndc_[0] : 0.0f,
-                                apply_main_taa_jitter ? main_taa_jitter_ndc_[1] : 0.0f,
-                                apply_main_taa_jitter ? -0.5f : 0.0f,
-                                params_addr, main_pass_state_, water_params_addr)) {
+                                0.0f, 0.0f, 0.0f, params_addr, main_pass_state_, water_params_addr)) {
             batch_.clear();
             return;
         }
@@ -3654,7 +3637,6 @@ void VkBackend::reset_main_raster_state() {
     main_hdr_started_ = false;
     main_backdrop_target_ = UINT32_MAX;
     main_3d_finished_ = false;
-    main_taa_jitter_set_ = false;
 }
 
 void VkBackend::replay_deferred_display(DeferredDisplay &display, bool complete) {
@@ -3704,8 +3686,7 @@ void VkBackend::replay_deferred_display(DeferredDisplay &display, bool complete)
         end_render_pass();
         std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> lights{};
         const auto count = has_cur_view_mat_ ? build_view_lights(cur_view_mat_, cur_vfx_lights_, lights) : 0u;
-        apply_post_3d(rt, cur_light_in_, nullptr, false, false, main_taa_jitter_uv_, main_hdr_started_,
-                      lights.data(), count);
+        apply_post_3d(rt, cur_light_in_, main_hdr_started_, lights.data(), count);
     }
     replaying_display_ = false;
     if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
@@ -3792,10 +3773,8 @@ void VkBackend::apply_live_scale() {
             ks.valid = false;
             ks.thumb.clear();
         }
-        lighting_.reset_taa_history();
         lighting_.reset_exposure();
         if (native_lighting_) native_lighting_->reset_display_history();
-        taa_have_prev_ = false;
         killcam_clean_valid_ = false;
         killcam_clean_target_ = UINT32_MAX;
     }
@@ -3823,9 +3802,7 @@ void VkBackend::apply_live_fps() {
         if (!pacer_.decoupled()) {
             reset_interp_state();
         }
-        lighting_.reset_taa_history();
         if (native_lighting_) native_lighting_->reset_display_history();
-        taa_have_prev_ = false;
     }
 }
 
@@ -4108,9 +4085,7 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
                      render_trace_us(std::chrono::steady_clock::now()) - render_trace_us(trace_start));
 }
 
-void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in,
-                              const float *taa_prev_from_curr, bool taa_valid_reproj,
-                              bool taa_reset, const float *curr_jitter_uv, bool use_hdr,
+void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr,
                               const vk::ViewPointLight *view_lights, std::uint32_t view_light_count,
                               const interpolation::Matrix *view_mat, bool force_skip_aa,
                               vk::LightingGpuTiming lighting_timing) {
@@ -4123,20 +4098,13 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
 
     if (prof_.enabled && want_vk_effect(LiveSettings::kVkEffectFroxelFog) && frame_number_ % 60u == 0u) {
         std::fprintf(stderr,
-                     "[vk][fog-view] frame=%llu target=%s depth=%u reset=%d view=%d "
+                     "[vk][fog-view] frame=%llu target=%s depth=%u view=%d "
                      "translation=(%.3f,%.3f,%.3f) proj=(%.5f,%.5f,%.5f,%.5f) vz=(%.2f,%.2f)\n",
                      static_cast<unsigned long long>(frame_number_), &rt == &interp_rt_ ? "generated" : "native",
-                     rt.depth.bindless_slot, static_cast<int>(taa_reset), static_cast<int>(view_mat != nullptr),
+                     rt.depth.bindless_slot, static_cast<int>(view_mat != nullptr),
                      view_mat ? (*view_mat)[12] : 0.0f, view_mat ? (*view_mat)[13] : 0.0f,
                      view_mat ? (*view_mat)[14] : 0.0f, in.proj[0], in.proj[5], in.proj[10], in.proj[14],
                      in.vz_scale, in.vz_center);
-    }
-
-    const int aa = effective_aa_mode();
-    if (!preserving_guest_recording_ && aa != last_aa_mode_) {
-        active_lighting().reset_taa_history();
-        taa_have_prev_ = false;
-        last_aa_mode_ = aa;
     }
 
     const std::uint32_t mask = live_->vulkan_effects_mask.load(std::memory_order_relaxed);
@@ -4144,9 +4112,12 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     const bool want_lighting = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
                                !active_lighting().active_is_ice_cave() &&
                                ((mask & kNonFxaaLightingMask) != 0u);
-    const bool want_fxaa = !force_skip_aa && (aa == LiveSettings::kAaFxaa);
-    const bool want_taa = !force_skip_aa && (aa == LiveSettings::kAaTaa);
-    if (!want_lighting && !want_fxaa && !want_taa) return;
+    // The AA pass is fused into the lighting pass, or runs alone when lighting is off for this frame.
+    const int aa_mode = force_skip_aa ? LiveSettings::kAaOff : effective_aa_mode();
+    const vk::AaPass aa = aa_mode == LiveSettings::kAaSmaa ? vk::AaPass::Smaa
+                          : aa_mode == LiveSettings::kAaFxaa ? vk::AaPass::Fxaa
+                                                             : vk::AaPass::None;
+    if (!want_lighting && aa == vk::AaPass::None) return;
 
     ScopedTimer prof_scope(prof_.enabled, prof_.light_ns);
 
@@ -4248,7 +4219,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                              ? images.soft_depth_copy.bindless_slot
                                              : 0u;
         if (active_lighting().dispatch(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.view, rt.color.bindless_slot,
-                               rt.depth.bindless_slot, w, h, fin, pslice.ptr, pslice.address, want_fxaa,
+                               rt.depth.bindless_slot, w, h, fin, pslice.ptr, pslice.address, aa,
                                hdr_slot, 0u, lights_bda, light_cnt, shadow_slot,
                                shadow_slot != 0u ? shadow_from_view : nullptr, rt_slot,
                                view_mat != nullptr ? view_mat->data() : nullptr, elapsed_sec,
@@ -4258,35 +4229,15 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                 std::fprintf(stderr, "[vk][native-guest-post] event=lighting frame=%llu replay=%d\n",
                              static_cast<unsigned long long>(frame_number_), replaying_display_);
         }
-    } else if (want_fxaa) {
+    } else if (aa != vk::AaPass::None) {
         auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams), 16);
         if (!pslice.ptr) return;
 
         transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        if (active_lighting().dispatch_fxaa_only(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.view, w, h,
-                                         pslice.ptr, pslice.address)) {
+        if (active_lighting().dispatch_aa_only(recording_cmd(), ctx_, descriptors_, aa, rt.color.image, rt.color.view,
+                                               w, h, pslice.ptr, pslice.address, lighting_timing)) {
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
-        }
-    }
-
-    if (want_taa) {
-        auto tslice = f.params.allocate(sizeof(vk::TaaComputeParams), 16);
-        if (!tslice.ptr) return;
-
-        transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-        if (active_lighting().dispatch_taa(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.bindless_slot,
-                                   rt.depth.bindless_slot, w, h, in, taa_prev_from_curr, taa_valid_reproj,
-                                   taa_reset, curr_jitter_uv, taa_prev_jitter_uv_, tslice.ptr, tslice.address)) {
-            rt.color.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            if (curr_jitter_uv) {
-                taa_prev_jitter_uv_[0] = curr_jitter_uv[0];
-                taa_prev_jitter_uv_[1] = curr_jitter_uv[1];
-            }
         }
     }
 }
@@ -4907,47 +4858,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     // 3. Render interpolated 3D + 2D batches into interp_rt_ via Dynamic Rendering.
     const int aa = effective_aa_mode();
     const bool want_hdr = want_enhanced_3d_hdr();
-    bool pass_msaa = (aa == LiveSettings::kAaMsaa4x) && ensure_msaa_targets(pw, ph, !want_hdr);
+    bool pass_msaa = false;
     bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph, pass_msaa);
     if (want_hdr && !pass_hdr && pass_msaa) pass_msaa = ensure_msaa_targets(pw, ph, true);
-    const bool use_taa = (aa == LiveSettings::kAaTaa);
-
-    float taa_jitter_ndc[2]{0.0f, 0.0f};
-    float taa_jitter_uv[2]{0.0f, 0.0f};
-    float taa_prev_from_curr[12]{1.0f, 0.0f, 0.0f, 0.0f,
-                                 0.0f, 1.0f, 0.0f, 0.0f,
-                                 0.0f, 0.0f, 1.0f, 0.0f};
-    bool taa_valid_reproj = false;
-    if (use_taa) {
-        float jx = 0.0f, jy = 0.0f;
-        get_taa_jitter(taa_sample_idx_++, jx, jy);
-        const std::uint32_t sw = std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
-        const std::uint32_t sh = std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
-        taa_jitter_ndc[0] = jx * 2.0f / static_cast<float>(pw);
-        taa_jitter_ndc[1] = jy * 2.0f / static_cast<float>(ph);
-        taa_jitter_uv[0] = jx / static_cast<float>(std::max(sw, 1u));
-        taa_jitter_uv[1] = jy / static_cast<float>(std::max(sh, 1u));
-        if (native) {
-            if (taa_have_prev_ && native_prev_from_curr_) {
-                pack_3x4(*native_prev_from_curr_, taa_prev_from_curr);
-                taa_valid_reproj = true;
-            }
-        } else if (taa_have_prev_) {
-            if (phase > 0.0f && last_cam_motion_.valid) {
-                const float dt = scene_phase - taa_prev_phase_;
-                const interpolation::Matrix pfc = interpolation::rigid_at(last_cam_motion_, -dt);
-                pack_3x4(pfc, taa_prev_from_curr);
-                taa_valid_reproj = true;
-            } else if (phase <= 0.0f && has_prev_cam_ && prev_cam_motion_.valid) {
-                const float dt = 1.0f - taa_prev_phase_;
-                const interpolation::Matrix pfc = interpolation::rigid_at(prev_cam_motion_, -dt);
-                pack_3x4(pfc, taa_prev_from_curr);
-                taa_valid_reproj = true;
-            }
-        }
-        taa_prev_phase_ = scene_phase;
-        taa_have_prev_ = true;
-    }
 
     // Update Partitioned RT BVH (static BLAS cached once per zone; dynamic character BLAS smoothly interpolated
     // every subframe at 120/180 Hz so hunter/monster shadows glide with zero 30 Hz vibration!), OR render the
@@ -5255,10 +5168,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                                          VkDeviceAddress water_params_addr, bool reflection_replay) {
         VkDeviceAddress params_addr = 0;
         const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through;
-        const bool apply_taa_jitter = !use_fsr && use_taa && !clear && !rb.setup.through;
-        const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : (apply_taa_jitter ? taa_jitter_ndc[0] : 0.0f);
-        const float jy_ndc = apply_fsr_jitter ? active_jitter_ndc_[1] : (apply_taa_jitter ? taa_jitter_ndc[1] : 0.0f);
-        const float lod_b = apply_fsr_jitter ? active_lod_bias_ : (apply_taa_jitter ? -0.5f : 0.0f);
+        const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : 0.0f;
+        const float jy_ndc = apply_fsr_jitter ? active_jitter_ndc_[1] : 0.0f;
+        const float lod_b = apply_fsr_jitter ? active_lod_bias_ : 0.0f;
         {
             ScopedTimer timer(time_draw_cpu && !reflection_replay, draw_cpu.state_ns);
             if (!bind_ge_draw_state(recording_cmd(), rb.setup, blend_older_.width, blend_older_.height, soft, msaa,
@@ -5395,8 +5307,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         mark_pass(kGpuPostBegin);
         const vk::LightingGpuTiming timing{
             time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE, kGpuTimestampCount};
-        apply_post_3d(interp_rt_, interp_light_in, taa_prev_from_curr, taa_valid_reproj, native && !native_prev_from_curr_,
-                      taa_jitter_uv, pass_hdr, interp_vlights.data(), interp_vl_count,
+        apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
                       have_interp_view ? &interp_view : nullptr, /*force_skip_aa=*/use_fsr, timing);
         mark_pass(kGpuPostEnd);
     };
@@ -5505,7 +5416,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 const bool need_boundary = pass_msaa || pass_hdr || use_fsr ||
                                            (active_lighting().ready() &&
                                             (live_->enhanced_lighting.load(std::memory_order_relaxed) ||
-                                             aa == LiveSettings::kAaFxaa || aa == LiveSettings::kAaTaa));
+                                             aa != LiveSettings::kAaOff));
                 if (need_boundary) {
                     vkCmdEndRendering(recording_cmd());
                     finish_scene_lighting();
@@ -5728,8 +5639,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             const std::uint32_t vl_count = has_cur_view_mat_
                                                ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                : 0u;
-            apply_post_3d(rt, cur_light_in_, nullptr, false, false, main_taa_jitter_uv_, had_hdr,
-                          vlights.data(), vl_count);
+            apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count);
             lit_3d_this_frame_ = true;
         }
         if (defer_shown_copy) {
@@ -5885,14 +5795,10 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                     interpolator_.matcher().forget_motion();
                     has_prev_cam_ = false;
                     fsr_need_reset_ = true;
-                    lighting_.reset_taa_history();
-                    taa_have_prev_ = false;
                 }
             } else {
                 interpolator_.matcher().forget_motion();
                 has_prev_cam_ = false;
-                lighting_.reset_taa_history();
-                taa_have_prev_ = false;
             }
         } else {
             std::swap(blend_newer_, cur_snap_);
@@ -5943,8 +5849,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                 const std::uint32_t vl_count = has_cur_view_mat_
                                                    ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                    : 0u;
-                apply_post_3d(it->second, cur_light_in_, nullptr, false, true, main_taa_jitter_uv_, had_hdr,
-                              vlights.data(), vl_count);
+                apply_post_3d(it->second, cur_light_in_, had_hdr, vlights.data(), vl_count);
                 transition_resource(it->second.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
                 lit_3d_this_frame_ = true;

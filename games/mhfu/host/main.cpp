@@ -1831,7 +1831,7 @@ int main(int argc, char **argv) {
     bool projected_shadows = false, whole_map_shadows = true, enhanced_lighting = false;
     std::uint32_t vulkan_effects_mask = 0x3BFFFu;
     int fsr_mode = 0, fsr_quality = 2;
-    int aa_mode = 1; // 0=Off, 1=FXAA, 2=MSAA 4x, 3=TAA
+    int aa_mode = 1; // 0=Off, 1=FXAA, 2=SMAA (3, formerly TAA, also selects SMAA)
     int shadow_quality = 0, shadow_darkness = 50;
     bool true_weapon_values = false; // --true-weapon-values: menus show attack and element without display multipliers
     bool fast_supply_box = false; // --fast-supply-box: the supply box takes the next button soon after a take-out

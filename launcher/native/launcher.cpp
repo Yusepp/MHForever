@@ -132,7 +132,7 @@ Json default_settings() {
     Json s;
     s["scale"] = 4;
     s["graphicsBackend"] = "vulkan";
-    s["aaMode"] = 1; // 0 = Off, 1 = FXAA, 2 = MSAA 4x, 3 = TAA
+    s["aaMode"] = 1; // 0 = Off, 1 = FXAA, 2 = SMAA (older 2 = MSAA 4x and 3 = TAA load as SMAA); unused while FSR is on
     s["enhancedLighting"] = false; // Vulkan compute GTAO, volumetric fog/sun shafts, bloom, rim light
     s["vkAo"] = true;
     s["vkContactShadows"] = true;
@@ -1217,7 +1217,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     num("sfxVolume", 0, 100);
     num("shadowQuality", 0, 2);
     num("shadowDarkness", 0, 100);
-    num("aaMode", 0, 3);
+    num("aaMode", 0, 2);
     if (partial["hudSize"].is_number()) { // the in-game menu's steps: 50, 60, ... 100
         s["hudSize"] = std::clamp(std::round(partial["hudSize"].as_number() / 10.0), 5.0, 10.0) * 10.0;
     }

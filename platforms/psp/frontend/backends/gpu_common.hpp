@@ -126,13 +126,16 @@ struct LiveSettings {
     };
     std::atomic<bool> enhanced_lighting{false};
     std::atomic<std::uint32_t> vulkan_effects_mask{kVkEffectDefault};
-    // Vulkan 3D anti-aliasing mode: 0 = Off, 1 = FXAA, 2 = MSAA 4x, 3 = TAA.
+    // Vulkan 3D anti-aliasing mode: 0 = Off, 1 = FXAA, 2 = SMAA. Ignored while FSR upscales (FSR resolves AA).
+    // Saved values 2 (MSAA 4x) and 3 (TAA) come from older builds and map to SMAA.
     enum AaMode : int {
         kAaOff = 0,
         kAaFxaa = 1,
-        kAaMsaa4x = 2,
-        kAaTaa = 3,
+        kAaSmaa = 2,
     };
+    static constexpr int normalize_aa_mode(int mode) noexcept {
+        return mode <= kAaOff ? kAaOff : mode == kAaFxaa ? kAaFxaa : kAaSmaa;
+    }
     std::atomic<int> aa_mode{kAaFxaa};
     std::atomic<bool> msaa_4x_supported{false};
     std::atomic<bool> ray_query_supported{false};

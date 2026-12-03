@@ -1,0 +1,16 @@
+#version 460
+// SMAA 1x pass 2: blending weight calculation (edges + area/search lookup textures -> weights).
+#include "smaa_common.glsl"
+
+void main() {
+    ivec2 ip;
+    vec2 texcoord;
+    if (!smaa_begin(ip, texcoord)) return;
+    const SmaaParams p = pc.buf.p;
+    vec2 pixcoord;
+    vec4 offset[3];
+    SMAABlendingWeightCalculationVS(texcoord, pixcoord, offset);
+    const vec4 weights = SMAABlendingWeightCalculationPS(
+        texcoord, pixcoord, offset, u_textures[p.slots.y], u_textures[p.slots.w], u_textures[p.samplers.x], vec4(0.0));
+    imageStore(u_out, ip, weights);
+}

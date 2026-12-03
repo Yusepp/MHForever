@@ -577,7 +577,7 @@ void Frontend::set_frame_gen(int mode) {
 }
 
 void Frontend::set_aa_mode(int mode) {
-    impl_->live.aa_mode.store(std::clamp(mode, 0, 3), std::memory_order_relaxed);
+    impl_->live.aa_mode.store(LiveSettings::normalize_aa_mode(mode), std::memory_order_relaxed);
     impl_->vulkan_lighting_known = true;
 }
 
@@ -1397,8 +1397,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     if (impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) {
         const bool lit_on = impl.live.enhanced_lighting.load(std::memory_order_relaxed);
         const std::uint32_t mask = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
-        const int aa_mode = std::clamp(impl.live.aa_mode.load(std::memory_order_relaxed), 0, 3);
-        const bool msaa_ok = impl.live.msaa_4x_supported.load(std::memory_order_relaxed);
+        const int aa_mode = LiveSettings::normalize_aa_mode(impl.live.aa_mode.load(std::memory_order_relaxed));
         const bool rq_ok = impl.live.ray_query_supported.load(std::memory_order_relaxed);
         constexpr std::uint32_t kPresetCheckMask = LiveSettings::kVkEffectAll & ~LiveSettings::kVkEffectFxaa;
         constexpr std::uint32_t kPresetMediumMask =
@@ -1411,20 +1410,19 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         if (!lit_on && aa_mode == 0) preset_val = 0;
         else if (lit_on && aa_mode == 1 && (mask & kPresetCheckMask) == kPresetMediumMask) preset_val = 1;
         else if (lit_on && aa_mode == 1 && (mask & kPresetCheckMask) == kPresetHighMask) preset_val = 2;
-        else if (lit_on && aa_mode == 2 && (mask & kPresetCheckMask) == kPresetUltraMask) preset_val = 3;
+        else if (lit_on && aa_mode == LiveSettings::kAaSmaa && (mask & kPresetCheckMask) == kPresetUltraMask) preset_val = 3;
         static constexpr const char *kPresetNames[5] = {"Original", "Medium", "High", "Ultra", "Custom"};
         static constexpr const char *kPresetDetails[5] = {
             "Classic PSP presentation with modern resolution scaling and no post-processing.",
             "Balanced Vulkan lighting, shadows, water, weather, and combat VFX with FXAA.",
             "Full modern Vulkan renderer with SSGI, PBR, froxel volumetrics, and FXAA.",
-            "Everything enabled with MSAA 4x and VK_KHR_ray_query hardware ray-traced shadows.",
+            "Everything enabled with SMAA and VK_KHR_ray_query hardware ray-traced shadows.",
             "Custom mix of anti-aliasing and Vulkan rendering features.",
         };
-        static constexpr const char *kAaDetails[4] = {
+        static constexpr const char *kAaDetails[3] = {
             "No anti-aliasing (sharpest native pixels).",
-            "Fast post-process edge smoothing applied before the 2D HUD.",
-            "4x hardware multisampling on 3D geometry edges.",
-            "Temporal anti-aliasing with subpixel jitter and reprojection.",
+            "FXAA: fast edge smoothing before the 2D HUD; slightly softens textures.",
+            "SMAA: reconstructs edge shapes before the 2D HUD; keeps textures sharp.",
         };
         overlay::MenuTab vk_tab{"Graphics", {}, "Changes apply immediately.", kPresetNames[preset_val]};
         auto add_toggle = [&](int id, const char *label, const char *detail, bool on) {
@@ -1457,11 +1455,12 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
             fq_item.detail = "Internal 3D render scale before FSR upscaling to display resolution.";
             vk_tab.items.push_back(std::move(fq_item));
         }
+        const bool fsr_resolves_aa = fsr_loaded && fsr_mode != 0;
         overlay::MenuItem aa_item = menu_item(Kind::Choice, kVkAaMode, "Anti-aliasing", aa_mode);
-        aa_item.options = {"Off", "FXAA", msaa_ok ? "MSAA 4x" : "MSAA 4x (N/A)", "TAA"};
-        aa_item.detail = (aa_mode == 2 && !msaa_ok)
-                             ? "MSAA 4x is not supported on this GPU; falls back to FXAA."
-                             : kAaDetails[aa_mode];
+        aa_item.options = {"Off", "FXAA", "SMAA"};
+        aa_item.enabled = !fsr_resolves_aa;
+        aa_item.detail = fsr_resolves_aa ? "FSR anti-aliases while it upscales; turn FSR off to choose a method."
+                                         : kAaDetails[aa_mode];
         vk_tab.items.push_back(std::move(aa_item));
         add_toggle(kVkEnhancedLighting, "Enhanced Vulkan lighting", "Master switch for modern Vulkan lighting, shadows, and visual effects.", lit_on);
         if (lit_on) {
@@ -1950,7 +1949,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
                 impl.live.vulkan_effects_mask.store(LiveSettings::kVkEffectDefault, std::memory_order_relaxed);
             } else if (e.value == 3) {
                 impl.live.enhanced_lighting.store(true, std::memory_order_relaxed);
-                impl.live.aa_mode.store(LiveSettings::kAaMsaa4x, std::memory_order_relaxed);
+                impl.live.aa_mode.store(LiveSettings::kAaSmaa, std::memory_order_relaxed);
                 impl.live.vulkan_effects_mask.store(LiveSettings::kVkEffectAll, std::memory_order_relaxed);
             }
             impl.vulkan_lighting_known = true;
@@ -1978,7 +1977,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             refresh_menu(impl); // per-effect rows unfold under the master switch
             break;
         case kVkAaMode:
-            impl.live.aa_mode.store(std::clamp(e.value, 0, 3), std::memory_order_relaxed);
+            impl.live.aa_mode.store(LiveSettings::normalize_aa_mode(e.value), std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;
             save_controls(impl);
             refresh_menu(impl);

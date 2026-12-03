@@ -11,6 +11,8 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE.parent / "vk_shaders_spv.hpp"
+# Vendored shader sources included by the shaders (SMAA.hlsl).
+INCLUDE_DIRS = [HERE.parents[5] / "third_party" / "smaa"]
 
 SHADERS = [
     ("kPresentVertSpv", "present.vert"),
@@ -40,7 +42,9 @@ SHADERS = [
     ("kLightingCompositeCompSpv", "lighting_composite.comp"),
     ("kExposureCompSpv", "exposure.comp"),
     ("kFxaaPrehudCompSpv", "fxaa_prehud.comp"),
-    ("kTaaResolveCompSpv", "taa_resolve.comp"),
+    ("kSmaaEdgesCompSpv", "smaa_edges.comp"),
+    ("kSmaaWeightsCompSpv", "smaa_weights.comp"),
+    ("kSmaaBlendCompSpv", "smaa_blend.comp"),
     ("kSnowDeformCompSpv", "snow_deform.comp"),
     ("kWeatherVertSpv", "weather.vert"),
     ("kWeatherFragSpv", "weather.frag"),
@@ -58,7 +62,7 @@ def compile_shader(glslc: str, src: pathlib.Path) -> list[int]:
     with tempfile.NamedTemporaryFile(suffix=".spv", delete=False) as tmp:
         spv_path = pathlib.Path(tmp.name)
     try:
-        cmd = [glslc, "--target-env=vulkan1.3", "-O", str(src), "-o", str(spv_path)]
+        cmd = [glslc, "--target-env=vulkan1.3", "-O", *(f"-I{d}" for d in INCLUDE_DIRS), str(src), "-o", str(spv_path)]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             print(f"error compiling {src.name}:\n{res.stderr}", file=sys.stderr)

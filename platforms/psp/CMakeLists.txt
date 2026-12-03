@@ -59,7 +59,8 @@ if(MHF_WITH_SDL)
         frontend/backends/vulkan/vk_upscaler.cpp)
     target_include_directories(mhf_psp_backend_vulkan
         PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/frontend
-        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/gpu ${PROJECT_SOURCE_DIR}/third_party/ffx_api)
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/gpu ${PROJECT_SOURCE_DIR}/third_party/ffx_api
+                ${PROJECT_SOURCE_DIR}/third_party/smaa)
     target_link_libraries(mhf_psp_backend_vulkan
         PUBLIC mhf_psp_runtime
         PRIVATE mhf_core_host mhf_psp_interpolation mhf_texture_pack mhf_texture_images mhf_vulkan_deps)
