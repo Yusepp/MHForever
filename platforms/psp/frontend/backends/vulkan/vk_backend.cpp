@@ -1432,7 +1432,8 @@ void VkBackend::draw_batch() {
                 lit_3d_this_frame_ = true;
             }
             main_3d_finished_ = true;
-            if (!main_rt_skipped && !captured_clean_3d_) {
+            // An unlit guest frame must not replace the killcam snapshot; native rendering writes it.
+            if (!main_rt_skipped && !captured_clean_3d_ && !guest_unlit_) {
                 capture_clean_3d_snapshot(rt);
             }
         }
@@ -3638,7 +3639,7 @@ void VkBackend::replay_deferred_display(DeferredDisplay &display, bool complete)
                       lights.data(), count);
     }
     replaying_display_ = false;
-    if (frame_had_3d_ && !captured_clean_3d_) capture_clean_3d_snapshot(rt);
+    if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
     end_render_pass();
     copy_shown_to_vram(&rt);
     if (rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -5480,8 +5481,10 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                     vkCmdEndRendering(recording_cmd());
                     finish_scene_lighting();
                     interp_lit = true;
-                    if (phase <= 0.0f) {
+                    // The killcam snapshot comes from the first lit native frame of each scene.
+                    if (phase <= 0.0f || (native && !preserving_guest_recording_ && killcam_native_scene_ != blend_older_.scene)) {
                         capture_clean_3d_snapshot(interp_rt_);
+                        if (native) killcam_native_scene_ = blend_older_.scene;
                     }
                     // Switch to 1x single-sample RGBA8 attachments for crisp 2D HUD draws!
                     pass_msaa = false;
@@ -5705,7 +5708,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             // but leave the next periodic VRAM copy for a flip with a free command slot.
             copy_shown_to_vram(nullptr);
         } else {
-            if (frame_had_3d_ && !captured_clean_3d_) capture_clean_3d_snapshot(rt);
+            if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
             end_render_pass();
             copy_shown_to_vram(&rt);
             if (rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
