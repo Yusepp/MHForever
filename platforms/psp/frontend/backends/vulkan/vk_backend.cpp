@@ -2308,6 +2308,7 @@ void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
                    killcam_clean_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
     killcam_clean_target_ = rt.address;
     killcam_clean_valid_ = true;
+    killcam_clean_native_ = false;
     captured_clean_3d_ = true;
 }
 
@@ -2464,9 +2465,16 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     height = std::min(height, from.height - fy);
     if (width == 0 || height == 0) return;
 
+    // A native snapshot stands for whichever of the game's two display buffers the copy reads.
     const bool have_clean = killcam_clean_valid_ && killcam_clean_.image != VK_NULL_HANDLE &&
-                            (captured_clean_3d_ || killcam_clean_target_ == from.address);
+                            (captured_clean_3d_ || killcam_clean_target_ == from.address ||
+                             (killcam_clean_native_ && is_shown_target(from.address)));
     const bool use_clean = is_shown_target(from.address) && have_clean && fx < 480u && fy < 272u;
+    if (pace_trace_ && is_shown_target(from.address))
+        std::fprintf(stderr, "[vk][killcam-copy] scene=%llu from=%x size=%ux%u use_clean=%d valid=%d native=%d "
+                             "target=%x captured_this_frame=%d guest_unlit=%d\n",
+                     static_cast<unsigned long long>(frame_number_), from.address, width, height, use_clean,
+                     killcam_clean_valid_, killcam_clean_native_, killcam_clean_target_, captured_clean_3d_, guest_unlit_);
     if (use_clean) {
         width = std::min(width, 480u - fx);
         height = std::min(height, 272u - fy);
@@ -5547,6 +5555,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                             // The game copies its own shown framebuffer for the killcam; match that address.
                             killcam_native_scene_ = blend_older_.scene;
                             if (killcam_clean_valid_) killcam_clean_target_ = blend_older_.shown_addr;
+                            killcam_clean_native_ = killcam_clean_valid_;
                         }
                     }
                     // Switch to 1x single-sample RGBA8 attachments for crisp 2D HUD draws!
