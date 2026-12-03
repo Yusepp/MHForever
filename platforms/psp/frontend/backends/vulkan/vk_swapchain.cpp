@@ -82,8 +82,9 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
             timing.enabled = timing.stages != 0;
             timing.wait2 = timing.enabled && wait2caps.presentWait2Supported;
         }
-        std::fprintf(stderr, "[vk][present-timing] surface_timing=%d surface_stages=0x%x\n", tcaps.presentTimingSupported,
-                     tcaps.presentStageQueries);
+        std::fprintf(stderr, "[vk][present-timing] surface_timing=%d surface_stages=0x%x absolute=%d relative=%d\n",
+                     tcaps.presentTimingSupported, tcaps.presentStageQueries, tcaps.presentAtAbsoluteTimeSupported,
+                     tcaps.presentAtRelativeTimeSupported);
     }
 
     VkSwapchainKHR old = handle;

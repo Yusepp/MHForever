@@ -313,6 +313,11 @@ void *SdlHost::window_handle() const { return impl_->window; }
 void SdlHost::toggle_fullscreen() {
     if (impl_->window == nullptr) return;
     const bool full = (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0;
+    // Some Wayland compositors (Gamescope) keep the window's size in fullscreen: ask for the display's size.
+    if (!full) {
+        if (const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(impl_->window)))
+            SDL_SetWindowSize(impl_->window, mode->w, mode->h);
+    }
     SDL_SetWindowFullscreen(impl_->window, !full);
 }
 
