@@ -484,7 +484,14 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     const auto delay = native_queue_delay_[0].count() && native_queue_delay_[1].count()
                            ? std::min(slower - native_queue_delay_[first], std::chrono::microseconds(8000))
                            : std::chrono::microseconds::zero();
-    const auto sample_time = std::clamp(now - delay, window.start, window.end);
+    // Sample for the refresh this frame is predicted to reach, shifted back by the learned latency so the
+    // average phase is unchanged; samples then advance with the display instead of with render starts.
+    const auto predicted_ns = predict_native_display(now);
+    const auto sample_base = predicted_ns
+        ? std::chrono::steady_clock::time_point{std::chrono::nanoseconds(predicted_ns - native_display_latency_ns_)}
+        : now - delay;
+    const auto sample_time = std::clamp(sample_base, window.start, window.end);
+    native_frame_timing_ = {0, steady_ns(now), predicted_ns, steady_ns(sample_time)};
     const float phase = std::chrono::duration<float>(sample_time - window.start).count() /
                         std::chrono::duration<float>(window.end - window.start).count();
     const bool at_endpoint = window.endpoint_only || window.stationary || phase >= 1.0f;

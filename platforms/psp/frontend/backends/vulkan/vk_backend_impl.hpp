@@ -668,6 +668,10 @@ private:
     FramePacer pacer_{30};
     struct PendingPresent { std::uint32_t slot; float uv_x, uv_y; bool linear; PresentSource source; };
     std::optional<PendingPresent> pending_present_;
+    struct NativeFrameTiming {
+        std::uint64_t present_id = 0;
+        std::int64_t start_ns = 0, predicted_ns = 0, sample_ns = 0;
+    };
     struct SubmittedImage {
         std::uint32_t image;
         std::uint64_t timeline, scene, tick;
@@ -680,6 +684,7 @@ private:
         bool early_present = false;
         bool ready = false;
         bool queued_to_worker = false;
+        NativeFrameTiming native_timing{};   // render start, predicted display and content time (native frames)
     };
     std::optional<SubmittedImage> submitted_image_;
     struct PresentJob {
@@ -705,10 +710,72 @@ private:
     };
     PresentCompletion queue_present(const PresentJob &job);
     void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
+    // Display-time sampling (Phase B2): each native frame is sampled for the refresh it is predicted to
+    // reach, learned from present-timing reports (real display stages only). Opt-in with
+    // MHF_NATIVE_DISPLAY_SAMPLING=1: without paced delivery the target refresh is not predictable yet.
+    bool native_display_sampling_ = false;
+    NativeFrameTiming native_frame_timing_{};             // the native frame awaiting presentation
+    std::array<NativeFrameTiming, 16> native_timing_ring_{}; // presented, awaiting a display report
+    unsigned native_timing_next_ = 0;
+    std::int64_t native_vblank_ns_ = 0;           // steady-clock time of the latest display report
+    std::int64_t native_display_latency_ns_ = 0;  // EMA of render start -> display
+    std::int64_t native_refresh_ns_ = 0;          // driver refresh, or the shortest recent scanout interval
+    std::int64_t native_refresh_probe_ns_ = 0;    // shortest interval in the current window of reports
+    unsigned native_refresh_samples_ = 0;
+    std::vector<std::int32_t> pace_predict_err_us_, pace_content_us_;
+    static std::int64_t steady_ns(std::chrono::steady_clock::time_point t) noexcept {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    }
+    // The first refresh at or after now + the learned latency, or 0 without display feedback.
+    [[nodiscard]] std::int64_t predict_native_display(std::chrono::steady_clock::time_point now) const noexcept {
+        const auto refresh = native_refresh_ns_;
+        if (!native_display_sampling_ || !native_vblank_ns_ || !native_display_latency_ns_ || refresh <= 0) return 0;
+        const auto ready = steady_ns(now) + native_display_latency_ns_;
+        const auto ahead = ready - native_vblank_ns_;
+        const auto refreshes = ahead <= 0 ? 0 : (ahead + refresh - 1) / refresh;
+        return native_vblank_ns_ + refreshes * refresh;
+    }
+    void record_native_display(const ScanoutReport &report, std::int64_t shown_ns) {
+        for (auto &frame : native_timing_ring_) {
+            if (frame.present_id != report.id) continue;
+            const auto latency = shown_ns - frame.start_ns;
+            if (latency > 0 && latency < 60'000'000)
+                native_display_latency_ns_ = native_display_latency_ns_ ? (native_display_latency_ns_ * 7 + latency) / 8
+                                                                        : latency;
+            if (pace_trace_) {
+                if (frame.predicted_ns)
+                    pace_predict_err_us_.push_back(static_cast<std::int32_t>((shown_ns - frame.predicted_ns) / 1000));
+                pace_content_us_.push_back(static_cast<std::int32_t>((shown_ns - frame.sample_ns) / 1000));
+            }
+            frame.present_id = 0;
+            return;
+        }
+    }
     // Scanout intervals feed the pace summary; MHF_PACE_TRACE=2 also logs each report.
     void record_scanouts(const PresentCompletion &completion) {
         for (std::uint32_t i = 0; i < std::min<std::uint32_t>(completion.scanout_count, completion.scanouts.size()); ++i) {
             const auto &report = completion.scanouts[i];
+            if (report.time_ns == 0u) continue;
+            const auto shown_ns = static_cast<std::int64_t>(report.time_ns) - swapchain_.timing.steady_offset_ns;
+            // Only real display stages can drive display-time sampling; REQUEST_DEQUEUED is a hand-off time.
+            constexpr VkPresentStageFlagsEXT kDisplayStages = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT |
+                                                              VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
+            if ((report.stage & kDisplayStages) != 0u) {
+                if (swapchain_.timing.refresh_ns) {
+                    native_refresh_ns_ = static_cast<std::int64_t>(swapchain_.timing.refresh_ns);
+                } else if (native_vblank_ns_ && shown_ns > native_vblank_ns_) {
+                    const auto interval = shown_ns - native_vblank_ns_;
+                    if (interval > 3'000'000 && (!native_refresh_probe_ns_ || interval < native_refresh_probe_ns_))
+                        native_refresh_probe_ns_ = interval;
+                    if (++native_refresh_samples_ >= 120u) {
+                        native_refresh_ns_ = native_refresh_probe_ns_;
+                        native_refresh_probe_ns_ = 0;
+                        native_refresh_samples_ = 0;
+                    }
+                }
+                native_vblank_ns_ = shown_ns;
+                record_native_display(report, shown_ns);
+            }
             if (pace_trace_ && pace_last_scanout_ns_ != 0u && report.time_ns > pace_last_scanout_ns_)
                 pace_scanout_gaps_us_.push_back(static_cast<std::uint32_t>(
                     std::min<std::uint64_t>((report.time_ns - pace_last_scanout_ns_) / 1000u, UINT32_MAX)));

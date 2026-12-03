@@ -27,6 +27,7 @@ struct Swapchain {
         std::uint64_t domain_id = 0;
         VkTimeDomainKHR domain = VK_TIME_DOMAIN_DEVICE_KHR;
         std::uint64_t refresh_ns = 0;        // 0 when unknown or variable
+        std::int64_t steady_offset_ns = 0;   // report time minus std::chrono::steady_clock, from calibration
     } timing;
 
     bool create(const Context &ctx, int width, int height);

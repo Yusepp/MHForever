@@ -133,6 +133,7 @@ bool VkBackend::init() {
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
         if (const char *v = std::getenv("MHF_NATIVE_GUEST_LIGHTING")) native_guest_lighting_ = v[0] == '1';
+        if (const char *v = std::getenv("MHF_NATIVE_DISPLAY_SAMPLING")) native_display_sampling_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_GE_IDLE_YIELD")) native_ge_idle_yield_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_SPLIT_GUEST_SLOT")) native_split_guest_slot_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_KEEP_GUEST_RECORDING"))
@@ -3311,6 +3312,7 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
     advance_submission_slots();
     submitted_image_ = SubmittedImage{swap_img_idx, sig, frame_number_, pacer_.sim_tick_id(),
                                       std::chrono::steady_clock::now(), phase, source, ++submit_sequence_};
+    if (source.kind == SampleKind::NativeCamera) submitted_image_->native_timing = std::exchange(native_frame_timing_, {});
     if (frame_trace_) {
         const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
             submitted_image_->submitted_at.time_since_epoch()).count();
@@ -3462,6 +3464,11 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         return;
     }
     if (ctx_.caps.present_id || swapchain_.timing.id2) ++swapchain_.next_present_id;
+    if (present_id != 0u && image.native_timing.start_ns) {
+        auto timing = image.native_timing;
+        timing.present_id = present_id;
+        native_timing_ring_[native_timing_next_++ % native_timing_ring_.size()] = timing;
+    }
     if (completion.scanout_count != 0u) record_scanouts(completion);
     last_present_wall_ = completion.returned_at;
     if (image.source.kind == SampleKind::NativeCamera) {
@@ -6049,6 +6056,19 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             std::nth_element(scan.begin(), nth, scan.end());
             return *nth;
         };
+        const auto abs_p95 = [](std::vector<std::int32_t> &v) -> std::uint32_t {
+            if (v.empty()) return 0u;
+            const auto mid = v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2u);
+            std::nth_element(v.begin(), mid, v.end());
+            const auto median = *mid;
+            for (auto &x : v) x = std::abs(x - median);
+            const auto nth = v.begin() + static_cast<std::ptrdiff_t>(0.95 * static_cast<double>(v.size() - 1u));
+            std::nth_element(v.begin(), nth, v.end());
+            return static_cast<std::uint32_t>(*nth);
+        };
+        // Spread (p95 distance from the median) of display minus prediction and display minus content time.
+        const auto predict_spread = abs_p95(pace_predict_err_us_);
+        const auto content_spread = abs_p95(pace_content_us_);
         const char *fallback = nullptr;
         unsigned fallback_count = 0;
         for (const auto &[name, count] : pace_fallbacks_) {
@@ -6063,7 +6083,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u interp_rendered=%u unavailable_pairs=%u "
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu deferred_bytes=%zu "
                      "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
-                     "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u\n",
+                     "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
+                     "predict_spread_us=%u content_spread_us=%u display_latency_us=%lld\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
@@ -6081,7 +6102,10 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_unblendable_, pace_acquire_retries_, pace_present_retries_,
                      pace_raw_bytes_, pace_flat_bytes_, pace_deferred_bytes_, pace_area_,
                      gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
-                     scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_);
+                     scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
+                     predict_spread, content_spread, static_cast<long long>(native_display_latency_ns_ / 1000));
+        pace_predict_err_us_.clear();
+        pace_content_us_.clear();
         pace_unlit_guest_ = 0;
         std::fflush(stderr);
         pace_gaps_us_.clear();

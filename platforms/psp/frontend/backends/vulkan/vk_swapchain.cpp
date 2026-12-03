@@ -1,6 +1,7 @@
 #include "vk_swapchain.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 
 namespace mhf::psp::vk {
@@ -141,11 +142,25 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
         } else {
             timing.enabled = false;
         }
+        // Map report times to CLOCK_MONOTONIC (= std::chrono::steady_clock on Linux).
+        if (timing.enabled && timing.domain != VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) {
+            const VkSwapchainCalibratedTimestampInfoEXT swapchain_domain{
+                VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr, handle,
+                timing.stages & -timing.stages, timing.domain_id};
+            const std::array<VkCalibratedTimestampInfoKHR, 2> infos{{
+                {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, &swapchain_domain, timing.domain},
+                {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR}}};
+            std::array<std::uint64_t, 2> stamps{};
+            std::uint64_t deviation = 0;
+            if (vkGetCalibratedTimestampsKHR(ctx.device, 2u, infos.data(), stamps.data(), &deviation) == VK_SUCCESS)
+                timing.steady_offset_ns = static_cast<std::int64_t>(stamps[0] - stamps[1]);
+        }
         VkSwapchainTimingPropertiesEXT props{VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT, nullptr};
         if (vkGetSwapchainTimingPropertiesEXT(ctx.device, handle, &props, &counter) == VK_SUCCESS)
             timing.refresh_ns = props.refreshDuration;
-        std::fprintf(stderr, "[vk][present-timing] enabled=%d stages=0x%x domain=%d refresh_ns=%llu\n", timing.enabled,
-                     timing.stages, static_cast<int>(timing.domain), static_cast<unsigned long long>(timing.refresh_ns));
+        std::fprintf(stderr, "[vk][present-timing] enabled=%d stages=0x%x domain=%d refresh_ns=%llu steady_offset_ns=%lld\n",
+                     timing.enabled, timing.stages, static_cast<int>(timing.domain),
+                     static_cast<unsigned long long>(timing.refresh_ns), static_cast<long long>(timing.steady_offset_ns));
     }
 
     std::uint32_t actual = 0;
