@@ -1143,7 +1143,6 @@ private:
     bool guest_unlit_ = false;          // this guest frame skipped lighting because native display replaces it
     std::uint64_t killcam_native_scene_ = 0; // scene of the last native killcam snapshot
     bool killcam_clean_native_ = false;      // killcam_clean_ came from a native frame
-    unsigned killcam_draw_traces_ = 0;
     bool native_guest_lighting_ = false; // MHF_NATIVE_GUEST_LIGHTING=1: light guest frames anyway (A/B)
     bool native_last_publish_ok_ = false; // the latest guest scene was admitted for native display
     // Guest frames that native rendering will replace: the previous scene was admitted, this one has no
