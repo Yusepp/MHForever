@@ -1168,6 +1168,15 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                        (clear ? 32u : 0u) | (textured ? 64u : 0u) | (fog ? 128u : 0u) | (zrange ? 256u : 0u) |
                        (setup.is_skinned ? 2048u : 0u);
     apply_draw_fx_bits(dp, is_soft_particle, setup.is_killcam, R(kBlendMode));
+    // How the game composes the killcam picture (blend, texture function, color doubling): a few draws per quest end.
+    if (setup.is_killcam && pace_trace_ && killcam_draw_traces_ < 24u) {
+        ++killcam_draw_traces_;
+        std::fprintf(stderr, "[vk][killcam-draw] scene=%llu blend_on=%u blend_mode=%03x fix_a=%06x fix_b=%06x "
+                             "tex_func=%05x doubling=%u alpha_test=%u through=%d dof=%u\n",
+                     static_cast<unsigned long long>(frame_number_), R(kAlphaBlendEnable) & 1u, R(kBlendMode) & 0xFFFu,
+                     R(kBlendFixedA) & 0xFFFFFFu, R(kBlendFixedB) & 0xFFFFFFu, func & 0x1FFFFu, (func >> 16u) & 1u,
+                     alpha_test ? 1u : 0u, setup.through, (dp.tex_func_bits >> 10u) & 1u);
+    }
     dp.alpha_bits = alpha_test ? (R(kAlphaTest) & 0xFFFFFFu) : 1u;
     dp.jitter_and_lod[0] = jitter_ndc_x;
     dp.jitter_and_lod[1] = jitter_ndc_y;
