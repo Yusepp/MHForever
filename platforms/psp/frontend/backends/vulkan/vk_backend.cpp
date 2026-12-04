@@ -3761,7 +3761,7 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
     }
     std::memcpy(vsl.ptr, verts.data(), vbytes);
     if (native) blend_native_shadow_casters(verts, reinterpret_cast<vk::ShadowVertex *>(vsl.ptr), *native);
-    const std::size_t nb = std::min<std::size_t>(batches.size(), 512u);
+    const std::size_t nb = std::min<std::size_t>(batches.size(), 4096u); // ~400 KB of params at most; the village passes 512
     auto psl = f.params.allocate(nb * sizeof(vk::ShadowDrawParams), 16);
     if (!psl.ptr) {
         sun_shadows.invalidate();
