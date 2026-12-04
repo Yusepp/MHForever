@@ -102,6 +102,7 @@ export interface Settings {
   texturePackSummary?: string;
   aaMode?: number;
   frameGen?: number; // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
+  nativeRender?: boolean; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
   projectedShadows?: boolean;
   wholeMapShadows?: boolean;
   shadowQuality?: number;
@@ -311,7 +312,7 @@ function simulated(): Native {
     friends: [],
     blocked: [],
     settings: {
-      scale: 4, graphicsBackend: 'vulkan', fullscreen: false, smoothTextures: false, packMipmaps: false, anisotropy: 16, widescreen: false, fps: 30, hudSize: 100, trueWeaponValues: false, fastSupplyBox: false, questAutoclear: false,
+      scale: 4, graphicsBackend: 'vulkan', fullscreen: false, smoothTextures: false, packMipmaps: false, anisotropy: 16, widescreen: false, nativeRender: true, fps: 30, hudSize: 100, trueWeaponValues: false, fastSupplyBox: false, questAutoclear: false,
       smithyBrowse: false, smithyLayout: false, analogCamera: false, analogCameraTurnSpeed: 100, analogCameraTiltSpeed: 100, mouseCamera: false, mouseCameraSpeed: 100,
       gatheringAssistance: false, modernCarving: false, invulnerableCarveQuest: false, betterSharpness: false, keyQuestMarkers: false, hornSongs: false, hornSongsPlace: 'next-to-sheet', guildQuestScaling: false, language: '', copyImage: false, musicVolume: 80, sfxVolume: 90,
       keys: { ...defaultKeys }, pad: { ...defaultPad }, adhocServer: '', adhocRoom: '', checkUpdates: true,

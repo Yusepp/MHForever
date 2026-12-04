@@ -1886,6 +1886,14 @@ int main(int argc, char **argv) {
         }
         else if (a == "--hud-size" && i + 1 < argc) hud_size = std::clamp(std::stoi(argv[++i]), 50, 100); // enhancement
         else if (a == "--widescreen") widescreen = true; // enhancement, off by default
+        else if (a == "--no-native-render") {
+            // The launcher's switch; the renderer, the GE and this host all read MHF_NATIVE_RENDER.
+#ifdef _WIN32
+            _putenv_s("MHF_NATIVE_RENDER", "0");
+#else
+            setenv("MHF_NATIVE_RENDER", "0", 1);
+#endif
+        }
         else if (a == "--projected-shadows") projected_shadows = true; // enhancement, off by default
         else if (a == "--enhanced-lighting") enhanced_lighting = true;
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;

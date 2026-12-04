@@ -1314,6 +1314,15 @@ int main(int argc, char **argv) {
             CHECK(has(l.plan_launch("mhfu").args, "--widescreen"));
             wide["widescreen"] = false;
             l.set_settings(wide);
+
+            // The native render clock is on by default; turning it off reaches the game as a switch.
+            CHECK(!has(l.plan_launch("mhfu").args, "--no-native-render"));
+            Json native;
+            native["nativeRender"] = false;
+            l.set_settings(native);
+            CHECK(has(l.plan_launch("mhfu").args, "--no-native-render"));
+            native["nativeRender"] = true;
+            l.set_settings(native);
         }
         // Executable preparation: the encrypted executable on the disc must pass the identity gate of the catalog.
         // Without a decryptor in this build the only acceptable outcome is "unavailable", never "another release".
