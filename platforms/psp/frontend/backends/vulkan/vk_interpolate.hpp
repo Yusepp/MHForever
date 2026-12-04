@@ -48,6 +48,18 @@ struct PlacePush {
 };
 static_assert(sizeof(PlacePush) == 56);
 
+// Matches water_plane.comp.
+struct WaterPlanePush {
+    VkDeviceAddress placed{0};
+    VkDeviceAddress ranges{0}; // uvec2 per water batch: first placed vertex, placed vertex count
+    VkDeviceAddress mirror{0}; // MirrorParams
+    std::uint32_t range_count{0};
+    float target_w{480.0f};
+    float target_h{272.0f};
+    std::uint32_t pad{0};
+};
+static_assert(sizeof(WaterPlanePush) == 40);
+
 class GpuInterpolator {
 public:
     bool init(const Context &ctx);
@@ -63,6 +75,11 @@ public:
                            std::uint32_t vertex_count, float phase, bool motion = false,
                            float motion_dphase = 0.0f);
 
+    // Dispatches water_plane.comp over the placed water batches of `slot`: writes the plane of the water the screen
+    // shows most of into the MirrorParams at `mirror_bda`, for the vertex and fragment shaders that follow.
+    bool dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDeviceAddress ranges_bda, std::uint32_t range_count,
+                              VkDeviceAddress mirror_bda, float target_w, float target_h);
+
     [[nodiscard]] VkBuffer out_vertex_buffer(int slot) const noexcept { return out_buf_[slot & 1]; }
     // Per output vertex object motion (two packed half-float words), written when dispatched with motion.
     [[nodiscard]] VkDeviceAddress out_motion_address(int slot) const noexcept { return motion_addr_[slot & 1]; }
@@ -75,6 +92,8 @@ private:
 
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
+    VkPipelineLayout plane_layout_ = VK_NULL_HANDLE;
+    VkPipeline plane_pipe_ = VK_NULL_HANDLE;
     VkBuffer out_buf_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
     VmaAllocation out_alloc_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceAddress out_addr_[kOutSlots]{0, 0};

@@ -27,6 +27,7 @@ SHADERS = [
     ("kSunShadowFragSpv", "sun_shadow.frag"),
     ("kRtShadowsCompSpv", "rt_shadows.comp"),
     ("kPlaceV2CompSpv", "place_v2.comp"),
+    ("kWaterPlaneCompSpv", "water_plane.comp"),
     ("kGtaoCompSpv", "gtao.comp"),
     ("kGtaoDenoiseCompSpv", "gtao_denoise.comp"),
     ("kVolumetricFogCompSpv", "volumetric_fog.comp"),

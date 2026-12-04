@@ -4842,7 +4842,8 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     }
 
     const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft,
-                                         VkDeviceAddress water_params_addr, bool reflection_replay) {
+                                         VkDeviceAddress water_params_addr, bool reflection_replay,
+                                         VkDeviceAddress mirror_addr = 0u) {
         VkDeviceAddress params_addr = 0;
         const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through;
         const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : 0.0f;
@@ -4883,7 +4884,10 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             first_vertex = rb.v_offset;
         }
         vk::DrawPush push{params_addr, 0u};
-        if (rb.use_gpu_raw && obj_motion_pass_ && !reflection_replay) {
+        if (mirror_addr != 0u) {
+            push.motion_on = 2u;
+            push.motion_addr = mirror_addr;
+        } else if (rb.use_gpu_raw && obj_motion_pass_ && !reflection_replay) {
             push.motion_on = 1u;
             push.motion_addr = interpolator_.out_motion_address(placement_slot);
         }
@@ -4978,6 +4982,130 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     };
 
+    // Planar water mirror: the opaque 3D draws again, mirrored in the water plane, into a target as large as the
+    // water snapshot. The water samples it where the screen-space trace cannot see, e.g. treetops off the top of the
+    // screen when the camera looks down. The plane is the median height of the scene's open water.
+    bool planar_ready = false;
+    VkDeviceAddress planar_mirror_addr = 0;
+    const auto render_planar_reflection = [&] {
+        ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
+        if (!have_interp_view) return;
+        // The plane's height comes from the placed water triangles on the GPU (water_plane.comp): what the screen
+        // shows, whatever space each draw's vertices were captured in.
+        planar_ranges_.clear();
+        for (const auto &rb : blend_older_.batches) {
+            if (!rb.use_gpu_raw || rb.v_count == 0 || rb.setup.through || rb.setup.target != blend_older_.shown_addr)
+                continue;
+            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (cls != MaterialClass::Water && cls != MaterialClass::ShallowWater) continue;
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) continue;
+            planar_ranges_.push_back(rb.v_offset * 2u);
+            planar_ranges_.push_back(rb.v_count * 2u);
+        }
+        if (planar_ranges_.empty()) return;
+        const float *v = interp_view.data();
+        const float ux = v[4], uy = -v[5], uz = v[6]; // world up in the +Y-down view space of ge_draw_water.frag
+        const float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
+        if (ul < 1e-4f) return;
+        const float *pr = interp_light_in.proj;
+        vk::MirrorParams mirror{};
+        mirror.proj[0] = 1.0f / std::max(std::fabs(pr[0]), 1e-4f);
+        mirror.proj[1] = 1.0f / std::max(std::fabs(pr[5]), 1e-4f);
+        mirror.proj[2] = pr[10];
+        mirror.proj[3] = pr[14];
+        mirror.depth[0] = std::fabs(interp_light_in.vz_scale);
+        mirror.depth[1] = interp_light_in.vz_center;
+        mirror.plane[0] = ux / ul;
+        mirror.plane[1] = uy / ul;
+        mirror.plane[2] = uz / ul;
+        auto msl = recording_frame().params.allocate(sizeof(mirror), 16);
+        auto rsl = recording_frame().params.allocate(planar_ranges_.size() * sizeof(std::uint32_t), 16);
+        if (!msl.ptr || !rsl.ptr) return;
+        std::memcpy(msl.ptr, &mirror, sizeof(mirror));
+        std::memcpy(rsl.ptr, planar_ranges_.data(), planar_ranges_.size() * sizeof(std::uint32_t));
+        if (!interpolator_.dispatch_water_plane(recording_cmd(), placement_slot, rsl.address,
+                                                static_cast<std::uint32_t>(planar_ranges_.size() / 2u), msl.address,
+                                                static_cast<float>(blend_older_.width),
+                                                static_cast<float>(blend_older_.height)))
+            return;
+        planar_mirror_addr = msl.address;
+
+        const auto &bg = images.water_bg_color;
+        const std::uint32_t rw = bg.width, rh = bg.height;
+        if (images.water_planar_color.image == VK_NULL_HANDLE || images.water_planar_color.width != rw ||
+            images.water_planar_color.height != rh || images.water_planar_color.format != bg.format) {
+            retire_image(images.water_planar_color);
+            if (!images.water_planar_color.create(ctx_, &descriptors_, rw, rh, bg.format,
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                                  VK_IMAGE_ASPECT_COLOR_BIT)) return;
+        }
+        if (images.water_planar_depth.image == VK_NULL_HANDLE || images.water_planar_depth.width != rw ||
+            images.water_planar_depth.height != rh) {
+            retire_image(images.water_planar_depth);
+            if (!images.water_planar_depth.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                                  VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+        }
+        if (pass_hdr) {
+            if (images.water_replay_mat.image == VK_NULL_HANDLE) return;
+            // The reflection replay wrote it just before: order the two passes' writes.
+            vk::Context::cmd_transition_image(recording_cmd(), images.water_replay_mat.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        }
+        transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        transition_resource(images.water_planar_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        auto mirror_colors = color_atts;
+        mirror_colors[0].imageView = images.water_planar_color.view;
+        mirror_colors[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mirror_colors[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mirror_colors[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        if (pass_hdr) {
+            mirror_colors[1].imageView = images.water_replay_mat.view;
+            mirror_colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            mirror_colors[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
+        auto mirror_depth = depth_att;
+        mirror_depth.imageView = images.water_planar_depth.view;
+        mirror_depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mirror_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mirror_depth.clearValue.depthStencil = {1.0f, 0u};
+        auto mirror_pass = ri;
+        mirror_pass.colorAttachmentCount = pass_hdr ? 2u : 1u; // replay pipelines carry no object motion
+        mirror_pass.renderArea = {{0, 0}, {rw, rh}};
+        mirror_pass.pColorAttachments = mirror_colors.data();
+        mirror_pass.pDepthAttachment = &mirror_depth;
+        vkCmdBeginRendering(recording_cmd(), &mirror_pass);
+        VkViewport vp_mirror{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
+        vkCmdSetViewport(recording_cmd(), 0, 1, &vp_mirror);
+        interp_state.reset();
+        for (const auto &rb : blend_older_.batches) {
+            if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr || rb.setup.through ||
+                rb.setup.self_sampled || rb.setup.soft_billboard || rb.setup.is_additive_vfx) continue;
+            const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
+            // As the reflection replay: no sky dome or other untested layers. Where the mirror is empty the water
+            // keeps its own sky fallback, which weighs the sky physically instead of as a mirror hit.
+            if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) continue;
+            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater ||
+                cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
+                cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
+                continue;
+            draw_recorded_batch(rb, false, false, 0, true, msl.address);
+        }
+        vkCmdEndRendering(recording_cmd());
+        transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        transition_resource(images.water_planar_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        planar_ready = true;
+    };
+
     const auto finish_scene_lighting = [&] {
         ScopedTimer timer(time_draw_cpu, draw_cpu.lighting_ns);
         mark_pass(kGpuPostBegin);
@@ -5047,6 +5175,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                 if (!timed_water) mark_pass(kGpuWaterBegin);
                 interp_water_snapped = snapshot_water_bg(interp_rt_, pass_hdr);
                 if (interp_water_snapped) replay_reflection_scene(it + 1);
+                if (interp_water_snapped) render_planar_reflection();
                 if (!timed_water) mark_pass(kGpuWaterEnd);
                 timed_water = true;
                 color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -5078,6 +5207,12 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                                                           have_interp_view ? interp_view.data() : nullptr,
                                                           vp_w, vp_h, elapsed_sec,
                                                           images.water_bg_color.bindless_slot, images.water_bg_depth.bindless_slot);
+                        if (planar_ready) {
+                            wp.planar[0] = images.water_planar_color.bindless_slot;
+                            wp.planar[1] = images.water_planar_depth.bindless_slot;
+                            wp.planar[2] = 1u;
+                            wp.planar_mirror = planar_mirror_addr;
+                        }
                         std::memcpy(wslice.ptr, &wp, sizeof(wp));
                         interp_water_params = {&params, params.generation, wslice.address};
                         water_params_addr = wslice.address;

@@ -46,6 +46,16 @@ struct WaterFrameParams {
     float storm_night_mood;
     uint pad2;
     vec4 ripples[24];     // xy = world (x, z), z = age_sec, w = radius_cm
+    uvec4 planar;         // x = mirror colour slot, y = mirror depth slot, z = on
+    uvec2 planar_mirror;  // MirrorBuf address
+    uvec2 planar_pad;
+};
+
+// The planar mirror's parameters; water_plane.comp found the plane on the GPU when depth.z is 1.
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer MirrorBuf {
+    vec4 proj;
+    vec4 depth;
+    vec4 plane; // xyz = world up (+Y down view), w = the mirrored water height along it
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer WaterFrameBuf {
@@ -401,8 +411,29 @@ void main() {
         }
     }
 
+    // Planar mirror (the scene redrawn mirrored in this area's water plane): sees what the screen-space trace cannot,
+    // trees and cliffs off the top of the screen when the camera looks down. Only for water at the mirrored height.
+    // The mirror only gives a better reflection colour: how much of the surface shows (its alpha) stays as the trace
+    // and the sky set it, or the game's translucent marsh water turns into opaque slabs of mirrored sky.
+    float trace_conf = ssr_conf;
+    MirrorBuf mirror = MirrorBuf(wf.planar_mirror);
+    if (wf.planar.z != 0u && !cutout_puddle && mirror.depth.z > 0.5 &&
+        abs(dot(mirror.plane.xyz, P) - mirror.plane.w) < 60.0) {
+        vec2 puv = clamp(uv + (N_water.xy - U.xy) * 0.05, vec2(0.001), vec2(0.999));
+        float pd = textureLod(sampler2D(u_textures[wf.planar.y], u_samplers[wf.slots.w]), puv, 0.0).r;
+        if (pd < 0.99998) {
+            vec3 planar_col = srgb_to_linear(
+                textureLod(sampler2D(u_textures[wf.planar.x], u_samplers[wf.slots.w]), puv, 0.0).rgb);
+            // Weaker looking down, where water shows what lies under it more than what it reflects.
+            float planar_conf = (1.0 - smoothstep(12000.0, 18000.0, z_water)) *
+                                mix(0.35, 1.0, smoothstep(0.85, 0.45, ndotv));
+            ssr_col = mix(ssr_col, planar_col, planar_conf);
+            ssr_conf = max(ssr_conf, planar_conf);
+        }
+    }
+
     // Sky fallback for open water: the reflected ray's elevation picks between the area's horizon and zenith tint.
-    float sky_conf = 0.0;
+    float sky_conf = 0.0, sky_strength = 0.0;
     vec3 sky_lin = wf.sky_horizon.rgb;
     if (!cutout_puddle) {
         vec3 sky_ray = reflect(-V, normalize(mix(U, N_water, 0.12)));
@@ -411,10 +442,12 @@ void main() {
         // Physical (Schlick, water F0 = 0.02) strength: the sky shows on distant, grazing water and barely below
         // the camera, where the game's own water colour stays.
         float sky_fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
-        sky_conf = (1.0 - ssr_conf) * kSkyReflection * sky_fresnel * smoothstep(-0.05, 0.05, elevation);
+        sky_strength = kSkyReflection * sky_fresnel * smoothstep(-0.05, 0.05, elevation);
+        sky_conf = (1.0 - ssr_conf) * sky_strength;
     }
     vec3 reflected = (ssr_col * fresnel * ssr_conf + sky_lin * sky_conf) / max(fresnel * ssr_conf + sky_conf, 1e-4);
     float reflection_weight = clamp(fresnel * ssr_conf + sky_conf, 0.0, 0.82);
+    float coverage_weight = clamp(fresnel * trace_conf + (1.0 - trace_conf) * sky_strength, 0.0, 0.82);
 
     if (cutout_puddle) {
         // Inside an alpha-cutout puddle hole: blend dynamic SSR reflections (hunter, monsters, pillars) + 3D ripples
@@ -469,7 +502,7 @@ void main() {
     // In stormy/night weather (e.g. Jungle Night ocean where va <= 0.53 exposes a bright tropical turquoise seabed),
     // increase water turbidity smoothly across the water body so the murky stormy ocean covers the bright seabed!
     float water_presence = smoothstep(0.06, 0.30, shore_alpha);
-    float out_alpha = mix(shore_alpha, 1.0, clamp(reflection_weight * 0.85 + ripple_crest * 0.65, 0.0, 1.0) * water_presence);
+    float out_alpha = mix(shore_alpha, 1.0, clamp(coverage_weight * 0.85 + ripple_crest * 0.65, 0.0, 1.0) * water_presence);
     if (wf.storm_night_mood > 0.01) {
         out_alpha = mix(out_alpha, 0.94, wf.storm_night_mood * 0.85 * water_presence);
     }

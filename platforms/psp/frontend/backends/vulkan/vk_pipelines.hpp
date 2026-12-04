@@ -28,7 +28,7 @@ struct alignas(16) DrawParams {
 };
 static_assert(sizeof(DrawParams) == 128);
 
-// Matches GLSL WaterFrameParams in ge_draw_water.frag (608 bytes, scalar layout).
+// Matches GLSL WaterFrameParams in ge_draw_water.frag (640 bytes, scalar layout).
 struct alignas(16) WaterFrameParams {
     float inv_view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float proj_info[4]{1.0f, 1.0f, -1.0f, -60.0f};
@@ -45,8 +45,11 @@ struct alignas(16) WaterFrameParams {
     float storm_night_mood{0.0f};
     std::uint32_t pad{0u};
     float ripples[24][4]{};
+    std::uint32_t planar[4]{0u, 0u, 0u, 0u}; // mirror colour slot, depth slot, on, unused
+    VkDeviceAddress planar_mirror{0};        // MirrorParams, whose plane water_plane.comp fills on the GPU
+    std::uint32_t planar_pad[2]{};
 };
-static_assert(sizeof(WaterFrameParams) == 608);
+static_assert(sizeof(WaterFrameParams) == 640);
 
 struct PresentPush {
     float uv_max[2]{1.0f, 1.0f};
@@ -68,9 +71,17 @@ struct DrawPush {
     VkDeviceAddress params_addr{0};
     std::uint32_t draw_idx{0};
     std::uint32_t motion_on{0};
-    VkDeviceAddress motion_addr{0}; // per-vertex object motion from place_v2, read when motion_on != 0
+    VkDeviceAddress motion_addr{0}; // motion_on 1: per-vertex object motion from place_v2; 2: MirrorParams
 };
 static_assert(sizeof(DrawPush) == 24);
+
+// Matches GLSL MirrorBuf in ge_draw.vert: the planar water reflection pass mirrors each placed vertex in eye space.
+struct alignas(16) MirrorParams {
+    float proj[4]{};  // 1/P00, 1/P11, P10, P14 of the game's projection
+    float depth[4]{}; // |GE depth scale|, GE depth centre, unused, unused
+    float plane[4]{}; // world up in +Y-down view space, w = water height along it
+};
+static_assert(sizeof(MirrorParams) == 48);
 
 // Key for GE pipeline lookup. With EDS3 enabled, blend/mask fields are zeroed so at most ~12 pipelines exist total.
 struct GePipelineKey {

@@ -513,6 +513,7 @@ bool Context::init(SDL_Window *win) {
 
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
     f2.features.depthClamp = avail_f2.features.depthClamp;
+    f2.features.shaderClipDistance = avail_f2.features.shaderClipDistance; // planar water mirror
     f2.features.samplerAnisotropy = avail_f2.features.samplerAnisotropy;
     f2.features.textureCompressionBC = avail_f2.features.textureCompressionBC;
     f2.features.independentBlend = avail_f2.features.independentBlend;

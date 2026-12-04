@@ -265,10 +265,11 @@ struct DisplayScratch {
     VkImageResource soft_depth_copy, water_bg_color, water_bg_depth, water_replay_mat;
     VkImageResource hdr_color, mat_id;
     VkImageResource obj_motion; // native FSR pass: eye-space object displacement to the previous frame
+    VkImageResource water_planar_color, water_planar_depth; // the scene mirrored in the water plane (half res)
 
     auto images() noexcept {
         return std::array{&soft_depth_copy, &water_bg_color, &water_bg_depth, &water_replay_mat,
-                          &hdr_color, &mat_id, &obj_motion};
+                          &hdr_color, &mat_id, &obj_motion, &water_planar_color, &water_planar_depth};
     }
 };
 
@@ -1120,6 +1121,7 @@ private:
     std::uint64_t native_pair_prior_scene_{};
     float native_back_ = 0.0f;                     // the last native frame's blend weight toward the previous scene
     unsigned pace_pair_eligible_ = 0, pace_pair_matched_ = 0, pace_pair_vertex_ = 0, pace_pair_late_ = 0;
+    std::vector<std::uint32_t> planar_ranges_; // scratch: placed vertex ranges of the open water, for the mirror plane
     std::vector<std::pair<std::uint32_t, PreparedDraw>> native_pair_results_; // draw index, partner fields
     std::chrono::steady_clock::time_point native_pair_launched_{}, native_pair_deferred_{};
     std::future<std::uint64_t> native_pair_job_; // last: waits for the job before the members it reads go

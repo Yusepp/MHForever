@@ -1,0 +1,135 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+// Finds the height of the open water the screen shows most of, for the planar water mirror. Reads the placed water
+// triangles (as the GE vertex shader sees them), keeps the level ones, and builds a histogram of their heights along
+// world up weighted by screen area; the peak bin, refined by the mean of its neighbourhood, is the mirror plane.
+// One workgroup: the water of a frame is a few thousand triangles at most.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuVertexOut {
+    float x, y, z, inv_w;
+    float u, v;
+    uint color_rgba;
+    uint spec_rgba;
+    float fog;
+    uint normal_oct;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PlacedBuf {
+    GpuVertexOut items[];
+};
+
+// First placed vertex and placed vertex count of each water batch.
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer RangeBuf {
+    uvec2 items[];
+};
+
+// Matches MirrorParams: the CPU fills proj and plane.xyz, this pass plane.w and depth.z (1 = found).
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer MirrorBuf {
+    vec4 proj;
+    vec4 depth;
+    vec4 plane;
+};
+
+layout(push_constant) uniform WaterPlanePush {
+    PlacedBuf placed;
+    RangeBuf ranges;
+    MirrorBuf mirror;
+    uint range_count;
+    float target_w;
+    float target_h;
+} pc;
+
+const uint kBins = 256u;
+const float kBinCm = 32.0;
+const float kLowCm = -4096.0; // heights relative to the camera, in [kLowCm, kLowCm + kBins * kBinCm)
+
+shared uint s_hist[kBins];
+shared float s_w[256];
+shared float s_wh[256];
+shared uint s_peak;
+
+vec3 eye_of(GpuVertexOut v, vec2 proj_xy) {
+    float w = 1.0 / v.inv_w;
+    vec2 ndc = vec2(v.x / pc.target_w, v.y / pc.target_h) * 2.0 - 1.0;
+    return vec3(ndc * w * proj_xy, -w);
+}
+
+// Height and screen weight of a placed triangle; weight 0 when it is culled, clipped away or not level.
+vec2 level_triangle(uint first, vec3 up, vec2 proj_xy) {
+    GpuVertexOut a = pc.placed.items[first], b = pc.placed.items[first + 1u], c = pc.placed.items[first + 2u];
+    if (a.inv_w <= 0.0 || b.inv_w <= 0.0 || c.inv_w <= 0.0) return vec2(0.0);
+    float screen = 0.5 * abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+    if (screen < 0.25) return vec2(0.0);
+    vec3 ea = eye_of(a, proj_xy), eb = eye_of(b, proj_xy), ec = eye_of(c, proj_xy);
+    vec3 n = cross(eb - ea, ec - ea);
+    float len = length(n);
+    if (len <= 0.0 || abs(dot(n, up)) < 0.995 * len) return vec2(0.0);
+    return vec2(dot(up, ea + eb + ec) / 3.0, min(screen, 4096.0));
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    s_hist[t] = 0u;
+    barrier();
+
+    vec3 up = pc.mirror.plane.xyz;
+    vec2 proj_xy = pc.mirror.proj.xy;
+    for (uint r = 0u; r < pc.range_count; ++r) {
+        uvec2 range = pc.ranges.items[r];
+        // place_v2 writes 6 vertices per input triangle; the first 3 are the triangle, or its clipped first part.
+        for (uint tri = t; tri * 6u + 2u < range.y; tri += 256u) {
+            vec2 hw = level_triangle(range.x + tri * 6u, up, proj_xy);
+            float bin = floor((hw.x - kLowCm) / kBinCm);
+            if (hw.y > 0.0 && bin >= 0.0 && bin < float(kBins)) atomicAdd(s_hist[uint(bin)], uint(hw.y + 0.5));
+        }
+    }
+    barrier();
+
+    if (t == 0u) {
+        uint best = 0u, best_w = 0u;
+        for (uint i = 0u; i < kBins; ++i) {
+            if (s_hist[i] > best_w) {
+                best_w = s_hist[i];
+                best = i;
+            }
+        }
+        s_peak = best_w >= 64u ? best : 0xFFFFFFFFu;
+    }
+    barrier();
+    if (s_peak == 0xFFFFFFFFu) {
+        if (t == 0u) pc.mirror.depth.z = 0.0;
+        return;
+    }
+
+    // The mean height within a bin of the peak.
+    float lo = kLowCm + (float(s_peak) - 1.0) * kBinCm, hi = lo + 3.0 * kBinCm;
+    float sw = 0.0, swh = 0.0;
+    for (uint r = 0u; r < pc.range_count; ++r) {
+        uvec2 range = pc.ranges.items[r];
+        for (uint tri = t; tri * 6u + 2u < range.y; tri += 256u) {
+            vec2 hw = level_triangle(range.x + tri * 6u, up, proj_xy);
+            if (hw.y > 0.0 && hw.x >= lo && hw.x < hi) {
+                sw += hw.y;
+                swh += hw.y * hw.x;
+            }
+        }
+    }
+    s_w[t] = sw;
+    s_wh[t] = swh;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (t < stride) {
+            s_w[t] += s_w[t + stride];
+            s_wh[t] += s_wh[t + stride];
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        pc.mirror.plane.w = s_w[0] > 0.0 ? s_wh[0] / s_w[0] : kLowCm + (float(s_peak) + 0.5) * kBinCm;
+        pc.mirror.depth.z = 1.0;
+    }
+}
