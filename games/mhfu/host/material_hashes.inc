@@ -33,15 +33,16 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     // Layer 1 (base scrolling water surface sheets):
     //   0xe16eeb4e = Swamp Area 5 (also Desert Area 6) scrolling water sheet (du=+0.002/frame)
     //   0x2d57be4a = Swamp Base / Area 6 scrolling water sheet (du=+0.002/frame)
-    //   0xafee83f1 = Swamp Area 6 rain-slicked mud & puddle floor tiles
     //   0x9fb226a7 = Swamp Cave (Areas 3, 7, 9) translucent underground water pools (Z_WRITE=OFF)
     //   0x0df1f49d, 0xd6abf5df, 0xfbe666eb = Swamp poison/marsh pools
-    for (std::uint32_t h : {0xe16eeb4eu, 0x2d57be4au, 0xafee83f1u, 0x9fb226a7u, 0x0df1f49du, 0xd6abf5dfu, 0xfbe666ebu}) {
+    for (std::uint32_t h : {0xe16eeb4eu, 0x2d57be4au, 0x9fb226a7u, 0x0df1f49du, 0xd6abf5dfu, 0xfbe666ebu}) {
         add_data(h, MC::ShallowWater);
     }
     //   0x87d43481 = Swamp Cave (Areas 3, 7) perforated rock floor whose alpha-cutout holes expose planar puddles
     //   0x9dd56203 = Swamp Cave (Area 9) perforated rock floor whose alpha-cutout holes expose planar puddles
-    for (std::uint32_t h : {0x87d43481u, 0x9dd56203u}) {
+    //   0xafee83f1 = Swamp Area 6 mud & puddle floor decal: mostly opaque wet mud, so as ShallowWater the whole tile
+    //                became a white mirror; as a cutout it keeps the mud and reflects the hunter and monsters only
+    for (std::uint32_t h : {0x87d43481u, 0x9dd56203u, 0xafee83f1u}) {
         add_data(h, MC::CutoutPuddle);
     }
     // Layer 2 (8-frame additive caustic/sparkle atlas strips, du=+0.125/frame; gated on additive blend in VkBackend):
