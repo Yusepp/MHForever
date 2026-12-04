@@ -1987,6 +1987,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         if (froxel_dispatched) {
             std::memcpy(slots[kPassComposite].ground_fog_info, ground_info, sizeof(ground_info));
             std::memcpy(slots[kPassComposite].ground_hf_info, hf_info, sizeof(hf_info));
+            slots[kPassComposite].mist_motion[0] = std::clamp(elapsed_sec - froxel_.fluid_step_sec(), 0.0f, 0.1f);
             static const bool s_log_fog = [] {
                 const char *v = std::getenv("MHF_VK_PROFILE");
                 return v != nullptr && v[0] == '1';

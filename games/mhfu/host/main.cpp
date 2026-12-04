@@ -1349,7 +1349,9 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
                     g_area_height_cache.state[idx] = 1u;
                     dirty = true;
                 } else {
+                    g_area_height_cache.heights[idx] = mhf::psp::GroundHeightField::kVoidHeight;
                     g_area_height_cache.state[idx] = 2u;
+                    dirty = true;
                 }
                 ++probed;
             }

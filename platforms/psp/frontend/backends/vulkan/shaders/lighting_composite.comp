@@ -62,6 +62,7 @@ struct LightingParams {
     vec4 mist_tint;        // rgb = multiplicative mist tint, w = mist_enabled (1.0 or 0.0)
     vec4 ground_hf_info;   // x = hf_origin_x, y = hf_origin_z, z = hf_cell_size, w = hf_grid_n (64.0 or 0.0)
     vec4 snow_grid_info;   // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
+    vec4 mist_motion;      // x = seconds since the ground-mist fluid last stepped
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -206,7 +207,9 @@ vec3 linear_to_srgb(vec3 c) {
     return clamp(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * a, vec3(0.0), vec3(1.0));
 }
 
-float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info) {
+// void_frac: share of the surrounding cells probed as having no walkable ground (off the map, cliffs, deep water).
+float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info, out float void_frac) {
+    void_frac = 0.0;
     if (hf_info.w < 1.5) return basin_y;
     int n = int(hf_info.w);
     vec2 cell = (wxz - hf_info.xy) / hf_info.z - vec2(0.5);
@@ -221,6 +224,7 @@ float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info) {
     float h10 = texelFetch(u_ground_height, c10, 0).r;
     float h01 = texelFetch(u_ground_height, c01, 0).r;
     float h11 = texelFetch(u_ground_height, c11, 0).r;
+    void_frac = 0.25 * (float(h00 < -9200.0) + float(h10 < -9200.0) + float(h01 < -9200.0) + float(h11 < -9200.0));
     float w00 = (h00 > -8000.0) ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
     float w10 = (h10 > -8000.0) ? f.x * (1.0 - f.y) : 0.0;
     float w01 = (h01 > -8000.0) ? (1.0 - f.x) * f.y : 0.0;
@@ -719,9 +723,9 @@ void main() {
 
             vec3 fog_lin = srgb_to_linear_hdr(p.fog_color.rgb) * p.mist_tint.rgb;
             vec3 scat_lin = srgb_to_linear_hdr(p.scatter_color.rgb) * p.mist_tint.rgb;
-            vec3 mist_shadow = fog_lin * 0.55;
-            vec3 mist_crest  = mix(fog_lin * 1.95 + vec3(0.16, 0.20, 0.24) * p.mist_tint.rgb,
-                                   fog_lin * 2.40 + vec3(0.28, 0.32, 0.36) * p.mist_tint.rgb, surge);
+            // Close to the fog colour: in rain the fog is already pale, and anything brighter reads as snow.
+            vec3 mist_shadow = fog_lin * 0.70;
+            vec3 mist_crest  = mix(fog_lin * 1.05, fog_lin * 1.15, surge);
 
             float rt_sun = 1.0;
             if (p.shadow_info.z != 0u && !is_cave) {
@@ -733,15 +737,16 @@ void main() {
             // Resolve world-locked terrain floor via 2-step fixed-point lookup into the cached 64x64 heightfield.
             float floor_y = basin_y;
             float cliff_fade = 1.0;
+            float void_frac = 0.0;
             if (p.ground_hf_info.w > 1.5) {
                 float t0 = (basin_y - cam_w.y) / ray_w.y;
                 if (t0 > 20.0 && t0 < 4800.0) {
                     vec2 xz0 = (cam_w + ray_w * min(t0, max_t)).xz;
-                    float hy0 = sample_ground_height(xz0, basin_y, p.ground_hf_info);
+                    float hy0 = sample_ground_height(xz0, basin_y, p.ground_hf_info, void_frac);
                     float t1 = (hy0 - cam_w.y) / ray_w.y;
                     if (t1 > 20.0 && t1 < 4800.0) {
                         vec2 xz1 = (cam_w + ray_w * min(t1, max_t)).xz;
-                        floor_y = sample_ground_height(xz1, basin_y, p.ground_hf_info);
+                        floor_y = sample_ground_height(xz1, basin_y, p.ground_hf_info, void_frac);
                     } else {
                         floor_y = hy0;
                     }
@@ -750,6 +755,10 @@ void main() {
                 }
             }
             dens_scale *= cliff_fade;
+            // Mist lies on land: none past the map's edge (cells probed without ground) or over lakes and pools.
+            dens_scale *= 1.0 - void_frac;
+            uint mist_mat = texelFetch(u_mat_id, clamp(ip, ivec2(0), textureSize(u_mat_id, 0) - ivec2(1)), 0).r & 0xFu;
+            if (!is_sky && (mist_mat == 1u || mist_mat == 2u)) dens_scale = 0.0;
 
             // Vary the crest gently across the basin using a stationary world-space sample.
             float inv_ray_y = 1.0 / ray_w.y;
@@ -793,8 +802,11 @@ void main() {
                 float in_sim = 0.0;
                 if (fuv.x > 0.004 && fuv.x < 0.996 && fuv.y > 0.004 && fuv.y < 0.996) {
                     vec2 edge = min(fuv, 1.0 - fuv);
-                    in_sim = smoothstep(0.004, 0.06, min(edge.x, edge.y));
+                    in_sim = smoothstep(0.004, 0.20, min(edge.x, edge.y)); // ~6 m fade: no straight box edge
                     vec4 fl = texture(u_ground_fluid, fuv);
+                    // The fluid steps once per game frame: between steps, carry the field along its own velocity
+                    // (texels/s) so the mist moves smoothly at any frame rate.
+                    fl = texture(u_ground_fluid, fuv - fl.rg * (clamp(p.mist_motion.x, 0.0, 0.1) / 256.0));
                     sim_vel  = fl.rg * in_sim;
                     sim_d    = fl.b;
                     sim_vort = clamp(fl.a * 0.16, 0.0, 0.85) * in_sim;
@@ -811,10 +823,12 @@ void main() {
                 float smoke_d = mix(far_d, sim_d * (0.78 + 0.45 * detail), in_sim);
 
                 // Fur-shell heightfield slicing: piled-up vortex crests reach higher shells, parted wakes stay clear!
-                float shell_thresh = mix(0.10, 0.05, surge) + lf * 0.48 - sim_vort * 0.28;
-                float shell_w = smoothstep(shell_thresh, shell_thresh + 0.24, smoke_d);
+                // High enough that only the denser parts of the field are mist: wisps with clear gaps, not a sheet.
+                float shell_thresh = mix(0.42, 0.36, surge) + lf * 0.30 - sim_vort * 0.28;
+                // Wide, noise-broken edge so the mist fades out softly instead of ending in a crisp outline.
+                float shell_w = smoothstep(shell_thresh - 0.12, shell_thresh + 0.45, smoke_d) * mix(0.45, 1.0, detail);
 
-                float alpha = clamp(shell_w * env_w * dens_scale * (1.0 - lf * 0.28), 0.0, 0.62);
+                float alpha = clamp(shell_w * env_w * dens_scale * (1.0 - lf * 0.28), 0.0, 0.16);
                 if (alpha > 0.002) {
                     // Lit curling vortex tops + moody mud-hugging undersides!
                     float lit = clamp(0.28 + 0.72 * lf * (0.50 + 0.50 * rt_sun) + sim_vort * 0.40, 0.0, 1.35);
@@ -822,7 +836,7 @@ void main() {
                               + scat_lin * (rt_sun * lf * p.scatter_color.a * 0.35);
                     g_scatter += g_trans * lcol * alpha;
                     g_trans *= (1.0 - alpha);
-                    if (g_trans < 0.14) break;
+                    if (g_trans < 0.55) break; // a veil: the ground always shows through
                 }
             }
             }

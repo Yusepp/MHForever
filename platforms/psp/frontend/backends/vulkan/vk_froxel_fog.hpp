@@ -77,6 +77,7 @@ public:
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout);
     void shutdown(const Context &ctx);
 
+    [[nodiscard]] float fluid_step_sec() const noexcept { return fluid_step_sec_; }
     [[nodiscard]] bool ready() const noexcept {
         return inject_pipe_ != VK_NULL_HANDLE && integrate_pipe_ != VK_NULL_HANDLE &&
                advect_pipe_ != VK_NULL_HANDLE && vort_div_pipe_ != VK_NULL_HANDLE &&
@@ -200,6 +201,7 @@ private:
     float last_cam_world_[3]{};
     int fluid_cell_origin_[2]{0, 0};
     std::uint64_t last_fluid_frame_idx_ = ~0ull;
+    float fluid_step_sec_ = 0.0f; // render clock of the last fluid step
     FogActor prev_actors_[kMaxActors]{};
     std::uint32_t prev_actor_count_ = 0u;
 };

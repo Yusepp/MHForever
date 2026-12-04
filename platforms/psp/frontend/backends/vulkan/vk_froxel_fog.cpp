@@ -480,7 +480,8 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         zone_floor_y_ = target_floor_y;
         zone_floor_valid_ = true;
         zone_floor_frames_ = 1u;
-    } else if (ground_area == 0 && primary_idx >= 0) {
+    } else if (primary_idx >= 0) {
+        // Also in known areas: the mist's base height must not follow the hunter up and down, or all mist moves.
         if (zone_floor_frames_ < 10u) {
             zone_floor_y_ = zone_floor_y_ * 0.65f + target_floor_y * 0.35f;
             ++zone_floor_frames_;
@@ -520,6 +521,7 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
 
         const float dt = 1.0f / 30.0f;
         last_fluid_frame_idx_ = frame_idx;
+        fluid_step_sec_ = elapsed_sec;
 
         const int fcur = fluid_ping_;
         const int fprev = 1 - fluid_ping_;

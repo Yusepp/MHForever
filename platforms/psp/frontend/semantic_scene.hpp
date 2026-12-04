@@ -69,7 +69,8 @@ struct GroundMistProfile {
 
 struct GroundHeightField {
     static constexpr std::uint32_t kSize = 64u;
-    static constexpr float kInvalidHeight = -9000.0f;
+    static constexpr float kInvalidHeight = -9000.0f; // not probed yet
+    static constexpr float kVoidHeight = -9500.0f;    // probed: no walkable ground (off the map, cliff, deep water)
     float origin_x = 0.0f;
     float origin_z = 0.0f;
     float cell_size = 150.0f; // 64 * 150 = 9600 cm (96m x 96m)
