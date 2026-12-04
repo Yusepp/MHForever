@@ -579,7 +579,10 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
 
 void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> vertices, vk::ShadowVertex *out,
                                             const NativeRenderSample &native) const {
-    if (native_back_ <= 0.0f || native_pair_scene_ == 0u) return;
+    // Some draws (characters drawn with the camera folded into their world matrix) give their "world" positions in
+    // eye space; draw.view takes them to eye space either way. So every caster goes through its draw's view and the
+    // camera, blended or not: left as captured, those shadows fall near the origin and vanish on unblended frames.
+    const bool blend = native_back_ > 0.0f && native_pair_scene_ != 0u;
     const auto &scene = blend_older_;
     const bool prior = native_prior_ready();
     const float back = native_back_;
@@ -617,14 +620,14 @@ void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> ve
     std::uint32_t cached_draw = UINT32_MAX;
     interpolation::Matrix m;
     const auto blend_transform = [&](const ShadowSource &source, const PreparedDraw &pd,
-                                     const interpolation::DrawSummary &draw) {
+                                     const interpolation::DrawSummary &draw) -> bool {
         if (cached_draw != source.draw) {
             interpolation::Matrix eye;
             if (pd.has_rigid) eye = interpolation::multiply(interpolation::rigid_at(pd.rm, back), draw.view);
             else if (pd.has_inv_world_old)
                 eye = interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, back),
                                               pd.inv_world_old);
-            else return;
+            else return false;
             m = interpolation::multiply(to_world, eye);
             cached_draw = source.draw;
         }
@@ -633,15 +636,35 @@ void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> ve
             const float p[3]{v.x, v.y, v.z};
             set(i, v, place(m, p));
         }
+        return true;
+    };
+    // Unblended: the newest scene's own placement.
+    std::uint32_t settled_draw = UINT32_MAX;
+    interpolation::Matrix settled;
+    const auto settle = [&](const ShadowSource &source, const interpolation::DrawSummary &draw) {
+        if (settled_draw != source.draw) {
+            settled = interpolation::multiply(to_world, draw.view);
+            settled_draw = source.draw;
+        }
+        for (auto i = source.begin; i < source.end; ++i) {
+            const auto &v = vertices[i];
+            const float p[3]{v.x, v.y, v.z};
+            set(i, v, place(settled, p));
+        }
     };
     std::uint64_t traced_object = 0;
     unsigned traced = 0;
     for (const auto &source : scene.shadow_sources) {
-        if (source.draw >= prepared_draws_.size() || source.end > vertices.size()) continue;
-        const auto &pd = prepared_draws_[source.draw];
-        if (!pd.active || !pd.has_partner) continue;
+        if (source.draw >= scene.summaries.size() || source.end > vertices.size()) continue;
         const auto &draw = scene.summaries[source.draw];
-        if (!blend_vertices(source, pd, draw)) blend_transform(source, pd, draw);
+        if (!blend || source.draw >= prepared_draws_.size() || !prepared_draws_[source.draw].active ||
+            !prepared_draws_[source.draw].has_partner ||
+            (!blend_vertices(source, prepared_draws_[source.draw], draw) &&
+             !blend_transform(source, prepared_draws_[source.draw], draw))) {
+            settle(source, draw);
+            continue;
+        }
+        const auto &pd = prepared_draws_[source.draw];
         if (native_actor_motion_trace_ && pd.unique_skin && traced < 24u && draw.key_hash != traced_object) {
             traced_object = draw.key_hash;
             ++traced;
