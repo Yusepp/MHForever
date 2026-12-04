@@ -323,9 +323,12 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
         return false;
     }
 
-    // Create motion_vectors.comp compute pipeline + descriptor set (set 0 = bindless, set 1 = rg16f storage image).
-    VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
+    // Create motion_vectors.comp compute pipeline + descriptor set (set 0 = bindless, set 1 = rg16f motion vectors and
+    // r8 reactive storage images).
+    const VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &mv_set_layout_) != VK_SUCCESS) {
         shutdown(ctx);
         return false;
@@ -353,7 +356,7 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
         shutdown(ctx);
         return false;
     }
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &ps};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &mv_pool_) != VK_SUCCESS) {
         shutdown(ctx);
@@ -376,6 +379,15 @@ void VkUpscaler::destroy_mv_image(const Context &ctx) {
         vmaDestroyImage(ctx.allocator, mv_image_, mv_alloc_);
         mv_image_ = VK_NULL_HANDLE;
         mv_alloc_ = VK_NULL_HANDLE;
+    }
+    if (reactive_view_ != VK_NULL_HANDLE) {
+        vkDestroyImageView(ctx.device, reactive_view_, nullptr);
+        reactive_view_ = VK_NULL_HANDLE;
+    }
+    if (reactive_image_ != VK_NULL_HANDLE) {
+        vmaDestroyImage(ctx.allocator, reactive_image_, reactive_alloc_);
+        reactive_image_ = VK_NULL_HANDLE;
+        reactive_alloc_ = VK_NULL_HANDLE;
     }
     mv_w_ = mv_h_ = 0;
     mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -410,11 +422,25 @@ bool VkUpscaler::ensure_mv_image(const Context &ctx, std::uint32_t w, std::uint3
         destroy_mv_image(ctx);
         return false;
     }
+    ici.format = ivci.format = VK_FORMAT_R8_UNORM;
+    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &reactive_image_, &reactive_alloc_, nullptr) != VK_SUCCESS) {
+        destroy_mv_image(ctx);
+        return false;
+    }
+    ivci.image = reactive_image_;
+    if (vkCreateImageView(ctx.device, &ivci, nullptr, &reactive_view_) != VK_SUCCESS) {
+        destroy_mv_image(ctx);
+        return false;
+    }
 
-    VkDescriptorImageInfo ii{VK_NULL_HANDLE, mv_view_, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_set_, 0, 0, 1,
-                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii, nullptr, nullptr};
-    vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
+    const VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, mv_view_, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, reactive_view_, VK_IMAGE_LAYOUT_GENERAL}};
+    const VkWriteDescriptorSet wds[2] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_set_, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[0],
+         nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_set_, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[1],
+         nullptr, nullptr}};
+    vkUpdateDescriptorSets(ctx.device, 2, wds, 0, nullptr);
     mv_w_ = w;
     mv_h_ = h;
     mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -431,19 +457,23 @@ bool VkUpscaler::dispatch_motion_vectors(VkCommandBuffer cmd, const Context &ctx
 
     std::memcpy(params_cpu_ptr, &params, sizeof(params));
 
-    Context::cmd_transition_image(cmd, mv_image_, VK_IMAGE_ASPECT_COLOR_BIT,
-                                  mv_layout_, VK_IMAGE_LAYOUT_GENERAL,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    for (VkImage image : {mv_image_, reactive_image_}) {
+        Context::cmd_transition_image(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      mv_layout_, VK_IMAGE_LAYOUT_GENERAL,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_pipe_);
     VkDescriptorSet sets[2] = {bindless_set, mv_set_};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_pipe_layout_, 0, 2, sets, 0, nullptr);
     vkCmdPushConstants(cmd, mv_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress), &params_bda);
     vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
-    Context::cmd_transition_image(cmd, mv_image_, VK_IMAGE_ASPECT_COLOR_BIT,
-                                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    for (VkImage image : {mv_image_, reactive_image_}) {
+        Context::cmd_transition_image(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
     mv_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     return true;
 }
@@ -789,6 +819,9 @@ bool VkUpscaler::dispatch_dlss(const UpscalerDispatchInput &in) {
     NgxResourceVK motion = resource(in.motion_vectors, in.motion_format, VK_IMAGE_ASPECT_COLOR_BIT, in.render_w, in.render_h,
                                     false);
     NgxResourceVK output = resource(in.output, in.output_format, VK_IMAGE_ASPECT_COLOR_BIT, in.display_w, in.display_h, true);
+    NgxResourceVK reactive{};
+    if (in.reactive != VK_NULL_HANDLE)
+        reactive = resource(in.reactive, in.reactive_format, VK_IMAGE_ASPECT_COLOR_BIT, in.render_w, in.render_h, false);
     if (!color.resource.image_view.image_view || !depth.resource.image_view.image_view ||
         !motion.resource.image_view.image_view || !output.resource.image_view.image_view) {
         return false;
@@ -801,6 +834,9 @@ bool VkUpscaler::dispatch_dlss(const UpscalerDispatchInput &in) {
     set_ptr(ngx_params_, "Depth", &depth);
     set_ptr(ngx_params_, "MotionVectors", &motion);
     set_ptr(ngx_params_, "Output", &output);
+    // NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask: where DLSS should favour this frame's colour.
+    set_ptr(ngx_params_, "DLSS.Input.Bias.Current.Color.Mask",
+            reactive.resource.image_view.image_view ? &reactive : nullptr);
     set_f(ngx_params_, "Jitter.Offset.X", in.jitter_x);
     set_f(ngx_params_, "Jitter.Offset.Y", in.jitter_y);
     set_f(ngx_params_, "MV.Scale.X", in.mv_scale_x);
@@ -910,6 +946,13 @@ bool VkUpscaler::dispatch(const UpscalerDispatchInput &in) {
     dd.output = ffxApiGetResourceVK(reinterpret_cast<void *>(in.output),
                                     ffxApiGetImageResourceDescriptionVK(in.output, out_ci, 0),
                                     FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (in.reactive != VK_NULL_HANDLE) {
+        const auto reactive_ci = make_img_ci(in.reactive_format, in.render_w, in.render_h,
+                                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        dd.reactive = ffxApiGetResourceVK(reinterpret_cast<void *>(in.reactive),
+                                          ffxApiGetImageResourceDescriptionVK(in.reactive, reactive_ci, 0),
+                                          FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    }
     dd.jitterOffset = {in.jitter_x, in.jitter_y};
     dd.motionVectorScale = {in.mv_scale_x, in.mv_scale_y};
     dd.renderSize = {in.render_w, in.render_h};

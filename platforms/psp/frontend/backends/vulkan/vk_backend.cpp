@@ -1067,7 +1067,21 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                        (clear ? 32u : 0u) | (textured ? 64u : 0u) | (fog ? 128u : 0u) | (zrange ? 256u : 0u) |
                        (setup.is_skinned ? 2048u : 0u);
     apply_draw_fx_bits(dp, is_soft_particle, setup.is_killcam, R(kBlendMode));
-    dp.alpha_bits = alpha_test ? (R(kAlphaTest) & 0xFFFFFFu) : 1u;
+    // Reactive weight for the upscaler (ge_draw.frag): effects whose look changes without moving keep less history.
+    // Additive effects (fire, sparks, glints) cover by their colour, blended ones (smoke, dust, rain, haze) by alpha,
+    // water by a flat share for its animated surface and reflections.
+    std::uint32_t reactive = 0u;
+    if (hdr_3d && !clear && !setup.through) {
+        const auto cls = static_cast<MaterialClass>(setup.material_id);
+        const bool overlay = (R(kAlphaBlendEnable) & 1u) != 0 && (R(kZWriteDisable) & 1u) != 0;
+        if (setup.is_additive_vfx || cls == MaterialClass::Fire || cls == MaterialClass::WaterSparkle)
+            reactive = 0x80u | 114u; // 0.9, by colour
+        else if (is_soft_particle || overlay || cls == MaterialClass::WeatherSheet || cls == MaterialClass::HazeIgnore)
+            reactive = 114u;         // 0.9, by alpha
+        else if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater)
+            reactive = 38u;          // 0.3
+    }
+    dp.alpha_bits = (alpha_test ? (R(kAlphaTest) & 0xFFFFFFu) : 1u) | (reactive << 24u);
     dp.jitter_and_lod[0] = jitter_ndc_x;
     dp.jitter_and_lod[1] = jitter_ndc_y;
     dp.jitter_and_lod[2] = mip_lod_bias;
@@ -1295,21 +1309,26 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     if (ctx_.caps.extended_dynamic_state3) {
         const std::uint32_t att_n = hdr_3d ? (pkey.obj_motion ? 3u : 2u) : 1u;
         const bool mrt_changed = !cache.has_eds3 || att_n != cache.eds3_attachments;
-        if (mrt_changed || blend_en != cache.blend_en) {
-            const VkBool32 bens[3] = {blend_en, VK_FALSE, VK_FALSE};
+        const bool mat_changed = hdr_3d && mat_write_mask != cache.mat_write_mask;
+        // Attachment 2: surfaces write motion + reactive; overlays (no material) only raise reactive (.w, MAX).
+        const VkBool32 motion_blend = mat_write_mask == 0u ? VK_TRUE : VK_FALSE;
+        if (mrt_changed || mat_changed || blend_en != cache.blend_en) {
+            const VkBool32 bens[3] = {blend_en, VK_FALSE, motion_blend};
             vkCmdSetColorBlendEnableEXT(cmd, 0, att_n, bens);
             cache.blend_en = blend_en;
         }
-        if (mrt_changed || std::memcmp(&blend_eq, &cache.blend_eq, sizeof(blend_eq)) != 0) {
+        if (mrt_changed || mat_changed || std::memcmp(&blend_eq, &cache.blend_eq, sizeof(blend_eq)) != 0) {
             const VkColorBlendEquationEXT id_eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
                                                 VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
-            const VkColorBlendEquationEXT eqs[3] = {blend_eq, id_eq, id_eq};
+            const VkColorBlendEquationEXT max_eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX,
+                                                 VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX};
+            const VkColorBlendEquationEXT eqs[3] = {blend_eq, id_eq, motion_blend ? max_eq : id_eq};
             vkCmdSetColorBlendEquationEXT(cmd, 0, att_n, eqs);
             cache.blend_eq = blend_eq;
         }
-        if (mrt_changed || write_mask != cache.write_mask || (hdr_3d && mat_write_mask != cache.mat_write_mask)) {
+        if (mrt_changed || write_mask != cache.write_mask || mat_changed) {
             const VkColorComponentFlags motion_mask = mat_write_mask != 0u ? (VK_COLOR_COMPONENT_R_BIT |
-                VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT) : 0u;
+                VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT) : VK_COLOR_COMPONENT_A_BIT;
             const VkColorComponentFlags masks[3] = {write_mask, mat_write_mask, motion_mask};
             vkCmdSetColorWriteMaskEXT(cmd, 0, att_n, masks);
             cache.write_mask = write_mask;
@@ -4024,6 +4043,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
         uin.depth_format = VK_FORMAT_D32_SFLOAT;
         uin.motion_vectors = upscaler_.mv_image();
         uin.motion_format = VK_FORMAT_R16G16_SFLOAT;
+        uin.reactive = upscaler_.reactive_image(); // 0 everywhere unless the native pass wrote object motion
         uin.output = fsr_out_color_.image;
         uin.output_format = VK_FORMAT_R8G8B8A8_UNORM;
         uin.render_w = render_w;

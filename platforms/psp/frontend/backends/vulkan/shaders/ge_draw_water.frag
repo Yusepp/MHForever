@@ -172,8 +172,8 @@ bool alpha_compare(uint f, uint a, uint b) {
 const float kSkyReflection = 0.8;
 
 void main() {
-    o_obj_motion = vec4(v_obj_motion, 0.0);
     DrawParams p = pc.params.items[pc.draw_idx];
+    o_obj_motion = vec4(v_obj_motion, min(float((p.alpha_bits >> 24u) & 0x7Fu) / 127.0, 0.9)); // reactive (ge_draw.frag)
     uint mat_id = p.pbr_slots.w & 0xFu;
     bool shallow = (p.pbr_slots.z & 1u) != 0u;
     bool cutout_puddle = (p.pbr_slots.z & 2u) != 0u;

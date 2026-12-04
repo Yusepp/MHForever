@@ -47,6 +47,8 @@ struct UpscalerDispatchInput {
     VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
     VkImage motion_vectors = VK_NULL_HANDLE;
     VkFormat motion_format = VK_FORMAT_R16G16_SFLOAT;
+    VkImage reactive = VK_NULL_HANDLE; // optional R8 mask: 1 = trust this frame over history (FSR reactive, DLSS bias)
+    VkFormat reactive_format = VK_FORMAT_R8_UNORM;
     VkImage output = VK_NULL_HANDLE;
     VkFormat output_format = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -76,7 +78,8 @@ struct alignas(16) MotionVectorParams {
     float row1[4]{0.0f, 1.0f, 0.0f, 0.0f};
     float row2[4]{0.0f, 0.0f, 1.0f, 0.0f};
     std::uint32_t slots[4]{}; // x = depth_slot, y = render_w, z = render_h, w = valid_motion
-    std::uint32_t obj_slots[4]{}; // x = object motion slot (eye-space displacement to the previous frame, 0 = none)
+    std::uint32_t obj_slots[4]{}; // x = object motion slot (xyz eye-space displacement to the previous frame,
+                                  // w reactive; 0 = none)
 };
 static_assert(sizeof(MotionVectorParams) == 128);
 
@@ -102,6 +105,7 @@ public:
     // bit n set: UpscalerMode n available
     [[nodiscard]] std::uint32_t available_mask() const noexcept;
     [[nodiscard]] VkImage mv_image() const noexcept { return mv_image_; }
+    [[nodiscard]] VkImage reactive_image() const noexcept { return reactive_image_; }
     [[nodiscard]] UpscalerMode mode() const noexcept { return mode_; }
     [[nodiscard]] UpscalerQuality quality() const noexcept { return quality_; }
     [[nodiscard]] float sharpness() const noexcept { return sharpness_; }
@@ -123,8 +127,9 @@ public:
     bool ensure_context(const Context &ctx, VkCommandBuffer cmd, std::uint32_t render_w, std::uint32_t render_h,
                         std::uint32_t display_w, std::uint32_t display_h);
 
-    // Generates un-jittered screen-space motion vectors (VK_FORMAT_R16G16_SFLOAT) from depth + camera delta,
-    // leaving `mv_image()` in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.
+    // Generates un-jittered screen-space motion vectors (VK_FORMAT_R16G16_SFLOAT) from depth + camera delta, and the
+    // reactive mask (R8, from the object motion target's .w), leaving `mv_image()` and `reactive_image()` in
+    // VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.
     bool dispatch_motion_vectors(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSet bindless_set,
                                  const MotionVectorParams &params, void *params_cpu_ptr, VkDeviceAddress params_bda);
 
@@ -164,6 +169,9 @@ private:
     VkImage mv_image_ = VK_NULL_HANDLE;
     VmaAllocation mv_alloc_ = VK_NULL_HANDLE;
     VkImageView mv_view_ = VK_NULL_HANDLE;
+    VkImage reactive_image_ = VK_NULL_HANDLE; // R8_UNORM, same size, written beside the motion vectors
+    VmaAllocation reactive_alloc_ = VK_NULL_HANDLE;
+    VkImageView reactive_view_ = VK_NULL_HANDLE;
     std::uint32_t mv_w_ = 0;
     std::uint32_t mv_h_ = 0;
     VkImageLayout mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;

@@ -212,9 +212,16 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     atts[1].alphaBlendOp = VK_BLEND_OP_ADD;
     atts[1].colorWriteMask = key.mat_write ? VK_COLOR_COMPONENT_R_BIT : 0u;
     // Attachment 2 (obj_motion): eye-space object motion for FSR, written by the same surfaces as the material.
+    // Its .w is the upscaler's reactive mask: overlays that write no material raise only that, by MAX.
     atts[2] = atts[1];
     atts[2].colorWriteMask = key.mat_write ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT) : 0u;
+                                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
+                                           : VK_COLOR_COMPONENT_A_BIT;
+    if (!key.mat_write) {
+        atts[2].blendEnable = VK_TRUE;
+        atts[2].dstColorBlendFactor = atts[2].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        atts[2].colorBlendOp = atts[2].alphaBlendOp = VK_BLEND_OP_MAX;
+    }
 
     const std::uint32_t att_count = key.hdr_3d ? (key.obj_motion ? 3u : 2u) : 1u;
     VkPipelineColorBlendStateCreateInfo cb{};

@@ -11,6 +11,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 1, binding = 0, rg16f) uniform writeonly image2D u_mv_out;
+// The upscaler's reactive mask: the object motion target's .w (ge_draw.frag), 0 without one.
+layout(set = 1, binding = 1, r8) uniform writeonly image2D u_reactive_out;
 
 struct MotionParams {
     vec4 proj_info;     // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
@@ -42,6 +44,8 @@ void main() {
     MotionParams p = pc.buf.p;
     ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
     if (ip.x >= int(p.slots.y) || ip.y >= int(p.slots.z)) return;
+    vec4 obj = p.obj_slots.x != 0u ? texelFetch(u_textures[p.obj_slots.x], ip, 0) : vec4(0.0);
+    imageStore(u_reactive_out, ip, vec4(obj.w));
 
     if (p.slots.w == 0u) {
         imageStore(u_mv_out, ip, vec4(0.0));
@@ -64,7 +68,7 @@ void main() {
         float z = linear_eye_z(p, d);
         vec4 view_curr = vec4(ndc_gl.x * p.proj_info.x * z, ndc_gl.y * p.proj_info.y * z, -z, 1.0);
         // Moving objects: where this surface was last frame, seen by the current camera.
-        if (p.obj_slots.x != 0u) view_curr.xyz += texelFetch(u_textures[p.obj_slots.x], ip, 0).xyz;
+        view_curr.xyz += obj.xyz;
         view_prev = vec3(dot(p.row0, view_curr), dot(p.row1, view_curr), dot(p.row2, view_curr));
     }
 
