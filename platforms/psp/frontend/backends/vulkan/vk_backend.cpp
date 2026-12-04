@@ -35,18 +35,18 @@ bool VkBackend::init() {
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
     rt_shadows_.init(ctx_, descriptors_.layout());
     interpolator_.init(ctx_);
-    // Initialize AMD FSR 4.1.2 / Lite / 3.1.6 upscaler from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
-    upscaler_.set_mode(static_cast<vk::UpscalerMode>(std::clamp(live_->fsr_mode.load(std::memory_order_relaxed), 0, 3)));
+    // The upscaler (DLSS / FSR4 Lite / FSR4 Full / FSR3) from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
+    upscaler_.set_mode(static_cast<vk::UpscalerMode>(
+        std::clamp(live_->upscaler_mode.load(std::memory_order_relaxed), 0, vk::kUpscalerModeCount - 1)));
     upscaler_.set_quality(
         static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5)));
     const bool fsr_loaded = upscaler_.init(ctx_, descriptors_.layout());
-    const bool fsr4_ok = fsr_loaded && ctx_.caps.fsr4_features && ctx_.caps.vendor_id == 0x1002u;
     live_->fsr_plugin_loaded.store(fsr_loaded, std::memory_order_relaxed);
-    live_->fsr4_supported.store(fsr4_ok, std::memory_order_relaxed);
+    live_->upscalers_available.store(upscaler_.available_mask(), std::memory_order_relaxed);
     if (!fsr_loaded) {
-        live_->fsr_mode.store(0, std::memory_order_relaxed);
+        live_->upscaler_mode.store(0, std::memory_order_relaxed);
     } else {
-        live_->fsr_mode.store(static_cast<int>(upscaler_.mode()), std::memory_order_relaxed);
+        live_->upscaler_mode.store(static_cast<int>(upscaler_.mode()), std::memory_order_relaxed);
         live_->fsr_quality.store(static_cast<int>(upscaler_.quality()), std::memory_order_relaxed);
     }
 
@@ -3912,7 +3912,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
                                          std::uint32_t disp_w, std::uint32_t disp_h, float scene_phase,
                                          float jx, float jy, bool reset_history) {
-        if (!upscaler_.ensure_context(ctx_, render_w, render_h, disp_w, disp_h)) return false;
+        if (!upscaler_.ensure_context(ctx_, recording_cmd(), render_w, render_h, disp_w, disp_h)) return false;
 
         if (fsr_out_color_.image == VK_NULL_HANDLE || fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
             retire_image(fsr_out_color_);
@@ -4209,8 +4209,8 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     }
 
     if (upscaler_.library_loaded()) {
-        const auto want_mode =
-            static_cast<vk::UpscalerMode>(std::clamp(live_->fsr_mode.load(std::memory_order_relaxed), 0, 3));
+        const auto want_mode = static_cast<vk::UpscalerMode>(
+            std::clamp(live_->upscaler_mode.load(std::memory_order_relaxed), 0, vk::kUpscalerModeCount - 1));
         const auto want_qual =
             static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5));
         if (want_mode != upscaler_.mode() || want_qual != upscaler_.quality()) {

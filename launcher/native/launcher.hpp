@@ -113,6 +113,11 @@ public:
     Json identity_backup();
     [[nodiscard]] const std::filesystem::path &base_dir() const { return base_; }
     [[nodiscard]] const std::filesystem::path &data_dir() const { return data_dir_; }
+    // HelixSR's upscalers (Settings > Graphics > Upscaling: DLSS, FSR4 Lite), which MHForever doesn't ship: the player's
+    // PC fetches and builds them with install-helixsr.sh into <data>/plugins/helixsr. helixsr_script() is that script
+    // (next to the launcher in tools/, or the source tree's scripts/helixsr/), empty when there is none or on Windows.
+    [[nodiscard]] std::filesystem::path helixsr_dir() const { return data_dir_ / "plugins" / "helixsr"; }
+    [[nodiscard]] std::filesystem::path helixsr_script() const;
     // Where the saves live: the folder the player chose (Settings > Storage), else the default one given to the constructor.
     [[nodiscard]] const std::filesystem::path &saves_dir() const { return saves_dir_; }
     // Changes it. Every game's saves are copied into the new folder, except a game that already has saves there, whose

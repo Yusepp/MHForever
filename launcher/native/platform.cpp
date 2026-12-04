@@ -216,7 +216,7 @@ void show_error(const std::string &title, const std::string &message) {
 }
 
 std::optional<Process> Process::start(const fs::path &program, const std::vector<std::string> &args, const fs::path &cwd,
-                                      const fs::path &log_file, std::string &error) {
+                                      const fs::path &log_file, std::string &error, bool) {
     std::wstring cmd = quote(program.wstring());
     for (const auto &a : args) cmd += L" " + quote(widen(a));
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
@@ -265,6 +265,10 @@ std::optional<int> Process::poll() {
     DWORD code = 0;
     GetExitCodeProcess(static_cast<HANDLE>(handle_), &code);
     return static_cast<int>(code);
+}
+
+void Process::stop() {
+    if (handle_ != nullptr) TerminateProcess(static_cast<HANDLE>(handle_), 1);
 }
 
 #else // POSIX (Linux, Steam Deck)
@@ -393,7 +397,7 @@ void show_error(const std::string &title, const std::string &message) {
 #endif
 
 std::optional<Process> Process::start(const fs::path &program, const std::vector<std::string> &args, const fs::path &cwd,
-                                      const fs::path &log_file, std::string &error) {
+                                      const fs::path &log_file, std::string &error, bool own_group) {
     // The child changes to `cwd` before it starts the program, so a relative program must be resolved here.
     std::error_code ec;
     const fs::path absolute = fs::absolute(program, ec);
@@ -430,6 +434,7 @@ std::optional<Process> Process::start(const fs::path &program, const std::vector
             const ssize_t ignored = write(report[1], &code, sizeof code);
             (void)ignored;
         };
+        if (own_group) setpgid(0, 0);
         if (chdir(cwd.c_str()) != 0) {
             report_failure(errno);
             _exit(126);
@@ -458,14 +463,17 @@ std::optional<Process> Process::start(const fs::path &program, const std::vector
         error = "Could not start " + to_utf8(program.filename()) + " (" + std::string(std::strerror(child_error)) + ").";
         return std::nullopt;
     }
+    if (own_group) setpgid(pid, pid); // (also here: the group exists before stop() can be called)
     Process p;
     p.pid_ = pid;
+    p.group_ = own_group;
     return p;
 }
 
-Process::Process(Process &&other) noexcept : pid_(other.pid_) { other.pid_ = -1; }
+Process::Process(Process &&other) noexcept : pid_(other.pid_), group_(other.group_) { other.pid_ = -1; }
 Process &Process::operator=(Process &&other) noexcept {
     std::swap(pid_, other.pid_);
+    std::swap(group_, other.group_);
     return *this;
 }
 Process::~Process() = default;
@@ -483,6 +491,10 @@ std::optional<int> Process::poll() {
     const pid_t r = waitpid(pid_, &status, WNOHANG);
     if (r == 0) return std::nullopt;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+void Process::stop() {
+    if (pid_ > 0) kill(group_ ? -pid_ : pid_, SIGTERM);
 }
 
 #endif

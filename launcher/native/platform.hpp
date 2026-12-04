@@ -32,9 +32,10 @@ void show_error(const std::string &title, const std::string &message);
 class Process {
 public:
     // Starts `program` with `args` in `cwd`; stdout and stderr go to `log_file`. No console window on Windows.
+    // `own_group`: in a process group of its own (POSIX), so stop() reaches what it starts too.
     static std::optional<Process> start(const std::filesystem::path &program, const std::vector<std::string> &args,
                                         const std::filesystem::path &cwd, const std::filesystem::path &log_file,
-                                        std::string &error);
+                                        std::string &error, bool own_group = false);
     Process(Process &&other) noexcept;
     Process &operator=(Process &&other) noexcept;
     Process(const Process &) = delete;
@@ -45,6 +46,8 @@ public:
     int wait();
     // Exit code if it has already ended.
     std::optional<int> poll();
+    // Asks it to end (SIGTERM, to its group when it has one); Windows ends it.
+    void stop();
 
 private:
     Process() = default;
@@ -52,6 +55,7 @@ private:
     void *handle_{};
 #else
     int pid_{-1};
+    bool group_ = false;
 #endif
 };
 

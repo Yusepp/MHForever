@@ -31,7 +31,7 @@ constexpr const char *kBoolSettings[] = {"fullscreen", "smoothTextures", "packMi
                                          "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx", "widescreen"};
 constexpr const char *kNumberSettings[] = {"scale", "fps", "hudSize", "musicVolume", "sfxVolume",
                                            "analogCameraTurnSpeed", "analogCameraTiltSpeed", "mouseCameraSpeed", "anisotropy",
-                                           "shadowQuality", "shadowDarkness"};
+                                           "shadowQuality", "shadowDarkness", "upscaler", "fsrQuality"};
 
 void usage() {
     std::fprintf(stderr,

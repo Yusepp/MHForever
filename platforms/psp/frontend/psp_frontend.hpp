@@ -90,7 +90,7 @@ public:
     // Vulkan compute lighting & atmosphere (GTAO, volumetric fog/sun shafts, emissive bloom, rim light, etc.).
     void set_enhanced_lighting(bool on);
     void set_vulkan_effects_mask(std::uint32_t mask);
-    void set_fsr(int mode, int quality);
+    void set_upscaler(int mode, int quality); // mode: LiveSettings::upscaler_mode
     void set_frame_gen(int mode); // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
     void set_aa_mode(int mode);
     // Publishes game-semantic world-space dynamic lights (e.g., elemental hit flashes, monster auras)

@@ -71,6 +71,65 @@ std::vector<std::filesystem::path> candidate_fsr_dirs() {
     return dirs;
 }
 
+// NGX's calls through libffx_vk_linux.so (ngx_vk_linux.h): NVSDK_NGX_Result (1 success, 0xBAD0xxxx failures)
+using NgxResult = std::uint32_t;
+template <class... Args> using NgxResultFn = NgxResult (*)(Args...);
+
+#if !defined(_WIN32)
+// HelixSR's folder, as scripts/helixsr/install-helixsr.sh makes it: $MHF_DATA_DIR (else the XDG data folder's
+// MHForever) / plugins/helixsr, holding dlss/helixsr.dll and fsr4/amd_fidelityfx_upscaler_vk.dll
+std::vector<std::filesystem::path> candidate_helixsr_dirs() {
+    std::vector<std::filesystem::path> dirs;
+    if (const char *env = std::getenv("MHF_HELIXSR_DIR"); env && env[0] != '\0') dirs.emplace_back(env);
+    if (const char *data = std::getenv("MHF_DATA_DIR"); data && data[0] != '\0') {
+        dirs.push_back(std::filesystem::path(data) / "plugins" / "helixsr");
+    }
+    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0] == '/') {
+        dirs.push_back(std::filesystem::path(xdg) / "MHForever" / "plugins" / "helixsr");
+    } else if (const char *home = std::getenv("HOME"); home && home[0] != '\0') {
+        dirs.push_back(std::filesystem::path(home) / ".local" / "share" / "MHForever" / "plugins" / "helixsr");
+    }
+    if (const auto exe = executable_dir(); !exe.empty()) dirs.push_back(exe / "plugins" / "helixsr");
+    return dirs;
+}
+
+// NGX's values (NVIDIA's DLSS SDK, nvsdk_ngx_defs.h), as libffx_vk_linux.so's ngx_vk_linux.h passes them
+bool ngx_failed(NgxResult r) noexcept { return (r & 0xFFF00000u) == 0xBAD00000u; }
+constexpr int kNgxFeatureSuperSampling = 1;
+constexpr int kDlssFlagMvLowRes = 1 << 1, kDlssFlagAutoExposure = 1 << 6;
+struct NgxResourceVK { // NVSDK_NGX_Resource_VK
+    union {
+        struct {
+            VkImageView image_view;
+            VkImage image;
+            VkImageSubresourceRange subresource_range;
+            VkFormat format;
+            std::uint32_t width;
+            std::uint32_t height;
+        } image_view;
+        struct {
+            VkBuffer buffer;
+            std::uint32_t size_in_bytes;
+        } buffer;
+    } resource;
+    std::uint32_t type; // 0 an image view
+    std::uint8_t read_write;
+};
+// NVSDK_NGX_PerfQuality_Value for each quality: MaxPerf 0, Balanced 1, MaxQuality 2, UltraPerformance 3,
+// UltraQuality 4, DLAA 5
+int ngx_perf_quality(UpscalerQuality q) noexcept {
+    switch (q) {
+    case UpscalerQuality::NativeAA: return 5;
+    case UpscalerQuality::UltraQuality: return 4;
+    case UpscalerQuality::Quality: return 2;
+    case UpscalerQuality::Balanced: return 1;
+    case UpscalerQuality::Performance: return 0;
+    case UpscalerQuality::UltraPerformance: return 3;
+    }
+    return 2;
+}
+#endif
+
 float halton(std::uint32_t index, std::uint32_t base) noexcept {
     float f = 1.0f;
     float r = 0.0f;
@@ -129,9 +188,10 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
     // Parse optional environment overrides for PoC testing and benchmarking.
     if (const char *m = std::getenv("MHF_FSR"); m && m[0] != '\0') {
         if (str_ieq(m, "0") || str_ieq(m, "off")) mode_ = UpscalerMode::Off;
+        else if (str_ieq(m, "dlss")) mode_ = UpscalerMode::Dlss;
         else if (str_ieq(m, "lite") || str_ieq(m, "fsr4lite")) mode_ = UpscalerMode::Fsr4Lite;
         else if (str_ieq(m, "fsr3") || str_ieq(m, "3")) mode_ = UpscalerMode::Fsr3;
-        else mode_ = UpscalerMode::Auto;
+        else mode_ = UpscalerMode::Fsr4;
     }
     if (const char *q = std::getenv("MHF_FSR_QUALITY"); q && q[0] != '\0') {
         if (str_ieq(q, "nativeaa") || str_ieq(q, "native")) quality_ = UpscalerQuality::NativeAA;
@@ -164,6 +224,7 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
             if (fn_create_ && fn_destroy_ && fn_query_ && fn_dispatch_) {
                 lib_handle_ = static_cast<void *>(mod);
                 lib_loaded_ = true;
+                amd_loaded_ = true;
                 std::fprintf(stderr, "[vk][fsr] loaded %ls\n", p.c_str());
                 break;
             }
@@ -182,50 +243,75 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
     }
     so_candidates.emplace_back("libffx_vk_linux.so");
 
+    // HelixSR's DLLs, when installed (loaded when first chosen)
+    for (const auto &d : candidate_helixsr_dirs()) {
+        std::error_code ec;
+        if (dlss_dll_.empty() && std::filesystem::is_regular_file(d / "dlss" / "helixsr.dll", ec))
+            dlss_dll_ = (d / "dlss" / "helixsr.dll").string();
+        if (hlx_fsr4_dll_.empty() && std::filesystem::is_regular_file(d / "fsr4" / "amd_fidelityfx_upscaler_vk.dll", ec))
+            hlx_fsr4_dll_ = (d / "fsr4" / "amd_fidelityfx_upscaler_vk.dll").string();
+    }
+
     for (const auto &so : so_candidates) {
         void *h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) continue;
         fn_linux_load_ = dlsym(h, "ffxvkLoad");
         fn_linux_error_ = dlsym(h, "ffxvkError");
         fn_linux_fsr4_model_ = dlsym(h, "ffxvkFsr4Model");
+        fn_linux_load_upscaler_ = dlsym(h, "ffxvkLoadUpscaler");
+        fn_linux_use_upscaler_ = dlsym(h, "ffxvkUseUpscaler");
         fn_create_ = dlsym(h, "ffxCreateContext");
         fn_destroy_ = dlsym(h, "ffxDestroyContext");
         fn_configure_ = dlsym(h, "ffxConfigure");
         fn_query_ = dlsym(h, "ffxQuery");
         fn_dispatch_ = dlsym(h, "ffxDispatch");
-        if (fn_linux_load_ && fn_create_ && fn_destroy_ && fn_query_ && fn_dispatch_) {
-            using PfnLoad = int (*)(const char *);
-            using PfnErr = const char *(*)();
-            auto pfn_load = reinterpret_cast<PfnLoad>(fn_linux_load_);
-            auto pfn_err = reinterpret_cast<PfnErr>(fn_linux_error_);
-            bool loaded_dlls = false;
-            for (const auto &d : dirs) {
-                if (!std::filesystem::is_directory(d)) continue;
-                if (!std::filesystem::is_regular_file(d / "amd_fidelityfx_loader_vk.dll") &&
-                    !std::filesystem::is_regular_file(d / "amd_fidelityfx_upscaler_vk.dll")) {
-                    continue;
-                }
-                if (pfn_load(d.c_str()) == 0) {
-                    loaded_dlls = true;
-                    std::fprintf(stderr, "[vk][fsr] loaded %s with SDK DLLs from %s\n", so.c_str(), d.c_str());
-                    break;
-                }
-                std::fprintf(stderr, "[vk][fsr] ffxvkLoad(%s) failed: %s\n", d.c_str(),
-                             pfn_err ? pfn_err() : "unknown error");
+        ngx_ = {dlsym(h, "ngxvkLoad"), dlsym(h, "ngxvkError"), dlsym(h, "ngxvkInit"), dlsym(h, "ngxvkShutdown"),
+                dlsym(h, "ngxvkAllocateParameters"), dlsym(h, "ngxvkDestroyParameters"), dlsym(h, "ngxvkSetI"),
+                dlsym(h, "ngxvkSetUI"), dlsym(h, "ngxvkSetF"), dlsym(h, "ngxvkSetVoidPointer"),
+                dlsym(h, "ngxvkCreateFeature"), dlsym(h, "ngxvkEvaluateFeature"), dlsym(h, "ngxvkReleaseFeature")};
+        if (!(fn_linux_load_ && fn_create_ && fn_destroy_ && fn_query_ && fn_dispatch_)) {
+            dlclose(h);
+            continue;
+        }
+        using PfnLoad = int (*)(const char *);
+        using PfnErr = const char *(*)();
+        auto pfn_load = reinterpret_cast<PfnLoad>(fn_linux_load_);
+        auto pfn_err = reinterpret_cast<PfnErr>(fn_linux_error_);
+        for (const auto &d : dirs) {
+            if (!std::filesystem::is_directory(d)) continue;
+            if (!std::filesystem::is_regular_file(d / "amd_fidelityfx_loader_vk.dll") &&
+                !std::filesystem::is_regular_file(d / "amd_fidelityfx_upscaler_vk.dll")) {
+                continue;
             }
-            if (loaded_dlls) {
-                lib_handle_ = h;
-                lib_loaded_ = true;
+            if (pfn_load(d.c_str()) == 0) {
+                amd_loaded_ = true;
+                std::fprintf(stderr, "[vk][fsr] loaded %s with SDK DLLs from %s\n", so.c_str(), d.c_str());
                 break;
             }
+            std::fprintf(stderr, "[vk][fsr] ffxvkLoad(%s) failed: %s\n", d.c_str(),
+                         pfn_err ? pfn_err() : "unknown error");
         }
+        // (an older bridge without HelixSR's entry points: AMD's upscalers only)
+        if (!fn_linux_load_upscaler_ || !fn_linux_use_upscaler_) hlx_fsr4_dll_.clear();
+        if (!ngx_.load || !ngx_.init || !ngx_.create || !ngx_.evaluate || !ngx_.allocate || !ngx_.set_ptr) dlss_dll_.clear();
+        if (amd_loaded_ || !hlx_fsr4_dll_.empty() || !dlss_dll_.empty()) {
+            lib_handle_ = h;
+            lib_loaded_ = true;
+            if (!dlss_dll_.empty() || !hlx_fsr4_dll_.empty())
+                std::fprintf(stderr, "[vk][fsr] HelixSR: DLSS %s, FSR4 Lite %s\n",
+                             dlss_dll_.empty() ? "not installed" : dlss_dll_.c_str(),
+                             hlx_fsr4_dll_.empty() ? "not installed" : hlx_fsr4_dll_.c_str());
+            break;
+        }
+        ngx_ = {};
         dlclose(h);
     }
+    device_ = ctx.device;
 #endif
 
     if (!lib_loaded_) {
         if (mode_ != UpscalerMode::Off) {
-            std::fprintf(stderr, "[vk][fsr] FSR requested but SDK DLLs%s not found; using native renderer\n",
+            std::fprintf(stderr, "[vk][fsr] upscaling requested but SDK DLLs%s not found; using native renderer\n",
 #if defined(_WIN32)
                          ""
 #else
@@ -362,6 +448,46 @@ bool VkUpscaler::dispatch_motion_vectors(VkCommandBuffer cmd, const Context &ctx
     return true;
 }
 
+bool VkUpscaler::available(UpscalerMode m) const noexcept {
+    switch (m) {
+    case UpscalerMode::Off: return true;
+    case UpscalerMode::Dlss: return lib_loaded_ && !dlss_dll_.empty() && !ngx_failed_;
+    case UpscalerMode::Fsr4Lite: return lib_loaded_ && !hlx_fsr4_dll_.empty() && !hlx_fsr4_failed_;
+    case UpscalerMode::Fsr4:
+    case UpscalerMode::Fsr3: return lib_loaded_ && amd_loaded_;
+    }
+    return false;
+}
+
+std::uint32_t VkUpscaler::available_mask() const noexcept {
+    std::uint32_t mask = 0;
+    for (int m = 0; m < kUpscalerModeCount; ++m)
+        if (available(static_cast<UpscalerMode>(m))) mask |= 1u << m;
+    return mask;
+}
+
+void VkUpscaler::destroy_views(bool all) {
+    // (16 dispatches: more than the frames that can be in flight)
+    std::erase_if(views_, [&](const auto &v) {
+        if (!all && v.first + 16u > dispatch_count_) return false;
+        vkDestroyImageView(device_, v.second, nullptr);
+        return true;
+    });
+}
+
+VkImageView VkUpscaler::transient_view(VkImage image, VkFormat format, VkImageAspectFlags aspect) {
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = format;
+    ivci.subresourceRange = {aspect, 0, 1, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    if (vkCreateImageView(device_, &ivci, nullptr, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
+    views_.push_back({dispatch_count_, view});
+    return view;
+}
+
 void VkUpscaler::destroy_context(const Context &ctx) {
     if (ffx_ctx_ && fn_destroy_) {
         ctx.wait_idle();
@@ -369,6 +495,15 @@ void VkUpscaler::destroy_context(const Context &ctx) {
         pfn_destroy(&ffx_ctx_, nullptr);
     }
     ffx_ctx_ = nullptr;
+    if (ngx_feature_) {
+        ctx.wait_idle();
+        reinterpret_cast<NgxResultFn<void *>>(ngx_.release)(ngx_feature_);
+        ngx_feature_ = nullptr;
+    }
+    if (!views_.empty()) {
+        ctx.wait_idle();
+        destroy_views(true);
+    }
     ctx_max_render_w_ = 0;
     ctx_max_render_h_ = 0;
     ctx_max_display_w_ = 0;
@@ -379,6 +514,14 @@ void VkUpscaler::destroy_context(const Context &ctx) {
 
 void VkUpscaler::shutdown(const Context &ctx) {
     destroy_context(ctx);
+    if (ngx_params_) {
+        reinterpret_cast<NgxResultFn<void *>>(ngx_.destroy)(ngx_params_);
+        ngx_params_ = nullptr;
+    }
+    if (ngx_ready_) {
+        reinterpret_cast<NgxResultFn<VkDevice>>(ngx_.shutdown)(ngx_device_);
+        ngx_ready_ = false;
+    }
     destroy_mv_image(ctx);
     if (mv_pipe_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx.device, mv_pipe_, nullptr);
@@ -407,7 +550,9 @@ void VkUpscaler::shutdown(const Context &ctx) {
     }
     lib_loaded_ = false;
     fn_create_ = fn_destroy_ = fn_configure_ = fn_query_ = fn_dispatch_ = nullptr;
-    fn_linux_load_ = fn_linux_error_ = fn_linux_fsr4_model_ = nullptr;
+    fn_linux_load_ = fn_linux_error_ = fn_linux_fsr4_model_ = fn_linux_load_upscaler_ = fn_linux_use_upscaler_ = nullptr;
+    ngx_ = {};
+    amd_loaded_ = hlx_fsr4_loaded_ = false;
 }
 
 std::pair<std::uint32_t, std::uint32_t> VkUpscaler::render_resolution(
@@ -419,12 +564,12 @@ std::pair<std::uint32_t, std::uint32_t> VkUpscaler::render_resolution(
     return {std::min(rw, display_w), std::min(rh, display_h)};
 }
 
-bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std::uint32_t render_h,
+bool VkUpscaler::ensure_context(const Context &ctx, VkCommandBuffer cmd, std::uint32_t render_w, std::uint32_t render_h,
                                 std::uint32_t display_w, std::uint32_t display_h) {
-    if (!lib_loaded_ || mode_ == UpscalerMode::Off || create_failed_) return false;
+    if (!active()) return false;
     if (render_w < 64u || render_h < 64u || display_w < 64u || display_h < 64u) return false;
 
-    if (ffx_ctx_ != nullptr && ctx_mode_ == mode_ &&
+    if (ready() && ctx_mode_ == mode_ && (mode_ != UpscalerMode::Dlss || ctx_quality_ == quality_) &&
         render_w <= ctx_max_render_w_ && render_h <= ctx_max_render_h_ &&
         display_w == ctx_max_display_w_ && display_h == ctx_max_display_h_) {
         return true;
@@ -432,12 +577,46 @@ bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std:
 
     destroy_context(ctx);
 
-    // On Linux with ffx-vk-linux, select Lite or default GPU model before creating the context.
-    if (fn_linux_fsr4_model_) {
-        using PfnModel = int (*)(const char *);
-        auto pfn_model = reinterpret_cast<PfnModel>(fn_linux_fsr4_model_);
-        pfn_model(mode_ == UpscalerMode::Fsr4Lite ? "lite" : nullptr);
+#if !defined(_WIN32)
+    if (mode_ == UpscalerMode::Dlss) {
+        if (!ensure_ngx(ctx) || !create_dlss(cmd, render_w, render_h, display_w, display_h)) {
+            create_failed_ = true;
+            return false;
+        }
+        ctx_mode_ = mode_;
+        ctx_quality_ = quality_;
+        ctx_max_render_w_ = render_w;
+        ctx_max_render_h_ = render_h;
+        ctx_max_display_w_ = display_w;
+        ctx_max_display_h_ = display_h;
+        provider_name_ = "HelixSR DLSS";
+        std::fprintf(stderr, "[vk][fsr] active: provider=%s render=%ux%u -> display=%ux%u\n", provider_name_.c_str(),
+                     render_w, render_h, display_w, display_h);
+        return true;
     }
+    // HelixSR's FSR 4 (loaded beside AMD's the first time) or AMD's, each FSR 4 at the GPU's own model
+    if (fn_linux_use_upscaler_) {
+        using PfnInt = int (*)(int);
+        using PfnStr = int (*)(const char *);
+        using PfnErr = const char *(*)();
+        auto pfn_err = reinterpret_cast<PfnErr>(fn_linux_error_);
+        if (mode_ == UpscalerMode::Fsr4Lite && !hlx_fsr4_loaded_) {
+            if (reinterpret_cast<PfnStr>(fn_linux_load_upscaler_)(hlx_fsr4_dll_.c_str()) != 0) {
+                std::fprintf(stderr, "[vk][fsr] HelixSR FSR 4 (%s) failed to load: %s\n", hlx_fsr4_dll_.c_str(),
+                             pfn_err ? pfn_err() : "unknown error");
+                hlx_fsr4_failed_ = true;
+                create_failed_ = true;
+                return false;
+            }
+            hlx_fsr4_loaded_ = true;
+        }
+        if (reinterpret_cast<PfnInt>(fn_linux_use_upscaler_)(mode_ == UpscalerMode::Fsr4Lite ? 1 : 0) != 0) {
+            create_failed_ = true;
+            return false;
+        }
+    }
+    if (fn_linux_fsr4_model_) reinterpret_cast<int (*)(const char *)>(fn_linux_fsr4_model_)(nullptr);
+#endif
 
     auto pfn_create = reinterpret_cast<PfnFfxCreateContext>(fn_create_);
     auto pfn_query = reinterpret_cast<PfnFfxQuery>(fn_query_);
@@ -447,10 +626,11 @@ bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std:
     dev_ctx.vkPhysicalDevice = ctx.physical_device;
     dev_ctx.vkDeviceProcAddr = vkGetDeviceProcAddr;
 
-    // Optional provider override when user explicitly asks for FSR 3.1.x.
+    // AMD's FSR 4 or FSR 3, by the version AMD's DLLs list for it (HelixSR's DLL lists only its own)
     ffxOverrideVersion ver_override{};
     bool use_override = false;
-    if (mode_ == UpscalerMode::Fsr3 && pfn_query) {
+    const char wanted_major = mode_ == UpscalerMode::Fsr3 ? '3' : '4';
+    if ((mode_ == UpscalerMode::Fsr3 || mode_ == UpscalerMode::Fsr4) && pfn_query) {
         std::uint64_t count = 0;
         ffxQueryDescGetVersions qv{};
         qv.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
@@ -464,7 +644,7 @@ bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std:
             qv.versionNames = names.data();
             if (pfn_query(nullptr, &qv.header) == FFX_API_RETURN_OK) {
                 for (std::uint64_t i = 0; i < count; ++i) {
-                    if (names[i] && names[i][0] == '3') {
+                    if (names[i] && names[i][0] == wanted_major && names[i][1] == '.') {
                         ver_override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
                         ver_override.versionId = ids[i];
                         use_override = true;
@@ -473,6 +653,12 @@ bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std:
                 }
             }
         }
+    }
+
+    if (mode_ == UpscalerMode::Fsr4 && !use_override) {
+        std::fprintf(stderr, "[vk][fsr] AMD's DLLs offer no FSR 4 on this GPU\n");
+        create_failed_ = true;
+        return false;
     }
 
     ffxCreateContextDescUpscaleVersion ver_desc{};
@@ -525,6 +711,121 @@ bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std:
     return true;
 }
 
+#if !defined(_WIN32)
+bool VkUpscaler::ensure_ngx(const Context &ctx) {
+    if (ngx_ready_) return true;
+    if (ngx_failed_ || dlss_dll_.empty()) return false;
+    auto pfn_err = reinterpret_cast<const char *(*)()>(ngx_.error);
+    if (reinterpret_cast<int (*)(const char *)>(ngx_.load)(dlss_dll_.c_str()) != 0) {
+        std::fprintf(stderr, "[vk][fsr] HelixSR DLSS (%s) failed to load: %s\n", dlss_dll_.c_str(),
+                     pfn_err ? pfn_err() : "unknown error");
+        ngx_failed_ = true;
+        return false;
+    }
+    // (its log and caches beside it: HelixSR's folder is the player's own)
+    const std::string data = std::filesystem::path(dlss_dll_).parent_path().string();
+    using PfnInit = NgxResult (*)(unsigned long long, const char *, VkInstance, VkPhysicalDevice, VkDevice,
+                                  PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr);
+    const NgxResult r = reinterpret_cast<PfnInit>(ngx_.init)(0x4D484600ull, data.c_str(), ctx.instance, ctx.physical_device,
+                                                            ctx.device, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
+    if (ngx_failed(r)) {
+        std::fprintf(stderr, "[vk][fsr] HelixSR DLSS failed to start (0x%08x)\n", r);
+        ngx_failed_ = true;
+        return false;
+    }
+    if (ngx_failed(reinterpret_cast<NgxResultFn<void **>>(ngx_.allocate)(&ngx_params_))) {
+        reinterpret_cast<NgxResultFn<VkDevice>>(ngx_.shutdown)(ctx.device);
+        ngx_failed_ = true;
+        return false;
+    }
+    ngx_device_ = ctx.device;
+    ngx_ready_ = true;
+    return true;
+}
+
+bool VkUpscaler::create_dlss(VkCommandBuffer cmd, std::uint32_t render_w, std::uint32_t render_h,
+                             std::uint32_t display_w, std::uint32_t display_h) {
+    auto set_ui = reinterpret_cast<void (*)(void *, const char *, unsigned)>(ngx_.set_ui);
+    auto set_i = reinterpret_cast<void (*)(void *, const char *, int)>(ngx_.set_i);
+    set_ui(ngx_params_, "CreationNodeMask", 1);
+    set_ui(ngx_params_, "VisibilityNodeMask", 1);
+    set_ui(ngx_params_, "Width", render_w);
+    set_ui(ngx_params_, "Height", render_h);
+    set_ui(ngx_params_, "OutWidth", display_w);
+    set_ui(ngx_params_, "OutHeight", display_h);
+    set_i(ngx_params_, "PerfQualityValue", ngx_perf_quality(quality_));
+    // (motion vectors at the render size, not jittered; depth 0 near; LDR colour: DLSS's own exposure)
+    set_i(ngx_params_, "DLSS.Feature.Create.Flags", kDlssFlagMvLowRes | kDlssFlagAutoExposure);
+    set_i(ngx_params_, "DLSS.Enable.Output.Subrects", 0);
+    using PfnCreate = NgxResult (*)(VkDevice, VkCommandBuffer, int, void *, void **);
+    const NgxResult r = reinterpret_cast<PfnCreate>(ngx_.create)(ngx_device_, cmd, kNgxFeatureSuperSampling, ngx_params_,
+                                                                &ngx_feature_);
+    if (ngx_failed(r) || !ngx_feature_) {
+        std::fprintf(stderr, "[vk][fsr] HelixSR DLSS feature failed (0x%08x); falling back to native renderer\n", r);
+        ngx_feature_ = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool VkUpscaler::dispatch_dlss(const UpscalerDispatchInput &in) {
+    ++dispatch_count_;
+    destroy_views(false);
+    auto resource = [&](VkImage image, VkFormat format, VkImageAspectFlags aspect, std::uint32_t w, std::uint32_t h,
+                        bool read_write) {
+        NgxResourceVK r{};
+        r.resource.image_view.image_view = transient_view(image, format, aspect);
+        r.resource.image_view.image = image;
+        r.resource.image_view.subresource_range = {aspect, 0, 1, 0, 1};
+        r.resource.image_view.format = format;
+        r.resource.image_view.width = w;
+        r.resource.image_view.height = h;
+        r.type = 0;
+        r.read_write = read_write;
+        return r;
+    };
+    NgxResourceVK color = resource(in.color, in.color_format, VK_IMAGE_ASPECT_COLOR_BIT, in.render_w, in.render_h, false);
+    NgxResourceVK depth = resource(in.depth, in.depth_format, VK_IMAGE_ASPECT_DEPTH_BIT, in.render_w, in.render_h, false);
+    NgxResourceVK motion = resource(in.motion_vectors, in.motion_format, VK_IMAGE_ASPECT_COLOR_BIT, in.render_w, in.render_h,
+                                    false);
+    NgxResourceVK output = resource(in.output, in.output_format, VK_IMAGE_ASPECT_COLOR_BIT, in.display_w, in.display_h, true);
+    if (!color.resource.image_view.image_view || !depth.resource.image_view.image_view ||
+        !motion.resource.image_view.image_view || !output.resource.image_view.image_view) {
+        return false;
+    }
+    auto set_ptr = reinterpret_cast<void (*)(void *, const char *, void *)>(ngx_.set_ptr);
+    auto set_ui = reinterpret_cast<void (*)(void *, const char *, unsigned)>(ngx_.set_ui);
+    auto set_i = reinterpret_cast<void (*)(void *, const char *, int)>(ngx_.set_i);
+    auto set_f = reinterpret_cast<void (*)(void *, const char *, float)>(ngx_.set_f);
+    set_ptr(ngx_params_, "Color", &color);
+    set_ptr(ngx_params_, "Depth", &depth);
+    set_ptr(ngx_params_, "MotionVectors", &motion);
+    set_ptr(ngx_params_, "Output", &output);
+    set_f(ngx_params_, "Jitter.Offset.X", in.jitter_x);
+    set_f(ngx_params_, "Jitter.Offset.Y", in.jitter_y);
+    set_f(ngx_params_, "MV.Scale.X", in.mv_scale_x);
+    set_f(ngx_params_, "MV.Scale.Y", in.mv_scale_y);
+    set_i(ngx_params_, "Reset", in.reset ? 1 : 0);
+    set_f(ngx_params_, "Sharpness", 0.0f); // (DLSS 3+ ignores it; MHForever's own pass sharpens)
+    set_ui(ngx_params_, "DLSS.Render.Subrect.Dimensions.Width", in.render_w);
+    set_ui(ngx_params_, "DLSS.Render.Subrect.Dimensions.Height", in.render_h);
+    set_f(ngx_params_, "DLSS.Pre.Exposure", 1.0f);
+    set_f(ngx_params_, "DLSS.Exposure.Scale", 1.0f);
+    set_f(ngx_params_, "FrameTimeDeltaInMsec", std::max(in.frame_time_ms, 0.1f));
+    using PfnEvaluate = NgxResult (*)(VkCommandBuffer, void *, void *);
+    const NgxResult r = reinterpret_cast<PfnEvaluate>(ngx_.evaluate)(in.cmd, ngx_feature_, ngx_params_);
+    if (ngx_failed(r)) {
+        std::fprintf(stderr, "[vk][fsr] HelixSR DLSS evaluate failed (0x%08x)\n", r);
+        return false;
+    }
+    return true;
+}
+#else
+bool VkUpscaler::ensure_ngx(const Context &) { return false; }
+bool VkUpscaler::create_dlss(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
+bool VkUpscaler::dispatch_dlss(const UpscalerDispatchInput &) { return false; }
+#endif
+
 void VkUpscaler::jitter_offset(std::uint32_t jitter_index, std::uint32_t render_w, std::uint32_t display_w,
                                float &out_x, float &out_y) const noexcept {
     int32_t phase_count = 8;
@@ -561,11 +862,13 @@ float VkUpscaler::mip_lod_bias(std::uint32_t render_w, std::uint32_t display_w) 
 }
 
 bool VkUpscaler::dispatch(const UpscalerDispatchInput &in) {
-    if (!ffx_ctx_ || !fn_dispatch_ || in.cmd == VK_NULL_HANDLE) return false;
+    if (in.cmd == VK_NULL_HANDLE) return false;
     if (in.color == VK_NULL_HANDLE || in.depth == VK_NULL_HANDLE ||
         in.motion_vectors == VK_NULL_HANDLE || in.output == VK_NULL_HANDLE) {
         return false;
     }
+    if (ngx_feature_) return dispatch_dlss(in);
+    if (!ffx_ctx_ || !fn_dispatch_) return false;
 
     auto make_img_ci = [](VkFormat fmt, std::uint32_t w, std::uint32_t h, VkImageUsageFlags usage) {
         VkImageCreateInfo ci{};

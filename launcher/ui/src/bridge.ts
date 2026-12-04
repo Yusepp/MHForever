@@ -125,7 +125,7 @@ export interface Settings {
   vkWaterReflections?: boolean;
   vkWeather?: boolean;
   vkCombatVfx?: boolean;
-  fsrMode?: number;    // 0 = Off (Native), 1 = Auto (FSR 4 / 3.1), 2 = FSR 4.1.2 Lite, 3 = FSR 3.1.6
+  upscaler?: number;   // 0 = Off (Native), 1 = DLSS, 2 = FSR4 Lite (both HelixSR's), 3 = FSR4 Full (4.1.2), 4 = FSR3 (3.1.6)
   fsrQuality?: number; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
   // This copy's text font: MHForever's copy of a font file the player chose, and its file name (missing: the default,
   // Liberation Sans with the HD text).
@@ -174,6 +174,8 @@ export interface State {
   savesFolderCustom: boolean; // the player chose it; false: the default one
   texturePackInstalled: boolean; // the shown copy's texture pack is MHForever's copy of it (removing it deletes it)
   fdxData?: boolean; // the shown copy's saves hold Freedom DX's FDXDAT folder
+  // HelixSR's upscalers installed in MHForever's folder, and whether this launcher can install them (Linux)
+  helixsr?: { dlss: boolean; fsr4Lite: boolean; installable: boolean };
 }
 
 // What a texture pack in a chosen folder holds for the shown copy of the game (Game settings > Texture pack), before
@@ -222,7 +224,10 @@ export type LauncherEvent =
   | { type: 'updateFailed'; message: string }
   | { type: 'texturePackProgress'; progress: number; file: string }
   | { type: 'texturePackDone' }
-  | { type: 'texturePackFailed'; message: string };
+  | { type: 'texturePackFailed'; message: string }
+  | { type: 'helixsrProgress'; percent: number; text: string }
+  | { type: 'helixsrDone' }
+  | { type: 'helixsrFailed'; message: string };
 
 // A newer release of MHForever on GitHub.
 export interface UpdateInfo {
@@ -264,6 +269,10 @@ type Native = {
   mhf_texturePack(mode: 'review' | 'use' | 'copy' | 'cancel' | 'on' | 'off' | 'none'): Promise<{ picked?: boolean; review?: PackReview; error?: string; state: State }>;
   // Text font: 'choose' asks for a font file and uses it for the chosen copy, 'default' goes back to the default font.
   mhf_textFont(mode: 'choose' | 'default'): Promise<{ picked?: boolean; error?: string; state: State }>;
+  // HelixSR's upscalers: 'dlss' downloads HelixSR and builds DLSS on this PC (FSR4 Lite comes with it), 'lite' installs
+  // FSR4 Lite alone, 'cancel' stops the install (events: helixsrProgress, then helixsrDone or helixsrFailed). Installing
+  // means the player accepted the licenses the UI showed.
+  mhf_helixsr(mode: 'dlss' | 'lite' | 'cancel'): Promise<{ running: boolean; error?: string; state: State }>;
   // Freedom DX: asks for the FDXDAT folder of the player's download and copies it into the copy's saves.
   mhf_fdxData(): Promise<{ picked?: boolean; error?: string; state: State }>;
 };
@@ -317,6 +326,7 @@ function simulated(): Native {
     savesFolder: 'C:\\Users\\Hunter\\Documents\\MHForever\\saves',
     savesFolderCustom: false,
     texturePackInstalled: false,
+    helixsr: { dlss: false, fsr4Lite: false, installable: true },
   };
   const copy = () => JSON.parse(JSON.stringify(state)) as State;
   return {
@@ -397,6 +407,22 @@ function simulated(): Native {
         delete state.settings.textFontName;
       }
       return { picked: mode === 'choose', state: copy() };
+    },
+    async mhf_helixsr(mode) {
+      if (mode !== 'cancel') {
+        let p = 0;
+        const tick = setInterval(() => {
+          p = Math.min(100, p + 9);
+          emit({ type: 'helixsrProgress', percent: p, text: p < 15 ? 'downloading HelixSR 3.4.1' : 'building the network' });
+          if (p >= 100) {
+            clearInterval(tick);
+            state.helixsr = { dlss: state.helixsr!.dlss || mode === 'dlss', fsr4Lite: true, installable: true };
+            emit({ type: 'helixsrDone' });
+            emit({ type: 'state', state: copy() });
+          }
+        }, 400);
+      }
+      return { running: mode !== 'cancel', state: copy() };
     },
     async mhf_texturePack(mode) {
       const folder = 'D:\\Mods\\MH2G_KHD 1.3\\MAIN';

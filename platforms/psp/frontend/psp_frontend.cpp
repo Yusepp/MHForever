@@ -563,8 +563,8 @@ void Frontend::set_vulkan_effects_mask(std::uint32_t mask) {
     impl_->vulkan_lighting_known = true;
 }
 
-void Frontend::set_fsr(int mode, int quality) {
-    impl_->live.fsr_mode.store(std::clamp(mode, 0, 3), std::memory_order_relaxed);
+void Frontend::set_upscaler(int mode, int quality) {
+    impl_->live.upscaler_mode.store(std::clamp(mode, 0, LiveSettings::kUpscalerModes - 1), std::memory_order_relaxed);
     impl_->live.fsr_quality.store(std::clamp(quality, 0, 5), std::memory_order_relaxed);
     impl_->vulkan_lighting_known = true;
 }
@@ -1436,30 +1436,41 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         preset_item.detail = kPresetDetails[preset_val];
         vk_tab.items.push_back(std::move(preset_item));
         const bool fsr_loaded = impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed);
-        const bool fsr4_ok = impl.live.fsr4_supported.load(std::memory_order_relaxed);
-        const int fsr_mode = std::clamp(impl.live.fsr_mode.load(std::memory_order_relaxed), 0, 3);
+        const std::uint32_t upscalers = impl.live.upscalers_available.load(std::memory_order_relaxed);
+        const int fsr_mode = std::clamp(impl.live.upscaler_mode.load(std::memory_order_relaxed), 0, LiveSettings::kUpscalerModes - 1);
         const int fsr_qual = std::clamp(impl.live.fsr_quality.load(std::memory_order_relaxed), 0, 5);
-        overlay::MenuItem fsr_item = menu_item(Kind::Choice, kVkFsrMode, "AMD FSR upscaling", fsr_loaded ? fsr_mode : 0);
+        overlay::MenuItem fsr_item = menu_item(Kind::Choice, kVkFsrMode, "Upscaling", fsr_loaded ? fsr_mode : 0);
         if (fsr_loaded) {
-            fsr_item.options = {"Off", fsr4_ok ? "Auto (FSR 4 / 3.1)" : "Auto (FSR 3.1)",
-                                fsr4_ok ? "FSR 4.1.2 Lite" : "FSR 4 Lite (N/A)", "FSR 3.1.6"};
-            fsr_item.detail = "Temporal ML/analytical upscaler (3D at render res, 2D HUD at display res).";
+            // (DLSS and FSR4 Lite are HelixSR's, which the launcher installs; the others ship with MHForever)
+            static constexpr const char *kUpscalers[] = {"Off", "DLSS", "FSR4 Lite", "FSR4 Full", "FSR3"};
+            static constexpr const char *kUpscalerDetails[] = {
+                "Renders at display resolution; pick an upscaler to render the 3D at a lower one.",
+                "HelixSR's DLSS: NVIDIA's DLSS network, on any GPU.",
+                "HelixSR's FSR 4: a lighter FSR 4 network, fast on integrated GPUs.",
+                "AMD FSR 4.1.2: the full FSR 4 network.",
+                "AMD FSR 3.1.6: analytical upscaler for any Vulkan 1.3 GPU."};
+            for (int m = 0; m < LiveSettings::kUpscalerModes; ++m) {
+                std::string name = kUpscalers[m];
+                if (!(upscalers & (1u << m))) name += m == 1 || m == 2 ? " (install in launcher)" : " (N/A)";
+                fsr_item.options.push_back(std::move(name));
+            }
+            fsr_item.detail = kUpscalerDetails[fsr_mode];
         } else {
             fsr_item.options = {"Off (no plugin)"};
             fsr_item.detail = "Place amd_fidelityfx_loader_vk.dll + upscaler_vk.dll (and libffx_vk_linux.so on Linux) in plugins/fsr/.";
         }
         vk_tab.items.push_back(std::move(fsr_item));
         if (fsr_loaded && fsr_mode != 0) {
-            overlay::MenuItem fq_item = menu_item(Kind::Choice, kVkFsrQuality, "FSR quality", fsr_qual);
+            overlay::MenuItem fq_item = menu_item(Kind::Choice, kVkFsrQuality, "Upscaling quality", fsr_qual);
             fq_item.options = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Perf"};
-            fq_item.detail = "Internal 3D render scale before FSR upscaling to display resolution.";
+            fq_item.detail = "Internal 3D render scale before upscaling to display resolution.";
             vk_tab.items.push_back(std::move(fq_item));
         }
         const bool fsr_resolves_aa = fsr_loaded && fsr_mode != 0;
         overlay::MenuItem aa_item = menu_item(Kind::Choice, kVkAaMode, "Anti-aliasing", aa_mode);
         aa_item.options = {"Off", "FXAA", "SMAA"};
         aa_item.enabled = !fsr_resolves_aa;
-        aa_item.detail = fsr_resolves_aa ? "FSR anti-aliases while it upscales; turn FSR off to choose a method."
+        aa_item.detail = fsr_resolves_aa ? "The upscaler anti-aliases; turn upscaling off to choose a method."
                                          : kAaDetails[aa_mode];
         vk_tab.items.push_back(std::move(aa_item));
         add_toggle(kVkEnhancedLighting, "Enhanced Vulkan lighting", "Master switch for modern Vulkan lighting, shadows, and visual effects.", lit_on);
@@ -1544,7 +1555,7 @@ void save_controls(const Frontend::Impl &impl) {
             };
             const std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             out << "option.aaMode=" << impl.live.aa_mode.load(std::memory_order_relaxed) << "\n";
-            out << "option.fsrMode=" << impl.live.fsr_mode.load(std::memory_order_relaxed) << "\n";
+            out << "option.upscaler=" << impl.live.upscaler_mode.load(std::memory_order_relaxed) << "\n";
             out << "option.fsrQuality=" << impl.live.fsr_quality.load(std::memory_order_relaxed) << "\n";
             out << "option.enhancedLighting=" << (impl.live.enhanced_lighting ? "true" : "false") << "\n";
             for (unsigned bit = 0u; bit < std::size(kVkEffectNames); ++bit) {
@@ -1958,12 +1969,13 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             break;
         }
         case kVkFsrMode:
-            if (impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed)) {
-                impl.live.fsr_mode.store(std::clamp(e.value, 0, 3), std::memory_order_relaxed);
+            if (impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed) &&
+                (impl.live.upscalers_available.load(std::memory_order_relaxed) & (1u << std::clamp(e.value, 0, 31)))) {
+                impl.live.upscaler_mode.store(std::clamp(e.value, 0, LiveSettings::kUpscalerModes - 1), std::memory_order_relaxed);
                 impl.vulkan_lighting_known = true;
                 save_controls(impl);
-                refresh_menu(impl);
             }
+            refresh_menu(impl); // (an upscaler that isn't here: back to the one in use)
             break;
         case kVkFsrQuality:
             impl.live.fsr_quality.store(std::clamp(e.value, 0, 5), std::memory_order_relaxed);

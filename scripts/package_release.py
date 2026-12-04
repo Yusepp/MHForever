@@ -9,7 +9,8 @@ core program never drift apart; pass --version only to override it.
 
 The archive contains our programs, the free fonts, the project and third-party licenses and a player README. On Windows
 it also carries FFmpeg's DLLs (--ffmpeg-dlls, the folder CMake copies them to), because the game loads them from its own
-folder and a clean PC has none. It never contains game data: the script refuses disc images, executables other than the
+folder and a clean PC has none. On Linux it carries tools/install-helixsr.sh, with which the launcher fetches HelixSR's
+upscalers (DLSS, FSR4 Lite) on the player's PC: HelixSR itself is never in the archive. It never contains game data: the script refuses disc images, executables other than the
 two programs and those DLLs, and anything it does not know.
 
 Windows produces MHForever-<version>-windows-x64.zip; Linux produces MHForever-<version>-linux-x64.tar.gz.
@@ -27,6 +28,7 @@ import time
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+HELIXSR_INSTALLER = "tools/install-helixsr.sh"  # where the launcher looks for it (Launcher::helixsr_script)
 LICENSES = {
     "LICENSE": ROOT / "LICENSE",
     "THIRD_PARTY.md": ROOT / "THIRD_PARTY.md",
@@ -109,6 +111,8 @@ def check_inputs(args, launcher_name: str, game_name: str) -> dict[str, pathlib.
     elif args.ffmpeg_dlls is not None:
         print("error: --ffmpeg-dlls is for the Windows archive; Linux links FFmpeg statically", file=sys.stderr)
         return None
+    if args.platform == "linux":
+        files[HELIXSR_INSTALLER] = ROOT / "scripts/helixsr/install-helixsr.sh"
     files.update(LICENSES)
     for name, path in files.items():
         if not path.is_file():
@@ -238,7 +242,7 @@ def main() -> int:
         write_zip(path, folder, readme, files)
     else:
         path = args.out / f"{folder}-{suffix}.tar.gz"
-        write_tarball(path, folder, readme, files, {launcher_name} | programs)
+        write_tarball(path, folder, readme, files, {launcher_name, HELIXSR_INSTALLER} | programs)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     (args.out / f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
     print(f"{path} ({path.stat().st_size / 1e6:.1f} MB)\nsha256 {digest}")

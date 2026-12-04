@@ -6,6 +6,7 @@ import { FdxOptions } from './FdxOptions';
 import { FucOptions } from './FucOptions';
 import { OnlineSettings } from './OnlineSettings';
 import { TexturePackSection } from './TexturePack';
+import { HelixSrInstall, helixsrOnly, upscalerHelp, upscalers } from './Upscaling';
 import { anisotropyLevels, frameGenModes, frameRates, hudSizes, resolutions, songPlaces } from './format';
 import { setNavigationPaused } from './gamepad';
 import { keyGroups, keyLabel, reservedKeys } from './keys';
@@ -682,6 +683,7 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
   // interpolation is the frontend's and works for every game.
   const enhanced = !game || game.id === 'mhfu';
   const preset = detectGraphicsPreset(s);
+  const upscaler = helixsrOnly(state, s.upscaler ?? 0) ? 0 : s.upscaler ?? 0;
 
   const applyPreset = (p: Exclude<GraphicsPreset, 'custom'>) => {
     const cfg = vkPresetMasks[p];
@@ -842,37 +844,25 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               </div>
               <div className="srow">
                 <div className="slabel">
-                  <b>AMD FSR upscaling</b>
-                  <span>
-                    {(s.fsrMode ?? 0) === 0
-                      ? 'Off — native internal resolution.'
-                      : (s.fsrMode ?? 0) === 1
-                      ? 'Auto — FSR 4.1.2 on RDNA 2/3/3.5/4, FSR 3.1.6 on NVIDIA/Intel/other GPUs (requires optional plugins/fsr/ DLLs).'
-                      : (s.fsrMode ?? 0) === 2
-                      ? 'FSR 4.1.2 Lite — ML temporal upscaler tuned for AMD APUs (Radeon 890M / Z2 / Strix).'
-                      : 'FSR 3.1.6 — analytical temporal upscaler & AA for all Vulkan 1.3+ GPUs.'}
-                  </span>
+                  <b>Upscaling</b>
+                  <span>{upscalerHelp[upscaler] ?? upscalerHelp[0]}</span>
                 </div>
                 <Segmented
-                  label="AMD FSR upscaling"
-                  value={s.fsrMode ?? 0}
-                  options={[
-                    { value: 0, label: 'Off' },
-                    { value: 1, label: 'Auto' },
-                    { value: 2, label: 'FSR 4 Lite' },
-                    { value: 3, label: 'FSR 3.1' },
-                  ]}
-                  onSelect={(fsrMode) => onChange({ fsrMode })}
+                  label="Upscaling"
+                  value={upscaler}
+                  options={upscalers.filter((u) => !helixsrOnly(state, u.value))}
+                  onSelect={(v) => onChange({ upscaler: v })}
                 />
               </div>
-              {(s.fsrMode ?? 0) !== 0 && (
+              <HelixSrInstall state={state} mode={upscaler} onState={onState} say={say} />
+              {upscaler !== 0 && (
                 <div className="srow">
                   <div className="slabel">
-                    <b>FSR quality preset</b>
+                    <b>Upscaling quality</b>
                     <span>Controls internal 3D render scale before upscaling to display resolution (2D HUD always renders at native resolution).</span>
                   </div>
                   <Segmented
-                    label="FSR quality preset"
+                    label="Upscaling quality"
                     value={s.fsrQuality ?? 2}
                     options={[
                       { value: 0, label: 'Native AA' },
@@ -890,8 +880,8 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 <div className="slabel">
                   <b>Anti-aliasing</b>
                   <span>
-                    {(s.fsrMode ?? 0) !== 0
-                      ? 'FSR anti-aliases while it upscales — turn FSR off to choose a method.'
+                    {upscaler !== 0
+                      ? 'The upscaler anti-aliases while it upscales — turn Upscaling off to choose a method.'
                       : aaModeOf(s) === 0
                       ? 'Off — sharpest native pixels with zero smoothing.'
                       : aaModeOf(s) === 1
@@ -902,8 +892,8 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 <Segmented
                   label="Anti-aliasing"
                   value={aaModeOf(s)}
-                  disabled={(s.fsrMode ?? 0) !== 0}
-                  hidePill={(s.fsrMode ?? 0) !== 0}
+                  disabled={upscaler !== 0}
+                  hidePill={upscaler !== 0}
                   options={[
                     { value: 0, label: 'Off' },
                     { value: 1, label: 'FXAA' },

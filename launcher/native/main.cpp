@@ -304,6 +304,99 @@ void on_texture_pack(const char *id, const Json &args) {
     reply(id, r);
 }
 
+// HelixSR's upscalers (Launcher::helixsr_script): 'dlss' fetches the release and builds HLX DLSS on this PC (about 25
+// minutes; FSR4 Lite comes with it), 'lite' installs HLX FSR 4 alone (a download), 'cancel' stops an install. Either
+// install means the player accepted the licenses the UI showed. Events: helixsrProgress (percent, text) while it runs,
+// then helixsrDone or helixsrFailed (message).
+std::mutex g_helixsr_mutex;
+std::optional<platform::Process> g_helixsr; // the running install-helixsr.sh
+bool g_helixsr_cancelled = false;
+
+void on_helixsr(const char *id, const Json &args) {
+    Json r;
+    const std::string mode = args.as_array().empty() ? std::string() : args.as_array()[0].as_string();
+    r["error"] = std::string();
+    std::lock_guard lock(g_helixsr_mutex);
+    if (mode == "cancel") {
+        if (g_helixsr) g_helixsr->stop(), g_helixsr_cancelled = true;
+    } else if (mode == "dlss" || mode == "lite") {
+        const fs::path script = g_app.launcher->helixsr_script();
+        const fs::path dir = g_app.launcher->helixsr_dir();
+        const fs::path log = dir.parent_path() / "helixsr-progress.log";
+        std::error_code ec;
+        fs::create_directories(dir.parent_path(), ec);
+        std::string error;
+        if (g_helixsr) {
+            r["error"] = std::string("HelixSR is being installed already.");
+        } else if (script.empty()) {
+            r["error"] = std::string("This MHForever has no HelixSR installer (Linux only).");
+        } else {
+            std::vector<std::string> a{"bash", platform::to_utf8(script), "--accept-licenses", "--dest", platform::to_utf8(dir)};
+            if (mode == "lite") a.push_back("--fsr4-only");
+            g_helixsr = platform::Process::start("/usr/bin/env", a, dir.parent_path(), log, error, true);
+            g_helixsr_cancelled = false;
+            if (!g_helixsr) r["error"] = error;
+        }
+        if (g_helixsr && r["error"].as_string().empty()) {
+            std::thread([log] {
+                // The script's "@@" lines from its output, read as they come: "@@stage <percent> <text>", "@@error <text>".
+                std::ifstream in;
+                std::string pending, failure;
+                std::optional<int> code;
+                for (;;) {
+                    {
+                        std::lock_guard held(g_helixsr_mutex);
+                        code = g_helixsr->poll();
+                    }
+                    if (!in.is_open()) in.open(log, std::ios::binary);
+                    if (in.is_open()) {
+                        char buf[4096];
+                        for (;;) {
+                            in.read(buf, sizeof buf);
+                            if (in.gcount() <= 0) break;
+                            pending.append(buf, static_cast<std::size_t>(in.gcount()));
+                        }
+                        in.clear();
+                    }
+                    for (std::size_t nl; (nl = pending.find('\n')) != std::string::npos; pending.erase(0, nl + 1)) {
+                        const std::string line = pending.substr(0, nl);
+                        if (line.starts_with("@@stage ")) {
+                            Json e;
+                            e["type"] = "helixsrProgress";
+                            e["percent"] = std::atof(line.c_str() + 8);
+                            const auto space = line.find(' ', 8);
+                            e["text"] = space == std::string::npos ? std::string() : line.substr(space + 1);
+                            g_app.emit(e);
+                        } else if (line.starts_with("@@error ")) {
+                            failure = line.substr(8);
+                        }
+                    }
+                    if (code) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                }
+                bool cancelled = false;
+                {
+                    std::lock_guard held(g_helixsr_mutex);
+                    g_helixsr.reset();
+                    cancelled = g_helixsr_cancelled;
+                }
+                std::error_code gone;
+                fs::remove(log, gone);
+                Json e;
+                e["type"] = *code == 0 ? "helixsrDone" : "helixsrFailed";
+                e["message"] = *code == 0  ? std::string()
+                               : cancelled ? std::string("Cancelled.")
+                               : !failure.empty() ? failure
+                                                  : "The installer stopped (exit " + std::to_string(*code) + ").";
+                g_app.emit(e);
+                g_app.emit_state();
+            }).detach();
+        }
+    }
+    r["running"] = g_helixsr.has_value();
+    r["state"] = g_app.launcher->state();
+    reply(id, r);
+}
 
 void on_pick_executable(const char *id, const Json &) {
     if (const auto file = platform::open_file(native_window(), "Locate the decrypted executable (developer build)",
@@ -659,6 +752,7 @@ int main(int argc, char **argv) {
     bind("mhf_pickExecutable", on_pick_executable);
     bind("mhf_savesFolder", on_saves_folder);
     bind("mhf_texturePack", on_texture_pack);
+    bind("mhf_helixsr", on_helixsr);
     bind("mhf_updateInfo", on_update_info);
     bind("mhf_checkUpdate", on_check_update);
     bind("mhf_installUpdate", on_install_update);

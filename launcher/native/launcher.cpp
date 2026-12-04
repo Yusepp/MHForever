@@ -152,7 +152,7 @@ Json default_settings() {
     s["vkWaterReflections"] = true;
     s["vkWeather"] = true;
     s["vkCombatVfx"] = true;
-    s["fsrMode"] = 0;    // 0 = Off (Native), 1 = Auto (FSR 4 / 3.1), 2 = FSR 4.1.2 Lite, 3 = FSR 3.1.6
+    s["upscaler"] = 0;   // 0 = Off (Native), 1 = DLSS, 2 = FSR4 Lite (both HelixSR's), 3 = FSR4 Full (4.1.2), 4 = FSR3 (3.1.6)
     s["fsrQuality"] = 2; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
     s["fullscreen"] = false;
     s["smoothTextures"] = false;
@@ -885,6 +885,14 @@ void Launcher::load() {
             dst["frameGen"] = (fps <= 0.0 || fps > 30.0) ? -1 : 0;
             changed = true;
         }
+        if (stored["fsrMode"].is_number()) { // the upscaler setting before DLSS: 1 Auto (FSR 4), 2 FSR 4 Lite, 3 FSR 3
+            if (!stored["upscaler"].is_number()) {
+                const int mode = static_cast<int>(stored["fsrMode"].as_number());
+                dst["upscaler"] = mode == 1 ? 3 : mode == 2 ? 2 : mode == 3 ? 4 : 0;
+            }
+            dst.object().erase("fsrMode");
+            changed = true;
+        }
     };
     if (stored_settings.is_object()) {
         for (const auto &[dk, dv] : defaults.as_object()) {
@@ -1017,6 +1025,19 @@ const CatalogEntry *identify(psp::IsoImage &image, const std::string &sfo_disc_i
 
 } // namespace
 
+fs::path Launcher::helixsr_script() const {
+#if defined(_WIN32)
+    return {};
+#else
+    for (const fs::path &c : {base_ / "tools" / "install-helixsr.sh", base_ / "scripts" / "helixsr" / "install-helixsr.sh",
+                              base_ / ".." / "scripts" / "helixsr" / "install-helixsr.sh"}) {
+        std::error_code ec;
+        if (fs::is_regular_file(c, ec)) return fs::weakly_canonical(c, ec);
+    }
+    return {};
+#endif
+}
+
 fs::path Launcher::find_executable(const CatalogEntry &entry) {
     std::vector<fs::path> candidates;
     const std::string configured = data_["executablePath"].as_string();
@@ -1067,6 +1088,18 @@ Json Launcher::state() {
     const std::string pack = s["settings"]["texturePack"].is_string() ? s["settings"]["texturePack"].as_string() : std::string();
     s["texturePackInstalled"] = shown != nullptr && !pack.empty() && platform::from_utf8(pack) == installed_texture_pack(shown->disc_id);
     s["fdxData"] = shown != nullptr && has_fdx_data(shown->disc_id); // Freedom DX's folder in the shown copy's saves
+    {
+        // HelixSR's upscalers: what is installed (install-helixsr.sh's files and its manifest), and whether this launcher
+        // can install them
+        std::error_code ec;
+        const fs::path dir = helixsr_dir();
+        const bool manifest = fs::is_regular_file(dir / "manifest.json", ec);
+        Json h;
+        h["dlss"] = manifest && fs::is_regular_file(dir / "dlss" / "helixsr.dll", ec);
+        h["fsr4Lite"] = manifest && fs::is_regular_file(dir / "fsr4" / "amd_fidelityfx_upscaler_vk.dll", ec);
+        h["installable"] = !helixsr_script().empty();
+        s["helixsr"] = h;
+    }
     Json games(Json::Array{});
     for (const auto &g : data_["games"].as_array()) {
         const CatalogEntry *e = entry_for(g["discId"].as_string());
@@ -1131,7 +1164,7 @@ void Launcher::import_game_controls() {
                                                                     "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi",
                                                                     "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
                                                                     "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx",
-                                                                    "fsrMode", "fsrQuality",
+                                                                    "upscaler", "fsrQuality",
                                                                     "shadowDarkness", "widescreen"};
                 const std::string setting = name == "horn-songs" ? "hornSongs" : name == "hud-size" ? "hudSize" : name.substr(7);
                 if (setting != "hornSongs" && setting != "hudSize" && std::ranges::find(kGameOptions, setting) == std::end(kGameOptions)) continue;
@@ -1243,7 +1276,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         if (partial[key].is_bool()) s[key] = partial[key];
     }
     num("fucCamera", 1, 5);
-    num("fsrMode", 0, 3);
+    num("upscaler", 0, 4);
     num("fsrQuality", 0, 5);
     num("fdxDosBonus", 0, 2);
     num("fdxFov", 0, 255);
@@ -1739,9 +1772,9 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
             plan.args.push_back(std::to_string(vk_mask));
         }
     }
-    if (s["fsrMode"].is_number() && s["fsrMode"].as_number() != 0) {
-        plan.args.push_back("--fsr-mode");
-        plan.args.push_back(num("fsrMode"));
+    if (s["upscaler"].is_number() && s["upscaler"].as_number() != 0) {
+        plan.args.push_back("--upscaler");
+        plan.args.push_back(num("upscaler"));
     }
     if (s["fsrQuality"].is_number() && s["fsrQuality"].as_number() != 2) {
         plan.args.push_back("--fsr-quality");
