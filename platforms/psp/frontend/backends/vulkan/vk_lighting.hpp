@@ -484,6 +484,10 @@ private:
     std::unique_ptr<textures::Pack> zone_keys_;
     std::vector<std::uint32_t> zone_votes_;
     int active_zone_ = -1;
+    // The sun direction resolve_sun_dir_world gives for held_sun_zone_ (see there).
+    mutable float held_sun_[3]{};
+    mutable bool has_held_sun_ = false;
+    mutable int held_sun_zone_ = -1;
     int pending_zone_ = -1;
     std::uint32_t pending_zone_streak_ = 0;
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;

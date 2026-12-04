@@ -1322,7 +1322,17 @@ void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float
     }
     const float wlen = std::sqrt(wx * wx + wy * wy + wz * wz);
     if (wlen > 1e-4f) { wx /= wlen; wy /= wlen; wz /= wlen; }
-    out[0] = wx; out[1] = wy; out[2] = wz;
+    // Light 0 is taken from whichever draw sets it and comes back from camera space slightly off, so it changes from
+    // frame to frame (by 1e-4, sometimes by a degree or two) though the sun of an area never moves. Each change turns
+    // the sun shadow map's basis and its texel grid, and shadow edges flicker. Hold one direction per zone; take a new
+    // one in another zone or when the light really turns (> 10 deg: a cutscene's own lighting).
+    if (!has_held_sun_ || held_sun_zone_ != active_zone_ ||
+        wx * held_sun_[0] + wy * held_sun_[1] + wz * held_sun_[2] < 0.98481f) {
+        held_sun_[0] = wx; held_sun_[1] = wy; held_sun_[2] = wz;
+        held_sun_zone_ = active_zone_;
+        has_held_sun_ = true;
+    }
+    out[0] = held_sun_[0]; out[1] = held_sun_[1]; out[2] = held_sun_[2];
 }
 
 void LightingPipeline::fill_biome_params(LightingComputeParams &p, const LightingFrameInput &in) noexcept {
