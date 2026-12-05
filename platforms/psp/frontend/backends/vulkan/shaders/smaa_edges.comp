@@ -1,0 +1,15 @@
+#version 460
+// SMAA 1x pass 1: luma edge detection (color -> edges).
+#include "smaa_common.glsl"
+
+void main() {
+    ivec2 ip;
+    vec2 texcoord;
+    if (!smaa_begin(ip, texcoord)) return;
+    const SmaaParams p = pc.buf.p;
+    vec4 offset[3];
+    SMAAEdgeDetectionVS(texcoord, offset);
+    const vec2 edges = SMAALumaEdgeDetectionPS(
+        texcoord, offset, u_textures[p.slots.x]);
+    imageStore(u_out, ip, vec4(edges, 0.0, 0.0));
+}

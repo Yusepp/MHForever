@@ -50,7 +50,6 @@ public:
     [[nodiscard]] std::uint32_t map_slot() const noexcept { return valid_ ? depth_slot_ : 0u; }
     [[nodiscard]] bool valid() const noexcept { return valid_; }
     [[nodiscard]] const float *shadow_vp() const noexcept { return shadow_vp_; }
-    [[nodiscard]] float world_span() const noexcept { return world_span_; }
 
     void invalidate() noexcept { valid_ = false; }
 
@@ -67,6 +66,10 @@ public:
     void compute_shadow_from_view(const float view_mat[16], float out_shadow_from_view[16]) const noexcept;
 
 private:
+    void record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set, const std::vector<ShadowBatch> &batches,
+                      VkBuffer vb_handle, VkDeviceSize vb_offset,
+                      void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const;
+
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
 
@@ -77,7 +80,6 @@ private:
     VkImageLayout depth_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 
     float shadow_vp_[16]{};
-    float world_span_ = 3200.0f;
     bool valid_ = false;
 };
 

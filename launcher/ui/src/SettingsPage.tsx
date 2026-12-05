@@ -6,6 +6,7 @@ import { FdxOptions } from './FdxOptions';
 import { FucOptions } from './FucOptions';
 import { OnlineSettings } from './OnlineSettings';
 import { TexturePackSection } from './TexturePack';
+import { HelixSrInstall, shownUpscaler, upscalerHelp, upscalerOffered, upscalers } from './Upscaling';
 import { anisotropyLevels, frameGenModes, frameRates, hudSizes, resolutions, songPlaces } from './format';
 import { setNavigationPaused } from './gamepad';
 import { keyGroups, keyLabel, reservedKeys } from './keys';
@@ -48,20 +49,22 @@ function ToggleRow({ label, help, on, onToggle, prose }: {
   );
 }
 
-function Segmented<T extends string | number>({ label, value, options, onSelect, hidePill }: {
+function Segmented<T extends string | number>({ label, value, options, onSelect, hidePill, disabled }: {
   label: string;
   value: T;
   options: readonly { value: T; label: string }[];
   onSelect: (value: T) => void;
   hidePill?: boolean;
+  disabled?: boolean;
 }) {
   const index = Math.max(0, options.findIndex((o) => o.value === value));
   return (
-    <div className="seg wide" role="radiogroup" aria-label={label} style={{ '--n': options.length } as CSSProperties}>
+    <div className={disabled ? 'seg wide disabled' : 'seg wide'} role="radiogroup" aria-label={label} aria-disabled={disabled}
+      style={{ '--n': options.length } as CSSProperties}>
       {!hidePill && <span className="pill" style={{ transform: `translateX(${index * 100}%)` }} />}
       {options.map((o) => (
-        <button key={String(o.value)} className={value === o.value ? 'on' : ''} role="radio" aria-checked={value === o.value}
-          onClick={() => onSelect(o.value)}>{o.label}</button>
+        <button key={String(o.value)} className={value === o.value && !disabled ? 'on' : ''} role="radio" aria-checked={value === o.value}
+          disabled={disabled} onClick={() => onSelect(o.value)}>{o.label}</button>
       ))}
     </div>
   );
@@ -609,8 +612,14 @@ const vkPresetMasks: Record<Exclude<GraphicsPreset, 'custom'>, {
   },
 };
 
-function detectGraphicsPreset(s: Settings): GraphicsPreset {
+// 0 = Off, 1 = FXAA, 2 = SMAA; older saved 2 (MSAA 4x) and 3 (TAA) select SMAA, as in the game.
+function aaModeOf(s: Settings): number {
   const aa = s.aaMode ?? 1;
+  return aa <= 0 ? 0 : aa === 1 ? 1 : 2;
+}
+
+function detectGraphicsPreset(s: Settings): GraphicsPreset {
+  const aa = aaModeOf(s);
   if (!s.enhancedLighting) return aa === 0 ? 'original' : 'custom';
   for (const name of ['medium', 'high', 'ultra'] as const) {
     const p = vkPresetMasks[name];
@@ -658,7 +667,7 @@ const presetDescriptions: Record<GraphicsPreset, string> = {
   original: 'Classic PSP presentation with modern resolution scaling and no post-processing.',
   medium: 'Balanced Vulkan lighting, shadows, water, weather, and combat VFX with FXAA.',
   high: 'Full modern Vulkan renderer with SSGI, PBR, froxel volumetrics, and FXAA.',
-  ultra: 'Everything enabled with MSAA 4× and VK_KHR_ray_query hardware ray-traced shadows.',
+  ultra: 'Everything enabled with SMAA and VK_KHR_ray_query hardware ray-traced shadows.',
   custom: 'Custom mix of anti-aliasing and Vulkan rendering features.',
 };
 
@@ -673,9 +682,8 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
   // Freedom Unite's own enhancements (widescreen, HUD scale, the Game section); other games have none yet. Frame
   // interpolation is the frontend's and works for every game.
   const enhanced = !game || game.id === 'mhfu';
-  const backend = s.graphicsBackend ?? 'opengl';
-  const isVulkan = backend === 'vulkan';
   const preset = detectGraphicsPreset(s);
+  const upscaler = shownUpscaler(state, s.upscaler ?? 0);
 
   const applyPreset = (p: Exclude<GraphicsPreset, 'custom'>) => {
     const cfg = vkPresetMasks[p];
@@ -726,18 +734,6 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
           <motion.div className="glass section" {...rise(0.03)}>
             <h3>Display & Performance</h3>
             <div className="srow">
-              <div className="slabel">
-                <b>Graphics backend</b>
-                <span>{isVulkan ? 'Vulkan 1.3+ modern renderer.' : backend === 'software' ? 'CPU software renderer.' : 'OpenGL 3.3 renderer.'}</span>
-              </div>
-              <Segmented
-                label="Graphics backend"
-                value={backend}
-                options={[{ value: 'opengl', label: 'OpenGL' }, { value: 'vulkan', label: 'Vulkan' }, { value: 'software', label: 'Software' }]}
-                onSelect={(graphicsBackend) => onChange({ graphicsBackend })}
-              />
-            </div>
-            <div className="srow">
               <div className="slabel"><b>Internal resolution</b><span>{resolutions[s.scale - 1]}{s.scale === 4 ? ' (recommended)' : ''}</span></div>
               <Segmented
                 label="Internal resolution"
@@ -750,11 +746,11 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               <div className="slabel">
                 <b>Frame generation</b>
                 <span>
-                  {(s.frameGen ?? 0) < 0
-                    ? 'Auto — continuous unlocked 3D interpolation on every display/GPU wakeup (30 Hz gameplay).'
-                    : (s.frameGen ?? 0) === 0
-                    ? 'Off — original 30 Hz frames only (no interpolated frames).'
-                    : `×${s.frameGen} — generates ${(s.frameGen ?? 2) - 1} additional interpolated 3D frame${(s.frameGen ?? 2) > 2 ? 's' : ''} per 30 Hz game tick (up to ${(s.frameGen ?? 2) * 30} fps).`}
+                  {(s.frameGen ?? 0) === 0
+                    ? 'Off shows only real frames, rendered up to the frame-rate limit.'
+                    : s.frameGen === 1
+                      ? 'Auto fills every screen refresh with an evenly timed frame, whatever the real frame rate. Needs the native render clock.'
+                      : `×${s.frameGen} — shows ${(s.frameGen ?? 2) - 1} generated frame${(s.frameGen ?? 2) > 2 ? 's' : ''} after each real frame, also beyond the refresh rate. Needs the native render clock.`}
                 </span>
               </div>
               <Segmented
@@ -762,18 +758,21 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 value={s.frameGen ?? 0}
                 options={frameGenModes.map((m) => ({
                   value: m,
-                  label: m === 0 ? 'Off' : m < 0 ? 'Auto' : `×${m}`,
+                  label: m === 0 ? 'Off' : m === 1 ? 'Auto' : `×${m}`,
                 }))}
                 onSelect={(frameGen) => onChange({ frameGen })}
               />
             </div>
+            <ToggleRow label="Native render clock"
+              help="Renders real 3D frames above 30 FPS between the game's ticks. Turn off to get the original 30 FPS."
+              on={s.nativeRender ?? true} onToggle={() => onChange({ nativeRender: !(s.nativeRender ?? true) })} />
             <div className="srow">
               <div className="slabel">
                 <b>Frame rate limit</b>
                 <span>
                   {s.fps === 0
-                    ? 'Uncapped — runs as fast as Frame generation and your VRR display / GPU allow.'
-                    : `Capped at ${s.fps} fps (host presentation limiter; gameplay stays at 30 Hz).`}
+                    ? 'Uncapped removes the software limit on presentation. Your graphics settings and display still affect the rate.'
+                    : `Limits presentation to ${s.fps} FPS.`}
                 </span>
               </div>
               <Segmented
@@ -826,9 +825,8 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
 
       {tab === 'graphics' && (
         <>
-          {isVulkan && (
             <motion.div className="glass section" {...rise(0.03)}>
-              <h3>Quality Preset & Anti-Aliasing</h3>
+              <h3>Quality Preset, Upscaling & Anti-Aliasing</h3>
               <div className="srow">
                 <div className="slabel">
                   <b>Graphics quality preset</b>
@@ -849,25 +847,60 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               </div>
               <div className="srow">
                 <div className="slabel">
+                  <b>Upscaling</b>
+                  <span>{upscalerHelp[upscaler] ?? upscalerHelp[0]}</span>
+                </div>
+                <Segmented
+                  label="Upscaling"
+                  value={upscaler}
+                  options={upscalers.filter((u) => upscalerOffered(state, u.value))}
+                  onSelect={(v) => onChange({ upscaler: v })}
+                />
+              </div>
+              <HelixSrInstall state={state} mode={upscaler} onState={onState} say={say} />
+              {upscaler !== 0 && (
+                <div className="srow">
+                  <div className="slabel">
+                    <b>Upscaling quality</b>
+                    <span>Controls internal 3D render scale before upscaling to display resolution (2D HUD always renders at native resolution).</span>
+                  </div>
+                  <Segmented
+                    label="Upscaling quality"
+                    value={s.fsrQuality ?? 2}
+                    options={[
+                      { value: 0, label: 'Native AA' },
+                      { value: 1, label: 'Ultra Q' },
+                      { value: 2, label: 'Quality' },
+                      { value: 3, label: 'Balanced' },
+                      { value: 4, label: 'Perf' },
+                      { value: 5, label: 'Ultra P' },
+                    ]}
+                    onSelect={(fsrQuality) => onChange({ fsrQuality })}
+                  />
+                </div>
+              )}
+              <div className="srow">
+                <div className="slabel">
                   <b>Anti-aliasing</b>
                   <span>
-                    {(s.aaMode ?? 1) === 0
+                    {upscaler !== 0
+                      ? 'The upscaler anti-aliases while it upscales — turn Upscaling off to choose a method.'
+                      : aaModeOf(s) === 0
                       ? 'Off — sharpest native pixels with zero smoothing.'
-                      : (s.aaMode ?? 1) === 1
-                      ? 'FXAA — fast post-process edge smoothing applied before the 2D HUD.'
-                      : (s.aaMode ?? 1) === 2
-                      ? 'MSAA 4× — 4× hardware multisampling on 3D geometry edges.'
-                      : 'TAA — temporal anti-aliasing with subpixel jitter and reprojection.'}
+                      : aaModeOf(s) === 1
+                      ? 'FXAA — fast edge smoothing before the 2D HUD; slightly softens textures.'
+                      : 'SMAA — reconstructs edge shapes before the 2D HUD; keeps textures sharp.'}
                   </span>
                 </div>
                 <Segmented
                   label="Anti-aliasing"
-                  value={s.aaMode ?? 1}
+                  value={aaModeOf(s)}
+                  disabled={upscaler !== 0}
+                  hidePill={upscaler !== 0}
                   options={[
                     { value: 0, label: 'Off' },
                     { value: 1, label: 'FXAA' },
-                    { value: 2, label: 'MSAA 4×' },
-                    { value: 3, label: 'TAA' },
+                    { value: 2, label: 'SMAA' },
                   ]}
                   onSelect={(aaMode) => onChange({ aaMode })}
                 />
@@ -879,9 +912,8 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 onToggle={() => onChange({ enhancedLighting: !s.enhancedLighting })}
               />
             </motion.div>
-          )}
 
-          {isVulkan && s.enhancedLighting && (
+          {s.enhancedLighting && (
             <>
               <motion.div className="glass section" {...rise(0.05)}>
                 <h3>Lighting & Shadows</h3>
@@ -900,33 +932,9 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
             </>
           )}
 
-          {!isVulkan && (
-            <motion.div className="glass section" {...rise(0.03)}>
-              <h3>Shadows ({backend === 'software' ? 'Software' : 'OpenGL'})</h3>
-              <p className="section-note">Switch Graphics backend to Vulkan in the Display tab to unlock modern lighting, RT shadows, water, and 3D weather.</p>
-              <ToggleRow label="Projected shadows" help="Characters and scenery cast projected shadows."
-                on={!!s.projectedShadows} onToggle={() => onChange({ projectedShadows: !s.projectedShadows })} />
-              {s.projectedShadows && (
-                <>
-                  <ToggleRow label="Whole map shadows" help="Terrain and scenery cast shadows in addition to monsters and hunters."
-                    on={s.wholeMapShadows ?? true} onToggle={() => onChange({ wholeMapShadows: !(s.wholeMapShadows ?? true) })} />
-                  <div className="srow">
-                    <div className="slabel"><b>Shadow quality</b><span>Higher quality uses a larger shadow map.</span></div>
-                    <Segmented
-                      label="Shadow quality"
-                      value={s.shadowQuality ?? 0}
-                      options={[{ value: 0, label: 'Low' }, { value: 1, label: 'Medium' }, { value: 2, label: 'High' }]}
-                      onSelect={(shadowQuality) => onChange({ shadowQuality })}
-                    />
-                  </div>
-                </>
-              )}
-            </motion.div>
-          )}
-
           <motion.div className="glass section" {...rise(0.11)}>
             <h3>Materials, Water & Textures</h3>
-            {isVulkan && s.enhancedLighting && renderVkList(vkMaterialWaterEffects)}
+            {s.enhancedLighting && renderVkList(vkMaterialWaterEffects)}
             <ToggleRow label="Smooth texture filtering" help="Applies bilinear filtering to the game's textures."
               on={s.smoothTextures} onToggle={() => onChange({ smoothTextures: !s.smoothTextures })} />
             <div className="section-sub">HD Texture Pack</div>

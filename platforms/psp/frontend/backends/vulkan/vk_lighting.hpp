@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace mhf::psp::vk {
 
@@ -77,8 +78,9 @@ struct alignas(16) LightingComputeParams {
     float mist_tint[4]{};           // rgb = multiplicative mist tint, w = mist_enabled (1.0 or 0.0)
     float ground_hf_info[4]{};      // x = hf_origin_x, y = hf_origin_z, z = hf_cell_size, w = hf_grid_n (64.0 or 0.0)
     float snow_grid_info[4]{};      // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
+    float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, yzw unused
 };
-static_assert(sizeof(LightingComputeParams) == 496);
+static_assert(sizeof(LightingComputeParams) == 512);
 
 struct alignas(16) SnowDeformParams {
     float grid_info[4]{};            // origin_x, origin_z, world_size, heal_rate
@@ -119,8 +121,8 @@ struct alignas(16) VolFireParams {
     float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float proj_info[4]{};
     float vz_and_size[4]{};
-    float time_and_count[4]{};    // x = elapsed_sec (120 Hz), y = float(fire_count), z = 0, w = 0
-    std::uint32_t slots[4]{};     // x = depth_slot, y = noise3d_slot, z = linear_sampler, w = 0
+    float time_and_count[4]{};    // x = elapsed_sec (120 Hz), y = float(fire_count), zw = half-res fire target size
+    std::uint32_t slots[4]{};     // x = depth_slot, y = fire_noise_slot, z = linear_sampler, w = fire_half_slot
     float fire_pos_rad[16][4]{};  // xyz = world base center (cm), w = radius_xz (cm)
     float fire_heights[4][4]{};   // 16 packed heights (cm)
 };
@@ -134,17 +136,36 @@ struct FireVolume {
     float height = 60.0f;
 };
 
-struct alignas(16) TaaComputeParams {
-    float proj_info[4]{};       // x = 1/p00, y = 1/p11, z = p10, w = p14
-    float vz_and_size[4]{};     // x = vz_scale, y = vz_center, z = scene_w, w = scene_h
-    float prev_from_curr0[4]{}; // row 0 of rigid prev_from_curr view transform
-    float prev_from_curr1[4]{}; // row 1
-    float prev_from_curr2[4]{}; // row 2
-    float jitter_info[4]{};     // xy = curr_jitter_uv, zw = prev_jitter_uv
-    std::uint32_t slots[4]{};   // x = curr_color_slot, y = history_slot, z = depth_slot, w = linear_sampler
-    std::uint32_t flags[4]{};   // x = out_w, y = out_h, z = reset_history, w = valid_reproj
+// Shared by the three SMAA 1x passes (shaders/smaa_common.glsl).
+struct alignas(16) SmaaComputeParams {
+    std::uint32_t slots[4]{};    // x = color, y = edges, z = blend weights, w = area texture
+    std::uint32_t samplers[4]{}; // x = search texture, y = linear clamp sampler, z = point clamp sampler, w = 0
+    std::uint32_t size[4]{};     // xy = pass size in pixels
 };
-static_assert(sizeof(TaaComputeParams) == 128);
+static_assert(sizeof(SmaaComputeParams) == 48);
+
+// Pre-HUD anti-aliasing pass run on the tonemapped scene.
+enum class AaPass : std::uint8_t { None, Fxaa, Smaa };
+
+struct LightingGpuTiming {
+    enum Pass : std::uint32_t {
+        Froxel, Gather, Exposure, Denoise, Composite, Weather, Fire, WeatherParticles, Aa,
+        Gtao, Volumetric2d, BloomExtract, Ssgi, Count
+    };
+    VkQueryPool pool = VK_NULL_HANDLE;
+    std::uint32_t first_query = 0;
+
+    static constexpr std::uint32_t query_count = Count * 2u;
+
+    [[nodiscard]] std::uint32_t index(Pass pass, bool end) const noexcept {
+        return first_query + 2u * pass + end;
+    }
+
+    void mark(VkCommandBuffer cmd, Pass pass, bool end,
+              VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) const {
+        if (pool) vkCmdWriteTimestamp2(cmd, stage, pool, index(pass, end));
+    }
+};
 
 struct LightingFrameInput {
     SceneCamera fog_camera{};
@@ -156,9 +177,13 @@ struct LightingFrameInput {
     bool has_view_rot = false;
     float vz_scale = 32767.5f;
     float vz_center = 32767.5f;
-    float light0_dir[3]{0.35f, 0.78f, 0.52f}; // live PSP GE directional light 0 (world space)
+    // Live GE directional light 0. MHFU keeps it in camera space (the camera sits in its world matrices, so it turns
+    // with the camera); to_world_light0 turns it into the world with view_rot.
+    float light0_dir[3]{0.35f, 0.78f, 0.52f};
     bool has_light0 = false;
+    bool light0_world = false;
     float psp_fog_rgb[3]{0.72f, 0.78f, 0.86f};
+
     float psp_fog_intensity = 0.0f; // live PSP fog density at mid-range (0 = clear area, 1 = dense/surging fog)
     bool has_psp_fog = false;
     float translucent_fog_signal = 0.0f;
@@ -171,9 +196,19 @@ struct LightingFrameInput {
     std::uint32_t fire_volume_count = 0u;
 };
 
+// light0_dir to world space: transpose(view_rot) * light0 (view_rot is the world -> view rotation).
+inline void to_world_light0(LightingFrameInput &in) noexcept {
+    if (!in.has_light0 || in.light0_world || !in.has_view_rot) return;
+    const float l[3]{in.light0_dir[0], in.light0_dir[1], in.light0_dir[2]};
+    for (unsigned axis = 0; axis < 3u; ++axis)
+        in.light0_dir[axis] = in.view_rot[axis] * l[0] + in.view_rot[3u + axis] * l[1] + in.view_rot[6u + axis] * l[2];
+    in.light0_world = true;
+}
+
 class LightingPipeline {
 public:
-    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, const LiveSettings *live);
+    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, const LiveSettings *live,
+              bool classify_textures = true);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
     [[nodiscard]] bool ready() const noexcept {
@@ -182,7 +217,8 @@ public:
                ssgi_pipe_ != VK_NULL_HANDLE && glow_blur_pipe_ != VK_NULL_HANDLE &&
                comp_pipe_ != VK_NULL_HANDLE &&
                comp_inplace_pipe_ != VK_NULL_HANDLE && exposure_pipe_ != VK_NULL_HANDLE &&
-               fxaa_pipe_ != VK_NULL_HANDLE && taa_pipe_ != VK_NULL_HANDLE;
+               fxaa_pipe_ != VK_NULL_HANDLE && smaa_edges_pipe_ != VK_NULL_HANDLE &&
+               smaa_weights_pipe_ != VK_NULL_HANDLE && smaa_blend_pipe_ != VK_NULL_HANDLE;
     }
 
     // Zone & material detection: resolves PPSSPP (data, clut) key once per unique `content_hash` (cached O(1)).
@@ -191,6 +227,10 @@ public:
                                std::uint32_t *out_data_hash = nullptr,
                                std::uint32_t *out_clut_hash = nullptr);
     void end_frame_zone_vote() noexcept;
+    // Native display renders several times per game frame: refresh SSGI (soft indirect bounce) every other
+    // dispatch and reuse the previous result in between.
+    void set_ssgi_alternate(bool alternate) noexcept { ssgi_alternate_ = alternate; }
+    void set_scene_environment(int zone, const LightingFrameInput &in) noexcept;
 
     // Runs enabled lighting/atmosphere compute passes on `scene_color` using `kParamSlotsPerDispatch`
     // contiguous `LightingComputeParams` slots starting at `params_cpu_ptr` / `params_bda`.
@@ -200,34 +240,29 @@ public:
                   VkImage scene_color, VkImageView scene_color_view, std::uint32_t scene_color_slot,
                   std::uint32_t scene_depth_slot, std::uint32_t scene_w, std::uint32_t scene_h,
                   const LightingFrameInput &in,
-                  void *params_cpu_ptr, VkDeviceAddress params_bda, bool run_fxaa = true,
+                  void *params_cpu_ptr, VkDeviceAddress params_bda, AaPass aa = AaPass::Fxaa,
                   std::uint32_t hdr_input_slot = 0, std::uint32_t gbuf_normal_slot = 0,
                   VkDeviceAddress lights_bda = 0, std::uint32_t light_count = 0,
                   std::uint32_t shadow_map_slot = 0, const float *shadow_from_view = nullptr,
                   std::uint32_t rt_shadow_slot = 0, const float *view_mat = nullptr,
                   float elapsed_sec = 0.0f, VkImageView mat_id_view = VK_NULL_HANDLE,
-                  std::uint32_t soft_depth_slot = 0, bool has_water_draws = false);
+                  std::uint32_t soft_depth_slot = 0, bool has_water_draws = false,
+                  LightingGpuTiming timing = {});
 
-    // Standalone pre-HUD FXAA 3.11 pass (used when Enhanced Lighting is OFF and AA Mode == FXAA).
+    // Standalone pre-HUD FXAA or SMAA pass (used when Enhanced Lighting is off for this frame).
     // Expects `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; leaves it in VK_IMAGE_LAYOUT_GENERAL.
-    bool dispatch_fxaa_only(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
-                            VkImage scene_color, VkImageView scene_color_view,
-                            std::uint32_t scene_w, std::uint32_t scene_h,
-                            void *params_cpu_ptr, VkDeviceAddress params_bda);
+    // `params_cpu_ptr` / `params_bda` hold one LightingComputeParams slot.
+    bool dispatch_aa_only(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, AaPass aa,
+                          VkImage scene_color, VkImageView scene_color_view,
+                          std::uint32_t scene_w, std::uint32_t scene_h,
+                          void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing = {});
 
-    // Pre-HUD Temporal Anti-Aliasing (TAA) resolve pass (works with or without Enhanced Lighting).
-    // Expects `scene_color` and `scene_depth` in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    // leaves `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.
-    bool dispatch_taa(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
-                      VkImage scene_color, std::uint32_t scene_color_slot, std::uint32_t scene_depth_slot,
-                      std::uint32_t scene_w, std::uint32_t scene_h, const LightingFrameInput &in,
-                      const float prev_from_curr_3x4[12], bool valid_reproj, bool reset_history,
-                      const float curr_jitter_uv[2], const float prev_jitter_uv[2],
-                      void *params_cpu_ptr, VkDeviceAddress params_bda);
-
-    void reset_taa_history() noexcept { taa_hist_valid_ = false; }
     void reset_exposure() noexcept { exposure_reset_ = true; }
     void reset_froxel_history() noexcept { froxel_.reset_history(); froxel_has_valid_ = false; }
+    void reset_display_history() noexcept {
+        reset_exposure();
+        reset_froxel_history();
+    }
     [[nodiscard]] bool active_is_cave() const noexcept { return active_is_cave_; }
     [[nodiscard]] bool active_is_ice_cave() const noexcept { return active_biome_ == BiomeKind::IceCave; }
     [[nodiscard]] bool active_is_snowy_peak() const noexcept { return active_biome_ == BiomeKind::SnowyPeak; }
@@ -237,12 +272,6 @@ public:
     void fill_water_frame_params(struct WaterFrameParams &out, const LightingFrameInput &in,
                                  const float *view_mat, float vp_w, float vp_h, float elapsed_sec,
                                  std::uint32_t bg_color_slot, std::uint32_t bg_depth_slot) const noexcept;
-    [[nodiscard]] const char *active_zone_name() const noexcept {
-        if (live_ && active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < live_->shadow_zone_names.size()) {
-            return live_->shadow_zone_names[static_cast<std::size_t>(active_zone_)].c_str();
-        }
-        return "unknown";
-    }
     void resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept;
     void resolve_active_weather(const LightingFrameInput &in, WeatherKind &out_kind,
                                 float &out_intensity, float &out_flash) const noexcept;
@@ -267,7 +296,14 @@ private:
     bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
-    bool ensure_taa_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
+    bool ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
+    bool ensure_fire_half(const Context &ctx, BindlessDescriptors &desc, std::uint32_t w, std::uint32_t h);
+    bool ensure_smaa_targets(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
+                             std::uint32_t full_w, std::uint32_t full_h);
+    // Runs the three SMAA passes from `color_slot` (sampled, exactly w x h) into the storage set `out_set`.
+    // The caller has made the color readable; `params_*` hold one LightingComputeParams slot.
+    void run_smaa(VkCommandBuffer cmd, BindlessDescriptors &desc, std::uint32_t color_slot, VkDescriptorSet out_set,
+                  std::uint32_t w, std::uint32_t h, void *params_cpu_ptr, VkDeviceAddress params_bda);
     VkDescriptorSet get_or_bind_scene_set(const Context &ctx, VkImageView scene_color_view);
     VkDescriptorSet get_or_bind_mat_set(const Context &ctx, VkImageView mat_id_view);
     void ensure_fallback_mat(VkCommandBuffer cmd);
@@ -282,6 +318,10 @@ private:
         void destroy(const Context &ctx, BindlessDescriptors &desc);
     };
 
+    bool upload_static_texture(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, Target2D &tex,
+                               VkBuffer &stage_buf, VmaAllocation &stage_alloc, VkFormat format,
+                               std::uint32_t w, std::uint32_t h, const std::vector<std::uint8_t> &bytes);
+
     static constexpr std::size_t kSceneSetCount = 16;
 
     VkDescriptorSetLayout storage_layout_ = VK_NULL_HANDLE;
@@ -295,7 +335,8 @@ private:
     VkDescriptorSet ssgi_blur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet lit_tmp_set_ = VK_NULL_HANDLE;
     VkDescriptorSet exposure_set_ = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, 2> taa_hist_sets_{};
+    VkDescriptorSet smaa_edges_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet smaa_weights_set_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> snow_sets_{};
     std::array<VkDescriptorSet, kSceneSetCount> scene_sets_{};
     std::array<VkImageView, kSceneSetCount> scene_set_views_{};
@@ -319,11 +360,14 @@ private:
     VkPipeline comp_inplace_pipe_ = VK_NULL_HANDLE;
     VkPipeline exposure_pipe_ = VK_NULL_HANDLE;
     VkPipeline fxaa_pipe_ = VK_NULL_HANDLE;
-    VkPipeline taa_pipe_ = VK_NULL_HANDLE;
+    VkPipeline smaa_edges_pipe_ = VK_NULL_HANDLE;
+    VkPipeline smaa_weights_pipe_ = VK_NULL_HANDLE;
+    VkPipeline smaa_blend_pipe_ = VK_NULL_HANDLE;
     VkPipeline snow_deform_pipe_ = VK_NULL_HANDLE;
     VkPipeline weather_pipe_ = VK_NULL_HANDLE;
     VkPipeline combat_vfx_pipe_ = VK_NULL_HANDLE;
     VkPipeline vol_fire_pipe_ = VK_NULL_HANDLE;
+    VkPipeline vol_fire_composite_pipe_ = VK_NULL_HANDLE;
 
     static constexpr std::uint32_t kSnowGridSize = 512u;
     static constexpr float kSnowWorldSize = 2400.0f; // 24m x 24m rolling snow heightfield (4.6875 cm/texel)
@@ -344,17 +388,30 @@ private:
     Target2D bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
     Target2D ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
     Target2D ssgi_blur_tex_;  // quarter-res RGBA16F (Kawase-smoothed indirect bounce.rgb)
-    Target2D lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA input; lazily allocated)
+    Target2D lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
     Target2D exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
     Target2D noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
     VkBuffer noise3d_stage_buf_ = VK_NULL_HANDLE;
     VmaAllocation noise3d_stage_alloc_ = VK_NULL_HANDLE;
+    // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
+    Target2D fire_noise_tex_;
+    VkBuffer fire_noise_stage_buf_ = VK_NULL_HANDLE;
+    VmaAllocation fire_noise_stage_alloc_ = VK_NULL_HANDLE;
+    Target2D fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
+    bool ssgi_alternate_ = false;
+    bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets
+    bool ssgi_parity_ = false;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
-    std::array<Target2D, 2> taa_hist_{}; // full-res RGBA8 ping-pong TAA history
-    int taa_hist_idx_ = 0;
-    bool taa_hist_valid_ = false;
+    Target2D smaa_edges_tex_;   // full-res RGBA8 SMAA edges (rg used)
+    Target2D smaa_weights_tex_; // full-res RGBA8 SMAA blending weights
+    Target2D smaa_area_tex_;    // 160x560 RG8 SMAA area lookup (third_party/smaa/AreaTex.h)
+    Target2D smaa_search_tex_;  // 64x16 R8 SMAA search lookup (third_party/smaa/SearchTex.h)
+    VkBuffer smaa_area_stage_buf_ = VK_NULL_HANDLE;
+    VmaAllocation smaa_area_stage_alloc_ = VK_NULL_HANDLE;
+    VkBuffer smaa_search_stage_buf_ = VK_NULL_HANDLE;
+    VmaAllocation smaa_search_stage_alloc_ = VK_NULL_HANDLE;
 
     const LiveSettings *live_ = nullptr;
     // Zone & biome classification tables (populated once from LiveSettings).
@@ -422,6 +479,10 @@ private:
     std::unique_ptr<textures::Pack> zone_keys_;
     std::vector<std::uint32_t> zone_votes_;
     int active_zone_ = -1;
+    // The sun direction resolve_sun_dir_world gives for held_sun_zone_ (see there).
+    mutable float held_sun_[3]{};
+    mutable bool has_held_sun_ = false;
+    mutable int held_sun_zone_ = -1;
     int pending_zone_ = -1;
     std::uint32_t pending_zone_streak_ = 0;
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;

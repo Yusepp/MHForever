@@ -31,8 +31,9 @@ struct alignas(16) DrawTransform {
     float vp_scale[4]{};  // x_scale, y_scale, z_scale, unused
     float vp_center[4]{}; // x_center - off_x, y_center - off_y, z_center, overlay_stretch
     std::uint32_t pair_info[4]{}; // older_raw_start, newer_raw_start, flags, float_bits(max_deform_dist)
+    float mv_prev[12]{};  // 3x4 affine rows: previous-frame eye position from the current one (same camera)
 };
-static_assert(sizeof(DrawTransform) == 208);
+static_assert(sizeof(DrawTransform) == 256);
 
 struct PlacePush {
     VkDeviceAddress raw_verts_old{0};
@@ -41,7 +42,23 @@ struct PlacePush {
     VkDeviceAddress out_verts{0};
     std::uint32_t vertex_count{0};
     float phase{0.0f};
+    VkDeviceAddress out_motion{0};
+    float motion_dphase{0.0f};
+    std::uint32_t motion_on{0};
 };
+static_assert(sizeof(PlacePush) == 56);
+
+// Matches water_plane.comp.
+struct WaterPlanePush {
+    VkDeviceAddress placed{0};
+    VkDeviceAddress ranges{0}; // uvec2 per water batch: first placed vertex, placed vertex count
+    VkDeviceAddress mirror{0}; // MirrorParams
+    std::uint32_t range_count{0};
+    float target_w{480.0f};
+    float target_h{272.0f};
+    std::uint32_t pad{0};
+};
+static_assert(sizeof(WaterPlanePush) == 40);
 
 class GpuInterpolator {
 public:
@@ -55,23 +72,33 @@ public:
     // inserting a Synchronization2 COMPUTE -> VERTEX_ATTRIBUTE_READ barrier.
     void dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceAddress raw_verts_old_bda,
                            VkDeviceAddress raw_verts_new_bda, VkDeviceAddress transforms_bda,
-                           std::uint32_t vertex_count, float phase);
+                           std::uint32_t vertex_count, float phase, bool motion = false,
+                           float motion_dphase = 0.0f);
+
+    // Dispatches water_plane.comp over the placed water batches of `slot`: writes the plane of the water the screen
+    // shows most of into the MirrorParams at `mirror_bda`, for the vertex and fragment shaders that follow.
+    bool dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDeviceAddress ranges_bda, std::uint32_t range_count,
+                              VkDeviceAddress mirror_bda, float target_w, float target_h);
 
     [[nodiscard]] VkBuffer out_vertex_buffer(int slot) const noexcept { return out_buf_[slot & 1]; }
+    // Per output vertex object motion (two packed half-float words), written when dispatched with motion.
+    [[nodiscard]] VkDeviceAddress out_motion_address(int slot) const noexcept { return motion_addr_[slot & 1]; }
     [[nodiscard]] std::uint32_t max_in_vertices() const noexcept { return max_in_vertices_; }
-
-    interpolation::Matcher &matcher() noexcept { return matcher_; }
 
 private:
     static constexpr int kOutSlots = 2;
 
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
+    VkPipelineLayout plane_layout_ = VK_NULL_HANDLE;
+    VkPipeline plane_pipe_ = VK_NULL_HANDLE;
     VkBuffer out_buf_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
     VmaAllocation out_alloc_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceAddress out_addr_[kOutSlots]{0, 0};
+    VkBuffer motion_buf_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VmaAllocation motion_alloc_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDeviceAddress motion_addr_[kOutSlots]{0, 0};
     std::uint32_t max_in_vertices_ = 262144u; // 256K input verts -> 512K output verts (~18.8 MB device-local per slot)
-    interpolation::Matcher matcher_;
 };
 
 } // namespace mhf::psp::vk

@@ -135,7 +135,39 @@ Ge::Ge(psprecomp::GuestMemory &memory) {
 
 // ---------------------------------------------------------------- display lists
 
-Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &on_event) {
+Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &on_event,
+                       std::span<const DrawCommandTag> tags) {
+    struct EndBackendList {
+        Ge &ge;
+        std::uint32_t address;
+        ~EndBackendList() {
+            if (ge.backend_list_access_) {
+                ge.backend_->end_list_recording();
+                ge.backend_list_access_ = false;
+            }
+            static const bool print = [] {
+                const char *v = std::getenv("MHF_PACE_TRACE");
+                return v && v[0] == '2';
+            }();
+            if (print && ge.backend_decode_max_draw_ != 0) {
+                std::fprintf(stderr, "[ge][unlocked-decode] list=%08x max_draw=%u candidates=%u draws=%u decode_us=%llu\n",
+                             address, ge.backend_decode_max_draw_, ge.backend_decode_candidates_,
+                             ge.backend_decode_yields_, static_cast<unsigned long long>(ge.backend_unlocked_decode_us_));
+            }
+        }
+    } backend_list{*this, pc};
+    // Let the native render worker take the backend between draws (off with MHF_NATIVE_RENDER=0).
+    static const bool decode_yield = [] {
+        const char *v = std::getenv("MHF_NATIVE_RENDER");
+        return !v || v[0] != '0';
+    }();
+    backend_decode_yield_ = decode_yield && backend_ != nullptr;
+    backend_decode_vertices_ = 0;
+    backend_decode_max_draw_ = 0;
+    backend_decode_candidates_ = 0;
+    backend_decode_yields_ = 0;
+    backend_unlocked_decode_us_ = 0;
+    command_tags_ = tags;
     // A list that starts with a table of layers (how Monster Hunter sorts its 2D, DrawInfo::layer): entries of two
     // words, a BASE and the JUMP to what the layer holds, which jumps back to the next entry. The game keeps two such
     // lists, one per flip, and what a layer holds may lie right after the table, so the table is measured: it lasts as
@@ -147,8 +179,20 @@ Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &o
     }
     layer_ = DrawInfo::kNoLayer;
     const ListResult result = run_commands(pc, stall, on_event);
-    if (backend_ != nullptr) backend_->flush();
+    command_tags_ = {};
+    if (backend_ != nullptr) {
+        begin_backend_list();
+        backend_->flush();
+    }
     return result;
+}
+
+std::uint64_t Ge::draw_tag_at(std::uint32_t pc) const {
+    pc &= 0x0FFFFFFFu;
+    const auto it = std::upper_bound(command_tags_.begin(), command_tags_.end(), pc,
+        [](std::uint32_t address, const DrawCommandTag &tag) { return address < tag.begin; });
+    if (it != command_tags_.begin() && pc < (it - 1)->end) return (it - 1)->tag;
+    return call_tags_.empty() ? 0u : call_tags_.back();
 }
 
 Ge::ListResult Ge::run_commands(std::uint32_t pc, std::uint32_t stall, const ListEvent &on_event) {
@@ -167,19 +211,23 @@ Ge::ListResult Ge::run_commands(std::uint32_t pc, std::uint32_t stall, const Lis
         switch (cmd) {
         case kJump:
             // The JUMP of an entry of the list's table of layers: what follows is in that layer.
-            if (here >= layers_start_ && here < layers_end_ && ((here - layers_start_) & 7u) == 4u) layer_ = (here - layers_start_) / 8u;
+            if (here >= layers_start_ && here < layers_end_ && ((here - layers_start_) & 7u) == 4u) {
+                layer_ = (here - layers_start_) / 8u;
+            }
             pc = relative(data & 0x00FFFFFCu);
             continue;
         case kBJump: continue; // taken only when the last bounding box was invisible; we draw everything
         case kCall:
             call_stack_.push_back(pc);
             call_stack_.push_back(offset_);
+            if (!command_tags_.empty()) call_tags_.push_back(draw_tag_at(here));
             pc = relative(data & 0x00FFFFFCu);
             continue;
         case kRet:
             if (call_stack_.size() >= 2) {
                 offset_ = call_stack_.back();
                 call_stack_.pop_back();
+                if (!call_tags_.empty()) call_tags_.pop_back();
                 pc = call_stack_.back();
                 call_stack_.pop_back();
             }
@@ -195,6 +243,7 @@ Ge::ListResult Ge::run_commands(std::uint32_t pc, std::uint32_t stall, const Lis
             continue;
         case kEnd:
             call_stack_.clear();
+            call_tags_.clear();
             return {pc, true, false};
         case kBase: base_ = data; regs_[cmd] = data; continue;
         case kOffsetAddr: offset_ = data << 8u; continue;
@@ -208,12 +257,21 @@ Ge::ListResult Ge::run_commands(std::uint32_t pc, std::uint32_t stall, const Lis
     return {pc, true, false};
 }
 
-void Ge::execute(std::uint32_t word, std::uint32_t) {
+void Ge::execute(std::uint32_t word, std::uint32_t pc) {
     const std::uint32_t cmd = word >> 24u;
     const std::uint32_t data = word & 0x00FFFFFFu;
     switch (cmd) {
-    case kPrim: regs_[cmd] = data; draw_primitive(data); return;
-    case kBezier: case kSpline: draw_bezier_or_spline(cmd, data); return;
+    case kPrim:
+        command_address_ = pc;
+        active_draw_tag_ = draw_tag_at(pc);
+        regs_[cmd] = data;
+        draw_primitive(data);
+        return;
+    case kBezier: case kSpline:
+        command_address_ = pc;
+        active_draw_tag_ = draw_tag_at(pc);
+        draw_bezier_or_spline(cmd, data);
+        return;
     case kBoundingBox: return;
     case kWorldMatrixNumber: world_i_ = data & 15u; return;
     case kWorldMatrixData: if (world_i_ < 12) world_.m[world_i_++] = float24(data); return;
@@ -226,7 +284,7 @@ void Ge::execute(std::uint32_t word, std::uint32_t) {
     case kBoneMatrixNumber: bone_i_ = data & 0x7Fu; return;
     case kBoneMatrixData:
         if (bone_i_ < 96) {
-            bones_[bone_i_ / 12].m[bone_i_ % 12] = float24(data);
+            bones_[bone_i_ / 12u].m[bone_i_ % 12u] = float24(data);
             ++bone_i_;
         }
         return;
@@ -278,12 +336,6 @@ Layout layout_for(std::uint32_t vt) {
     return l;
 }
 } // namespace
-
-std::uint32_t Ge::vertex_size() const {
-    const std::uint32_t vt = regs_[kVertexType];
-    const unsigned morphs = ((vt >> 18u) & 7u) + 1u;
-    return layout_for<VertexLayout>(vt).size * morphs;
-}
 
 Ge::DecodedVertex Ge::decode_vertex(std::uint32_t address, const VertexLayout &l) const {
     const std::uint32_t vt = regs_[kVertexType];
@@ -628,31 +680,27 @@ void Ge::draw_primitive(std::uint32_t data) {
     vp_setup_.fog2 = float24(regs_[kFog2]);
     unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), vp_setup_.mat_ambient);
 
-    if (backend_ != nullptr) {
-        DrawInfo draw;
-        draw.vertex_address = vaddr;
-        draw.index_address = index_format != 0 ? iaddr : 0u;
-        draw.vertex_type = vt;
-        draw.texture_address = (regs_[kTextureMapEnable] & 1u) != 0
-                                   ? (regs_[kTexAddr0] & 0xFFFFF0u) | ((regs_[kTexBufWidth0] & 0x0F0000u) << 8u)
-                                   : 0u;
-        draw.count = count;
-        draw.layer = layer_;
-        draw.primitive = static_cast<std::uint8_t>(type);
-        draw.through = through;
-        draw.clear = (regs_[kClearMode] & 1u) != 0;
-        draw.target = regs_[kFramebufPtr] & 0x1FFFF0u;
-        draw.world = world_.m;
-        draw.view = view_.m;
-        draw.projection = proj_.m;
-        draw.viewport = {vp_setup_.xscale, vp_setup_.yscale, vp_setup_.zscale,
-                         vp_setup_.xcenter, vp_setup_.ycenter, vp_setup_.zcenter,
-                         vp_setup_.offset_x, vp_setup_.offset_y};
-        backend_->draw_started(draw);
-    }
     // Timing the drawing commands costs a clock read each; only when the interpolation log is on.
     static const bool timed = std::getenv("MHF_INTERP_LOG") != nullptr;
     const auto t_start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // Check for a native worker request at bounded intervals between draws.
+    constexpr unsigned kYieldVertexBudget = 256u;
+    bool yielded = false;
+    std::chrono::steady_clock::time_point decode_start;
+    if (backend_decode_yield_) {
+        backend_decode_max_draw_ = std::max(backend_decode_max_draw_, count);
+        backend_decode_vertices_ = std::min(kYieldVertexBudget, backend_decode_vertices_ + count);
+        if (backend_list_access_ && count != 0 && backend_decode_vertices_ == kYieldVertexBudget) {
+            backend_decode_vertices_ = 0;
+            ++backend_decode_candidates_;
+            yielded = backend_->try_yield_vertex_decode();
+        }
+    }
+    if (yielded) {
+        backend_->end_list_recording();
+        backend_list_access_ = false;
+        decode_start = std::chrono::steady_clock::now();
+    }
     if (!through && (regs_[kLightingEnable] & 1u) != 0) prepare_lighting(); // once per draw (see LightSetup)
     const std::uint32_t idx_stride = index_format == 1 ? 1u : index_format == 2 ? 2u : index_format == 3 ? 4u : 0u;
     const std::uint8_t *const idx_ptr = (idx_stride != 0u && count > 0u) ? host(iaddr, count * idx_stride) : nullptr;
@@ -679,10 +727,41 @@ void Ge::draw_primitive(std::uint32_t data) {
             }
         }
         const std::uint32_t src_addr = vaddr + index * vsize;
-        verts.push_back(transform(decode_vertex(src_addr, layout)));
+        const auto decoded = decode_vertex(src_addr, layout);
+        verts.push_back(transform(decoded));
         verts.back().source = src_addr;
     }
+    if (yielded) {
+        ++backend_decode_yields_;
+        backend_unlocked_decode_us_ += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - decode_start).count());
+    }
     const auto t_vertices = timed ? std::chrono::steady_clock::now() : t_start;
+    if (backend_ != nullptr) {
+        DrawInfo draw;
+        draw.vertex_address = vaddr;
+        draw.index_address = index_format != 0 ? iaddr : 0u;
+        draw.vertex_type = vt;
+        draw.texture_address = (regs_[kTextureMapEnable] & 1u) != 0
+                                   ? (regs_[kTexAddr0] & 0xFFFFF0u) | ((regs_[kTexBufWidth0] & 0x0F0000u) << 8u)
+                                   : 0u;
+        draw.count = count;
+        draw.layer = layer_;
+        draw.primitive = static_cast<std::uint8_t>(type);
+        draw.through = through;
+        draw.clear = (regs_[kClearMode] & 1u) != 0;
+        draw.actor_tag = active_draw_tag_;
+        draw.skip_interp = draw.through || draw.clear;
+        draw.target = regs_[kFramebufPtr] & 0x1FFFF0u;
+        draw.world = world_.m;
+        draw.view = view_.m;
+        draw.projection = proj_.m;
+        draw.viewport = {vp_setup_.xscale, vp_setup_.yscale, vp_setup_.zscale,
+                         vp_setup_.xcenter, vp_setup_.ycenter, vp_setup_.zcenter,
+                         vp_setup_.offset_x, vp_setup_.offset_y};
+        begin_backend_list();
+        backend_->draw_started(draw);
+    }
     // The vertex (or index) pointer advances past what was consumed.
     if (index_format == 0) regs_[kVaddr] = vaddr + count * vsize;
     else regs_[kIaddr] = iaddr + count * (index_format == 1 ? 1u : index_format == 2 ? 2u : 4u);
@@ -742,7 +821,9 @@ void Ge::draw_bezier_or_spline(std::uint32_t cmd, std::uint32_t) {
 // inside the GE's 4096x4096 screen coordinate space (before the screen offset), or the whole triangle is dropped.
 // Games rely on this culling: the alternative (clipping at w ~ 0) produces huge stretched triangles.
 void Ge::draw_triangle(const Vertex &a, const Vertex &b, const Vertex &c) {
-    if (backend_ != nullptr) backend_->triangle_unclipped(*this, a, b, c);
+    if (backend_ != nullptr) {
+        backend_->triangle_unclipped(*this, a, b, c);
+    }
     const Vertex *const in[3] = {&a, &b, &c};
     const float offset_x = vp_setup_.offset_x;
     const float offset_y = vp_setup_.offset_y;
@@ -1075,6 +1156,7 @@ void Ge::write_pixel(int x, int y, std::uint32_t abgr, std::uint32_t write_mask)
 }
 
 void Ge::block_transfer(std::uint32_t data) {
+    if (backend_) begin_backend_list();
     ++stats_.transfers;
     const std::uint32_t bpp = (data & 1u) != 0 ? 4u : 2u;
     const std::uint32_t src = (regs_[kTransferSrc] & 0xFFFFF0u) | ((regs_[kTransferSrcW] & 0xFF0000u) << 8u);

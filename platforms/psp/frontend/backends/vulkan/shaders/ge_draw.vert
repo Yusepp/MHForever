@@ -11,7 +11,7 @@ struct DrawParams {
     uint tex_idx;
     uint sampler_idx;
     uint tex_func_bits; // bits 0..2: tex_func, bit 3: tex_rgba, bit 4: tex_double, bit 5: clear, bit 6: tex_enable, bit 7: fog_enable, bit 8: zrange_enable
-    uint alpha_bits;    // bits 0..2: alpha_func, bits 8..15: alpha_ref, bits 16..23: alpha_mask
+    uint alpha_bits;    // bits 0..2: alpha_func, bits 8..15: alpha_ref, bits 16..23: alpha_mask, 24..31: reactive
     vec4 jitter_and_lod; // xy = NDC jitter (TAA), z = mip LOD bias, w = unused
     uvec4 pbr_slots;     // x = _n normal, y = _r rough/metal, z = _e emissive, w = 0
     vec4 sun_dir_view;   // xyz = view-space sun dir (+Y up), w = outdoor (1 or 0)
@@ -21,9 +21,23 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Dr
     DrawParams items[];
 };
 
+// Per vertex of the placed native stream: eye-space object displacement to the previous frame (packed halves).
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer MotionBuf {
+    uvec2 items[];
+};
+
+// motion_on == 2: the planar water reflection pass; the address is this block instead of per-vertex motion.
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer MirrorBuf {
+    vec4 proj;  // 1/P00, 1/P11, P10, P14 of the game's projection
+    vec4 depth; // |GE depth scale|, GE depth centre, 1 when water_plane.comp found the plane
+    vec4 plane; // world up in +Y-down view space, w = water height along it
+};
+
 layout(push_constant) uniform DrawPush {
     DrawParamsBuf params;
     uint draw_idx;
+    uint motion_on;
+    MotionBuf motion;
 } pc;
 
 layout(location = 0) in vec4 a_pos;   // x, y in PSP pixels, z 0..65535, 1/w
@@ -39,6 +53,12 @@ layout(location = 2) out vec3 v_spec;
 layout(location = 3) out float v_fog;
 layout(location = 4) out vec3 v_normal;
 layout(location = 5) out float v_has_normal;
+layout(location = 6) out vec3 v_obj_motion;
+
+out gl_PerVertex {
+    vec4 gl_Position;
+    float gl_ClipDistance[1];
+};
 
 vec3 unpack_oct_normal(uint packed) {
     vec2 oct = unpackSnorm2x16(packed);
@@ -56,10 +76,29 @@ void main() {
     vec2 ndc = a_pos.xy / p.target_size * 2.0 - 1.0 + p.jitter_and_lod.xy;
     float z = clamp(a_pos.z / 65535.0, 0.0, 1.0);
     gl_Position = vec4(ndc * w, z * w, w);
+    gl_ClipDistance[0] = 1.0;
+    if (pc.motion_on == 2u) {
+        // Back to eye space (+Y down, as ge_draw_water.frag), mirror in the water plane, project again with the
+        // game's own depth mapping. Geometry below the water is clipped: it cannot be reflected.
+        MirrorBuf m = MirrorBuf(pc.motion);
+        vec3 e = vec3((a_pos.xy / p.target_size * 2.0 - 1.0) * w * m.proj.xy, -w);
+        float above = dot(m.plane.xyz, e) - m.plane.w;
+        gl_ClipDistance[0] = m.depth.z > 0.5 ? above + 2.0 : -1.0;
+        e -= 2.0 * above * m.plane.xyz;
+        float we = -e.z;
+        // GE depth = centre + scale * (P14 / we - P10), times we so it interpolates like the main pass.
+        float zw = ((m.depth.y - m.depth.x * m.proj.z) * we + m.depth.x * m.proj.w) / 65535.0;
+        gl_Position = vec4(e.xy / m.proj.xy, zw, we);
+    }
     v_uv = a_uv * p.uv_xform.xy + p.uv_xform.zw;
     v_color = a_color;
     v_spec = a_spec.rgb;
     v_fog = a_fog;
+    v_obj_motion = vec3(0.0);
+    if (pc.motion_on == 1u) {
+        uvec2 m = pc.motion.items[gl_VertexIndex];
+        v_obj_motion = vec3(unpackHalf2x16(m.x), unpackHalf2x16(m.y).x);
+    }
     if (a_normal_oct != 0u) {
         v_normal = unpack_oct_normal(a_normal_oct);
         v_has_normal = 1.0;

@@ -131,8 +131,8 @@ std::optional<std::string> sha1_file(const fs::path &path, std::uint64_t size, c
 Json default_settings() {
     Json s;
     s["scale"] = 4;
-    s["graphicsBackend"] = "opengl"; // opengl, vulkan (experimental) or software
-    s["aaMode"] = 1; // 0 = Off, 1 = FXAA, 2 = MSAA 4x, 3 = TAA
+    s["graphicsBackend"] = "vulkan";
+    s["aaMode"] = 1; // 0 = Off, 1 = FXAA, 2 = SMAA (older 2 = MSAA 4x and 3 = TAA load as SMAA); unused while FSR is on
     s["enhancedLighting"] = false; // Vulkan compute GTAO, volumetric fog/sun shafts, bloom, rim light
     s["vkAo"] = true;
     s["vkContactShadows"] = true;
@@ -152,6 +152,8 @@ Json default_settings() {
     s["vkWaterReflections"] = true;
     s["vkWeather"] = true;
     s["vkCombatVfx"] = true;
+    s["upscaler"] = 0;   // 0 = Off (Native), 1 = DLSS, 2 = FSR4 (both HelixSR's)
+    s["fsrQuality"] = 2; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
     s["fullscreen"] = false;
     s["smoothTextures"] = false;
     s["packMipmaps"] = false; // texture packs: mip levels made for images that ship none (softer far away, no shimmer)
@@ -161,7 +163,8 @@ Json default_settings() {
     s["shadowQuality"] = 0;        // 0 low, 1 medium, 2 high: the size of the shadow map
     s["shadowDarkness"] = 50;      // 0..100: 50 is each zone as tuned
     s["fps"] = 30; // host frame rate limit: 0 = Uncapped/VRR, or 30..360 fps cap
-    s["frameGen"] = 0; // 3D frame generation: 0 = Off, 2..6 = x2..x6, -1 = Auto (unlocked interpolation)
+    s["frameGen"] = 0; // frame generation: 0 = Off, 1 = Auto (one frame per refresh), 2..4 = x2..x4 frames per real frame
+    s["nativeRender"] = true; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
     s["hudSize"] = 100; // the quest HUD's size in percent, 50..100 in steps of 10
     s["widescreen"] = false; // the 3D fills a window wider than the PSP's screen (the in-game menu changes it too)
     s["trueWeaponValues"] = false; // menus show attack and element without the game's display multipliers
@@ -873,6 +876,30 @@ void Launcher::load() {
             }
         }
     };
+    const auto migrate_display_settings = [&](Json &dst, const Json &stored) {
+        if (stored["graphicsBackend"].is_string() && stored["graphicsBackend"].as_string() != "vulkan") {
+            dst["graphicsBackend"] = "vulkan";
+            changed = true;
+        }
+        if (stored["frameGen"].is_number()) { // the old fps-derived Auto (-1), x5 and x6 are gone: Off and x4
+            const int v = static_cast<int>(std::round(stored["frameGen"].as_number()));
+            const int norm = v <= 0 ? 0 : std::min(v, 4);
+            if (norm != v) {
+                dst["frameGen"] = norm;
+                changed = true;
+            }
+        }
+        if (stored["fsrMode"].is_number()) { // the upscaler setting before DLSS: any FSR is FSR4 now
+            if (!stored["upscaler"].is_number())
+                dst["upscaler"] = static_cast<int>(stored["fsrMode"].as_number()) != 0 ? 2 : 0;
+            dst.object().erase("fsrMode");
+            changed = true;
+        }
+        if (stored["upscaler"].is_number() && stored["upscaler"].as_number() > 2) { // FSR4 Full and FSR3: FSR4 now
+            dst["upscaler"] = 2;
+            changed = true;
+        }
+    };
     if (stored_settings.is_object()) {
         for (const auto &[dk, dv] : defaults.as_object()) {
             if (stored_settings.as_object().find(dk) == stored_settings.as_object().end()) changed = true;
@@ -889,12 +916,15 @@ void Launcher::load() {
     } else {
         changed = true;
     }
+    migrate_display_settings(settings, stored_settings);
     data_["settings"] = settings;
     if (!data_["gameSettings"].is_object()) {
         data_["gameSettings"] = Json(Json::Object{});
     } else {
         for (auto &[disc, own] : data_["gameSettings"].object()) {
             if (!own.is_object()) continue;
+            const Json stored = own;
+            migrate_display_settings(own, stored);
             for (const char *nested : {"keys", "pad"}) {
                 if (own.as_object().find(nested) != own.as_object().end() && own[nested].is_object() && defaults[nested].is_object()) {
                     Json merged;
@@ -1001,6 +1031,19 @@ const CatalogEntry *identify(psp::IsoImage &image, const std::string &sfo_disc_i
 
 } // namespace
 
+fs::path Launcher::helixsr_script() const {
+#if defined(_WIN32)
+    return {};
+#else
+    for (const fs::path &c : {base_ / "tools" / "install-helixsr.sh", base_ / "scripts" / "helixsr" / "install-helixsr.sh",
+                              base_ / ".." / "scripts" / "helixsr" / "install-helixsr.sh"}) {
+        std::error_code ec;
+        if (fs::is_regular_file(c, ec)) return fs::weakly_canonical(c, ec);
+    }
+    return {};
+#endif
+}
+
 fs::path Launcher::find_executable(const CatalogEntry &entry) {
     std::vector<fs::path> candidates;
     const std::string configured = data_["executablePath"].as_string();
@@ -1034,6 +1077,7 @@ Json Launcher::state() {
 #else
     s["platform"] = "linux";
 #endif
+    s["gpuVendor"] = gpu_vendor_;
     s["pseudonym"] = data_["pseudonym"];
     s["nostrKey"] = nostr_key();
     s["friends"] = data_["friends"].is_array() ? data_["friends"] : Json(Json::Array{});
@@ -1051,6 +1095,18 @@ Json Launcher::state() {
     const std::string pack = s["settings"]["texturePack"].is_string() ? s["settings"]["texturePack"].as_string() : std::string();
     s["texturePackInstalled"] = shown != nullptr && !pack.empty() && platform::from_utf8(pack) == installed_texture_pack(shown->disc_id);
     s["fdxData"] = shown != nullptr && has_fdx_data(shown->disc_id); // Freedom DX's folder in the shown copy's saves
+    {
+        // HelixSR's upscalers: what is installed (install-helixsr.sh's files and its manifest), and whether this launcher
+        // can install them
+        std::error_code ec;
+        const fs::path dir = helixsr_dir();
+        const bool manifest = fs::is_regular_file(dir / "manifest.json", ec);
+        Json h;
+        h["dlss"] = manifest && fs::is_regular_file(dir / "dlss" / "helixsr.dll", ec);
+        h["fsr4"] = manifest && fs::is_regular_file(dir / "fsr4" / "amd_fidelityfx_upscaler_vk.dll", ec);
+        h["installable"] = !helixsr_script().empty();
+        s["helixsr"] = h;
+    }
     Json games(Json::Array{});
     for (const auto &g : data_["games"].as_array()) {
         const CatalogEntry *e = entry_for(g["discId"].as_string());
@@ -1115,6 +1171,7 @@ void Launcher::import_game_controls() {
                                                                     "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi",
                                                                     "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
                                                                     "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx",
+                                                                    "upscaler", "fsrQuality",
                                                                     "shadowDarkness", "widescreen"};
                 const std::string setting = name == "horn-songs" ? "hornSongs" : name == "hud-size" ? "hudSize" : name.substr(7);
                 if (setting != "hornSongs" && setting != "hudSize" && std::ranges::find(kGameOptions, setting) == std::end(kGameOptions)) continue;
@@ -1192,15 +1249,15 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         const double v = std::round(partial["fps"].as_number());
         s["fps"] = (v <= 0.0) ? 0.0 : std::clamp(v, 30.0, 360.0);
     }
-    if (partial["frameGen"].is_number()) { // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
+    if (partial["frameGen"].is_number()) { // 0 = Off, 1 = Auto, 2..4 = x2..x4
         const int v = static_cast<int>(std::round(partial["frameGen"].as_number()));
-        s["frameGen"] = (v < 0) ? -1 : (v <= 1 ? 0 : std::clamp(v, 2, 6));
+        s["frameGen"] = v <= 0 ? 0 : std::min(v, 4);
     }
     num("musicVolume", 0, 100);
     num("sfxVolume", 0, 100);
     num("shadowQuality", 0, 2);
     num("shadowDarkness", 0, 100);
-    num("aaMode", 0, 3);
+    num("aaMode", 0, 2);
     if (partial["hudSize"].is_number()) { // the in-game menu's steps: 50, 60, ... 100
         s["hudSize"] = std::clamp(std::round(partial["hudSize"].as_number() / 10.0), 5.0, 10.0) * 10.0;
     }
@@ -1217,7 +1274,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     for (const char *key : {"fullscreen", "smoothTextures", "packMipmaps", "projectedShadows", "wholeMapShadows", "enhancedLighting",
                             "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi", "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
                             "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx",
-                            "widescreen", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
+                            "widescreen", "nativeRender", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
                             "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
                             "skipQuestClearTimer", "itemPouchLoadouts", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
                             "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",
@@ -1226,6 +1283,8 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         if (partial[key].is_bool()) s[key] = partial[key];
     }
     num("fucCamera", 1, 5);
+    num("upscaler", 0, 2);
+    num("fsrQuality", 0, 5);
     num("fdxDosBonus", 0, 2);
     num("fdxFov", 0, 255);
     num("fdxCamera", 1, 5);
@@ -1238,10 +1297,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     if (partial["hornSongsPlace"].is_string() && overlay::parse_song_spot(partial["hornSongsPlace"].as_string())) {
         s["hornSongsPlace"] = partial["hornSongsPlace"];
     }
-    if (partial["graphicsBackend"].is_string()) {
-        const std::string backend = partial["graphicsBackend"].as_string();
-        if (backend == "opengl" || backend == "vulkan" || backend == "software") s["graphicsBackend"] = backend;
-    }
+
     if (partial["language"].is_string()) {
         const std::string language = partial["language"].as_string();
         for (const char *known : {"", "en", "fr", "de", "es", "it"}) {
@@ -1575,6 +1631,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back(language);
     }
     if (s["widescreen"].as_bool()) plan.args.push_back("--widescreen");
+    if (!s["nativeRender"].as_bool(true)) plan.args.push_back("--no-native-render");
     if (s["hudSize"].is_number() && s["hudSize"].as_number() < 100) {
         plan.args.push_back("--hud-size");
         plan.args.push_back(num("hudSize"));
@@ -1622,15 +1679,6 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         }
     } else if (s["trueWeaponValues"].as_bool()) {
         plan.args.push_back("--true-weapon-values");
-    }
-    if (s["graphicsBackend"].is_string()) {
-        const std::string backend = s["graphicsBackend"].as_string();
-        if (backend == "vulkan") {
-            plan.args.push_back("--backend");
-            plan.args.push_back("vulkan");
-        } else if (backend == "software") {
-            plan.args.push_back("--software");
-        }
     }
     if (s["fastSupplyBox"].as_bool()) plan.args.push_back("--fast-supply-box");
     if (std::string_view(entry->game) == "mhfu" && s["guildQuestScaling"].as_bool()) plan.args.push_back("--guild-quest-scaling");
@@ -1731,6 +1779,14 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
             plan.args.push_back("--vulkan-effects-mask");
             plan.args.push_back(std::to_string(vk_mask));
         }
+    }
+    if (s["upscaler"].is_number() && s["upscaler"].as_number() != 0) {
+        plan.args.push_back("--upscaler");
+        plan.args.push_back(num("upscaler"));
+    }
+    if (s["fsrQuality"].is_number() && s["fsrQuality"].as_number() != 2) {
+        plan.args.push_back("--fsr-quality");
+        plan.args.push_back(num("fsrQuality"));
     }
     if (!s["wholeMapShadows"].as_bool(true)) plan.args.push_back("--no-whole-map-shadows");
     if (s["shadowQuality"].is_number() && s["shadowQuality"].as_number() != 0) {

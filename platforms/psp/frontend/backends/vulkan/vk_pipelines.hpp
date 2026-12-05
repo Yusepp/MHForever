@@ -21,14 +21,14 @@ struct alignas(16) DrawParams {
     std::uint32_t tex_idx{0};
     std::uint32_t sampler_idx{0};
     std::uint32_t tex_func_bits{0};
-    std::uint32_t alpha_bits{1};
+    std::uint32_t alpha_bits{1}; // 0..2 alpha func, 8..15 ref, 16..23 mask; 24..30 reactive weight, 31 weight by colour
     float jitter_and_lod[4]{0.0f, 0.0f, 0.0f, 0.0f}; // xy = NDC jitter (TAA), z = mip LOD bias, w = unused
     std::uint32_t pbr_slots[4]{0, 0, 0, 0};          // x = _n normal, y = _r rough/metal, z = _e emissive, w = 0
     float sun_dir_view[4]{0.34f, 0.78f, 0.52f, 1.0f}; // xyz = view-space sun dir (+Y up), w = outdoor (1 or 0)
 };
 static_assert(sizeof(DrawParams) == 128);
 
-// Matches GLSL WaterFrameParams in ge_draw_water.frag (608 bytes, scalar layout).
+// Matches GLSL WaterFrameParams in ge_draw_water.frag (640 bytes, scalar layout).
 struct alignas(16) WaterFrameParams {
     float inv_view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float proj_info[4]{1.0f, 1.0f, -1.0f, -60.0f};
@@ -45,8 +45,11 @@ struct alignas(16) WaterFrameParams {
     float storm_night_mood{0.0f};
     std::uint32_t pad{0u};
     float ripples[24][4]{};
+    std::uint32_t planar[4]{0u, 0u, 0u, 0u}; // mirror colour slot, depth slot, on, unused
+    VkDeviceAddress planar_mirror{0};        // MirrorParams, whose plane water_plane.comp fills on the GPU
+    std::uint32_t planar_pad[2]{};
 };
-static_assert(sizeof(WaterFrameParams) == 608);
+static_assert(sizeof(WaterFrameParams) == 640);
 
 struct PresentPush {
     float uv_max[2]{1.0f, 1.0f};
@@ -67,7 +70,18 @@ struct BlurPush {
 struct DrawPush {
     VkDeviceAddress params_addr{0};
     std::uint32_t draw_idx{0};
+    std::uint32_t motion_on{0};
+    VkDeviceAddress motion_addr{0}; // motion_on 1: per-vertex object motion from place_v2; 2: MirrorParams
 };
+static_assert(sizeof(DrawPush) == 24);
+
+// Matches GLSL MirrorBuf in ge_draw.vert: the planar water reflection pass mirrors each placed vertex in eye space.
+struct alignas(16) MirrorParams {
+    float proj[4]{};  // 1/P00, 1/P11, P10, P14 of the game's projection
+    float depth[4]{}; // |GE depth scale|, GE depth centre, unused, unused
+    float plane[4]{}; // world up in +Y-down view space, w = water height along it
+};
+static_assert(sizeof(MirrorParams) == 48);
 
 // Key for GE pipeline lookup. With EDS3 enabled, blend/mask fields are zeroed so at most ~12 pipelines exist total.
 struct GePipelineKey {
@@ -75,8 +89,8 @@ struct GePipelineKey {
     std::uint8_t spec_textured{1};
     std::uint8_t spec_alpha_test{1};
     std::uint8_t spec_zrange{0};
-    std::uint8_t msaa_4x{0};
     std::uint8_t hdr_3d{0};
+    std::uint8_t obj_motion{0}; // hdr_3d pass with a third (object motion) attachment
     std::uint8_t mat_write{1};
     std::uint8_t is_water{0};
     std::uint8_t spec_proc_mat{0};
@@ -92,7 +106,7 @@ struct GePipelineKey {
                                         (static_cast<std::uint64_t>(spec_textured & 1u) << 1u) |
                                         (static_cast<std::uint64_t>(spec_alpha_test & 1u) << 2u) |
                                         (static_cast<std::uint64_t>(spec_zrange & 1u) << 3u) |
-                                        (static_cast<std::uint64_t>(msaa_4x & 1u) << 4u) |
+                                        (static_cast<std::uint64_t>(obj_motion & 1u) << 4u) |
                                         (static_cast<std::uint64_t>(hdr_3d & 1u) << 5u) |
                                         (static_cast<std::uint64_t>(mat_write & 1u) << 6u) |
                                         (static_cast<std::uint64_t>(is_water & 1u) << 7u);
@@ -119,6 +133,7 @@ struct Pipelines {
     // RGBA16F preserves destination alpha (needed for PSP DST_ALPHA / ONE_MINUS_DST_ALPHA cave-entrance masks).
     VkFormat hdr_color_format = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkFormat mat_id_format = VK_FORMAT_R8_UINT;
+    VkFormat obj_motion_format = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkFormat gbuf_format = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
 

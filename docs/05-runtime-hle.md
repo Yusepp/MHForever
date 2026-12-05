@@ -375,8 +375,9 @@ one ubershader (texture functions, fog, alpha test, depth range) and fixed-funct
   17 ms at 60 fps, up to 28 ms at 180. `MHF_FPS=<n>` overrides the option, `MHF_INTERP_LOG=1` prints how often each
   case happens, the pictures put on screen per second and what a picture costs; `MHF_PROFILE=1` (Windows) samples
   where the game's thread and the drawing thread spend their time.
-  `homebrew_motiontest_interpolation` checks 60, 90, 120 and 180 fps: about k pictures per flip, equal steps for shapes
-  moving a fixed step per frame, and a static shape that stays put (needs pspdev; not run in the last change).
+  `homebrew_motiontest_interpolation` (60, 90, 120 and 180 fps: about k pictures per flip, equal steps, a static shape
+  that stays put) was retired with the OpenGL renderer (`af2c10c`): it read the pictures back through `MHF_GL_DUMP`,
+  which the Vulkan renderer has no counterpart for. The Swamp replay (`pace_report.py`) checks pacing now.
   Limits: the cost of an in-between picture grows with the geometry of the scene, so 180 fps is not sustained in the
   heaviest areas; the output has no vsync yet, so a monitor whose refresh differs from the target may show uneven
   pacing or tearing.

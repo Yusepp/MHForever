@@ -14,6 +14,11 @@
 
 namespace mhf::psp::gpu {
 
+struct DrawCommandTag {
+    std::uint32_t begin{}, end{};
+    std::uint64_t tag{};
+};
+
 class Ge;
 struct Vertex;
 
@@ -59,10 +64,18 @@ public:
     virtual void block_transfer(std::uint32_t src, std::uint32_t src_stride, std::uint32_t sx, std::uint32_t sy,
                                 std::uint32_t dst, std::uint32_t dst_stride, std::uint32_t dx, std::uint32_t dy,
                                 std::uint32_t width, std::uint32_t height, std::uint32_t bytes_per_pixel) = 0;
+    // Claim a pending renderer handoff while holding the recording lease, before CPU-only decoding.
+    [[nodiscard]] virtual bool try_yield_vertex_decode() { return false; }
+    // Bracket backend access for a decoded list or stalled list segment, through its flush.
+    virtual void begin_list_recording() {}
+    virtual void end_list_recording() {}
     // The current display list has ended (or stalled): submit pending work.
     virtual void flush() = 0;
+    // The game-tagged world list was decoded. Its source is the flip at enqueue.
+    virtual void world_list_completed(std::uint64_t source) { (void)source; }
     // The game asked to show the framebuffer at `address` (VRAM, as given to sceDisplaySetFrameBuf).
-    virtual void present(std::uint32_t address, std::uint32_t stride, std::uint32_t pixel_format) = 0;
+    virtual void present(std::uint32_t address, std::uint32_t stride, std::uint32_t pixel_format,
+                         std::uint64_t guest_flip) = 0;
 
     // For backends that show more than one picture per flip (frame interpolation): when `tick` should be called next
     // (on the steady clock), or nothing. Called on the thread that owns the backend, between display lists.

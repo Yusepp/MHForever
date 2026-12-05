@@ -698,16 +698,8 @@ bool ItemLoadouts::has_preset(std::size_t index) const noexcept {
     return index < kItemLoadoutCount && presets_[index].saved;
 }
 
-bool ItemLoadouts::has_armor_preset(std::size_t index) const noexcept {
-    return index < kItemLoadoutCount && armor_presets_[index].saved;
-}
-
 const ItemLoadoutPreset &ItemLoadouts::preset(std::size_t index) const noexcept {
     return presets_[std::min(index, kItemLoadoutCount - 1u)];
-}
-
-const ArmorLoadoutPreset &ItemLoadouts::armor_preset(std::size_t index) const noexcept {
-    return armor_presets_[std::min(index, kItemLoadoutCount - 1u)];
 }
 
 LoadoutResult ItemLoadouts::save_preset(const psprecomp::GuestMemory &memory, std::size_t index) {

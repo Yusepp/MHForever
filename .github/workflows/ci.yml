@@ -47,7 +47,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build clang pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
             libasound2-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev \
-            libavcodec-dev libavutil-dev
+            libavcodec-dev libavutil-dev libssl-dev libdrm-dev spirv-tools spirv-headers
       - name: Install pspdev toolchain for our homebrew tests (Linux)
         if: runner.os == 'Linux'
         env:
@@ -85,11 +85,14 @@ jobs:
           cp build/linux-clang/core/mhf /tmp/mhfu
           python3 scripts/package_release.py --platform linux \
             --launcher build/linux-clang/launcher/MHForever --game /tmp/mhfu \
-            --fonts third_party/fonts/liberation-sans --out /tmp/mhf-release
+            --fonts third_party/fonts/liberation-sans --fsr-plugins build/linux-clang/plugins/fsr --out /tmp/mhf-release
           # The archive, the core program and CMakeLists.txt must agree on the version.
           version=$(build/linux-clang/core/mhf --version)
           test -f "/tmp/mhf-release/MHForever-${version}-linux-x64.tar.gz"
-          tar tzf "/tmp/mhf-release/MHForever-${version}-linux-x64.tar.gz"
+          tar tzf "/tmp/mhf-release/MHForever-${version}-linux-x64.tar.gz" | tee /tmp/mhf-release/files.txt
+          # The upscalers' plugin folder (the bridge) and the HelixSR installer travel with it.
+          grep -q "/plugins/fsr/libffx_vk_linux.so$" /tmp/mhf-release/files.txt
+          grep -q "/tools/install-helixsr.sh$" /tmp/mhf-release/files.txt
 
   # AddressSanitizer + UndefinedBehaviorSanitizer over the whole test suite.
   sanitizers:

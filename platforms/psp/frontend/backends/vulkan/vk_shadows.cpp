@@ -185,6 +185,36 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     valid_ = false;
 }
 
+void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
+                               const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
+                               void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &bindless_set, 0, nullptr);
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kMapSize), static_cast<float>(kMapSize), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kMapSize, kMapSize}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vb_handle, &vb_offset);
+
+    auto *dst_params = reinterpret_cast<ShadowDrawParams *>(params_cpu);
+    const std::size_t n = std::min(batches.size(), max_batches);
+    for (std::size_t i = 0; i < n; ++i) {
+        const ShadowBatch &b = batches[i];
+        if (b.v_count == 0u) continue;
+        ShadowDrawParams &dp = dst_params[i];
+        std::memcpy(dp.uv_xform, b.uv_xform, sizeof(dp.uv_xform));
+        dp.tex_alpha[0] = b.tex_slot;
+        dp.tex_alpha[1] = b.sampler_idx;
+        dp.tex_alpha[2] = b.alpha_bits;
+        dp.tex_alpha[3] = b.textured;
+        const VkDeviceAddress paddr = params_bda + i * sizeof(ShadowDrawParams);
+        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(paddr), &paddr);
+        vkCmdDraw(cmd, b.v_count, 1u, b.v_offset, 0u);
+    }
+
+}
+
 bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
                           const float view_mat[16], const float sun_dir_world[3],
                           const std::vector<ShadowVertex> &verts, const std::vector<ShadowBatch> &batches,
@@ -236,7 +266,6 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
 
     const float half_xy = 1450.0f; // 29m x 29m crisp shadow coverage around hunter & monster
     const float half_z  = 2400.0f; // 48m depth range along sun ray
-    world_span_ = 2.0f * half_z;
 
     // Texel-snap center along right & up axes to prevent shadow crawling when moving!
     const float texel_world = (2.0f * half_xy) / static_cast<float>(kMapSize);
@@ -298,32 +327,13 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
     ri.colorAttachmentCount = 0;
     ri.pDepthAttachment = &depth_att;
 
-    vkCmdBeginRendering(cmd, &ri);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &bindless_set, 0, nullptr);
-    VkViewport vp{0.0f, 0.0f, static_cast<float>(kMapSize), static_cast<float>(kMapSize), 0.0f, 1.0f};
-    VkRect2D sc{{0, 0}, {kMapSize, kMapSize}};
-    vkCmdSetViewport(cmd, 0, 1, &vp);
-    vkCmdSetScissor(cmd, 0, 1, &sc);
-    vkCmdBindVertexBuffers(cmd, 0, 1, &vb_handle, &vb_offset);
-
-    auto *dst_params = reinterpret_cast<ShadowDrawParams *>(params_cpu);
-    const std::size_t n = std::min(batches.size(), max_batches);
-    for (std::size_t i = 0; i < n; ++i) {
-        const ShadowBatch &b = batches[i];
-        if (b.v_count == 0u) continue;
-        ShadowDrawParams &dp = dst_params[i];
-        std::memcpy(dp.shadow_vp, shadow_vp_, sizeof(dp.shadow_vp));
-        std::memcpy(dp.uv_xform, b.uv_xform, sizeof(dp.uv_xform));
-        dp.tex_alpha[0] = b.tex_slot;
-        dp.tex_alpha[1] = b.sampler_idx;
-        dp.tex_alpha[2] = b.alpha_bits;
-        dp.tex_alpha[3] = b.textured;
-        const VkDeviceAddress paddr = params_bda + i * sizeof(ShadowDrawParams);
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(paddr), &paddr);
-        vkCmdDraw(cmd, b.v_count, 1u, b.v_offset, 0u);
+    auto *dst_params = static_cast<ShadowDrawParams *>(params_cpu);
+    for (std::size_t i = 0, n = std::min(batches.size(), max_batches); i < n; ++i) {
+        if (batches[i].v_count != 0u)
+            std::memcpy(dst_params[i].shadow_vp, shadow_vp_, sizeof(shadow_vp_));
     }
+    vkCmdBeginRendering(cmd, &ri);
+    record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
 
     vkCmdEndRendering(cmd);
 

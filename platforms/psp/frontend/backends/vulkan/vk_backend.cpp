@@ -7,743 +7,11 @@
 // - Upscaled render target pool, RTT + self-sampling copies, block transfers, overlays, compute
 //   lighting/VFX, GPU frame interpolation, and HUD-free internal-res killcam capture.
 
-#include "vk_backend.hpp"
-#include "frame_pacer.hpp"
-#include "vk_buffers.hpp"
-#include "vk_context.hpp"
-#include "vk_descriptors.hpp"
-#include "vk_interpolate.hpp"
-#include "vk_lighting.hpp"
-#include "vk_pipelines.hpp"
-#include "vk_raytracing.hpp"
-#include "vk_shadows.hpp"
-#include "vk_swapchain.hpp"
-#include "vk_transfer.hpp"
-
-#include "ge.hpp"
-
-#include <SDL3/SDL.h>
-
-#include <algorithm>
-#include <array>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <deque>
-#include <unordered_map>
-#include <vector>
+#include "vk_backend_impl.hpp"
 
 namespace mhf::psp {
 
-namespace {
-
-using namespace gpu_common;
-
-constexpr int kFramesInFlight = 2;
-constexpr std::size_t kVertexRingBytes = 16u * 1024u * 1024u;
-constexpr std::size_t kParamsRingBytes = 4u * 1024u * 1024u;
-constexpr std::size_t kStagingRingBytes = 16u * 1024u * 1024u;
-constexpr std::size_t kMaxCachedTextures = 8192u;
-constexpr std::size_t kMaxPackCacheEntries = 32768u;
-
-VkBlendFactor psp_blend_factor(std::uint32_t f, bool is_src, std::uint32_t fix, bool &uses_constant) noexcept {
-    switch (f) {
-    case 0: return is_src ? VK_BLEND_FACTOR_DST_COLOR : VK_BLEND_FACTOR_SRC_COLOR;
-    case 1: return is_src ? VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR : VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-    case 2: return VK_BLEND_FACTOR_SRC_ALPHA;
-    case 3: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    case 4: return VK_BLEND_FACTOR_DST_ALPHA;
-    case 5: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-    case 6: return VK_BLEND_FACTOR_SRC_ALPHA;
-    case 7: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    case 8: return VK_BLEND_FACTOR_DST_ALPHA;
-    case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-    case 10:
-        if ((fix & 0xFFFFFFu) == 0u) return VK_BLEND_FACTOR_ZERO;
-        if ((fix & 0xFFFFFFu) == 0xFFFFFFu) return VK_BLEND_FACTOR_ONE;
-        uses_constant = true;
-        return VK_BLEND_FACTOR_CONSTANT_COLOR;
-    default: return VK_BLEND_FACTOR_ONE;
-    }
-}
-
-bool is_water_overlay_blend(std::uint32_t enabled, std::uint32_t mode, std::uint32_t fixed_b) {
-    // GE source alpha, fixed white destination, add.
-    return (enabled & 1u) && (mode & 0xFFFu) == 0x0A2u && (fixed_b & 0xFFFFFFu) == 0xFFFFFFu;
-}
-
-struct VkImageResource {
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation alloc = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
-    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    std::uint32_t width = 0, height = 0, mip_levels = 1;
-    std::uint32_t bindless_slot = 0;
-
-    bool create(const vk::Context &ctx, vk::BindlessDescriptors *desc, std::uint32_t w, std::uint32_t h,
-                VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags asp, std::uint32_t mips = 1,
-                VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
-        width = w;
-        height = h;
-        format = fmt;
-        aspect = asp;
-        mip_levels = mips;
-        layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = fmt;
-        ici.extent = {w, h, 1};
-        ici.mipLevels = mips;
-        ici.arrayLayers = 1;
-        ici.samples = samples;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = usage;
-
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(ctx.allocator, &ici, &vaci, &image, &alloc, nullptr) != VK_SUCCESS) return false;
-
-        VkImageViewCreateInfo ivci{};
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = image;
-        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = fmt;
-        ivci.subresourceRange = {asp, 0, mips, 0, 1};
-        if (vkCreateImageView(ctx.device, &ivci, nullptr, &view) != VK_SUCCESS) {
-            vmaDestroyImage(ctx.allocator, image, alloc);
-            image = VK_NULL_HANDLE;
-            alloc = VK_NULL_HANDLE;
-            return false;
-        }
-        if (desc && (usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
-            bindless_slot = desc->allocate_texture(ctx, view);
-        }
-        return true;
-    }
-
-    void destroy_immediate(const vk::Context &ctx, vk::BindlessDescriptors *desc) {
-        if (desc && bindless_slot != 0) {
-            desc->free_texture(bindless_slot, 0);
-            bindless_slot = 0;
-        }
-        if (view != VK_NULL_HANDLE) {
-            vkDestroyImageView(ctx.device, view, nullptr);
-            view = VK_NULL_HANDLE;
-        }
-        if (image != VK_NULL_HANDLE) {
-            vmaDestroyImage(ctx.allocator, image, alloc);
-            image = VK_NULL_HANDLE;
-            alloc = VK_NULL_HANDLE;
-        }
-        layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    }
-};
-
-struct RetiredImage {
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation alloc = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    std::uint64_t retire_value = 0;
-};
-
-struct RenderTarget {
-    std::uint32_t address = 0;
-    std::uint32_t stride = 512;
-    std::uint32_t width = 512;
-    std::uint32_t height = 272;
-    std::uint32_t format = 3;
-    std::uint64_t last_draw = 0;
-    std::uint64_t last_vram_copy = 0;
-    VkImageResource color;
-    VkImageResource depth;
-
-    [[nodiscard]] std::uint32_t bytes_per_pixel() const noexcept { return format == 3u ? 4u : 2u; }
-};
-
-struct CachedTexture {
-    VkImageResource image;
-    std::uint64_t last_used = 0;
-};
-
-struct DrawSetup {
-    DrawKey key{};
-    std::uint32_t tex_slot = 0;
-    vk::PackPbrSlots pbr_slots{};
-    float uv_xform[4]{1.0f, 1.0f, 0.0f, 0.0f};
-    bool through = false;
-    bool linear_override = false;
-    bool texture_mips = false;
-    float tex_width = 1.0f, tex_height = 1.0f;
-    std::uint32_t target = 0;
-    bool self_sampled = false;
-    bool is_killcam = false;
-    std::uint8_t material_id = 0;
-    std::uint32_t tex_data_hash = 0;
-    std::uint32_t tex_clut_hash = 0;
-    bool is_skinned = false;
-    bool is_additive_vfx = false;
-    bool soft_billboard = false;
-};
-
-struct FrameSlice {
-    VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkSemaphore image_available = VK_NULL_HANDLE;
-    std::uint64_t timeline_value = 0;
-    vk::MappedRingBuffer vertices;
-    vk::MappedRingBuffer params;
-    vk::MappedRingBuffer staging;
-};
-
-class VkBackend final : public gpu::Backend {
-public:
-    VkBackend(SDL_Window *window, int scale, psprecomp::GuestMemory &memory, bool smooth_textures,
-              OverlayImage *overlay, int target_fps, LiveSettings *live)
-        : window_(window), scale_(std::clamp(scale, 1, 10)), memory_(memory), overlay_(overlay),
-          target_fps_(target_fps), live_(live ? live : &own_live_) {
-        if (!live) own_live_.smooth_textures = smooth_textures;
-    }
-
-    ~VkBackend() override { shutdown(); }
-
-    bool init();
-
-    void triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override;
-    void triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override;
-    void draw_started(const gpu::DrawInfo &draw) override;
-    void sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b) override;
-    void block_transfer(std::uint32_t src, std::uint32_t src_stride, std::uint32_t sx, std::uint32_t sy,
-                        std::uint32_t dst, std::uint32_t dst_stride, std::uint32_t dx, std::uint32_t dy,
-                        std::uint32_t width, std::uint32_t height, std::uint32_t bytes_per_pixel) override;
-    void flush() override;
-    void present(std::uint32_t address, std::uint32_t stride, std::uint32_t pixel_format) override;
-
-    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> next_wakeup() const override;
-    void tick() override;
-
-private:
-    void shutdown();
-    void retire_image(VkImageResource &res);
-    void collect_retired(std::uint64_t completed);
-
-    void ensure_recording();
-    void end_render_pass();
-    void begin_target_pass(RenderTarget &rt, bool use_msaa = false, bool use_hdr = false);
-    void transition_resource(VkImageResource &res, VkImageLayout new_layout,
-                             VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);
-    [[nodiscard]] int effective_aa_mode() const noexcept {
-        int m = live_->aa_mode.load(std::memory_order_relaxed);
-        if (m == LiveSettings::kAaMsaa4x && !ctx_.caps.msaa_4x) m = LiveSettings::kAaFxaa;
-        return std::clamp(m, static_cast<int>(LiveSettings::kAaOff), static_cast<int>(LiveSettings::kAaTaa));
-    }
-    [[nodiscard]] bool want_enhanced_3d_hdr() const noexcept {
-        if (!lighting_.ready() || !live_->enhanced_lighting.load(std::memory_order_relaxed) ||
-            lighting_.active_is_ice_cave()) return false;
-        constexpr std::uint32_t kNonFxaaMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
-        return (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & kNonFxaaMask) != 0u;
-    }
-    bool ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color = true);
-    bool ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa);
-    static void get_taa_jitter(std::uint64_t idx, float &jx, float &jy) noexcept {
-        static constexpr float kHalton23[8][2] = {
-            { 0.000000f, -0.166667f},
-            {-0.250000f,  0.166667f},
-            { 0.250000f, -0.388889f},
-            {-0.375000f, -0.055556f},
-            { 0.125000f,  0.277778f},
-            {-0.125000f, -0.277778f},
-            { 0.375000f,  0.055556f},
-            {-0.437500f,  0.388889f},
-        };
-        const std::size_t s = static_cast<std::size_t>(idx & 7u);
-        jx = kHalton23[s][0];
-        jy = kHalton23[s][1];
-    }
-
-    RenderTarget &ensure_target(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t min_h);
-    void apply_state(const gpu::Ge &ge);
-    void draw_batch();
-    bool upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
-    void upload_overlay_if_needed();
-    void submit_recorded_without_present();
-    void maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w, std::uint32_t vis_h);
-    bool show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
-                           bool non_blocking = false);
-    void submit_and_present(std::uint32_t swap_img_idx, bool non_blocking = false);
-    void apply_live_scale();
-    void apply_live_fps();
-    void prepare_interp_draws();
-    bool render_interpolated_subframe(float phase, bool non_blocking = false);
-    [[nodiscard]] bool gpu_frame_slot_ready() const;
-    [[nodiscard]] bool raw_slot_ready(int slot) const;
-    [[nodiscard]] int pick_ready_raw_slot(int exclude_a, int exclude_b) const;
-    void apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in,
-                       const float *taa_prev_from_curr = nullptr, bool taa_valid_reproj = false,
-                       bool taa_reset = false, const float *curr_jitter_uv = nullptr,
-                       bool use_hdr = false,
-                       const vk::ViewPointLight *view_lights = nullptr, std::uint32_t view_light_count = 0,
-                       const interpolation::Matrix *view_mat = nullptr);
-    void render_sun_shadow_pass(const interpolation::Matrix &view_mat, const vk::LightingFrameInput &light_in,
-                                const std::vector<vk::ShadowVertex> &verts,
-                                const std::vector<vk::ShadowBatch> &batches);
-    std::uint32_t build_view_lights(const interpolation::Matrix &view_mat,
-                                    const std::vector<SemanticPointLight> &vfx_lights,
-                                    std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> &out_lights) const;
-    void snapshot_soft_depth(RenderTarget &rt);
-    bool snapshot_water_bg(RenderTarget &rt, bool use_hdr);
-    [[nodiscard]] bool want_vk_effect(std::uint32_t bit) const noexcept {
-        return live_->enhanced_lighting.load(std::memory_order_relaxed) &&
-               !lighting_.active_is_ice_cave() &&
-               (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & bit) != 0u;
-    }
-    void apply_draw_fx_bits(vk::DrawParams &dp, bool is_soft_particle, bool is_killcam,
-                            std::uint32_t blend_mode) const noexcept {
-        if (is_killcam && want_vk_effect(LiveSettings::kVkEffectKillcamDof)) {
-            dp.tex_func_bits |= 1024u;
-        }
-        if (is_soft_particle && soft_depth_copy_.bindless_slot != 0) {
-            const bool is_additive_one =
-                ((blend_mode & 0xFu) == 10u && ((blend_mode >> 4u) & 0xFu) == 10u && ((blend_mode >> 8u) & 0xFu) == 0u);
-            dp.tex_func_bits |= (soft_depth_copy_.bindless_slot << 12u) | (is_additive_one ? 512u : 0u);
-            dp.zmax_pad[1] = 0.0014f;
-        }
-    }
-    struct PassStateCache {
-        VkPipeline pipe = VK_NULL_HANDLE;
-        bool has_scissor = false;
-        VkRect2D scissor{};
-        bool has_depth = false;
-        VkBool32 depth_test = VK_FALSE;
-        VkBool32 depth_write = VK_FALSE;
-        VkCompareOp depth_op = VK_COMPARE_OP_ALWAYS;
-        bool has_blend_const = false;
-        float blend_const[4]{};
-        bool has_eds3 = false;
-        bool eds3_mrt = false;
-        VkBool32 blend_en = VK_FALSE;
-        VkColorBlendEquationEXT blend_eq{};
-        VkColorComponentFlags write_mask = 0;
-        VkColorComponentFlags mat_write_mask = 0;
-        void reset() noexcept { *this = PassStateCache{}; }
-    };
-    PassStateCache main_pass_state_{};
-
-    [[nodiscard]] bool bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w,
-                                          std::uint32_t rt_h, bool is_soft_particle, bool msaa_4x, bool hdr_3d,
-                                          float jitter_ndc_x, float jitter_ndc_y, float mip_lod_bias,
-                                          VkDeviceAddress &out_params_addr, PassStateCache &cache,
-                                          VkDeviceAddress water_params_addr = 0, bool reflection_replay = false);
-    void reset_interp_state() noexcept {
-        interp_active_ = false;
-        interp_can_blend_ = false;
-        have_newer_snap_ = false;
-        cur_snap_.clear();
-        blend_older_.clear();
-        blend_newer_.clear();
-        cur_raw_batch_start_ = 0;
-        raw_old_slot_ = -1;
-        raw_new_slot_ = -1;
-    }
-    void read_back();
-    void capture_clean_3d_snapshot(RenderTarget &rt);
-    void copy_shown_to_vram(RenderTarget *shown);
-    void copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::uint32_t sx, std::uint32_t sy,
-                            std::uint32_t dst, std::uint32_t dst_stride, std::uint32_t dx, std::uint32_t dy,
-                            std::uint32_t width, std::uint32_t height);
-    [[nodiscard]] std::uint32_t match_killcam_hires(std::uint32_t tex_addr, std::uint32_t tex_stride,
-                                                    std::uint32_t tex_w, std::uint32_t tex_h, std::uint32_t tex_fmt,
-                                                    bool swizzled, const std::uint32_t *rgba_pixels,
-                                                    std::uint32_t &out_ox, std::uint32_t &out_oy) noexcept;
-
-    struct RecordedBatch {
-        DrawSetup setup{};
-        std::uint32_t v_offset = 0;
-        std::uint32_t v_count = 0;
-        bool use_gpu_raw = false;
-    };
-    struct InterpSnapshot {
-        std::uint32_t shown_addr = 0;
-        std::uint32_t width = 512, height = 272;
-        bool unblendable = false;
-        std::vector<interpolation::DrawSummary> summaries;
-        std::vector<std::array<float, 8>> viewports;
-        std::vector<std::uint32_t> draw_raw_start;
-        std::vector<std::uint32_t> draw_raw_count;
-        std::vector<std::uint8_t> draw_rt_flags; // bit0 = rt_caster, bit1 = dynamic (skinned or non-identity world)
-        std::vector<vk::RawGpuVertex> raw_verts;
-        std::vector<GpuVertex> flat_verts;
-        std::vector<RecordedBatch> batches;
-        std::vector<vk::ShadowVertex> shadow_verts;
-        std::vector<vk::ShadowBatch> shadow_batches;
-        std::vector<vk::RtVertex> rt_static_verts;
-        std::vector<vk::RtStaticBatch> rt_static_batches;
-        std::vector<vk::RtVertex> rt_dyn_verts;
-        interpolation::Matrix view_mat{interpolation::identity()};
-        bool has_view_mat = false;
-        vk::LightingFrameInput light_in{};
-        std::vector<SemanticPointLight> vfx_lights;
-        void clear() noexcept {
-            shown_addr = 0;
-            width = 512;
-            height = 272;
-            unblendable = false;
-            summaries.clear();
-            viewports.clear();
-            draw_raw_start.clear();
-            draw_raw_count.clear();
-            draw_rt_flags.clear();
-            raw_verts.clear();
-            flat_verts.clear();
-            batches.clear();
-            shadow_verts.clear();
-            shadow_batches.clear();
-            rt_static_verts.clear();
-            rt_static_batches.clear();
-            rt_dyn_verts.clear();
-            view_mat = interpolation::identity();
-            has_view_mat = false;
-            light_in = vk::LightingFrameInput{};
-            vfx_lights.clear();
-        }
-    };
-    struct SnapRawBuf {
-        VkBuffer buf = VK_NULL_HANDLE;
-        VmaAllocation alloc = VK_NULL_HANDLE;
-        VkDeviceAddress addr = 0;
-        void *mapped = nullptr;
-        std::size_t cap = 0;
-        std::uint64_t last_gpu_timeline = 0;
-    };
-    bool upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts, bool non_blocking = false);
-
-    SDL_Window *window_ = nullptr;
-    int scale_ = 4;
-    psprecomp::GuestMemory &memory_;
-    OverlayImage *overlay_ = nullptr;
-    int target_fps_ = 30;
-    FramePacer pacer_{30};
-    int test_render_stall_ms_ = 0;
-    bool pace_trace_ = false;
-    std::chrono::steady_clock::time_point last_present_wall_{};
-    std::chrono::steady_clock::time_point pace_window_start_{};
-    std::uint64_t pace_sim_ticks_ = 0;
-    std::uint64_t pace_presents_ = 0;
-    std::uint64_t pace_stall_skips_ = 0;
-    std::uint64_t pace_multi_tick_count_ = 0;
-    float active_visual_time_sec_ = 0.0f;
-    std::uint64_t active_render_seq_ = 0;
-    LiveSettings own_live_;
-    LiveSettings *live_ = nullptr;
-
-    vk::Context ctx_;
-    vk::Swapchain swapchain_;
-    vk::BindlessDescriptors descriptors_;
-    vk::Pipelines pipelines_;
-    vk::PackStreamer pack_streamer_;
-    vk::LightingPipeline lighting_;
-    vk::SunShadowMap sun_shadows_;
-    vk::RayTracedShadows rt_shadows_;
-    vk::GpuInterpolator interpolator_;
-    std::vector<vk::ShadowVertex> cur_shadow_verts_;
-    std::vector<vk::ShadowBatch> cur_shadow_batches_;
-    std::vector<vk::RtVertex> cur_rt_static_verts_;
-    std::vector<vk::RtStaticBatch> cur_rt_static_batches_;
-    std::vector<vk::RtVertex> cur_rt_dyn_verts_;
-    struct DynRtXform {
-        std::uint32_t draw_idx = 0u;
-        interpolation::Matrix mv_old{interpolation::identity()};
-        interpolation::Matrix mv_new{interpolation::identity()};
-        bool has_new = false;
-    };
-    std::vector<vk::RtVertex> interp_rt_dyn_verts_;
-    std::vector<DynRtXform> interp_dyn_xforms_;
-    std::uint32_t cur_shadow_batch_start_ = 0u;
-    std::uint32_t cur_rt_static_batch_start_ = 0u;
-    bool setup_is_shadow_caster_ = false;
-    bool setup_is_rt_caster_ = false;
-    bool setup_rt_world_identity_ = false;
-
-    VkImageResource blur_a_;
-    VkImageResource blur_b_;
-    std::uint32_t blur_src_slot_ = 0;
-
-    void build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv_max_y);
-
-    std::array<FrameSlice, kFramesInFlight> frames_{};
-    int frame_slot_ = 0;
-    std::uint64_t frame_number_ = 1;
-    float active_anim_phase_ = 0.0f;
-    bool recording_ = false;
-    bool in_render_pass_ = false;
-    bool swapchain_dirty_ = false;
-    std::uint32_t active_target_addr_ = UINT32_MAX;
-
-    std::unordered_map<std::uint32_t, RenderTarget> targets_;
-    std::unordered_map<std::uint64_t, CachedTexture> textures_;
-    struct FrameTexBinding {
-        std::uint32_t tex_slot = 0;
-        vk::PackPbrSlots pbr_slots{};
-        bool texture_mips = false;
-        bool linear_override = false;
-        bool is_killcam = false;
-        std::uint8_t material_id = 0;
-        std::uint32_t tex_data_hash = 0;
-        std::uint32_t tex_clut_hash = 0;
-        float uv_xform[4]{1.0f, 1.0f, 0.0f, 0.0f};
-    };
-    struct PackCacheEntry {
-        std::uint32_t slot = 0;
-        vk::PackPbrSlots pbr_slots{};
-        bool has_mips = false;
-        bool linear_override = false;
-        bool pending = false;
-        std::uint64_t last_try_frame = 0;
-    };
-    // Per-frame fast texture-parameter cache (eliminates redundant full-texture hashing when many monsters
-    // share textures across hundreds of skinned draw calls) + persistent pack-lookup cache keyed by content hash.
-    std::unordered_map<std::uint64_t, FrameTexBinding> frame_tex_cache_;
-    std::unordered_map<std::uint64_t, PackCacheEntry> pack_cache_;
-    std::deque<RetiredImage> retired_images_;
-
-    VkImageResource cpu_display_tex_;
-    VkImageResource copy_tex_;
-    VkImageResource soft_depth_copy_;
-    VkImageResource water_bg_color_;
-    VkImageResource water_bg_depth_;
-    VkImageResource water_replay_mat_;
-    VkImageResource msaa_color_;
-    VkImageResource msaa_depth_;
-    VkImageResource hdr_color_;
-    VkImageResource msaa_hdr_color_;
-    VkImageResource mat_id_;
-    VkImageResource msaa_mat_id_;
-    bool main_has_water_ = false;
-    // Forensic water draw-call tracer (gated strictly on MHF_VK_TRACE_WATER=1; 0 overhead when off).
-    struct WaterTraceState {
-        bool enabled = false;
-        bool active_frame = false;
-        int last_zone = -2;
-        unsigned game_area = 0;
-        bool highlight_cave_layer = false;
-        int stable_frames = 0;
-        int frames_left = 0;
-        std::uint32_t batch_idx = 0;
-        float wmin[3]{1e20f, 1e20f, 1e20f};
-        float wmax[3]{-1e20f, -1e20f, -1e20f};
-        float umin = 1e20f, umax = -1e20f, vmin = 1e20f, vmax = -1e20f;
-        std::uint32_t amin = 255u, amax = 0u;
-        std::uint32_t wcnt = 0u;
-        void reset_batch() noexcept {
-            wmin[0] = wmin[1] = wmin[2] = 1e20f;
-            wmax[0] = wmax[1] = wmax[2] = -1e20f;
-            umin = vmin = 1e20f;
-            umax = vmax = -1e20f;
-            amin = 255u;
-            amax = 0u;
-            wcnt = 0u;
-        }
-    } wtrace_{};
-    VkImageResource overlay_tex_;
-    bool main_depth_snapped_ = false;
-    bool main_water_snapped_ = false;
-    VkDeviceAddress main_water_params_addr_ = 0;
-    bool active_pass_msaa_ = false;
-    bool active_pass_hdr_ = false;
-    bool main_msaa_started_ = false;
-    bool main_hdr_started_ = false;
-    std::uint32_t main_backdrop_target_ = UINT32_MAX;
-    bool main_3d_finished_ = false;
-    std::uint64_t taa_sample_idx_ = 0;
-    float taa_prev_phase_ = 0.0f;
-    bool taa_have_prev_ = false;
-    float taa_prev_jitter_uv_[2]{0.0f, 0.0f};
-    float main_taa_jitter_uv_[2]{0.0f, 0.0f};
-    float main_taa_jitter_ndc_[2]{0.0f, 0.0f};
-    bool main_taa_jitter_set_ = false;
-    int last_aa_mode_ = -1;
-    std::uint64_t overlay_gen_ = 0;
-    std::uint64_t overlay_shown_at_ms_ = 0;
-    bool overlay_visible_ = false;
-    bool overlay_continuous_ = false;
-    float overlay_aspect_ = 0.0f;
-    std::chrono::steady_clock::time_point last_menu_draw_{};
-
-    // Quest HUD detection + HUD sizing + widescreen 2D aspect preservation (drives Better Sharpness,
-    // Gathering Assistance, Hunting Horn Songs, and pixel-aligned Key Quest Markers).
-    std::uint32_t cur_layer_ = gpu::DrawInfo::kNoLayer;
-    std::uint32_t hud_layer_ = gpu::DrawInfo::kNoLayer;
-    bool quest_hud_this_flip_ = false;
-    std::array<std::uint32_t, 2> shown_addrs_{UINT32_MAX, UINT32_MAX};
-    float frame_stretch_ = 1.0f;
-
-    [[nodiscard]] bool is_shown_target(std::uint32_t addr) const noexcept {
-        if (shown_addrs_[0] == UINT32_MAX) return true;
-        return addr == shown_addrs_[0] || addr == shown_addrs_[1];
-    }
-
-    // Clean HUD-free internal-res killcam capture + async VRAM readback (fixes black quest-end killcam and
-    // upgrades it to full internal resolution without HUD baked in, supporting both full-frame and tiled/striped draws).
-    static constexpr std::size_t kKillcamSlots = 4;
-    struct KillcamSlot {
-        VkImageResource image;
-        std::vector<std::uint32_t> thumb; // 480x272 RGBA8 reference for full-frame or sub-tile matching
-        bool valid = false;
-        std::uint64_t frame = 0;
-    };
-    struct PendingVramReadback {
-        bool active = false;
-        std::uint64_t timeline_value = 0;
-        std::uint32_t address = 0;
-        std::uint32_t stride = 512;
-        std::uint32_t format = 3;
-        std::uint32_t width = 480;
-        std::uint32_t height = 272;
-        bool has_killcam_hires = false;
-    };
-    VkImageResource killcam_clean_;
-    VkImageResource killcam_staging_;
-    std::uint32_t killcam_clean_target_ = UINT32_MAX;
-    bool killcam_clean_valid_ = false;
-    KillcamSlot killcam_pinned_{};
-    std::array<KillcamSlot, kKillcamSlots> killcam_slots_{};
-    std::size_t killcam_next_slot_ = 0;
-    std::uint32_t killcam_ram_addr_ = 0;
-    std::uint32_t killcam_ram_bpp_ = 4;
-    std::uint32_t killcam_ram_stride_ = 512;
-    std::uint64_t killcam_ram_verified_frame_ = 0;
-    bool frame_had_3d_ = false;
-    bool captured_clean_3d_ = false;
-    bool lit_3d_this_frame_ = false;
-    vk::LightingFrameInput cur_light_in_{};
-    vk::LightingFrameInput last_light_in_{};
-    interpolation::Matrix cur_view_mat_{interpolation::identity()};
-    bool has_cur_view_mat_ = false;
-    std::vector<SemanticPointLight> cur_vfx_lights_;
-    float batch_world_sum_[3]{0.0f, 0.0f, 0.0f};
-    float batch_world_min_[3]{1e20f, 1e20f, 1e20f};
-    float batch_world_max_[3]{-1e20f, -1e20f, -1e20f};
-    float batch_col_sum_[3]{0.0f, 0.0f, 0.0f};
-    std::uint32_t batch_world_cnt_ = 0;
-    float batch_skin_min_[3]{1e20f, 1e20f, 1e20f};
-    float batch_skin_max_[3]{-1e20f, -1e20f, -1e20f};
-    std::uint32_t batch_skin_cnt_ = 0;
-    VkImageResource vram_rb_img_;
-    VkBuffer vram_rb_buf_ = VK_NULL_HANDLE;
-    VmaAllocation vram_rb_alloc_ = VK_NULL_HANDLE;
-    void *vram_rb_mapped_ = nullptr;
-    PendingVramReadback pending_vram_rb_{};
-
-    std::uint32_t last_shown_slot_ = 0;
-    float last_shown_uv_[2]{1.0f, 1.0f};
-    bool last_shown_linear_ = true;
-
-    bool have_state_ = false;
-    std::uint64_t last_state_gen_ = 0;
-    std::uint64_t last_cam_gen_ = 0;
-    DrawKey state_key_{};
-    DrawSetup setup_{};
-    std::vector<GpuVertex> batch_;
-    std::vector<std::uint32_t> decode_buf_;
-
-    // Phase 5: GPU compute frame interpolation state (60/120/180 FPS).
-    InterpSnapshot cur_snap_;
-    InterpSnapshot blend_older_;
-    InterpSnapshot blend_newer_;
-    bool have_newer_snap_ = false;
-    std::uint32_t cur_raw_batch_start_ = 0;
-    bool cur_draw_eligible_ = false;
-    std::uint32_t cur_draw_index_ = 0;
-
-    // 3-slot ring so each 30 Hz frame uploads raw_verts ONCE (older simply reuses the previous frame's slot),
-    // and never overwrites a buffer still referenced by an in-flight subframe's place_v2.comp.
-    SnapRawBuf raw_ring_[3];
-    int raw_old_slot_ = -1;
-    int raw_new_slot_ = -1;
-    int raw_next_slot_ = 0;
-
-    struct PreparedDraw {
-        bool active = false;
-        bool has_partner = false;
-        bool has_rigid = false;
-        bool follow_cam = false;
-        bool has_inv_world_old = false;
-        bool has_vertex_pair = false;
-        bool proj_differs = false;
-        std::size_t partner = 0;
-        std::uint32_t old_start = 0;
-        std::uint32_t new_start = 0;
-        std::uint32_t max_deform_bits = 0;
-        interpolation::Matrix eye_old{};
-        interpolation::Matrix eye_new{};
-        interpolation::Matrix inv_world_old{};
-        interpolation::Matrix inv_world_new{};
-        interpolation::RigidMotion rm{};
-    };
-    std::vector<PreparedDraw> prepared_draws_;
-    std::unordered_map<std::uint64_t, std::uint32_t> interp_key_counts_;
-
-    RenderTarget interp_rt_;
-    bool interp_active_ = false;
-    bool interp_can_blend_ = false;
-    interpolation::Matching last_matching_{};
-    interpolation::RigidMotion last_cam_motion_{};
-    interpolation::RigidMotion prev_cam_motion_{};
-    bool has_prev_cam_ = false;
-    std::chrono::steady_clock::time_point flip_time_{};
-    std::chrono::steady_clock::duration flip_period_{std::chrono::microseconds(33333)};
-
-    // Optional per-stage profiler enabled via MHF_VK_PROFILE=1 (zero overhead when off).
-    struct ScopedTimer {
-        bool enabled;
-        std::uint64_t &accum_ns;
-        std::chrono::steady_clock::time_point start;
-        ScopedTimer(bool on, std::uint64_t &ns)
-            : enabled(on), accum_ns(ns),
-              start(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
-        ~ScopedTimer() {
-            if (enabled) {
-                accum_ns += static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-            }
-        }
-    };
-
-    struct ProfStats {
-        unsigned dropped_vertex_batches = 0;
-        unsigned repeated_transform_frames = 0;
-        unsigned water_enabled_frames = 0;
-        unsigned water_batches = 0;
-        unsigned reflection_replay_batches = 0;
-        unsigned reflection_replay_skinned = 0;
-        bool enabled = false;
-        std::uint64_t frames = 0;
-        std::uint64_t draws = 0;
-        std::uint64_t batches = 0;
-        std::uint64_t raw_verts = 0;
-        std::uint64_t flat_verts = 0;
-        std::uint64_t tex_hits = 0;
-        std::uint64_t tex_misses = 0;
-        std::uint64_t pack_queries = 0;
-        std::uint64_t interp_calls = 0;
-        std::uint64_t apply_ns = 0;
-        std::uint64_t batch_ns = 0;
-        std::uint64_t draw_start_ns = 0;
-        std::uint64_t match_ns = 0;
-        std::uint64_t up_raw_ns = 0;
-        std::uint64_t interp_ns = 0;
-        std::uint64_t light_ns = 0;
-        std::uint64_t wait_gpu_ns = 0;
-        std::uint64_t acq_ns = 0;
-        std::uint64_t pres_ns = 0;
-        std::chrono::steady_clock::time_point window_start{};
-    } prof_{};
-};
+namespace vkimpl {
 
 bool VkBackend::init() {
     if (const char *v = std::getenv("MHF_VK_PROFILE"); v != nullptr && v[0] == '1') {
@@ -751,11 +19,9 @@ bool VkBackend::init() {
         prof_.window_start = std::chrono::steady_clock::now();
     }
     if (!ctx_.init(window_)) return false;
-    live_->msaa_4x_supported.store(ctx_.caps.msaa_4x, std::memory_order_relaxed);
     live_->ray_query_supported.store(ctx_.caps.ray_query, std::memory_order_relaxed);
 
-    int pw = 0, ph = 0;
-    SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+    auto [pw, ph] = window_size();
     if (pw <= 0 || ph <= 0) {
         pw = 480 * scale_;
         ph = 272 * scale_;
@@ -769,55 +35,180 @@ bool VkBackend::init() {
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
     rt_shadows_.init(ctx_, descriptors_.layout());
     interpolator_.init(ctx_);
+    // The upscaler (DLSS / FSR4) from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
+    upscaler_.set_mode(static_cast<vk::UpscalerMode>(
+        LiveSettings::normalize_upscaler(live_->upscaler_mode.load(std::memory_order_relaxed))));
+    upscaler_.set_quality(
+        static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5)));
+    const bool fsr_loaded = upscaler_.init(ctx_, descriptors_.layout());
+    if (!init_frame_gen()) std::fprintf(stderr, "[vk][frame-gen] pipeline unavailable\n");
+    // Upscalers by GPU vendor; a saved one outside them runs as FSR4.
+    live_->upscalers_offered.store(LiveSettings::upscalers_for_vendor(ctx_.caps.vendor_id), std::memory_order_relaxed);
+    if (!(live_->upscalers_offered.load(std::memory_order_relaxed) & (1u << static_cast<int>(upscaler_.mode())))) {
+        live_->upscaler_mode.store(LiveSettings::kUpscalerFsr4, std::memory_order_relaxed);
+        upscaler_.set_mode(vk::UpscalerMode::Fsr4);
+    }
+    live_->fsr_plugin_loaded.store(fsr_loaded, std::memory_order_relaxed);
+    live_->upscalers_available.store(upscaler_.available_mask(), std::memory_order_relaxed);
+    if (!fsr_loaded) {
+        live_->upscaler_mode.store(0, std::memory_order_relaxed);
+    } else {
+        live_->upscaler_mode.store(static_cast<int>(upscaler_.mode()), std::memory_order_relaxed);
+        live_->fsr_quality.store(static_cast<int>(upscaler_.quality()), std::memory_order_relaxed);
+    }
 
-    for (int i = 0; i < kFramesInFlight; ++i) {
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-                                     VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx_.families.graphics};
-        if (vkCreateCommandPool(ctx_.device, &cpci, nullptr, &frames_[i].pool) != VK_SUCCESS) return false;
-
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
-                                         frames_[i].pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (vkAllocateCommandBuffers(ctx_.device, &cbai, &frames_[i].cmd) != VK_SUCCESS) return false;
-
-        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
-        if (vkCreateSemaphore(ctx_.device, &sci, nullptr, &frames_[i].image_available) != VK_SUCCESS) return false;
-
-        if (!frames_[i].vertices.create(ctx_, kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
-            !frames_[i].params.create(ctx_, kParamsRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
-            !frames_[i].staging.create(ctx_, kStagingRingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
-            return false;
-        }
+    for (auto &frame : frames_) {
+        if (!frame.init(ctx_)) return false;
     }
 
     batch_.reserve(65536);
     const int init_fg = live_->frame_gen.exchange(-2, std::memory_order_relaxed);
-    if (init_fg != -2) {
-        pacer_.set_frame_gen(init_fg);
-        pacer_.set_fps_limit(target_fps_);
-    } else {
-        pacer_.set_target_fps(target_fps_);
-    }
     if (const char *stall_env = std::getenv("MHF_TEST_RENDER_STALL_MS")) {
         test_render_stall_ms_ = std::clamp(std::atoi(stall_env), 0, 2000);
     }
+    if (const char *stall_env = std::getenv("MHF_TEST_GPU_STALL_MS")) {
+        test_gpu_stall_ms_ = std::clamp(std::atoi(stall_env), 0, 2000);
+    }
+    // Native render clock: on unless MHF_NATIVE_RENDER=0. Frame generation works on its real frames.
+    if (const char *v = std::getenv("MHF_NATIVE_RENDER")) native_camera_probe_ = v[0] != '0';
+    if (init_fg != -2) set_frame_gen_mode(init_fg);
+    pacer_.set_fps_limit(target_fps_);
+    if (native_camera_probe_) {
+        native_actor_motion_trace_ = trace_enabled("motion");
+        if (const char *v = std::getenv("MHF_TEST_NATIVE_FPS")) {
+            const int fps = std::atoi(v);
+            if (fps >= 31 && fps <= 240) {
+                native_test_period_ = std::chrono::microseconds(1'000'000 / fps);
+                std::fprintf(stderr, "[vk][native-deadline] control_fps=%d period_us=%lld\n",
+                             fps, static_cast<long long>(native_test_period_.count()));
+            }
+        }
+        if (const char *v = std::getenv("MHF_TEST_PACK_TRIM")) test_pack_trim_pending_ = v[0] == '1';
+        if (const char *v = std::getenv("MHF_TEST_TEXTURE_CACHE_LIMIT")) {
+            const int limit = std::atoi(v);
+            if (limit >= 128 && static_cast<std::size_t>(limit) < kMaxCachedTextures) {
+                game_texture_cache_limit_ = static_cast<std::size_t>(limit);
+                test_texture_trim_pending_ = true;
+                std::fprintf(stderr, "[vk][scene-texture-test] guest_limit=%zu pack_bypassed=1\n",
+                             game_texture_cache_limit_);
+            }
+        }
+        native_retain_scene_ = true;
+        if (!native_frame_.init(ctx_)) {
+            native_frame_.destroy(ctx_);
+            std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
+        } else if (active_lighting().ready()) {
+            native_lighting_ = std::make_unique<vk::LightingPipeline>();
+            if (!native_lighting_->init(ctx_, descriptors_.layout(), live_, false)) {
+                native_lighting_->shutdown(ctx_, descriptors_);
+                native_lighting_.reset();
+                std::fprintf(stderr, "[vk] native lighting allocation failed, using shared lighting history\n");
+            } else {
+                native_lighting_->set_ssgi_alternate(true);
+            }
+        }
+        if (native_frame_.cmd) {
+            if (sun_shadows_.ready() && !native_shadows_.sun.init(ctx_, descriptors_.layout(), descriptors_))
+                native_shadows_.sun.shutdown(ctx_, descriptors_);
+            // One native command slice: its previous frame has retired before the next records, so one static BLAS.
+            if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout(), 1))
+                native_shadows_.rt.shutdown(ctx_, descriptors_);
+        }
+    }
     if (const char *pt = std::getenv("MHF_PACE_TRACE")) {
-        pace_trace_ = (pt[0] == '1');
+        pace_trace_ = pt[0] == '1' || pt[0] == '2';
+        frame_trace_ = pt[0] == '2';
+    }
+    if (pace_trace_) {
+        const char *driver = SDL_GetCurrentVideoDriver();
+        std::fprintf(stderr, "[vk][pace-config] sdl=%s present_mode=%d swapchain=%ux%u images=%zu scanout=%s refresh_ns=%llu\n",
+                     driver ? driver : "unknown", static_cast<int>(swapchain_.present_mode),
+                     swapchain_.extent.width, swapchain_.extent.height, swapchain_.images.size(),
+                     swapchain_.timing.enabled ? "present_timing" : "unavailable",
+                     static_cast<unsigned long long>(swapchain_.timing.refresh_ns));
+        if (native_frame_.cmd)
+            std::fprintf(stderr, "[vk][native-shadow-config] sun_isolated=%d rt_isolated=%d\n",
+                         native_shadows_.sun.ready(), native_shadows_.rt.ready());
+    }
+    if (native_frame_.cmd) {
+        native_lock_trace_ = trace_enabled("lock");
+        native_admission_trace_ = trace_enabled("admission");
+        native_draw_cpu_trace_ = trace_enabled("cpu");
+        if (const char *v = std::getenv("MHF_NATIVE_OBJECT_BLEND")) native_object_blend_ = v[0] != '0';
+        native_pass_timing_ = trace_enabled("passes");
+        native_lighting_timing_ = trace_enabled("lighting");
+        native_pass_timing_ |= native_lighting_timing_;
+        if (frame_trace_ || native_pass_timing_) {
+            std::uint32_t count = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
+            std::vector<VkQueueFamilyProperties> families(count);
+            vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, families.data());
+            if (ctx_.families.graphics < count) {
+                const auto bits = families[ctx_.families.graphics].timestampValidBits;
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(ctx_.physical_device, &props);
+                if (bits != 0 && props.limits.timestampComputeAndGraphics) {
+                    const VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
+                                                     VK_QUERY_TYPE_TIMESTAMP, native_gpu_query_count(), 0};
+                    if (vkCreateQueryPool(ctx_.device, &info, nullptr, &native_gpu_queries_) == VK_SUCCESS) {
+                        native_gpu_mask_ = UINT64_MAX >> (64u - bits);
+                        native_gpu_ns_per_tick_ = props.limits.timestampPeriod;
+                    } else {
+                        native_gpu_queries_ = VK_NULL_HANDLE;
+                    }
+                }
+            }
+        }
+        try {
+            present_worker_ = std::jthread([this](std::stop_token stop) { present_worker_main(stop); });
+        } catch (const std::system_error &) {
+            std::fprintf(stderr, "[vk] presentation worker failed to start, using inline presentation\n");
+        }
+        try {
+            native_render_worker_ = std::jthread([this](std::stop_token stop) { native_render_worker_main(stop); });
+        } catch (const std::system_error &) {
+            std::fprintf(stderr, "[vk] native render worker failed to start, using GE recording\n");
+        }
+    }
+    if (pace_trace_) {
+        std::uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, families.data());
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(ctx_.physical_device, &props);
+        const auto bits = ctx_.families.graphics < count ? families[ctx_.families.graphics].timestampValidBits : 0u;
+        const VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 4u, 0};
+        if (bits != 0 && vkCreateQueryPool(ctx_.device, &info, nullptr, &guest_gpu_queries_) == VK_SUCCESS) {
+            native_gpu_mask_ = UINT64_MAX >> (64u - bits);
+            guest_gpu_ns_per_tick_ = props.limits.timestampPeriod;
+        } else {
+            guest_gpu_queries_ = VK_NULL_HANDLE;
+        }
     }
     pace_window_start_ = std::chrono::steady_clock::now();
-    const char *fg_label = pacer_.frame_gen() < 0 ? "Auto" : (pacer_.frame_gen() == 0 ? "Off" : "Fixed");
-    if (pacer_.fps_limit() == 0) {
-        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s(%d), fps-limit=Uncapped\n",
-                     480 * scale_, 272 * scale_, fg_label, pacer_.frame_gen());
-    } else {
-        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s(%d), fps-limit=%d\n",
-                     480 * scale_, 272 * scale_, fg_label, pacer_.frame_gen(), pacer_.fps_limit());
-    }
+    static constexpr const char *kFrameGenNames[] = {"off", "auto", "x2", "x3", "x4"};
+    std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s, fps-limit=%d%s\n", 480 * scale_,
+                 272 * scale_, kFrameGenNames[std::clamp(native_fg_, 0, 4)], pacer_.fps_limit(),
+                 pacer_.fps_limit() == 0 ? " (uncapped)" : "");
     return true;
 }
 
 void VkBackend::shutdown() {
     if (ctx_.device == VK_NULL_HANDLE) return;
+    if (native_render_worker_.joinable()) {
+        native_render_worker_.request_stop();
+        native_render_worker_.join();
+    }
+    if (test_gpu_release_.joinable()) test_gpu_release_.join();
+    if (present_worker_.joinable()) {
+        present_worker_.request_stop();
+        present_worker_.join();
+    }
     ctx_.wait_idle();
+    if (test_gpu_gate_) vkDestroySemaphore(ctx_.device, test_gpu_gate_, nullptr);
+    if (native_gpu_queries_) vkDestroyQueryPool(ctx_.device, native_gpu_queries_, nullptr);
+    if (guest_gpu_queries_) vkDestroyQueryPool(ctx_.device, guest_gpu_queries_, nullptr);
 
     for (auto &[addr, rt] : targets_) {
         rt.color.destroy_immediate(ctx_, &descriptors_);
@@ -832,16 +223,8 @@ void VkBackend::shutdown() {
 
     cpu_display_tex_.destroy_immediate(ctx_, &descriptors_);
     copy_tex_.destroy_immediate(ctx_, &descriptors_);
-    soft_depth_copy_.destroy_immediate(ctx_, &descriptors_);
-    water_bg_color_.destroy_immediate(ctx_, &descriptors_);
-    water_bg_depth_.destroy_immediate(ctx_, &descriptors_);
-    water_replay_mat_.destroy_immediate(ctx_, nullptr);
-    msaa_color_.destroy_immediate(ctx_, nullptr);
-    msaa_depth_.destroy_immediate(ctx_, nullptr);
-    hdr_color_.destroy_immediate(ctx_, &descriptors_);
-    msaa_hdr_color_.destroy_immediate(ctx_, nullptr);
-    mat_id_.destroy_immediate(ctx_, nullptr);
-    msaa_mat_id_.destroy_immediate(ctx_, nullptr);
+    for (auto *image : guest_scratch_.images()) image->destroy_immediate(ctx_, &descriptors_);
+    for (auto *image : native_scratch_.images()) image->destroy_immediate(ctx_, &descriptors_);
     overlay_tex_.destroy_immediate(ctx_, &descriptors_);
     blur_a_.destroy_immediate(ctx_, &descriptors_);
     blur_b_.destroy_immediate(ctx_, &descriptors_);
@@ -856,40 +239,39 @@ void VkBackend::shutdown() {
         vram_rb_alloc_ = VK_NULL_HANDLE;
         vram_rb_mapped_ = nullptr;
     }
+    destroy_frame_gen();
     interp_rt_.color.destroy_immediate(ctx_, &descriptors_);
     interp_rt_.depth.destroy_immediate(ctx_, &descriptors_);
+    fsr_out_color_.destroy_immediate(ctx_, &descriptors_);
+    fsr_out_depth_.destroy_immediate(ctx_, &descriptors_);
     auto destroy_snap_buf = [&](SnapRawBuf &sb) {
         if (sb.buf != VK_NULL_HANDLE) {
             vmaDestroyBuffer(ctx_.allocator, sb.buf, sb.alloc);
             sb = SnapRawBuf{};
         }
     };
-    for (int i = 0; i < 3; ++i) {
-        destroy_snap_buf(raw_ring_[i]);
-    }
+    for (auto &slot : raw_ring_) destroy_snap_buf(slot);
+    destroy_snap_buf(native_raw_);
+    destroy_snap_buf(native_raw_staging_);
+    destroy_snap_buf(native_raw_prev_);
 
     pack_streamer_.shutdown(ctx_, descriptors_);
+    native_shadows_.rt.shutdown(ctx_, descriptors_);
+    native_shadows_.sun.shutdown(ctx_, descriptors_);
     rt_shadows_.shutdown(ctx_, descriptors_);
     sun_shadows_.shutdown(ctx_, descriptors_);
+    if (native_lighting_) {
+        native_lighting_->shutdown(ctx_, descriptors_);
+        native_lighting_.reset();
+    }
     lighting_.shutdown(ctx_, descriptors_);
     interpolator_.shutdown(ctx_);
+    upscaler_.shutdown(ctx_);
 
     collect_retired(UINT64_MAX);
 
-    for (auto &f : frames_) {
-        f.vertices.destroy(ctx_);
-        f.params.destroy(ctx_);
-        f.staging.destroy(ctx_);
-        if (f.image_available != VK_NULL_HANDLE) {
-            vkDestroySemaphore(ctx_.device, f.image_available, nullptr);
-            f.image_available = VK_NULL_HANDLE;
-        }
-        if (f.pool != VK_NULL_HANDLE) {
-            vkDestroyCommandPool(ctx_.device, f.pool, nullptr);
-            f.pool = VK_NULL_HANDLE;
-            f.cmd = VK_NULL_HANDLE;
-        }
-    }
+    native_frame_.destroy(ctx_);
+    for (auto &frame : frames_) frame.destroy(ctx_);
 
     pipelines_.shutdown(ctx_);
     descriptors_.shutdown(ctx_);
@@ -899,11 +281,11 @@ void VkBackend::shutdown() {
 
 void VkBackend::retire_image(VkImageResource &res) {
     if (res.image == VK_NULL_HANDLE && res.view == VK_NULL_HANDLE) return;
-    if (res.view != VK_NULL_HANDLE) lighting_.invalidate_scene_view(res.view);
-    // Frame-gen snapshots (blend_older_ / blend_newer_) hold bindless texture slots across up to
-    // Keep retired images alive across in-flight decoupled renders safely.
-    const std::uint64_t margin = pacer_.decoupled() ? 24u : 7u;
-    const std::uint64_t retire_at = ctx_.graphics_timeline_value + margin;
+    if (res.view != VK_NULL_HANDLE) {
+        lighting_.invalidate_scene_view(res.view);
+        if (native_lighting_) native_lighting_->invalidate_scene_view(res.view);
+    }
+    const std::uint64_t retire_at = ctx_.graphics_timeline_value + 7u;
     if (res.bindless_slot != 0) {
         if (res.bindless_slot == last_shown_slot_) last_shown_slot_ = 0;
         if (res.bindless_slot == blur_src_slot_) blur_src_slot_ = 0;
@@ -918,6 +300,10 @@ void VkBackend::retire_image(VkImageResource &res) {
 }
 
 void VkBackend::collect_retired(std::uint64_t completed) {
+    if (native_texture_timeline_ != 0u && completed >= native_texture_timeline_) {
+        submitted_native_textures_.reset();
+        native_texture_timeline_ = 0u;
+    }
     descriptors_.collect_retired(completed);
     pack_streamer_.collect_staging(ctx_, completed);
     while (!retired_images_.empty() && retired_images_.front().retire_value <= completed) {
@@ -928,99 +314,140 @@ void VkBackend::collect_retired(std::uint64_t completed) {
     }
 }
 
-void VkBackend::ensure_recording() {
-    if (recording_) return;
-    FrameSlice &f = frames_[frame_slot_];
-    const auto t0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    ctx_.wait_timeline(ctx_.graphics_timeline, f.timeline_value);
+vk::BindlessDescriptors::TextureSlots VkBackend::leased_scene_textures() const noexcept {
+    auto leased = submitted_native_textures_;
+    if (!cur_snap_.unblendable) leased |= cur_snap_.texture_slots;
+    if (native_scene_pending_) leased |= blend_newer_.texture_slots;
+    if (native_camera_window_) leased |= blend_older_.texture_slots;
+    return leased;
+}
+
+void VkBackend::trim_game_texture_cache(bool force_test) {
+    if (!force_test && textures_.size() < game_texture_cache_limit_) return;
+    auto leased = leased_scene_textures();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ages;
+    ages.reserve(textures_.size());
+    for (const auto &[hash, texture] : textures_) {
+        if (!leased[texture.image.bindless_slot]) ages.emplace_back(texture.last_used, hash);
+    }
+    const auto protected_count = textures_.size() - ages.size();
+    const bool exhausted = ages.empty();
+    if (force_test && (exhausted || protected_count == 0)) return;
+    if (exhausted) {
+        // The current scene cannot retain every slot and also admit a new texture at this cache limit.
+        discard_native_scene();
+        cur_snap_.unblendable = true;
+        cur_snap_.texture_slots.reset();
+        leased = leased_scene_textures();
+        for (const auto &[hash, texture] : textures_) {
+            if (!leased[texture.image.bindless_slot]) ages.emplace_back(texture.last_used, hash);
+        }
+    }
+    const auto evict_count = std::min<std::size_t>(64u, ages.size());
+    if (evict_count < ages.size())
+        std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(evict_count), ages.end());
+    for (std::size_t i = 0; i < evict_count; ++i) {
+        const auto texture = textures_.find(ages[i].second);
+        assert(!leased[texture->second.image.bindless_slot]);
+        retire_image(texture->second.image);
+        textures_.erase(texture);
+    }
+    frame_tex_cache_.clear();
+    if (force_test) test_texture_trim_pending_ = false;
+    if (pace_trace_ && native_camera_probe_)
+        std::fprintf(stderr, "[vk][scene-texture-trim] scene=%llu evicted=%zu leased=%zu exhausted=%d "
+                             "test=%d native_signal=%llu\n",
+                     static_cast<unsigned long long>(frame_number_), evict_count, protected_count, exhausted,
+                     force_test, static_cast<unsigned long long>(native_texture_timeline_));
+}
+
+void VkBackend::ensure_recording(std::source_location from) {
+    FrameSlice &f = recording_frame();
+    if (f.recording) return;
+    const auto t0 = (prof_.enabled || pace_trace_) ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
+    // Effects still use the shared logical slot even when command and upload resources are separate.
+    const auto wait_value = std::max(guest_slot_signal(), f.timeline_value);
+    ctx_.wait_timeline(ctx_.graphics_timeline, wait_value);
+    if (pace_trace_) {
+        const auto after = std::chrono::steady_clock::now();
+        const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(after - t0).count();
+        if (waited >= 8000) {
+            const auto start = std::chrono::duration_cast<std::chrono::microseconds>(t0.time_since_epoch()).count();
+            std::fprintf(stderr, "[vk][ge-slot-wait] signal=%llu host_us=%lld wait_us=%lld caller=%s line=%u native=%d\n",
+                         static_cast<unsigned long long>(wait_value), static_cast<long long>(start),
+                         static_cast<long long>(waited), from.function_name(), static_cast<unsigned>(from.line()),
+                         recording_native_);
+        }
+    }
     if (prof_.enabled) {
         prof_.wait_gpu_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
     collect_retired(ctx_.query_timeline(ctx_.graphics_timeline));
 
-    vkResetCommandPool(ctx_.device, f.pool, 0);
-    f.vertices.reset();
-    f.params.reset();
-    f.staging.reset();
-
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-                                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    vkBeginCommandBuffer(f.cmd, &bi);
-    recording_ = true;
-    in_render_pass_ = false;
-    active_target_addr_ = UINT32_MAX;
+    f.begin(ctx_);
+    f.recording = true;
+    if (guest_gpu_queries_ && !recording_native_) {
+        const auto slot = static_cast<std::uint32_t>(frame_slot_ & 1);
+        if (guest_query_done_[slot]) {
+            // The slot's previous submission retired above, so its timestamps are available.
+            std::array<std::uint64_t, 2> ticks{};
+            if (vkGetQueryPoolResults(ctx_.device, guest_gpu_queries_, slot * 2u, 2u, sizeof(ticks), ticks.data(),
+                                      sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                guest_gpu_ms_ += static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) *
+                                 guest_gpu_ns_per_tick_ / 1e6;
+            guest_query_done_[slot] = false;
+        }
+        vkCmdResetQueryPool(f.cmd, guest_gpu_queries_, slot * 2u, 2u);
+        vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, guest_gpu_queries_, slot * 2u);
+        guest_query_open_[slot] = true;
+    }
 }
 
 void VkBackend::end_render_pass() {
-    if (!in_render_pass_) return;
-    vkCmdEndRendering(frames_[frame_slot_].cmd);
-    in_render_pass_ = false;
-    active_pass_msaa_ = false;
-    active_pass_hdr_ = false;
-    active_target_addr_ = UINT32_MAX;
+    auto &frame = recording_frame();
+    if (!frame.in_render_pass) return;
+    vkCmdEndRendering(frame.cmd);
+    frame.in_render_pass = false;
+    frame.pass_hdr = false;
+    frame.target_addr = UINT32_MAX;
 }
 
-bool VkBackend::ensure_msaa_targets(std::uint32_t pw, std::uint32_t ph, bool need_color) {
-    if (!ctx_.caps.msaa_4x || pw == 0 || ph == 0) return false;
-    if (msaa_depth_.image == VK_NULL_HANDLE || msaa_depth_.width != pw || msaa_depth_.height != ph) {
-        retire_image(msaa_depth_);
-        if (!msaa_depth_.create(ctx_, nullptr, pw, ph, VK_FORMAT_D32_SFLOAT,
-                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, 1,
-                                VK_SAMPLE_COUNT_4_BIT)) {
-            return false;
-        }
-    }
-    if (need_color && (msaa_color_.image == VK_NULL_HANDLE || msaa_color_.width != pw || msaa_color_.height != ph)) {
-        retire_image(msaa_color_);
-        if (!msaa_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
-                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                VK_SAMPLE_COUNT_4_BIT)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph, bool need_msaa) {
+bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph) {
+    auto &images = scratch();
     if (pw == 0 || ph == 0) return false;
-    if (hdr_color_.image == VK_NULL_HANDLE || hdr_color_.width != pw || hdr_color_.height != ph) {
-        retire_image(hdr_color_);
-        if (!hdr_color_.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
+    if (images.hdr_color.image == VK_NULL_HANDLE || images.hdr_color.width != pw || images.hdr_color.height != ph) {
+        retire_image(images.hdr_color);
+        if (!images.hdr_color.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
     }
-    if (mat_id_.image == VK_NULL_HANDLE || mat_id_.width != pw || mat_id_.height != ph) {
-        retire_image(mat_id_);
-        if (!mat_id_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8_UINT,
+    if (images.mat_id.image == VK_NULL_HANDLE || images.mat_id.width != pw || images.mat_id.height != ph) {
+        retire_image(images.mat_id);
+        if (!images.mat_id.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8_UINT,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
     }
-    if (need_msaa) {
-        if (!ensure_msaa_targets(pw, ph, false)) return false;
-        if (msaa_hdr_color_.image == VK_NULL_HANDLE || msaa_hdr_color_.width != pw || msaa_hdr_color_.height != ph) {
-            retire_image(msaa_hdr_color_);
-            if (!msaa_hdr_color_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                        VK_SAMPLE_COUNT_4_BIT)) {
-                return false;
-            }
-        }
-        if (msaa_mat_id_.image == VK_NULL_HANDLE || msaa_mat_id_.width != pw || msaa_mat_id_.height != ph) {
-            retire_image(msaa_mat_id_);
-            if (!msaa_mat_id_.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8_UINT,
-                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1,
-                                     VK_SAMPLE_COUNT_4_BIT)) {
-                return false;
-            }
+    return images.hdr_color.bindless_slot != 0 && images.mat_id.view != VK_NULL_HANDLE;
+}
+
+bool VkBackend::ensure_obj_motion_target(std::uint32_t pw, std::uint32_t ph) {
+    auto &motion = scratch().obj_motion;
+    if (motion.image == VK_NULL_HANDLE || motion.width != pw || motion.height != ph) {
+        retire_image(motion);
+        if (!motion.create(ctx_, &descriptors_, pw, ph, pipelines_.obj_motion_format,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT)) {
+            return false;
         }
     }
-    return hdr_color_.bindless_slot != 0 && mat_id_.view != VK_NULL_HANDLE;
+    return motion.bindless_slot != 0;
 }
 
 void VkBackend::transition_resource(VkImageResource &res, VkImageLayout new_layout,
@@ -1053,7 +480,7 @@ void VkBackend::transition_resource(VkImageResource &res, VkImageLayout new_layo
         src_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         src_access = VK_ACCESS_2_TRANSFER_READ_BIT;
     }
-    vk::Context::cmd_transition_image(frames_[frame_slot_].cmd, res.image, res.aspect, res.layout, new_layout,
+    vk::Context::cmd_transition_image(recording_cmd(), res.image, res.aspect, res.layout, new_layout,
                                       src_stage, src_access, dst_stage, dst_access, 0, res.mip_levels);
     res.layout = new_layout;
 }
@@ -1073,6 +500,7 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
         rt.width = w;
         rt.height = h;
         rt.format = format;
+        rt.content_scene = 0;
         rt.color.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                             VK_IMAGE_USAGE_STORAGE_BIT |
@@ -1106,17 +534,12 @@ static void sync_rendering_attachments(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd, &dependency);
 }
 
-void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr) {
+void VkBackend::begin_target_pass(RenderTarget &rt, bool use_hdr) {
+    auto &images = scratch();
     ensure_recording();
-    if (use_msaa && !ensure_msaa_targets(rt.color.width, rt.color.height, !use_hdr)) {
-        use_msaa = false;
-    }
-    if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height, use_msaa)) {
-        use_hdr = false;
-        if (use_msaa) use_msaa = ensure_msaa_targets(rt.color.width, rt.color.height, true);
-    }
-    if (in_render_pass_ && active_target_addr_ == rt.address && active_pass_msaa_ == use_msaa &&
-        active_pass_hdr_ == use_hdr) {
+    if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height)) use_hdr = false;
+    if (recording_frame().in_render_pass && recording_frame().target_addr == rt.address &&
+        recording_frame().pass_hdr == use_hdr) {
         return;
     }
     end_render_pass();
@@ -1151,68 +574,20 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
     depth_att.clearValue.depthStencil = {1.0f, 0u};
 
     if (use_hdr) {
-        transition_resource(hdr_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        transition_resource(images.hdr_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        transition_resource(mat_id_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        transition_resource(images.mat_id, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         const VkAttachmentLoadOp hdr_load = main_hdr_started_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        if (use_msaa) {
-            transition_resource(msaa_hdr_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            transition_resource(msaa_mat_id_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            transition_resource(msaa_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-            color_att.imageView = msaa_hdr_color_.view;
-            color_att.loadOp = hdr_load;
-            color_att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-            color_att.resolveImageView = hdr_color_.view;
-            color_att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            mat_att.imageView = msaa_mat_id_.view;
-            mat_att.loadOp = hdr_load;
-            mat_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            mat_att.resolveImageView = mat_id_.view;
-            mat_att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            depth_att.imageView = msaa_depth_.view;
-            depth_att.loadOp = main_msaa_started_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-            depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            depth_att.resolveImageView = rt.depth.view;
-            depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-            main_msaa_started_ = true;
-        } else {
-            color_att.imageView = hdr_color_.view;
-            color_att.loadOp = hdr_load;
-            mat_att.imageView = mat_id_.view;
-            mat_att.loadOp = hdr_load;
-            depth_att.imageView = rt.depth.view;
-            depth_att.loadOp = first_use_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        }
+        color_att.imageView = images.hdr_color.view;
+        color_att.loadOp = hdr_load;
+        mat_att.imageView = images.mat_id.view;
+        mat_att.loadOp = hdr_load;
+        depth_att.imageView = rt.depth.view;
+        depth_att.loadOp = first_use_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         main_hdr_started_ = true;
-    } else if (use_msaa) {
-        transition_resource(msaa_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        transition_resource(msaa_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-        color_att.imageView = msaa_color_.view;
-        color_att.loadOp = main_msaa_started_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        color_att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-        color_att.resolveImageView = rt.color.view;
-        color_att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        depth_att.imageView = msaa_depth_.view;
-        depth_att.loadOp = main_msaa_started_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-        depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-        depth_att.resolveImageView = rt.depth.view;
-        depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        main_msaa_started_ = true;
     } else {
         color_att.imageView = rt.color.view;
         color_att.loadOp = first_use_color ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1229,17 +604,16 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_msaa, bool use_hdr)
     ri.pColorAttachments = color_atts.data();
     ri.pDepthAttachment = &depth_att;
 
-    sync_rendering_attachments(frames_[frame_slot_].cmd);
-    vkCmdBeginRendering(frames_[frame_slot_].cmd, &ri);
+    sync_rendering_attachments(recording_cmd());
+    vkCmdBeginRendering(recording_cmd(), &ri);
     main_pass_state_.reset();
     VkDescriptorSet set0 = descriptors_.set();
-    vkCmdBindDescriptorSets(frames_[frame_slot_].cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+    vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
     VkViewport vp{0.0f, 0.0f, static_cast<float>(rt.color.width), static_cast<float>(rt.color.height), 0.0f, 1.0f};
-    vkCmdSetViewport(frames_[frame_slot_].cmd, 0, 1, &vp);
-    in_render_pass_ = true;
-    active_pass_msaa_ = use_msaa;
-    active_pass_hdr_ = use_hdr;
-    active_target_addr_ = rt.address;
+    vkCmdSetViewport(recording_cmd(), 0, 1, &vp);
+    recording_frame().in_render_pass = true;
+    recording_frame().pass_hdr = use_hdr;
+    recording_frame().target_addr = rt.address;
     rt.last_draw = frame_number_;
 }
 
@@ -1248,7 +622,7 @@ bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
     end_render_pass();
 
     const std::size_t bytes = static_cast<std::size_t>(w) * h * 4u;
-    auto slice = frames_[frame_slot_].staging.allocate(bytes, 16);
+    auto slice = recording_frame().staging.allocate(bytes, 16);
     if (!slice.ptr) return false;
 
     if (dst.image == VK_NULL_HANDLE || dst.width != w || dst.height != h) {
@@ -1275,7 +649,7 @@ bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
     region.bufferOffset = slice.offset;
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
-    vkCmdCopyBufferToImage(frames_[frame_slot_].cmd, frames_[frame_slot_].staging.buffer, dst.image,
+    vkCmdCopyBufferToImage(recording_cmd(), recording_frame().staging.buffer, dst.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
     transition_resource(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1284,6 +658,7 @@ bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
 }
 
 void VkBackend::apply_state(const gpu::Ge &ge) {
+    if (graphics_failed_) return;
     const std::uint64_t sgen = ge.state_generation();
     const std::uint64_t cgen = ge.camera_generation();
     // Fast path: neither GE register state nor world/view camera matrices changed since last triangle.
@@ -1351,6 +726,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
             cur_light_in_.light0_dir[1] = f24(ge.reg(0x64u));
             cur_light_in_.light0_dir[2] = f24(ge.reg(0x65u));
             cur_light_in_.has_light0 = true;
+            cur_light_in_.light0_world = false;
         }
         if (!clear && (ge.reg(kFogEnable) & 1u) != 0) {
             const bool translucent = (ge.reg(kAlphaBlendEnable) & 1u) != 0;
@@ -1403,6 +779,8 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 const std::uint32_t bpp = rt.bytes_per_pixel();
                 const std::uint32_t rt_bytes = rt.stride * rt.height * bpp;
                 if (off >= rt_addr && off < rt_addr + rt_bytes) {
+                    if (native_camera_capture_) cur_snap_.unblendable = true;
+                                trace_stalled_target_use("texture", rt_addr, setup_.target);
                     const std::uint32_t rel_px = (off - rt_addr) / bpp;
                     const std::uint32_t oy = rel_px / rt.stride;
                     const std::uint32_t ox = rel_px % rt.stride;
@@ -1429,7 +807,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                         cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                         cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                         cp.extent = {rt.color.width, rt.color.height, 1};
-                        vkCmdCopyImage(frames_[frame_slot_].cmd, rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        vkCmdCopyImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                        copy_tex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
                         transition_resource(copy_tex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -1501,7 +879,9 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
 
                 // Phase 3: check texture pack (cached by content hash so XXHash never runs on repeated draws).
                 std::uint32_t pack_slot = 0;
-                const bool want_pack = pack_streamer_.active() && live_->texture_pack.load(std::memory_order_relaxed);
+                // The cache pressure probe must exercise guest uploads even when a pack is configured.
+                const bool want_pack = game_texture_cache_limit_ == kMaxCachedTextures &&
+                                       pack_streamer_.active() && live_->texture_pack.load(std::memory_order_relaxed);
                 if (want_pack) {
                     auto pit = pack_cache_.find(h);
                     const bool need_query = (pit == pack_cache_.end()) ||
@@ -1519,7 +899,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                             [this]() -> VkCommandBuffer {
                                 ensure_recording();
                                 end_render_pass();
-                                return frames_[frame_slot_].cmd;
+                                return recording_cmd();
                             },
                             ctx_.graphics_timeline_value + 1u,
                             frame_number_, has_mips, pfilter, pending, &pbr_slots);
@@ -1565,22 +945,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                     } else {
                         auto it = textures_.find(h);
                         if (it == textures_.end()) {
-                            if (textures_.size() >= kMaxCachedTextures) {
-                                // Batch-evict the 64 oldest textures to amortize the O(N) scan by 64x.
-                                std::vector<std::pair<std::uint64_t, std::uint64_t>> ages;
-                                ages.reserve(textures_.size());
-                                for (const auto &[th, te] : textures_) {
-                                    ages.emplace_back(te.last_used, th);
-                                }
-                                const std::size_t evict_n = std::min<std::size_t>(64u, ages.size());
-                                std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(evict_n), ages.end());
-                                for (std::size_t ei = 0; ei < evict_n; ++ei) {
-                                    if (auto eit = textures_.find(ages[ei].second); eit != textures_.end()) {
-                                        retire_image(eit->second.image);
-                                        textures_.erase(eit);
-                                    }
-                                }
-                            }
+                            trim_game_texture_cache();
                             decode_buf_.resize(static_cast<std::size_t>(info.width) * info.height);
                             ge.decode_texture(decode_buf_.data());
                             if (kc_candidate) {
@@ -1641,14 +1006,14 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
     setup_is_rt_caster_ = want_rt && opaque_3d;
     setup_rt_world_identity_ = setup_is_rt_caster_ && setup_rt_world_identity_;
     setup_is_shadow_caster_ = !want_rt && sun_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectSunShadows) &&
-                              !lighting_.active_is_cave() && opaque_3d;
+                              !active_lighting().active_is_cave() && opaque_3d;
 }
 
 bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h,
-                                   bool is_soft_particle, bool msaa_4x, bool hdr_3d, float jitter_ndc_x,
+                                   bool is_soft_particle, bool hdr_3d, float jitter_ndc_x,
                                    float jitter_ndc_y, float mip_lod_bias, VkDeviceAddress &out_params_addr,
                                    PassStateCache &cache, VkDeviceAddress water_params_addr, bool reflection_replay) {
-    FrameSlice &f = frames_[frame_slot_];
+    FrameSlice &f = recording_frame();
     auto pslice = f.params.allocate(sizeof(vk::DrawParams), 16);
     if (!pslice.ptr) return false;
     out_params_addr = pslice.address;
@@ -1671,7 +1036,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     vk::DrawParams dp{};
     std::copy_n(setup.uv_xform, 4, dp.uv_xform);
     unpack_rgb(R(kTexEnvColor), dp.env_and_flags);
-    dp.env_and_flags[3] = pacer_.decoupled()
+    dp.env_and_flags[3] = active_native_sample_
                               ? std::fmod(active_visual_time_sec_, 1000.0f)
                               : (static_cast<float>(frame_number_ % 30000u) + active_anim_phase_) * (1.0f / 30.0f);
     unpack_rgb(R(kFogColor), dp.fog_and_zmin);
@@ -1687,7 +1052,21 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                        (clear ? 32u : 0u) | (textured ? 64u : 0u) | (fog ? 128u : 0u) | (zrange ? 256u : 0u) |
                        (setup.is_skinned ? 2048u : 0u);
     apply_draw_fx_bits(dp, is_soft_particle, setup.is_killcam, R(kBlendMode));
-    dp.alpha_bits = alpha_test ? (R(kAlphaTest) & 0xFFFFFFu) : 1u;
+    // Reactive weight for the upscaler (ge_draw.frag): effects whose look changes without moving keep less history.
+    // Additive effects (fire, sparks, glints) cover by their colour, blended ones (smoke, dust, rain, haze) by alpha,
+    // water by a flat share for its animated surface and reflections.
+    std::uint32_t reactive = 0u;
+    if (hdr_3d && !clear && !setup.through) {
+        const auto cls = static_cast<MaterialClass>(setup.material_id);
+        const bool overlay = (R(kAlphaBlendEnable) & 1u) != 0 && (R(kZWriteDisable) & 1u) != 0;
+        if (setup.is_additive_vfx || cls == MaterialClass::Fire || cls == MaterialClass::WaterSparkle)
+            reactive = 0x80u | 114u; // 0.9, by colour
+        else if (is_soft_particle || overlay || cls == MaterialClass::WeatherSheet || cls == MaterialClass::HazeIgnore)
+            reactive = 114u;         // 0.9, by alpha
+        else if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater)
+            reactive = 38u;          // 0.3
+    }
+    dp.alpha_bits = (alpha_test ? (R(kAlphaTest) & 0xFFFFFFu) : 1u) | (reactive << 24u);
     dp.jitter_and_lod[0] = jitter_ndc_x;
     dp.jitter_and_lod[1] = jitter_ndc_y;
     dp.jitter_and_lod[2] = mip_lod_bias;
@@ -1695,6 +1074,28 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                             want_vk_effect(LiveSettings::kVkEffectVolumetricFog))
                                ? 1.0f
                                : 0.0f;
+    // Every block a draw points at must live in the ring being recorded; anything else would be read by the GPU
+    // after its ring was reset (GPU page fault). Drop it and report instead.
+    if (water_params_addr != 0u && !f.params.holds(water_params_addr, sizeof(vk::WaterFrameParams))) {
+        if (stale_ring_refs_++ < 8u) {
+            const auto owner = [&]() -> const char * {
+                const auto in = [&](const vk::MappedRingBuffer &ring) {
+                    return water_params_addr >= ring.device_address &&
+                           water_params_addr < ring.device_address + ring.capacity;
+                };
+                if (in(frames_[0].params)) return &f == &frames_[0] ? "guest0-current" : "guest0";
+                if (in(frames_[1].params)) return &f == &frames_[1] ? "guest1-current" : "guest1";
+                if (in(native_frame_.params)) return &f == &native_frame_ ? "native-current" : "native";
+                return "unknown";
+            }();
+            std::fprintf(stderr, "[vk][stale-ring] water params %llx outside the recording ring (scene=%llu native=%d "
+                                 "owner=%s reflection=%d offset=%zu)\n",
+                         static_cast<unsigned long long>(water_params_addr),
+                         static_cast<unsigned long long>(frame_number_), recording_native_, owner, reflection_replay,
+                         f.params.offset);
+        }
+        water_params_addr = 0u;
+    }
     const bool use_forward_water = (water_params_addr != 0u) && !clear && !setup.through;
     // Forward procedural materials (Glacial Ice parallax, Fire, Lava) stay active even when deferred IceCave is bypassed.
     const bool want_pbr_mat = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
@@ -1722,20 +1123,28 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
         dp.pbr_slots[0] = setup.pbr_slots.normal_slot;
         dp.pbr_slots[1] = setup.pbr_slots.rough_metal_slot;
         dp.pbr_slots[2] = setup.pbr_slots.emissive_slot;
-        float sw[3]{0.34f, 0.78f, 0.52f};
-        const vk::LightingFrameInput &lin = has_cur_view_mat_ ? cur_light_in_ : last_light_in_;
-        lighting_.resolve_sun_dir_world(lin, sw);
-        if (lin.has_view_rot) {
-            const float *r = lin.view_rot;
-            dp.sun_dir_view[0] = r[0] * sw[0] + r[1] * sw[1] + r[2] * sw[2];
-            dp.sun_dir_view[1] = r[3] * sw[0] + r[4] * sw[1] + r[5] * sw[2];
-            dp.sun_dir_view[2] = r[6] * sw[0] + r[7] * sw[1] + r[8] * sw[2];
+        if (active_native_sample_ && cache.has_native_sun_dir) {
+            std::copy(cache.native_sun_dir.begin(), cache.native_sun_dir.end(), dp.sun_dir_view);
         } else {
-            dp.sun_dir_view[0] = sw[0];
-            dp.sun_dir_view[1] = sw[1];
-            dp.sun_dir_view[2] = sw[2];
+            float sw[3]{0.34f, 0.78f, 0.52f};
+            const vk::LightingFrameInput &lin = has_cur_view_mat_ ? cur_light_in_ : last_light_in_;
+            active_lighting().resolve_sun_dir_world(lin, sw);
+            if (lin.has_view_rot) {
+                const float *r = lin.view_rot;
+                dp.sun_dir_view[0] = r[0] * sw[0] + r[1] * sw[1] + r[2] * sw[2];
+                dp.sun_dir_view[1] = r[3] * sw[0] + r[4] * sw[1] + r[5] * sw[2];
+                dp.sun_dir_view[2] = r[6] * sw[0] + r[7] * sw[1] + r[8] * sw[2];
+            } else {
+                dp.sun_dir_view[0] = sw[0];
+                dp.sun_dir_view[1] = sw[1];
+                dp.sun_dir_view[2] = sw[2];
+            }
+            dp.sun_dir_view[3] = active_lighting().active_is_cave() ? 0.0f : 1.0f;
+            if (active_native_sample_) {
+                std::copy_n(dp.sun_dir_view, 4, cache.native_sun_dir.begin());
+                cache.has_native_sun_dir = true;
+            }
         }
-        dp.sun_dir_view[3] = lighting_.active_is_cave() ? 0.0f : 1.0f;
     }
     std::memcpy(pslice.ptr, &dp, sizeof(dp));
 
@@ -1746,8 +1155,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     const bool is_water_mat = (mat_cls_draw == MaterialClass::Water || mat_cls_draw == MaterialClass::ShallowWater);
     pkey.spec_alpha_test = (alpha_test || is_water_mat) ? 1u : 0u;
     pkey.spec_zrange = zrange ? 1u : 0u;
-    pkey.msaa_4x = msaa_4x ? 1u : 0u;
     pkey.hdr_3d = hdr_3d ? 1u : 0u;
+    pkey.obj_motion = hdr_3d && obj_motion_pass_ && !reflection_replay ? 1u : 0u;
 
     VkBool32 blend_en = VK_FALSE;
     VkColorBlendEquationEXT blend_eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
@@ -1882,33 +1291,44 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
         cache.has_blend_const = true;
     }
     if (ctx_.caps.extended_dynamic_state3) {
-        const std::uint32_t att_n = hdr_3d ? 2u : 1u;
-        const bool mrt_changed = !cache.has_eds3 || (hdr_3d != cache.eds3_mrt);
-        if (mrt_changed || blend_en != cache.blend_en) {
-            const VkBool32 bens[2] = {blend_en, VK_FALSE};
+        const std::uint32_t att_n = hdr_3d ? (pkey.obj_motion ? 3u : 2u) : 1u;
+        const bool mrt_changed = !cache.has_eds3 || att_n != cache.eds3_attachments;
+        const bool mat_changed = hdr_3d && mat_write_mask != cache.mat_write_mask;
+        // Attachment 2: surfaces write motion + reactive; overlays (no material) only raise reactive (.w, MAX).
+        const VkBool32 motion_blend = mat_write_mask == 0u ? VK_TRUE : VK_FALSE;
+        if (mrt_changed || mat_changed || blend_en != cache.blend_en) {
+            const VkBool32 bens[3] = {blend_en, VK_FALSE, motion_blend};
             vkCmdSetColorBlendEnableEXT(cmd, 0, att_n, bens);
             cache.blend_en = blend_en;
         }
-        if (mrt_changed || std::memcmp(&blend_eq, &cache.blend_eq, sizeof(blend_eq)) != 0) {
+        if (mrt_changed || mat_changed || std::memcmp(&blend_eq, &cache.blend_eq, sizeof(blend_eq)) != 0) {
             const VkColorBlendEquationEXT id_eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
                                                 VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
-            const VkColorBlendEquationEXT eqs[2] = {blend_eq, id_eq};
+            const VkColorBlendEquationEXT max_eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX,
+                                                 VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX};
+            const VkColorBlendEquationEXT eqs[3] = {blend_eq, id_eq, motion_blend ? max_eq : id_eq};
             vkCmdSetColorBlendEquationEXT(cmd, 0, att_n, eqs);
             cache.blend_eq = blend_eq;
         }
-        if (mrt_changed || write_mask != cache.write_mask || (hdr_3d && mat_write_mask != cache.mat_write_mask)) {
-            const VkColorComponentFlags masks[2] = {write_mask, mat_write_mask};
+        if (mrt_changed || write_mask != cache.write_mask || mat_changed) {
+            const VkColorComponentFlags motion_mask = mat_write_mask != 0u ? (VK_COLOR_COMPONENT_R_BIT |
+                VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT) : VK_COLOR_COMPONENT_A_BIT;
+            const VkColorComponentFlags masks[3] = {write_mask, mat_write_mask, motion_mask};
             vkCmdSetColorWriteMaskEXT(cmd, 0, att_n, masks);
             cache.write_mask = write_mask;
             cache.mat_write_mask = mat_write_mask;
         }
-        cache.eds3_mrt = hdr_3d;
+        cache.eds3_attachments = att_n;
         cache.has_eds3 = true;
     }
     return true;
 }
 
 void VkBackend::draw_batch() {
+    if (graphics_failed_) {
+        batch_.clear();
+        return;
+    }
     if (batch_.empty()) return;
     if (prof_.enabled) ++prof_.batches;
     ScopedTimer prof_scope(prof_.enabled, prof_.batch_ns);
@@ -1921,34 +1341,25 @@ void VkBackend::draw_batch() {
     const auto R = [&](std::uint32_t reg) { return key_reg(setup_.key, reg); };
     const bool clear = (R(kClearMode) & 1u) != 0;
 
-    const bool main_rt_skipped = (pacer_.decoupled() && interp_can_blend_);
-    const int aa = effective_aa_mode();
-
     if (!clear && is_shown_target(setup_.target)) {
         if (!setup_.through) {
             frame_had_3d_ = true;
-            if (!main_rt_skipped && aa == LiveSettings::kAaTaa && !main_taa_jitter_set_) {
-                float jx = 0.0f, jy = 0.0f;
-                get_taa_jitter(taa_sample_idx_++, jx, jy);
-                const std::uint32_t sw = std::min(480u, rt.width) * static_cast<std::uint32_t>(scale_);
-                const std::uint32_t sh = std::min(272u, rt.height) * static_cast<std::uint32_t>(scale_);
-                main_taa_jitter_ndc_[0] = jx * 2.0f / static_cast<float>(rt.color.width);
-                main_taa_jitter_ndc_[1] = jy * 2.0f / static_cast<float>(rt.color.height);
-                main_taa_jitter_uv_[0] = jx / static_cast<float>(std::max(sw, 1u));
-                main_taa_jitter_uv_[1] = jy / static_cast<float>(std::max(sh, 1u));
-                main_taa_jitter_set_ = true;
-            }
         } else if (frame_had_3d_ && !setup_.self_sampled) {
-            // Skip redundant 5th post-3D pass on main_rt when frame-gen is actively presenting interp_rt_!
-            if (!lit_3d_this_frame_ && !main_rt_skipped) {
+            // Native rendering presents this scene with its own lighting, so the guest copy skips it. Its
+            // framebuffer readers (killcam copies, VRAM readbacks) use the lit native snapshot instead.
+            if (!lit_3d_this_frame_ && native_presents_guest_scenes()) {
+                lit_3d_this_frame_ = true;
+                guest_unlit_ = true;
+            }
+            if (!lit_3d_this_frame_) {
                 const bool had_hdr = main_hdr_started_;
                 end_render_pass();
                 std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
-                if (has_cur_view_mat_ && !pacer_.decoupled()) {
+                if (has_cur_view_mat_) {
                     if (rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
                         ensure_recording();
                         end_render_pass();
-                        rt_shadows_.update_bvh(frames_[frame_slot_].cmd, ctx_, frame_slot_, cur_rt_static_verts_,
+                        rt_shadows_.update_bvh(recording_cmd(), ctx_, effect_slot_, cur_rt_static_verts_,
                                                cur_rt_static_batches_, cur_rt_dyn_verts_, cur_view_mat_.data());
                         sun_shadows_.invalidate();
                     } else {
@@ -1959,19 +1370,19 @@ void VkBackend::draw_batch() {
                 const std::uint32_t vl_count = has_cur_view_mat_
                                                    ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                    : 0u;
-                apply_post_3d(rt, cur_light_in_, nullptr, false, false, main_taa_jitter_uv_, had_hdr,
-                              vlights.data(), vl_count, has_cur_view_mat_ ? &cur_view_mat_ : nullptr);
+                apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count, has_cur_view_mat_ ? &cur_view_mat_ : nullptr);
                 lit_3d_this_frame_ = true;
             }
             main_3d_finished_ = true;
-            if (!main_rt_skipped && !captured_clean_3d_) {
+            // An unlit guest frame must not replace the killcam snapshot; native rendering writes it.
+            if (!captured_clean_3d_ && !guest_unlit_) {
                 capture_clean_3d_snapshot(rt);
             }
         }
     }
 
     const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
-    const bool is_untex_rain_streak = !clear && lighting_.active_weather_is_rain() &&
+    const bool is_untex_rain_streak = !clear && active_lighting().active_weather_is_rain() &&
                                       !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&
                                       (((R(kBlendMode) >> 8u) & 0xFu) == 0u) &&
                                       (R(kZWriteDisable) & 1u) && is_shown_target(setup_.target) &&
@@ -1987,7 +1398,7 @@ void VkBackend::draw_batch() {
     const std::uint32_t bm_raw = R(kBlendMode);
     const bool is_add_blend = is_water_overlay_blend(R(kAlphaBlendEnable), bm_raw, R(kBlendFixedB));
     const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
-                                   !lighting_.active_is_snowy_peak();
+                                   !active_lighting().active_is_snowy_peak();
     const bool is_water_surf = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater ||
                                 mat_cls == MaterialClass::CutoutPuddle);
@@ -1998,59 +1409,68 @@ void VkBackend::draw_batch() {
     const bool is_soft_particle = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                   !is_water_surf && !is_water_sparkle && setup_.soft_billboard &&
                                   want_vk_effect(LiveSettings::kVkEffectSoftParticles);
-    if (!main_rt_skipped && is_soft_particle && !main_depth_snapped_) {
+    if (is_soft_particle && !main_depth_snapped_) {
         snapshot_soft_depth(rt);
         main_depth_snapped_ = true;
     }
 
     if (!clear && setup_.through && is_shown_target(setup_.target) && !frame_had_3d_) {
         // A menu (e.g. Character Select) can draw its 2D backdrop to the SDR framebuffer before a 3D model.
-        // Starting a separate HDR/MSAA color attachment for the model would discard that backdrop.
+        // Starting a separate HDR color attachment for the model would discard that backdrop.
         main_backdrop_target_ = setup_.target;
         main_hdr_started_ = false;
-        main_msaa_started_ = false;
     }
 
-    const bool separate_3d_color = !main_rt_skipped && is_shown_target(setup_.target) &&
+    const bool separate_3d_color = is_shown_target(setup_.target) &&
                                    setup_.target != main_backdrop_target_ &&
                                    !main_3d_finished_ && (!setup_.through || clear);
-    const bool use_main_msaa = separate_3d_color && (aa == LiveSettings::kAaMsaa4x);
     const bool use_main_hdr = separate_3d_color && want_enhanced_3d_hdr();
     VkDeviceAddress water_params_addr = 0u;
-    if (is_water_surf && want_modern_water && !main_rt_skipped && !main_3d_finished_) {
+    if (is_water_surf && want_modern_water && !main_3d_finished_) {
         if (!main_water_snapped_) {
             main_water_snapped_ = snapshot_water_bg(rt, use_main_hdr);
         }
         if (main_water_snapped_) {
-            if (main_water_params_addr_ == 0u) {
-                auto wslice = frames_[frame_slot_].params.allocate(sizeof(vk::WaterFrameParams), 16);
+            // Starting a command buffer resets its rings: begin it before allocating, not later in begin_target_pass.
+            ensure_recording();
+            auto &params = recording_frame().params;
+            water_params_addr = main_water_params_.in(params);
+            if (water_params_addr == 0u) {
+                auto wslice = params.allocate(sizeof(vk::WaterFrameParams), 16);
                 if (wslice.ptr) {
                     vk::WaterFrameParams wp{};
                     const float vp_w = static_cast<float>(std::min(480u, rt.width) * static_cast<std::uint32_t>(scale_));
                     const float vp_h = static_cast<float>(std::min(272u, rt.height) * static_cast<std::uint32_t>(scale_));
-                    const float elapsed_sec = pacer_.decoupled() ? active_visual_time_sec_
-                                                     : (static_cast<float>(frame_number_) * (1.0f / 30.0f));
+                    const float elapsed_sec = static_cast<float>(frame_number_) * (1.0f / 30.0f);
                     const vk::LightingFrameInput &lin = has_cur_view_mat_ ? cur_light_in_ : last_light_in_;
-                    lighting_.fill_water_frame_params(wp, lin, has_cur_view_mat_ ? cur_view_mat_.data() : nullptr,
+                    active_lighting().fill_water_frame_params(wp, lin, has_cur_view_mat_ ? cur_view_mat_.data() : nullptr,
                                                       vp_w, vp_h, elapsed_sec,
-                                                      water_bg_color_.bindless_slot, water_bg_depth_.bindless_slot);
+                                                      scratch().water_bg_color.bindless_slot, scratch().water_bg_depth.bindless_slot);
                     std::memcpy(wslice.ptr, &wp, sizeof(wp));
-                    main_water_params_addr_ = wslice.address;
+                    main_water_params_ = {&params, params.generation, wslice.address};
+                    water_params_addr = wslice.address;
                 }
             }
-            water_params_addr = main_water_params_addr_;
         }
     }
-    // When 120+ Hz frame-gen is actively presenting interp_rt_, skip rasterizing the discarded 5th pass
-    // (clear, 3D, AND HUD) into main_rt so the CPU display list overlaps 100% in parallel with the GPU!
-    // Also skip flat 2D crossed PSP flame quads when replaced by true 3D volumetric raymarched fire.
+    // Flat 2D crossed PSP flame quads are skipped when replaced by true 3D volumetric raymarched fire.
     const bool replace_2d_fire = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                  mat_cls == MaterialClass::Fire && setup_.is_additive_vfx &&
                                  want_vk_effect(LiveSettings::kVkEffectPbrMaterials);
-    const bool skip_main_3d_draw =
-        (main_rt_skipped && is_shown_target(setup_.target) && !setup_.self_sampled) || replace_2d_fire;
-    if (!skip_main_3d_draw) {
-        begin_target_pass(rt, use_main_msaa, use_main_hdr);
+    if (!replace_2d_fire) {
+        if (stall_trace_until_.time_since_epoch().count() != 0 && stall_trace_target_ == UINT32_MAX &&
+            !recording_frame().recording && std::chrono::steady_clock::now() < stall_trace_until_ && !gpu_frame_slot_ready()) {
+            stall_trace_target_ = setup_.target;
+            std::fprintf(stderr,
+                         "[vk][stall-draw] signal=%llu frame=%llu list_segment=%08x command=%08x "
+                         "target=%06x size=%ux%u shown=%d through=%d clear=%d self_sampled=%d "
+                         "vertices=%zu\n",
+                         static_cast<unsigned long long>(guest_slot_signal()),
+                         static_cast<unsigned long long>(frame_number_), stall_batch_list_, stall_batch_command_,
+                         setup_.target, rt.width, rt.height, is_shown_target(setup_.target), setup_.through,
+                         clear, setup_.self_sampled, batch_.size());
+        }
+        begin_target_pass(rt, use_main_hdr);
     } else {
         rt.last_draw = frame_number_;
     }
@@ -2106,8 +1526,8 @@ void VkBackend::draw_batch() {
         }
     }
 
-    if (!skip_main_3d_draw) {
-        FrameSlice &f = frames_[frame_slot_];
+    if (!replace_2d_fire) {
+        FrameSlice &f = recording_frame();
         const std::size_t vbytes = batch_.size() * sizeof(GpuVertex);
         auto vslice = f.vertices.allocate(vbytes, 16);
         if (!vslice.ptr) {
@@ -2117,14 +1537,10 @@ void VkBackend::draw_batch() {
         }
         std::memcpy(vslice.ptr, batch_.data(), vbytes);
 
-        VkCommandBuffer cmd = f.cmd;
+        VkCommandBuffer cmd = recording_cmd();
         VkDeviceAddress params_addr = 0;
-        const bool apply_main_taa_jitter = main_taa_jitter_set_ && !clear && !setup_.through && is_shown_target(setup_.target);
-        if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, active_pass_msaa_, active_pass_hdr_,
-                                apply_main_taa_jitter ? main_taa_jitter_ndc_[0] : 0.0f,
-                                apply_main_taa_jitter ? main_taa_jitter_ndc_[1] : 0.0f,
-                                apply_main_taa_jitter ? -0.5f : 0.0f,
-                                params_addr, main_pass_state_, water_params_addr)) {
+        if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, recording_frame().pass_hdr,
+                                0.0f, 0.0f, 0.0f, params_addr, main_pass_state_, water_params_addr)) {
             batch_.clear();
             return;
         }
@@ -2136,10 +1552,11 @@ void VkBackend::draw_batch() {
         vkCmdPushConstants(cmd, pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
         vkCmdDraw(cmd, static_cast<std::uint32_t>(batch_.size()), 1, 0, 0);
+        rt.content_scene = frame_number_ + 1u;
     }
 
-    if (pacer_.decoupled()) {
-        if (setup_.self_sampled) cur_snap_.unblendable = true;
+    if (native_camera_capture_) {
+        if (setup_.self_sampled || (native_camera_capture_ && setup_.is_killcam)) cur_snap_.unblendable = true;
         RecordedBatch rb{};
         rb.setup = setup_;
         const std::uint32_t raw_cnt = static_cast<std::uint32_t>(cur_snap_.raw_verts.size()) - cur_raw_batch_start_;
@@ -2155,6 +1572,12 @@ void VkBackend::draw_batch() {
         }
         cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
         cur_snap_.batches.push_back(rb);
+        if (native_camera_capture_ && !cur_snap_.unblendable) {
+            const std::array slots{setup_.tex_slot, setup_.pbr_slots.normal_slot,
+                                   setup_.pbr_slots.rough_metal_slot, setup_.pbr_slots.emissive_slot};
+            for (const auto slot : slots)
+                if (slot != 0u) cur_snap_.texture_slots.set(slot);
+        }
     }
 
     if (cur_shadow_verts_.size() > cur_shadow_batch_start_) {
@@ -2330,48 +1753,16 @@ void VkBackend::draw_batch() {
     batch_skin_min_[0] = batch_skin_min_[1] = batch_skin_min_[2] = 1e20f;
     batch_skin_max_[0] = batch_skin_max_[1] = batch_skin_max_[2] = -1e20f;
     batch_skin_cnt_ = 0u;
-    if (wtrace_.active_frame && !clear && !setup_.through && is_shown_target(setup_.target) && !batch_.empty()) {
-        const bool bl = (R(kAlphaBlendEnable) & 1u) != 0;
-        const bool zt = (R(kZTestEnable) & 1u) != 0;
-        const bool zw = (R(kZWriteDisable) & 1u) == 0;
-        const bool at = (R(kAlphaTestEnable) & 1u) != 0;
-        const std::uint32_t bm = R(kBlendMode);
-        const std::uint32_t tf = R(kTexFunc);
-        const float dy = wtrace_.wcnt > 0u ? (wtrace_.wmax[1] - wtrace_.wmin[1]) : -1.0f;
-        const float dxz = wtrace_.wcnt > 0u
-                              ? std::max(wtrace_.wmax[0] - wtrace_.wmin[0], wtrace_.wmax[2] - wtrace_.wmin[2])
-                              : 0.0f;
-        const bool is_flat = (wtrace_.wcnt >= 6u && dy >= 0.0f && dy < 45.0f && dxz > 240.0f);
-        const bool is_water_mat = (setup_.material_id == static_cast<std::uint8_t>(MaterialClass::Water) ||
-                                   setup_.material_id == static_cast<std::uint8_t>(MaterialClass::ShallowWater));
-        if (bl || is_water_mat || is_flat) {
-            std::fprintf(stderr,
-                         "[vk][wtrace] f=%llu area=%u z=%d(%s) b=%u v=%zu data=0x%08x clut=0x%08x %.0fx%.0f mat=%u "
-                         "bl=%u(s=%u,d=%u,op=%u) zt=%u zw=%u at=%u tf=%u.%u soft=%u "
-                         "wy=[%.0f..%.0f](dy=%.1f) xz=%.0f va=[%u..%u] uv=[%.3f..%.3f,%.3f..%.3f]\n",
-                         static_cast<unsigned long long>(frame_number_), wtrace_.game_area, lighting_.active_zone(),
-                         lighting_.active_zone_name(), wtrace_.batch_idx, batch_.size(),
-                         setup_.tex_data_hash, setup_.tex_clut_hash, setup_.tex_width, setup_.tex_height,
-                         static_cast<unsigned>(setup_.material_id), bl ? 1u : 0u,
-                         bm & 0xFu, (bm >> 4u) & 0xFu, (bm >> 8u) & 0xFu,
-                         zt ? 1u : 0u, zw ? 1u : 0u, at ? 1u : 0u, tf & 7u, (tf >> 8u) & 1u,
-                         is_soft_particle ? 1u : 0u,
-                         wtrace_.wcnt ? wtrace_.wmin[1] : 0.0f, wtrace_.wcnt ? wtrace_.wmax[1] : 0.0f, dy, dxz,
-                         wtrace_.amin, wtrace_.amax,
-                         wtrace_.wcnt ? wtrace_.umin : 0.0f, wtrace_.wcnt ? wtrace_.umax : 0.0f,
-                         wtrace_.wcnt ? wtrace_.vmin : 0.0f, wtrace_.wcnt ? wtrace_.vmax : 0.0f);
-        }
-        ++wtrace_.batch_idx;
-    }
-    wtrace_.reset_batch();
     batch_.clear();
 }
 
 void VkBackend::draw_started(const gpu::DrawInfo &draw) {
+    if (graphics_failed_) return;
+    if (pace_trace_ && draw.actor_tag != 0u) ++pace_tagged_draws_;
     if (prof_.enabled) ++prof_.draws;
     ScopedTimer prof_scope(prof_.enabled, prof_.draw_start_ns);
     cur_layer_ = draw.layer;
-    const auto sum = (!draw.through && !draw.clear) || pacer_.decoupled() ? interpolation::summarize(draw)
+    const auto sum = (!draw.through && !draw.clear) || native_camera_capture_ ? interpolation::summarize(draw)
                                                                           : interpolation::DrawSummary{};
     if (!draw.through && !draw.clear && sum.perspective &&
         std::fabs(draw.viewport[0]) >= 100.0f && std::fabs(draw.viewport[1]) >= 50.0f) {
@@ -2412,7 +1803,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
             }
         }
     }
-    if (!pacer_.decoupled()) return;
+    if (!native_camera_capture_) return;
 
     const bool next_eligible = !draw.through && !draw.clear && sum.perspective;
     // Only flush batch_ on eligibility transitions (keeps full draw-call batching across identical-state draws!),
@@ -2433,7 +1824,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
 }
 
 void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
-    if (!pacer_.decoupled() || !cur_draw_eligible_ || cur_snap_.summaries.empty()) return;
+    if (!native_camera_capture_ || !cur_draw_eligible_ || cur_snap_.summaries.empty()) return;
     apply_state(ge);
     if (setup_is_rt_caster_ && !cur_snap_.draw_rt_flags.empty()) {
         cur_snap_.draw_rt_flags.back() |=
@@ -2479,6 +1870,11 @@ void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
 
 void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
     apply_state(ge);
+    if (stall_trace_until_.time_since_epoch().count() != 0 && batch_.empty()) {
+        stall_batch_list_ = ge.list_segment_address();
+        stall_batch_command_ = ge.command_address();
+    }
+    const auto shadow_begin = cur_shadow_verts_.size();
     auto push_v = [&](const gpu::Vertex &v) {
         GpuVertex g{};
         g.x = v.x;
@@ -2551,28 +1947,40 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
             auto &dst = setup_.is_skinned ? cur_rt_dyn_verts_ : cur_rt_static_verts_;
             if (dst.size() < 150000u) dst.push_back({v.world[0], v.world[1], v.world[2]});
         }
-        if (wtrace_.active_frame && !setup_.through && is_shown_target(setup_.target)) {
-            if (v.has_world) {
-                if (v.world[0] < wtrace_.wmin[0]) wtrace_.wmin[0] = v.world[0];
-                if (v.world[1] < wtrace_.wmin[1]) wtrace_.wmin[1] = v.world[1];
-                if (v.world[2] < wtrace_.wmin[2]) wtrace_.wmin[2] = v.world[2];
-                if (v.world[0] > wtrace_.wmax[0]) wtrace_.wmax[0] = v.world[0];
-                if (v.world[1] > wtrace_.wmax[1]) wtrace_.wmax[1] = v.world[1];
-                if (v.world[2] > wtrace_.wmax[2]) wtrace_.wmax[2] = v.world[2];
-                if (g.u < wtrace_.umin) wtrace_.umin = g.u;
-                if (g.u > wtrace_.umax) wtrace_.umax = g.u;
-                if (g.v < wtrace_.vmin) wtrace_.vmin = g.v;
-                if (g.v > wtrace_.vmax) wtrace_.vmax = g.v;
-                ++wtrace_.wcnt;
-            }
-            if (g.color[3] < wtrace_.amin) wtrace_.amin = g.color[3];
-            if (g.color[3] > wtrace_.amax) wtrace_.amax = g.color[3];
-        }
         batch_.push_back(g);
     };
     push_v(a);
     push_v(b);
     push_v(c);
+    const auto shadow_end = cur_shadow_verts_.size();
+    if (shadow_end == shadow_begin || !native_camera_capture_ ||
+        cur_draw_index_ >= cur_snap_.summaries.size()) return;
+    std::uint32_t raw_start = UINT32_MAX;
+    if (shadow_end - shadow_begin == 3u && cur_snap_.draw_raw_count[cur_draw_index_] >= 3u) {
+        // The GE can clip a triangle before casting it. Only an exact match with the raw triangle captured just
+        // before it lets the shadow follow that triangle's vertices.
+        const auto start = cur_snap_.raw_verts.size() - 3u;
+        bool matches = true;
+        for (std::size_t i = 0; i < 3u; ++i) {
+            const auto &shadow = cur_shadow_verts_[shadow_begin + i];
+            const auto &raw = cur_snap_.raw_verts[start + i];
+            matches &= raw.draw_idx == cur_draw_index_ && shadow.x == raw.world_pos[0] &&
+                       shadow.y == raw.world_pos[1] && shadow.z == raw.world_pos[2];
+        }
+        if (matches) raw_start = static_cast<std::uint32_t>(start);
+    }
+    const auto draw = static_cast<std::uint32_t>(cur_draw_index_);
+    if (!cur_shadow_sources_.empty()) {
+        auto &last = cur_shadow_sources_.back();
+        const bool adjacent_raw = last.raw_start == UINT32_MAX ? raw_start == UINT32_MAX
+                                    : last.raw_start + (last.end - last.begin) == raw_start;
+        if (last.draw == draw && last.end == shadow_begin && adjacent_raw) {
+            last.end = static_cast<std::uint32_t>(shadow_end);
+            return;
+        }
+    }
+    cur_shadow_sources_.push_back({static_cast<std::uint32_t>(shadow_begin), static_cast<std::uint32_t>(shadow_end),
+                                   draw, raw_start});
 }
 
 void VkBackend::sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b) {
@@ -2588,11 +1996,12 @@ void VkBackend::sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Verte
 void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, std::uint32_t sx, std::uint32_t sy,
                                std::uint32_t dst, std::uint32_t dst_stride, std::uint32_t dx, std::uint32_t dy,
                                std::uint32_t width, std::uint32_t height, std::uint32_t bytes_per_pixel) {
+    if (graphics_failed_) return;
     draw_batch();
     frame_tex_cache_.clear();
     have_state_ = false;
     last_state_gen_ = 0;
-    if (pacer_.decoupled()) cur_snap_.unblendable = true;
+    if (native_camera_capture_) cur_snap_.unblendable = true;
     const std::uint32_t src_vram = src & 0x1FFFFFFFu;
     const std::uint32_t dst_vram = dst & 0x1FFFFFFFu;
     const bool src_in_vram = src_vram >= 0x04000000u && src_vram < 0x04800000u;
@@ -2612,6 +2021,7 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
         }
     }
     if (sit == targets_.end()) return;
+    trace_stalled_target_use(dst_in_vram ? "vram-copy" : "guest-readback", sit->first, dst_vram);
 
     if (!dst_in_vram) {
         // VRAM -> RAM readback (used by quest-end killcam capture when the game copies out of VRAM).
@@ -2649,9 +2059,18 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
     region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.dstOffsets[0] = {static_cast<std::int32_t>(dx) * scale_, static_cast<std::int32_t>(dy) * scale_, 0};
     region.dstOffsets[1] = {static_cast<std::int32_t>(dx + width) * scale_, static_cast<std::int32_t>(dy + height) * scale_, 1};
-    vkCmdBlitImage(frames_[frame_slot_].cmd, src_rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdBlitImage(recording_cmd(), src_rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    dst_rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
     dst_rt.last_draw = frame_number_;
+    dst_rt.content_scene = frame_number_ + 1u;
+}
+
+void VkBackend::trace_stalled_target_use(const char *kind, std::uint32_t source, std::uint32_t destination) {
+    if (source != stall_trace_target_ || stall_trace_uses_ >= 24 ||
+        std::chrono::steady_clock::now() >= stall_trace_until_) return;
+    ++stall_trace_uses_;
+    std::fprintf(stderr, "[vk][stall-target-use] frame=%llu kind=%s source=%06x destination=%08x\n",
+                 static_cast<unsigned long long>(frame_number_), kind, source, destination);
 }
 
 void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
@@ -2682,10 +2101,11 @@ void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
     cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     cp.extent = {cw, ch, 1};
-    vkCmdCopyImage(frames_[frame_slot_].cmd, rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdCopyImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    killcam_clean_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
     killcam_clean_target_ = rt.address;
     killcam_clean_valid_ = true;
+    killcam_clean_native_ = false;
     captured_clean_3d_ = true;
 }
 
@@ -2698,6 +2118,11 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
         pending_vram_rb_.active = false;
         if (vram_rb_mapped_ != nullptr) {
             vmaInvalidateAllocation(ctx_.allocator, vram_rb_alloc_, 0, VK_WHOLE_SIZE);
+            // A clean snapshot's alpha holds renderer data; the game's copy of a shown frame is opaque.
+            if (p.has_killcam_hires) {
+                auto *px = static_cast<std::uint8_t *>(vram_rb_mapped_);
+                for (std::uint32_t i = 0; i < kW * kH; ++i) px[i * 4u + 3u] = 255u;
+            }
             const auto *rgba = static_cast<const std::uint8_t *>(vram_rb_mapped_);
             const std::uint32_t bpp = p.format == 3u ? 4u : 2u;
             for (std::uint32_t y = 0; y < p.height; ++y) {
@@ -2759,7 +2184,9 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     if (vram_rb_img_.image == VK_NULL_HANDLE || vram_rb_buf_ == VK_NULL_HANDLE) return;
 
     // Prefer the HUD-free clean 3D snapshot when available so the killcam never bakes in the HUD!
-    const bool use_clean = captured_clean_3d_ && killcam_clean_.image != VK_NULL_HANDLE;
+    // A guest frame replaced by native rendering skipped its lighting: read the lit native snapshot.
+    const bool use_clean = (captured_clean_3d_ || (guest_unlit_ && killcam_clean_native_ && killcam_clean_valid_)) &&
+                           killcam_clean_.image != VK_NULL_HANDLE;
     VkImageResource &src_img = use_clean ? killcam_clean_ : shown->color;
     const std::uint32_t src_w = use_clean ? killcam_clean_.width : std::min(kW, shown->width) * static_cast<std::uint32_t>(scale_);
     const std::uint32_t src_h = use_clean ? killcam_clean_.height : std::min(kH, shown->height) * static_cast<std::uint32_t>(scale_);
@@ -2773,7 +2200,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
             retire_image(killcam_staging_);
             killcam_staging_.create(ctx_, &descriptors_, src_w, src_h, VK_FORMAT_R8G8B8A8_UNORM,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                    VK_IMAGE_ASPECT_COLOR_BIT);
+                                    VK_IMAGE_ASPECT_COLOR_BIT, 1u, VK_SAMPLE_COUNT_1_BIT, true);
         }
         if (killcam_staging_.image != VK_NULL_HANDLE) {
             transition_resource(killcam_clean_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2784,7 +2211,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
             cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             cp.extent = {src_w, src_h, 1};
-            vkCmdCopyImage(frames_[frame_slot_].cmd, killcam_clean_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            vkCmdCopyImage(recording_cmd(), killcam_clean_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            killcam_staging_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
             transition_resource(killcam_staging_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -2804,7 +2231,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {0, 0, 0};
     blit.dstOffsets[1] = {static_cast<std::int32_t>(kW), static_cast<std::int32_t>(kH), 1};
-    vkCmdBlitImage(frames_[frame_slot_].cmd, src_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdBlitImage(recording_cmd(), src_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    vram_rb_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
 
     transition_resource(vram_rb_img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2812,7 +2239,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {kW, kH, 1};
-    vkCmdCopyImageToBuffer(frames_[frame_slot_].cmd, vram_rb_img_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdCopyImageToBuffer(recording_cmd(), vram_rb_img_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            vram_rb_buf_, 1, &region);
 
     // Restore shown->color back to shader-read layout if we transitioned it.
@@ -2842,9 +2269,16 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     height = std::min(height, from.height - fy);
     if (width == 0 || height == 0) return;
 
+    // A native snapshot stands for whichever of the game's two display buffers the copy reads.
     const bool have_clean = killcam_clean_valid_ && killcam_clean_.image != VK_NULL_HANDLE &&
-                            (captured_clean_3d_ || killcam_clean_target_ == from.address);
+                            (captured_clean_3d_ || killcam_clean_target_ == from.address ||
+                             (killcam_clean_native_ && is_shown_target(from.address)));
     const bool use_clean = is_shown_target(from.address) && have_clean && fx < 480u && fy < 272u;
+    if (pace_trace_ && is_shown_target(from.address))
+        std::fprintf(stderr, "[vk][killcam-copy] scene=%llu from=%x size=%ux%u use_clean=%d valid=%d native=%d "
+                             "target=%x captured_this_frame=%d guest_unlit=%d\n",
+                     static_cast<unsigned long long>(frame_number_), from.address, width, height, use_clean,
+                     killcam_clean_valid_, killcam_clean_native_, killcam_clean_target_, captured_clean_3d_, guest_unlit_);
     if (use_clean) {
         width = std::min(width, 480u - fx);
         height = std::min(height, 272u - fy);
@@ -2882,7 +2316,8 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
         if (ks.image.image == VK_NULL_HANDLE || ks.image.width != pin_w || ks.image.height != pin_h) {
             retire_image(ks.image);
             ks.image.create(ctx_, &descriptors_, pin_w, pin_h, VK_FORMAT_R8G8B8A8_UNORM,
-                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                            1u, VK_SAMPLE_COUNT_1_BIT, true);
         }
         if (ks.image.image != VK_NULL_HANDLE) {
             transition_resource(src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2893,7 +2328,7 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
             cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             cp.extent = {pin_w, pin_h, 1};
-            vkCmdCopyImage(frames_[frame_slot_].cmd, src_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            vkCmdCopyImage(recording_cmd(), src_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            ks.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
             transition_resource(ks.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -2917,31 +2352,39 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {0, 0, 0};
     blit.dstOffsets[1] = {static_cast<std::int32_t>(width), static_cast<std::int32_t>(height), 1};
-    vkCmdBlitImage(frames_[frame_slot_].cmd, src_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdBlitImage(recording_cmd(), src_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     transition_resource(tmp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {width, height, 1};
-    vkCmdCopyImageToBuffer(frames_[frame_slot_].cmd, tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdCopyImageToBuffer(recording_cmd(), tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            rb_buf, 1, &region);
 
-    vkEndCommandBuffer(frames_[frame_slot_].cmd);
-    recording_ = false;
-    const std::uint64_t sig = ++ctx_.graphics_timeline_value;
-    VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, frames_[frame_slot_].cmd, 0};
+    end_guest_gpu_timing();
+    vkEndCommandBuffer(recording_cmd());
+    recording_frame().recording = false;
+    const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
+    VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, recording_cmd(), 0};
     VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, sig,
                               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 1, &ssi};
     {
         std::lock_guard lock(ctx_.graphics_queue_mutex);
-        vkQueueSubmit2(ctx_.graphics_queue, 1, &si, VK_NULL_HANDLE);
+        if (!submit_graphics(si, sig)) {
+            vmaDestroyBuffer(ctx_.allocator, rb_buf, rb_alloc);
+            tmp_img.destroy_immediate(ctx_, nullptr);
+            return;
+        }
     }
     ctx_.wait_timeline(ctx_.graphics_timeline, sig);
-    frames_[frame_slot_].timeline_value = sig;
 
     vmaInvalidateAllocation(ctx_.allocator, rb_alloc, 0, VK_WHOLE_SIZE);
+    if (use_clean) {
+        auto *px = static_cast<std::uint8_t *>(rb_info.pMappedData);
+        for (std::uint32_t i = 0; i < width * height; ++i) px[i * 4u + 3u] = 255u;
+    }
     const auto *rgba = static_cast<const std::uint8_t *>(rb_info.pMappedData);
     for (std::uint32_t y = 0; y < height; ++y) {
         std::uint8_t *row = memory_.raw_pointer(dst + ((dy + y) * dst_stride + dx) * bpp, width * bpp);
@@ -3122,7 +2565,7 @@ void VkBackend::flush() {
 }
 
 void VkBackend::read_back() {
-    if (!recording_) return;
+    if (!recording_frame().recording) return;
     end_render_pass();
     // Synchronous diagnostic readback when MHF_VK_READBACK=1 (matches MHF_GL_READBACK=1 for pixel tests).
     for (auto &[addr, rt] : targets_) {
@@ -3143,23 +2586,26 @@ void VkBackend::read_back() {
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {rt.color.width, rt.color.height, 1};
-        vkCmdCopyImageToBuffer(frames_[frame_slot_].cmd, rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        vkCmdCopyImageToBuffer(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                rb_buf, 1, &region);
 
-        vkEndCommandBuffer(frames_[frame_slot_].cmd);
-        recording_ = false;
+        end_guest_gpu_timing();
+    vkEndCommandBuffer(recording_cmd());
+        recording_frame().recording = false;
 
-        const std::uint64_t sig = ++ctx_.graphics_timeline_value;
-        VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, frames_[frame_slot_].cmd, 0};
+        const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
+        VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, recording_cmd(), 0};
         VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, sig,
                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
         VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 1, &ssi};
         {
             std::lock_guard lock(ctx_.graphics_queue_mutex);
-            vkQueueSubmit2(ctx_.graphics_queue, 1, &si, VK_NULL_HANDLE);
+            if (!submit_graphics(si, sig)) {
+                vmaDestroyBuffer(ctx_.allocator, rb_buf, rb_alloc);
+                return;
+            }
         }
         ctx_.wait_timeline(ctx_.graphics_timeline, sig);
-        frames_[frame_slot_].timeline_value = sig;
 
         vmaInvalidateAllocation(ctx_.allocator, rb_alloc, 0, VK_WHOLE_SIZE);
     const auto *rgba = static_cast<const std::uint8_t *>(rb_info.pMappedData);
@@ -3228,7 +2674,7 @@ void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv
         att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {kBw, kBh}}, 1, 0, 1, &att, nullptr, nullptr};
-        VkCommandBuffer cmd = frames_[frame_slot_].cmd;
+        VkCommandBuffer cmd = recording_cmd();
         vkCmdBeginRendering(cmd, &ri);
         VkViewport vp{0.0f, 0.0f, static_cast<float>(kBw), static_cast<float>(kBh), 0.0f, 1.0f};
         VkRect2D sc{{0, 0}, {kBw, kBh}};
@@ -3252,25 +2698,64 @@ void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv
     blur_src_slot_ = blur_b_.bindless_slot;
 }
 
+void VkBackend::fail_graphics(const char *operation, VkResult result) {
+    if (graphics_failed_) return;
+    std::fprintf(stderr, "[vk] %s failed (%d); stopping renderer\n", operation, static_cast<int>(result));
+    graphics_failed_ = true;
+    pending_present_.reset();
+    live_->gpu_failed.store(true, std::memory_order_release);
+}
+
+bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal, const VkSubmitInfo2 *before,
+                                std::uint64_t before_signal) {
+    // before: a batch submitted ahead of info in the same call, signalling before_signal. The recorded work is done
+    // at that value; info only presents it (frame generation blits), so the slots wait for that one.
+    const std::array<VkSubmitInfo2, 2> both{before ? *before : info, info};
+    const auto result = vkQueueSubmit2(ctx_.graphics_queue, before ? 2u : 1u, before ? both.data() : &info,
+                                       VK_NULL_HANDLE);
+    if (result != VK_SUCCESS) {
+        fail_graphics("graphics submit", result);
+        return false;
+    }
+    ctx_.graphics_timeline_value = signal;
+    if (before) signal = before_signal;
+    if (recording_native_ || active_native_sample_) {
+        submitted_native_textures_ = blend_older_.texture_slots;
+        native_texture_timeline_ = signal;
+    }
+    auto &frame = recording_frame();
+    frame.timeline_value = signal;
+    const int placement_output = std::exchange(frame.placement_output, -1);
+    if (placement_output >= 0) placement_output_until_[placement_output] = signal;
+    frames_[frame_slot_].timeline_value = signal;
+    return true;
+}
+
 void VkBackend::submit_recorded_without_present() {
-    if (!recording_) return;
+    if (graphics_failed_ || !recording_frame().recording) return;
     end_render_pass();
-    FrameSlice &f = frames_[frame_slot_];
-    vkEndCommandBuffer(f.cmd);
-    recording_ = false;
+    end_guest_gpu_timing();
+    vkEndCommandBuffer(recording_cmd());
+    recording_frame().recording = false;
 
-    const std::uint64_t sig = ++ctx_.graphics_timeline_value;
-    f.timeline_value = sig;
+    const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
 
-    VkCommandBufferSubmitInfo cmd_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.cmd, 0};
+    VkCommandBufferSubmitInfo cmd_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, recording_cmd(), 0};
     VkSemaphoreSubmitInfo sig_info{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, sig,
                                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cmd_info, 1, &sig_info};
     {
         std::lock_guard lock(ctx_.graphics_queue_mutex);
-        vkQueueSubmit2(ctx_.graphics_queue, 1, &si, VK_NULL_HANDLE);
+        if (!submit_graphics(si, sig)) return;
     }
-    frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
+    if (native_lock_trace_) {
+        const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr, "[vk][offscreen-submit] scene=%llu signal=%llu host_us=%lld native_cmd=%d\n",
+                     static_cast<unsigned long long>(frame_number_), static_cast<unsigned long long>(sig),
+                     static_cast<long long>(host_us), recording_native_);
+    }
+    advance_submission_slots();
 }
 
 void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w, std::uint32_t vis_h) {
@@ -3309,7 +2794,7 @@ void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w
     VkBufferImageCopy reg{};
     reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     reg.imageExtent = {w, h, 1};
-    vkCmdCopyImageToBuffer(frames_[frame_slot_].cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdCopyImageToBuffer(recording_cmd(), src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            stage_buf, 1, &reg);
     transition_resource(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -3397,16 +2882,56 @@ void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w
     }
 }
 
+const char *VkBackend::sample_kind_name(SampleKind kind) {
+    constexpr const char *names[] = {"guest", "native", "native_camera", "interp", "repeat", "overlay"};
+    static_assert(std::size(names) == static_cast<std::size_t>(SampleKind::Count));
+    return names[static_cast<std::size_t>(kind)];
+}
+
+VkResult VkBackend::wait_present_backlog() {
+    // Done when at most two presents are queued beyond the one on screen; never blocks.
+#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+    if (!swapchain_dirty_ && swapchain_.handle != VK_NULL_HANDLE &&
+        (swapchain_.timing.id2 ? swapchain_.timing.wait2 : ctx_.caps.present_wait && vkWaitForPresentKHR) &&
+        swapchain_.next_present_id > 2u) {
+        const VkPresentWait2InfoKHR wait2{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr,
+                                          swapchain_.next_present_id - 2u, 0u};
+        return swapchain_.timing.id2
+                   ? vkWaitForPresent2KHR(ctx_.device, swapchain_.handle, &wait2)
+                   : vkWaitForPresentKHR(ctx_.device, swapchain_.handle, swapchain_.next_present_id - 2u, 0u);
+    }
+#endif
+    return VK_SUCCESS;
+}
+
 bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
-                                  bool non_blocking) {
+                                  PresentSource source, bool non_blocking, std::optional<float> phase) {
+    if (pace_trace_ && guest_unlit_ && source.kind == SampleKind::Guest) ++pace_unlit_guest_;
+    const auto now = std::chrono::steady_clock::now();
+    if (graphics_failed_ || now < present_retry_ || submitted_image_ || !fg_queue_.empty() ||
+        (non_blocking && !gpu_frame_slot_ready())) {
+        submit_recorded_without_present();
+        return false;
+    }
     ensure_recording();
     end_render_pass();
 
-    int pw = 0, ph = 0;
-    SDL_GetWindowSizeInPixels(window_, &pw, &ph);
-    const bool minimized = (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
-    if (minimized || pw <= 0 || ph <= 0) {
+    const auto [pw, ph] = window_size();
+    if (pw <= 0 || ph <= 0) {
         submit_recorded_without_present();
+        return false;
+    }
+
+    // Check backpressure before submitting and leave the GE worker free on timeout.
+    if (const auto wait = wait_present_backlog(); wait == VK_TIMEOUT) {
+        if (pace_trace_) ++pace_present_retries_;
+        present_retry_ = now + std::chrono::milliseconds(1);
+        submit_recorded_without_present();
+        return false;
+    } else if (wait == VK_ERROR_OUT_OF_DATE_KHR) {
+        swapchain_dirty_ = true;
+    } else if (wait != VK_SUCCESS && wait != VK_SUBOPTIMAL_KHR) {
+        fail_graphics("present readiness", wait);
         return false;
     }
 
@@ -3426,6 +2951,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
         ensure_recording();
     }
 
+    // Overlay GPU work is confined to this presentation command buffer, including uploads.
     upload_overlay_if_needed();
     if (overlay_visible_ && overlay_continuous_) {
         build_menu_blur(tex_slot, uv_max_x, uv_max_y);
@@ -3439,14 +2965,16 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
 
     std::uint32_t img_idx = 0;
     const auto acq_t0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const std::uint64_t acq_timeout = non_blocking ? 1'000'000ULL : UINT64_MAX;
+    const std::uint64_t acq_timeout = non_blocking ? 0u : UINT64_MAX;
     VkResult acq = vkAcquireNextImageKHR(ctx_.device, swapchain_.handle, acq_timeout,
-                                         frames_[frame_slot_].image_available, VK_NULL_HANDLE, &img_idx);
+                                         recording_frame().image_available, VK_NULL_HANDLE, &img_idx);
     if (prof_.enabled) {
         prof_.acq_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - acq_t0).count());
     }
     if (acq == VK_TIMEOUT || acq == VK_NOT_READY) {
+        if (pace_trace_) ++pace_acquire_retries_;
+        present_retry_ = now + std::chrono::milliseconds(1);
         submit_recorded_without_present();
         return false;
     }
@@ -3463,11 +2991,17 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     if (acq == VK_SUBOPTIMAL_KHR) {
         swapchain_dirty_ = true;
     } else if (acq != VK_SUCCESS) {
-        submit_recorded_without_present();
+        fail_graphics("swapchain acquire", acq);
         return false;
     }
 
-    VkCommandBuffer cmd = frames_[frame_slot_].cmd;
+    record_swapchain_blit(img_idx, tex_slot, uv_max_x, uv_max_y, linear_filter);
+    return submit_swapchain_image(img_idx, source, phase);
+}
+
+void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_slot, float uv_max_x, float uv_max_y,
+                                      bool linear_filter) {
+    VkCommandBuffer cmd = recording_cmd();
     VkImage swap_img = swapchain_.images[img_idx];
     vk::Context::cmd_transition_image(cmd, swap_img, VK_IMAGE_ASPECT_COLOR_BIT,
                                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -3549,73 +3083,363 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
                                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                                       VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
-
-    submit_and_present(img_idx, non_blocking);
-    return true;
 }
 
-void VkBackend::submit_and_present(std::uint32_t swap_img_idx, bool non_blocking) {
-    FrameSlice &f = frames_[frame_slot_];
-    vkEndCommandBuffer(f.cmd);
-    recording_ = false;
+bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source, std::optional<float> phase) {
+    FrameSlice &f = recording_frame();
+    end_guest_gpu_timing();
+    vkEndCommandBuffer(recording_cmd());
+    recording_frame().recording = false;
 
-    const std::uint64_t sig = ++ctx_.graphics_timeline_value;
-    f.timeline_value = sig;
+    const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
 
-    VkSemaphoreSubmitInfo wait_info{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                                    f.image_available, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
-    VkCommandBufferSubmitInfo cmd_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.cmd, 0};
+    std::array<VkSemaphoreSubmitInfo, 2> waits{{{
+        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, f.image_available, 0,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0}}};
+    std::uint32_t wait_count = 1u;
+    if (test_gpu_stall_ms_ > 0 && !test_gpu_gate_ && quest_presents_ >= 90u) {
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
+                                       VK_SEMAPHORE_TYPE_TIMELINE, 0};
+        VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type, 0};
+        const auto result = vkCreateSemaphore(ctx_.device, &create, nullptr, &test_gpu_gate_);
+        if (result == VK_SUCCESS) {
+            waits[wait_count++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, test_gpu_gate_, 1,
+                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+            const auto delay = std::chrono::milliseconds(test_gpu_stall_ms_);
+            stall_trace_until_ = std::chrono::steady_clock::now() + delay + std::chrono::seconds(2);
+            const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::fprintf(stderr, "[vk][gpu-stall] scheduled_ms=%d signal=%llu host_us=%lld\n", test_gpu_stall_ms_,
+                         static_cast<unsigned long long>(sig), static_cast<long long>(host_us));
+            test_gpu_release_ = std::thread([device = ctx_.device, gate = test_gpu_gate_, delay] {
+                std::this_thread::sleep_for(delay);
+                const VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, gate, 1};
+                const auto released = vkSignalSemaphore(device, &signal);
+                const auto released_at = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                std::fprintf(stderr, "[vk][gpu-stall] release=%d host_us=%lld\n",
+                             static_cast<int>(released), static_cast<long long>(released_at));
+            });
+        } else {
+            std::fprintf(stderr, "[vk][gpu-stall] create failed (%d)\n", static_cast<int>(result));
+        }
+        test_gpu_stall_ms_ = 0;
+    }
+    VkCommandBufferSubmitInfo cmd_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, recording_cmd(), 0};
     std::array<VkSemaphoreSubmitInfo, 2> signals = {{
         {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, swapchain_.render_finished[swap_img_idx], 0,
-         VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0},
+         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0},
         {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, sig,
          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0},
     }};
-    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &wait_info, 1, &cmd_info,
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, wait_count, waits.data(), 1, &cmd_info,
                      static_cast<std::uint32_t>(signals.size()), signals.data()};
 
-    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr,
-                        1, &swapchain_.render_finished[swap_img_idx],
-                        1, &swapchain_.handle, &swap_img_idx, nullptr};
-#ifdef VK_KHR_PRESENT_ID_EXTENSION_NAME
-    std::uint64_t pid = 0;
-    VkPresentIdKHR present_id_info{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &pid};
-    if (ctx_.caps.present_id) {
-        pid = swapchain_.next_present_id++;
-        pi.pNext = &present_id_info;
-    }
-#endif
-    VkResult pres = VK_SUCCESS;
+    std::chrono::microseconds queue_wait{};
     {
+        const auto requested = native_lock_trace_ ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
         std::lock_guard lock(ctx_.graphics_queue_mutex);
-        vkQueueSubmit2(ctx_.graphics_queue, 1, &si, VK_NULL_HANDLE);
-        pres = vkQueuePresentKHR(ctx_.graphics_queue, &pi);
+        if (native_lock_trace_)
+            queue_wait = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - requested);
+        if (!submit_graphics(si, sig)) return false;
     }
-    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
-        swapchain_dirty_ = true;
-    }
-
-#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
-    // Hardware scanout backpressure (keeps presentation queue depth bounded to 1-2 without starving guest GE work).
-    if (ctx_.caps.present_wait && vkWaitForPresentKHR && swapchain_.next_present_id > 3u) {
-        const auto pw_t0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const std::uint64_t wait_ns = non_blocking ? 2'000'000ULL : 8'000'000ULL;
-        vkWaitForPresentKHR(ctx_.device, swapchain_.handle, swapchain_.next_present_id - 3u, wait_ns);
-        if (prof_.enabled) {
-            prof_.pres_ns += static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pw_t0).count());
+    if (source.kind == SampleKind::NativeCamera) {
+        if (test_texture_trim_pending_) trim_game_texture_cache(true);
+        if (test_pack_trim_pending_ && frame_number_ % 30u == 0u &&
+            pack_streamer_.trim_vram(ctx_, descriptors_, sig + 7u, frame_number_, leased_scene_textures(), true)) {
+            pack_cache_.clear();
+            frame_tex_cache_.clear();
+            test_pack_trim_pending_ = false;
         }
     }
-#endif
+    advance_submission_slots();
+    submitted_image_ = SubmittedImage{swap_img_idx, sig, frame_number_, pacer_.sim_tick_id(),
+                                      std::chrono::steady_clock::now(), phase, source, ++submit_sequence_};
+    if (source.kind == SampleKind::NativeCamera) submitted_image_->native_timing = std::exchange(native_frame_timing_, {});
+    if (frame_trace_) {
+        const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            submitted_image_->submitted_at.time_since_epoch()).count();
+        std::fprintf(stderr,
+                     "[vk][queue-submit] seq=%llu signal=%llu tick=%llu source=%llu next_source=%llu "
+                     "kind=%s phase=%.5f host_us=%lld native_cmd=%d render_worker=%d queue_wait_us=%lld\n",
+                     static_cast<unsigned long long>(submitted_image_->sequence), static_cast<unsigned long long>(sig),
+                     static_cast<unsigned long long>(submitted_image_->tick), static_cast<unsigned long long>(source.scene),
+                     static_cast<unsigned long long>(source.next_scene), sample_kind_name(source.kind),
+                     static_cast<double>(phase.value_or(-1.0f)), static_cast<long long>(host_us), recording_native_,
+                     recording_on_native_worker_, static_cast<long long>(queue_wait.count()));
+    }
+    return true;
+}
 
-    frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
-    last_present_wall_ = std::chrono::steady_clock::now();
+VkBackend::PresentCompletion VkBackend::queue_present(const PresentJob &job) {
+    VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr,
+                          1, &job.render_finished, 1, &job.swapchain, &job.image, nullptr};
+    VkPresentIdKHR present_id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &job.id};
+    VkPresentTimingInfoEXT timing_info{VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT, nullptr, 0, 0,
+                                       job.timing.domain_id, job.timing.stages, 0};
+    VkPresentTimingsInfoEXT timings{VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT, nullptr, 1, &timing_info};
+    VkPresentId2KHR present_id2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, job.timing.enabled ? &timings : nullptr, 1, &job.id};
+    if (job.id != 0u) info.pNext = job.timing.id2 ? static_cast<const void *>(&present_id2) : &present_id;
+    const auto requested = native_lock_trace_ ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
+    std::lock_guard lock(ctx_.graphics_queue_mutex);
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = vkQueuePresentKHR(ctx_.graphics_queue, &info);
+    const auto returned = std::chrono::steady_clock::now();
+    PresentCompletion completion{result, returned, std::chrono::duration_cast<std::chrono::microseconds>(returned - started),
+                                 native_lock_trace_ ? std::chrono::duration_cast<std::chrono::microseconds>(started - requested)
+                                                    : std::chrono::microseconds::zero()};
+    if (job.timing.enabled && job.id != 0u) read_scanout_reports(job, completion);
+    return completion;
+}
+
+void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &completion) {
+    // Drain completed reports so the swapchain's timing queue never fills; keep the newest few.
+    constexpr std::uint32_t kReports = 8u;
+    std::array<std::array<VkPresentStageTimeEXT, 4>, kReports> stages{};
+    std::array<VkPastPresentationTimingEXT, kReports> reports{};
+    for (std::uint32_t i = 0; i < kReports; ++i) {
+        reports[i] = {VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT, nullptr};
+        reports[i].presentStageCount = static_cast<std::uint32_t>(stages[i].size());
+        reports[i].pPresentStages = stages[i].data();
+    }
+    const VkPastPresentationTimingInfoEXT info{VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT, nullptr, 0, job.swapchain};
+    for (int pass = 0; pass < 4; ++pass) {
+        VkPastPresentationTimingPropertiesEXT props{VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT, nullptr};
+        props.presentationTimingCount = kReports;
+        props.pPresentationTimings = reports.data();
+        const auto result = vkGetPastPresentationTimingEXT(ctx_.device, &info, &props);
+        if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
+        for (std::uint32_t i = 0; i < props.presentationTimingCount; ++i) {
+            const auto &report = reports[i];
+            if (!report.reportComplete || report.presentStageCount == 0u) continue;
+            const auto &last = report.pPresentStages[report.presentStageCount - 1u];
+            if (completion.scanout_count < completion.scanouts.size())
+                completion.scanouts[completion.scanout_count++] = {report.presentId, last.time, last.stage};
+        }
+        if (result != VK_INCOMPLETE) return;
+    }
+}
+
+void VkBackend::present_worker_main(std::stop_token stop) {
+    std::unique_lock lock(present_worker_mutex_);
+    while (present_worker_wake_.wait(lock, stop, [this] { return present_job_.has_value(); })) {
+        const auto job = *present_job_;
+        present_job_.reset();
+        lock.unlock();
+        const auto ready_at = job.not_before.time_since_epoch().count() != 0 ? wait_present_time(job)
+                                                                            : std::chrono::steady_clock::time_point{};
+        auto completion = queue_present(job);
+        completion.ready_at = ready_at;
+        lock.lock();
+        present_completion_ = completion;
+    }
+}
+
+std::chrono::steady_clock::time_point VkBackend::wait_present_time(const PresentJob &job) {
+    // The GPU first (bounded, so a lost device cannot hold the worker), then the slot.
+    auto ready = std::chrono::steady_clock::now();
+    if (ctx_.query_timeline(ctx_.graphics_timeline) < job.ready_timeline) {
+        const VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &ctx_.graphics_timeline,
+                                       &job.ready_timeline};
+        (void)vkWaitSemaphores(ctx_.device, &wait, 100'000'000ull);
+        ready = std::chrono::steady_clock::now();
+    }
+    std::this_thread::sleep_until(job.not_before);
+    return ready;
+}
+
+bool VkBackend::may_queue_native_present_early() const noexcept {
+    return present_worker_.joinable() && pacer_.fps_limit() == 0 &&
+           submitted_image_ && submitted_image_->source.kind == SampleKind::NativeCamera;
+}
+
+void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
+    if (!submitted_image_ && !fg_queue_.empty()) {
+        submitted_image_ = fg_queue_.front();
+        fg_queue_.pop_front();
+    }
+    if (graphics_failed_ || !submitted_image_) return;
+    auto &pending = *submitted_image_;
+    std::uint64_t present_id = 0u;
+    if (ctx_.caps.present_id || swapchain_.timing.id2) present_id = swapchain_.next_present_id;
+
+    if (!pending.ready) {
+        std::uint64_t complete = 0u;
+        const auto result = vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &complete);
+        if (result != VK_SUCCESS) {
+            fail_graphics("pending present timeline", result);
+            return;
+        }
+        if (complete >= pending.timeline) {
+            pending.ready = true;
+            if (pending.fg_render_start_ns && !fg_timed(pending)) {
+                const auto cost = std::chrono::nanoseconds(steady_ns(now) - pending.fg_render_start_ns);
+                if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
+                    fg_render_cost_ = (fg_render_cost_ * 7 + cost) / 8;
+            }
+            if (pace_trace_) {
+                pending.gpu_ready_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    now.time_since_epoch()).count();
+            }
+            const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(now - pending.submitted_at);
+            if (delay <= std::chrono::milliseconds(30))
+                render_lead_ = std::clamp((render_lead_ * 7 + delay) / 8, std::chrono::microseconds(500),
+                                          std::chrono::microseconds(16000));
+        }
+    }
+
+    PresentCompletion completion{};
+    if (pending.queued_to_worker) {
+        std::lock_guard lock(present_worker_mutex_);
+        if (!present_completion_) return;
+        completion = *present_completion_;
+        present_completion_.reset();
+    } else {
+        const bool timed = fg_timed(pending);
+        if (!pending.ready && !may_queue_native_present_early() && !timed) return;
+        // Frame generation spaces its own frames; the FPS limit already paced their real frame.
+        if (pending.fg_spacing.count() < 0 && now < pacer_.present_deadline(now)) return;
+        if (timed) {
+            // Its slot on the grid; handed over late, it restarts the grid.
+            pending.fg_due = fg_present_at_ + pending.fg_spacing;
+            if (now > pending.fg_due + kFgGridSlack) pending.fg_due = now;
+            fg_present_at_ = pending.fg_due;
+        } else if (pending.fg_spacing.count() >= 0 && !fg_take_present_slot(now, pending.fg_spacing)) {
+            return;
+        }
+        if (fg_display_paced()) {
+            // FIFO shows each image for one refresh; only the backlog is held back here.
+            const auto wait = wait_present_backlog();
+            if (wait == VK_TIMEOUT) return;
+            if (wait == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
+        }
+
+        // The per-image binary semaphore waits for the already-submitted render on the GPU.
+        pending.early_present = !pending.ready && !timed;
+        if (pace_trace_) {
+            pending.present_job_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                now - pending.submitted_at).count();
+        }
+        const PresentJob job{swapchain_.handle, swapchain_.render_finished[pending.image], pending.image, present_id,
+                             swapchain_.timing, timed ? pending.fg_due : std::chrono::steady_clock::time_point{},
+                             timed ? pending.timeline : 0u};
+        if (present_worker_.joinable()) {
+            // Keep the submitted image pending so acquisition and recreation cannot overtake the worker.
+            pending.queued_to_worker = true;
+            {
+                std::lock_guard lock(present_worker_mutex_);
+                assert(!present_job_ && !present_completion_);
+                present_job_ = job;
+            }
+            present_worker_wake_.notify_one();
+            return;
+        }
+        completion = queue_present(job);
+    }
+
+    auto image = pending;
+    submitted_image_.reset();
+    if (image.fg_due.time_since_epoch().count() != 0) {
+        // A timed frame generation present: the GPU's lateness trims the spacing, and a present well past its slot
+        // (the GPU was late) restarts the grid from where it went out.
+        if (image.fg_render_start_ns) {
+            fg_trim_spacing(completion.ready_at, image.fg_due, image.fg_spacing);
+            const auto cost = std::chrono::nanoseconds(steady_ns(completion.ready_at) - image.fg_render_start_ns);
+            if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
+                fg_render_cost_ = (fg_render_cost_ * 7 + cost) / 8;
+        }
+        if (completion.returned_at > image.fg_due + kFgGridSlack) fg_present_at_ = completion.returned_at;
+        if (pace_trace_)
+            image.gpu_ready_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                completion.ready_at.time_since_epoch()).count();
+    }
+    const auto pres = completion.result;
+    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
+    if (pres == VK_ERROR_OUT_OF_DATE_KHR) return;
+    if (pres != VK_SUCCESS && pres != VK_SUBOPTIMAL_KHR) {
+        fail_graphics("swapchain present", pres);
+        return;
+    }
+    if (ctx_.caps.present_id || swapchain_.timing.id2) ++swapchain_.next_present_id;
+    if (present_id != 0u && image.native_timing.start_ns) {
+        auto timing = image.native_timing;
+        timing.present_id = present_id;
+        native_timing_ring_[native_timing_next_++ % native_timing_ring_.size()] = timing;
+    }
+    if (completion.scanout_count != 0u) record_scanouts(completion);
+    last_present_wall_ = completion.returned_at;
+    if (image.source.kind == SampleKind::NativeCamera) {
+        const bool first = image.source.scene != last_native_queued_scene_;
+        last_native_queued_scene_ = image.source.scene;
+        const auto visual_ready = image.early_present ? std::max(last_present_wall_, now) : last_present_wall_;
+        const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(visual_ready - image.submitted_at);
+        if ((!image.early_present || image.ready) &&
+            delay > std::chrono::microseconds::zero() && delay <= std::chrono::milliseconds(30)) {
+            auto &estimate = native_queue_delay_[first];
+            estimate = estimate.count() == 0 ? delay : (estimate * 7 + delay) / 8;
+        }
+    }
+    if (image.phase && image.tick == pacer_.sim_tick_id())
+        pacer_.on_present(last_present_wall_, *image.phase);
+    else
+        pacer_.on_overlay_present(last_present_wall_);
+    if (pace_trace_) {
+        ++pace_samples_[static_cast<std::size_t>(image.source.kind)];
+        if (pace_last_present_ != std::chrono::steady_clock::time_point{})
+            pace_gaps_us_.push_back(static_cast<std::uint32_t>(std::min<long long>(
+                std::chrono::duration_cast<std::chrono::microseconds>(last_present_wall_ - pace_last_present_).count(),
+                UINT32_MAX)));
+        pace_last_present_ = last_present_wall_;
+    }
+    if (frame_trace_) {
+        const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            last_present_wall_.time_since_epoch()).count();
+        std::fprintf(stderr,
+                     "[vk][queue-present] scene=%llu signal=%llu host_us=%lld seq=%llu tick=%llu source=%llu "
+                     "kind=%s ready_observed_us=%lld present_id=%llu present_worker=%d present_call_us=%lld "
+                     "early_present=%d submit_to_job_us=%lld queue_wait_us=%lld\n",
+                     static_cast<unsigned long long>(image.scene), static_cast<unsigned long long>(image.timeline),
+                     static_cast<long long>(host_us), static_cast<unsigned long long>(image.sequence),
+                     static_cast<unsigned long long>(image.tick), static_cast<unsigned long long>(image.source.scene),
+                     sample_kind_name(image.source.kind), static_cast<long long>(image.gpu_ready_us),
+                     static_cast<unsigned long long>(present_id), image.queued_to_worker,
+                     static_cast<long long>(completion.call_time.count()), image.early_present,
+                     static_cast<long long>(image.present_job_us),
+                     static_cast<long long>(completion.queue_wait.count()));
+    }
+    quest_presents_ += live_->quest_hud.load(std::memory_order_relaxed);
     ++pace_presents_;
+}
+
+void VkBackend::present_ordinary(std::uint32_t slot, float uv_x, float uv_y, bool linear, PresentSource source) {
+    if (show_to_swapchain(slot, uv_x, uv_y, linear, source, true, 1.0f)) {
+        pending_present_.reset();
+    } else if (!graphics_failed_ && slot != 0) {
+        pending_present_ = PendingPresent{slot, uv_x, uv_y, linear, source};
+    }
+}
+
+void VkBackend::reset_main_raster_state() {
+    frame_had_3d_ = false;
+    captured_clean_3d_ = false;
+    lit_3d_this_frame_ = false;
+    guest_unlit_ = false;
+    main_depth_snapped_ = false;
+    main_water_snapped_ = false;
+    main_water_params_ = {};
+    main_hdr_started_ = false;
+    main_backdrop_target_ = UINT32_MAX;
+    main_3d_finished_ = false;
 }
 
 void VkBackend::apply_live_scale() {
     const int req = live_->scale.exchange(0, std::memory_order_relaxed);
     if (req >= 1 && req <= 10 && req != scale_) {
+        submit_recorded_without_present();
+        if (pace_trace_) std::fprintf(stderr, "[vk][render-scale] previous=%d current=%d\n", scale_, req);
         scale_ = req;
         reset_interp_state();
         for (auto &[addr, rt] : targets_) {
@@ -3626,16 +3450,8 @@ void VkBackend::apply_live_scale() {
         retire_image(interp_rt_.color);
         retire_image(interp_rt_.depth);
         retire_image(copy_tex_);
-        retire_image(soft_depth_copy_);
-        retire_image(water_bg_color_);
-        retire_image(water_bg_depth_);
-        retire_image(water_replay_mat_);
-        retire_image(msaa_color_);
-        retire_image(msaa_depth_);
-        retire_image(hdr_color_);
-        retire_image(msaa_hdr_color_);
-        retire_image(mat_id_);
-        retire_image(msaa_mat_id_);
+        for (auto *image : guest_scratch_.images()) retire_image(*image);
+        for (auto *image : native_scratch_.images()) retire_image(*image);
         retire_image(killcam_clean_);
         retire_image(killcam_staging_);
         retire_image(killcam_pinned_.image);
@@ -3646,9 +3462,8 @@ void VkBackend::apply_live_scale() {
             ks.valid = false;
             ks.thumb.clear();
         }
-        lighting_.reset_taa_history();
         lighting_.reset_exposure();
-        taa_have_prev_ = false;
+        if (native_lighting_) native_lighting_->reset_display_history();
         killcam_clean_valid_ = false;
         killcam_clean_target_ = UINT32_MAX;
     }
@@ -3658,7 +3473,8 @@ void VkBackend::apply_live_fps() {
     bool changed = false;
     const int fg_req = live_->frame_gen.exchange(-2, std::memory_order_relaxed);
     if (fg_req != -2) {
-        pacer_.set_frame_gen(fg_req);
+        if (fg_req == 0) submit_recorded_without_present();
+        set_frame_gen_mode(fg_req);
         changed = true;
     }
     const int fps_req = live_->fps.exchange(-1, std::memory_order_relaxed);
@@ -3668,20 +3484,43 @@ void VkBackend::apply_live_fps() {
         changed = true;
     }
     if (changed) {
-        if (!pacer_.decoupled()) {
-            reset_interp_state();
-        }
-        lighting_.reset_taa_history();
-        taa_have_prev_ = false;
+        discard_native_scene();
+        reset_interp_state();
+        if (native_lighting_) native_lighting_->reset_display_history();
     }
 }
 
-bool VkBackend::gpu_frame_slot_ready() const {
-    const FrameSlice &f = frames_[frame_slot_];
-    if (f.timeline_value == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
+bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
+    auto needed = guest_slot_signal();
+    if (optional || recording_native_) needed = std::max(needed, native_frame_signal());
+    if (optional) needed = std::max(needed, optional_submission_);
+    if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
+    if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
-    if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS) return true;
-    return completed >= f.timeline_value;
+    if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS) return false;
+    const bool ready = completed >= needed;
+    // Which submission a not-ready native frame waits on: shared slots (guest or effects) or its own frames.
+    if (pace_trace_ && optional && !ready) {
+        if (completed < guest_slot_signal()) ++pace_wait_shared_;
+        else if (completed < native_frame_signal()) ++pace_wait_native_;
+        else ++pace_wait_other_;
+    }
+    const auto scene = native_scene_pending_ ? blend_newer_.scene : (native_camera_window_ ? blend_older_.scene : 0u);
+    if (native_admission_trace_ && optional && scene &&
+        (admission_trace_scene_ != scene || admission_trace_signal_ != needed ||
+         admission_trace_ready_ != ready)) {
+        admission_trace_scene_ = scene;
+        admission_trace_signal_ = needed;
+        admission_trace_ready_ = ready;
+        std::fprintf(stderr, "[vk][native-admission] event=gpu_observe scene=%llu host_us=%lld required=%llu "
+                             "completed=%llu guest_signal=%llu native_signal=%llu ready=%d pending=%d seq=%llu\n",
+                     static_cast<unsigned long long>(admission_trace_scene_),
+                     render_trace_us(std::chrono::steady_clock::now()), static_cast<unsigned long long>(needed),
+                     static_cast<unsigned long long>(completed), static_cast<unsigned long long>(guest_slot_signal()),
+                     static_cast<unsigned long long>(native_frame_signal()), ready, native_scene_pending_.has_value(),
+                     static_cast<unsigned long long>(submit_sequence_));
+    }
+    return ready;
 }
 
 bool VkBackend::raw_slot_ready(int slot) const {
@@ -3689,7 +3528,7 @@ bool VkBackend::raw_slot_ready(int slot) const {
     const SnapRawBuf &b = raw_ring_[slot];
     if (b.last_gpu_timeline == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
-    if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS) return true;
+    if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS) return false;
     return completed >= b.last_gpu_timeline;
 }
 
@@ -3702,13 +3541,12 @@ int VkBackend::pick_ready_raw_slot(int exclude_a, int exclude_b) const {
     return -1;
 }
 
-bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts, bool non_blocking) {
-    if (verts.empty()) return false;
-    const std::size_t rbytes = verts.size() * sizeof(vk::RawGpuVertex);
+bool VkBackend::prepare_snap_raw(SnapRawBuf &dst, std::size_t rbytes, bool non_blocking) {
+    if (rbytes == 0) return false;
     if (dst.last_gpu_timeline != 0) {
         if (non_blocking) {
             std::uint64_t completed = 0u;
-            if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) == VK_SUCCESS &&
+            if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS ||
                 completed < dst.last_gpu_timeline) {
                 return false;
             }
@@ -3717,7 +3555,7 @@ bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVer
         }
     }
     if (dst.cap < rbytes || dst.buf == VK_NULL_HANDLE) {
-        ctx_.wait_idle();
+        // The slot's last GPU use has completed, including when replacing its buffer.
         if (dst.buf != VK_NULL_HANDLE) {
             vmaDestroyBuffer(ctx_.allocator, dst.buf, dst.alloc);
             dst = SnapRawBuf{};
@@ -3739,19 +3577,26 @@ bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVer
         dst.addr = vkGetBufferDeviceAddress(ctx_.device, &bdai);
         dst.mapped = rinfo.pMappedData;
     }
-    if (!dst.mapped || dst.addr == 0) return false;
+    return dst.mapped && dst.addr != 0;
+}
+
+bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts, bool non_blocking) {
+    const std::size_t rbytes = verts.size() * sizeof(vk::RawGpuVertex);
+    if (!prepare_snap_raw(dst, rbytes, non_blocking)) return false;
     std::memcpy(dst.mapped, verts.data(), rbytes);
+    if (pace_trace_) pace_raw_bytes_ += rbytes;
     return true;
 }
 
 void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
+    auto &images = scratch();
     if (rt.depth.image == VK_NULL_HANDLE) return;
     ensure_recording();
     end_render_pass();
-    if (soft_depth_copy_.image == VK_NULL_HANDLE ||
-        soft_depth_copy_.width != rt.depth.width || soft_depth_copy_.height != rt.depth.height) {
-        retire_image(soft_depth_copy_);
-        if (!soft_depth_copy_.create(ctx_, &descriptors_, rt.depth.width, rt.depth.height, VK_FORMAT_D32_SFLOAT,
+    if (images.soft_depth_copy.image == VK_NULL_HANDLE ||
+        images.soft_depth_copy.width != rt.depth.width || images.soft_depth_copy.height != rt.depth.height) {
+        retire_image(images.soft_depth_copy);
+        if (!images.soft_depth_copy.create(ctx_, &descriptors_, rt.depth.width, rt.depth.height, VK_FORMAT_D32_SFLOAT,
                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                      VK_IMAGE_ASPECT_DEPTH_BIT)) {
             return;
@@ -3759,15 +3604,15 @@ void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
     }
     transition_resource(rt.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    transition_resource(soft_depth_copy_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    transition_resource(images.soft_depth_copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkImageCopy cp{};
     cp.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     cp.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     cp.extent = {rt.depth.width, rt.depth.height, 1};
-    vkCmdCopyImage(frames_[frame_slot_].cmd, rt.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   soft_depth_copy_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-    transition_resource(soft_depth_copy_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    vkCmdCopyImage(recording_cmd(), rt.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   images.soft_depth_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    transition_resource(images.soft_depth_copy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     transition_resource(rt.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
@@ -3775,30 +3620,31 @@ void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
 }
 
 bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
+    auto &images = scratch();
     if (rt.depth.image == VK_NULL_HANDLE) return false;
-    VkImageResource &src_col = (use_hdr && hdr_color_.image != VK_NULL_HANDLE) ? hdr_color_ : rt.color;
+    VkImageResource &src_col = (use_hdr && images.hdr_color.image != VK_NULL_HANDLE) ? images.hdr_color : rt.color;
     if (src_col.image == VK_NULL_HANDLE) return false;
     ensure_recording();
     end_render_pass();
 
-    const VkFormat col_fmt = (use_hdr && hdr_color_.image != VK_NULL_HANDLE) ? VK_FORMAT_R16G16B16A16_SFLOAT
+    const VkFormat col_fmt = (use_hdr && images.hdr_color.image != VK_NULL_HANDLE) ? VK_FORMAT_R16G16B16A16_SFLOAT
                                                                               : VK_FORMAT_R8G8B8A8_UNORM;
     // Half-res reflection snapshot & replay (4x lower fillrate/bandwidth, visually identical under water waves!).
     const std::uint32_t rw = std::max(1u, src_col.width / 2u);
     const std::uint32_t rh = std::max(1u, src_col.height / 2u);
-    if (water_bg_color_.image == VK_NULL_HANDLE || water_bg_color_.width != rw ||
-        water_bg_color_.height != rh || water_bg_color_.format != col_fmt) {
-        retire_image(water_bg_color_);
-        if (!water_bg_color_.create(ctx_, &descriptors_, rw, rh, col_fmt,
+    if (images.water_bg_color.image == VK_NULL_HANDLE || images.water_bg_color.width != rw ||
+        images.water_bg_color.height != rh || images.water_bg_color.format != col_fmt) {
+        retire_image(images.water_bg_color);
+        if (!images.water_bg_color.create(ctx_, &descriptors_, rw, rh, col_fmt,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                     VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
     }
-    if (water_bg_depth_.image == VK_NULL_HANDLE || water_bg_depth_.width != rw ||
-        water_bg_depth_.height != rh) {
-        retire_image(water_bg_depth_);
-        if (!water_bg_depth_.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
+    if (images.water_bg_depth.image == VK_NULL_HANDLE || images.water_bg_depth.width != rw ||
+        images.water_bg_depth.height != rh) {
+        retire_image(images.water_bg_depth);
+        if (!images.water_bg_depth.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                     VK_IMAGE_ASPECT_DEPTH_BIT)) {
             return false;
@@ -3807,11 +3653,11 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
 
     transition_resource(src_col, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    transition_resource(water_bg_color_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     transition_resource(rt.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    transition_resource(water_bg_depth_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
     VkImageBlit bl_c{};
@@ -3819,20 +3665,20 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     bl_c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     bl_c.srcOffsets[1] = {static_cast<std::int32_t>(src_col.width), static_cast<std::int32_t>(src_col.height), 1};
     bl_c.dstOffsets[1] = {static_cast<std::int32_t>(rw), static_cast<std::int32_t>(rh), 1};
-    vkCmdBlitImage(frames_[frame_slot_].cmd, src_col.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   water_bg_color_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl_c, VK_FILTER_LINEAR);
+    vkCmdBlitImage(recording_cmd(), src_col.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   images.water_bg_color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl_c, VK_FILTER_LINEAR);
 
     VkImageBlit bl_d{};
     bl_d.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     bl_d.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     bl_d.srcOffsets[1] = {static_cast<std::int32_t>(rt.depth.width), static_cast<std::int32_t>(rt.depth.height), 1};
     bl_d.dstOffsets[1] = {static_cast<std::int32_t>(rw), static_cast<std::int32_t>(rh), 1};
-    vkCmdBlitImage(frames_[frame_slot_].cmd, rt.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   water_bg_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl_d, VK_FILTER_NEAREST);
+    vkCmdBlitImage(recording_cmd(), rt.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   images.water_bg_depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl_d, VK_FILTER_NEAREST);
 
-    transition_resource(water_bg_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    transition_resource(water_bg_depth_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     transition_resource(src_col, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -3840,12 +3686,13 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     transition_resource(rt.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-    return water_bg_color_.bindless_slot != 0u && water_bg_depth_.bindless_slot != 0u;
+    return images.water_bg_color.bindless_slot != 0u && images.water_bg_depth.bindless_slot != 0u;
 }
 
 std::uint32_t VkBackend::build_view_lights(
     const interpolation::Matrix &view_mat, const std::vector<SemanticPointLight> &vfx_lights,
-    std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> &out_lights) const {
+    std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> &out_lights,
+    const SemanticSceneFrame *scene_lights) const {
     if (!want_vk_effect(LiveSettings::kVkEffectDynamicLights)) return 0u;
     std::uint32_t count = 0u;
     auto push_world_light = [&](const SemanticPointLight &src) {
@@ -3868,106 +3715,107 @@ std::uint32_t VkBackend::build_view_lights(
         dst.color_intensity[3] = src.intensity;
     };
     for (const auto &l : vfx_lights) push_world_light(l);
-    SemanticSceneFrame sem{};
-    {
+    SemanticSceneFrame current_lights{};
+    if (!scene_lights) {
         std::lock_guard<std::mutex> lock(live_->semantic_mutex);
-        sem = live_->semantic_frame;
+        current_lights = live_->semantic_frame;
+        scene_lights = &current_lights;
     }
-    const std::uint32_t sn = std::min<std::uint32_t>(sem.light_count, static_cast<std::uint32_t>(SemanticSceneFrame::kMaxLights));
-    for (std::uint32_t i = 0u; i < sn; ++i) push_world_light(sem.lights[i]);
+    const auto count_lights = std::min<std::size_t>(scene_lights->light_count, scene_lights->lights.size());
+    for (std::size_t i = 0; i < count_lights; ++i) push_world_light(scene_lights->lights[i]);
     return count;
 }
 
 void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, const vk::LightingFrameInput &light_in,
                                        const std::vector<vk::ShadowVertex> &verts,
-                                       const std::vector<vk::ShadowBatch> &batches) {
-    if (!sun_shadows_.ready() || !want_vk_effect(LiveSettings::kVkEffectSunShadows) || lighting_.active_is_cave() ||
+                                       const std::vector<vk::ShadowBatch> &batches,
+                                       const NativeRenderSample *native) {
+    auto &sun_shadows = active_sun_shadows();
+    if (!sun_shadows.ready() || !want_vk_effect(LiveSettings::kVkEffectSunShadows) || active_lighting().active_is_cave() ||
         verts.empty() || batches.empty()) {
-        sun_shadows_.invalidate();
+        sun_shadows.invalidate();
         return;
     }
+    const auto trace_start = native && native_admission_trace_ ? std::chrono::steady_clock::now()
+                                                               : std::chrono::steady_clock::time_point{};
     ensure_recording();
     end_render_pass();
-    FrameSlice &f = frames_[frame_slot_];
+    FrameSlice &f = recording_frame();
     const std::size_t vbytes = verts.size() * sizeof(vk::ShadowVertex);
     auto vsl = f.vertices.allocate(vbytes, 16);
     if (!vsl.ptr) {
-        sun_shadows_.invalidate();
+        sun_shadows.invalidate();
         return;
     }
     std::memcpy(vsl.ptr, verts.data(), vbytes);
-    const std::size_t nb = std::min<std::size_t>(batches.size(), 512u);
+    if (native) blend_native_shadow_casters(verts, reinterpret_cast<vk::ShadowVertex *>(vsl.ptr), *native);
+    const std::size_t nb = std::min<std::size_t>(batches.size(), 4096u); // ~400 KB of params at most; the village passes 512
     auto psl = f.params.allocate(nb * sizeof(vk::ShadowDrawParams), 16);
     if (!psl.ptr) {
-        sun_shadows_.invalidate();
+        sun_shadows.invalidate();
         return;
     }
     float sun_dir[3]{};
-    lighting_.resolve_sun_dir_world(light_in, sun_dir);
-    sun_shadows_.render(f.cmd, descriptors_.set(), view_mat.data(), sun_dir, verts, batches,
-                        f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb);
+    active_lighting().resolve_sun_dir_world(light_in, sun_dir);
+    sun_shadows.render(recording_cmd(), descriptors_.set(), view_mat.data(), sun_dir, verts, batches,
+                       f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb);
+    if (native && native_admission_trace_)
+        std::fprintf(stderr, "[vk][native-shadow-record] scene=%llu batches=%zu bytes=%zu record_us=%lld\n",
+                     static_cast<unsigned long long>(blend_older_.scene), nb, vbytes,
+                     render_trace_us(std::chrono::steady_clock::now()) - render_trace_us(trace_start));
 }
 
-void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in,
-                              const float *taa_prev_from_curr, bool taa_valid_reproj,
-                              bool taa_reset, const float *curr_jitter_uv, bool use_hdr,
+void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr,
                               const vk::ViewPointLight *view_lights, std::uint32_t view_light_count,
-                              const interpolation::Matrix *view_mat) {
-    if (!lighting_.ready()) return;
+                              const interpolation::Matrix *view_mat, bool force_skip_aa,
+                              vk::LightingGpuTiming lighting_timing) {
+    auto &sun_shadows = active_sun_shadows();
+    auto &rt_shadows = active_rt_shadows();
+    auto &images = scratch();
+    if (!active_lighting().ready()) return;
     if (rt.color.image == VK_NULL_HANDLE || rt.depth.image == VK_NULL_HANDLE ||
         rt.color.bindless_slot == 0 || rt.depth.bindless_slot == 0) return;
-
-    if (prof_.enabled && want_vk_effect(LiveSettings::kVkEffectFroxelFog) && frame_number_ % 60u == 0u) {
-        std::fprintf(stderr,
-                     "[vk][fog-view] frame=%llu target=%s depth=%u reset=%d view=%d "
-                     "translation=(%.3f,%.3f,%.3f) proj=(%.5f,%.5f,%.5f,%.5f) vz=(%.2f,%.2f)\n",
-                     static_cast<unsigned long long>(frame_number_), &rt == &interp_rt_ ? "generated" : "native",
-                     rt.depth.bindless_slot, static_cast<int>(taa_reset), static_cast<int>(view_mat != nullptr),
-                     view_mat ? (*view_mat)[12] : 0.0f, view_mat ? (*view_mat)[13] : 0.0f,
-                     view_mat ? (*view_mat)[14] : 0.0f, in.proj[0], in.proj[5], in.proj[10], in.proj[14],
-                     in.vz_scale, in.vz_center);
-    }
-
-    const int aa = effective_aa_mode();
-    if (aa != last_aa_mode_) {
-        lighting_.reset_taa_history();
-        taa_have_prev_ = false;
-        last_aa_mode_ = aa;
-    }
 
     const std::uint32_t mask = live_->vulkan_effects_mask.load(std::memory_order_relaxed);
     constexpr std::uint32_t kNonFxaaLightingMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
     const bool want_lighting = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
-                               !lighting_.active_is_ice_cave() &&
+                               !active_lighting().active_is_ice_cave() &&
                                ((mask & kNonFxaaLightingMask) != 0u);
-    const bool want_fxaa = (aa == LiveSettings::kAaFxaa);
-    const bool want_taa = (aa == LiveSettings::kAaTaa);
-    if (!want_lighting && !want_fxaa && !want_taa) return;
+    // The AA pass is fused into the lighting pass, or runs alone when lighting is off for this frame.
+    const int aa_mode = force_skip_aa ? LiveSettings::kAaOff : effective_aa_mode();
+    const vk::AaPass aa = aa_mode == LiveSettings::kAaSmaa ? vk::AaPass::Smaa
+                          : aa_mode == LiveSettings::kAaFxaa ? vk::AaPass::Fxaa
+                                                             : vk::AaPass::None;
+    if (!want_lighting && aa == vk::AaPass::None) return;
 
     ScopedTimer prof_scope(prof_.enabled, prof_.light_ns);
 
-    const std::uint32_t w = std::min(480u, rt.width) * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t h = std::min(272u, rt.height) * static_cast<std::uint32_t>(scale_);
+    const std::uint32_t w = (rt.width > 480u && rt.color.width == rt.width * static_cast<std::uint32_t>(scale_))
+                                ? (480u * static_cast<std::uint32_t>(scale_))
+                                : rt.color.width;
+    const std::uint32_t h = (rt.height > 272u && rt.color.height == rt.height * static_cast<std::uint32_t>(scale_))
+                                ? (272u * static_cast<std::uint32_t>(scale_))
+                                : rt.color.height;
     if (w < 64u || h < 64u) return;
 
     ensure_recording();
     end_render_pass();
 
-    FrameSlice &f = frames_[frame_slot_];
+    FrameSlice &f = recording_frame();
     if (want_lighting) {
         auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams) * vk::LightingPipeline::kParamSlotsPerDispatch, 16);
         if (!pslice.ptr) return;
 
         std::uint32_t hdr_slot = 0u;
         VkImageView mat_view = VK_NULL_HANDLE;
-        if (use_hdr && hdr_color_.image != VK_NULL_HANDLE && hdr_color_.bindless_slot != 0) {
-            transition_resource(hdr_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        if (use_hdr && images.hdr_color.image != VK_NULL_HANDLE && images.hdr_color.bindless_slot != 0) {
+            transition_resource(images.hdr_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            hdr_slot = hdr_color_.bindless_slot;
-            if (mat_id_.image != VK_NULL_HANDLE && mat_id_.view != VK_NULL_HANDLE) {
-                transition_resource(mat_id_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            hdr_slot = images.hdr_color.bindless_slot;
+            if (images.mat_id.image != VK_NULL_HANDLE && images.mat_id.view != VK_NULL_HANDLE) {
+                transition_resource(images.mat_id, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                mat_view = mat_id_.view;
+                mat_view = images.mat_id.view;
             }
         } else {
             transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -3990,196 +3838,348 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
         }
 
         vk::LightingFrameInput fin = in;
-        fin.frame_index = frame_number_;
+        fin.frame_index = recording_native_ && native_lighting_ ? blend_older_.scene : frame_number_;
         fin.render_seq = active_render_seq_;
         float shadow_from_view[16]{};
         std::uint32_t shadow_slot = 0u;
         std::uint32_t rt_slot = 0u;
         if (view_mat != nullptr) {
-            if (rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
+            if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
                 auto rtslice = f.params.allocate(sizeof(vk::RtShadowParams), 16);
                 if (rtslice.ptr) {
                     float sun_dir[3]{};
-                    lighting_.resolve_sun_dir_world(fin, sun_dir);
-                    if (rt_shadows_.trace(f.cmd, ctx_, descriptors_, descriptors_.set(), frame_slot_, w, h,
+                    active_lighting().resolve_sun_dir_world(fin, sun_dir);
+                    if (rt_shadows.trace(recording_cmd(), ctx_, descriptors_, descriptors_.set(), active_rt_slot(), w, h,
                                           rt.depth.bindless_slot, view_mat->data(), fin, sun_dir,
-                                          lighting_.active_is_cave(), want_vk_effect(LiveSettings::kVkEffectFroxelFog),
+                                          active_lighting().active_is_cave(), want_vk_effect(LiveSettings::kVkEffectFroxelFog),
                                           lights_bda, light_cnt, rtslice.ptr, rtslice.address)) {
-                        rt_slot = rt_shadows_.shadow_slot();
+                        rt_slot = rt_shadows.shadow_slot();
                     }
                 }
             }
-            if (rt_slot == 0u && !lighting_.active_is_cave() && sun_shadows_.valid()) {
-                sun_shadows_.compute_shadow_from_view(view_mat->data(), shadow_from_view);
-                shadow_slot = sun_shadows_.map_slot();
+            if (rt_slot == 0u && !active_lighting().active_is_cave() && sun_shadows.valid()) {
+                sun_shadows.compute_shadow_from_view(view_mat->data(), shadow_from_view);
+                shadow_slot = sun_shadows.map_slot();
             }
         }
-        const float elapsed_sec = pacer_.decoupled() ? active_visual_time_sec_
+        if (recording_native_ && pace_trace_ && blend_older_.scene % 30u == 0u) {
+            std::fprintf(stderr, "[vk][native-shadow] scene=%llu rt=%d sun=%d rt_isolated=%d sun_isolated=%d\n",
+                         static_cast<unsigned long long>(blend_older_.scene), rt_slot != 0u, shadow_slot != 0u,
+                         &rt_shadows == &native_shadows_.rt, &sun_shadows == &native_shadows_.sun);
+        }
+        if (native_lighting_timing_) {
+            float sun_dir[3]{};
+            active_lighting().resolve_sun_dir_world(fin, sun_dir);
+            std::fprintf(stderr,
+                         "[vk][lighting-sun-source] scene=%llu native=%d zone=%d light0=%d "
+                         "direction=(%.4f,%.4f,%.4f) sun=%d rt=%d\n",
+                         static_cast<unsigned long long>(fin.frame_index), recording_native_,
+                         active_lighting().active_zone(), fin.has_light0, sun_dir[0], sun_dir[1], sun_dir[2],
+                         shadow_slot != 0u, rt_slot != 0u);
+        }
+        const float elapsed_sec = active_native_sample_ ? active_visual_time_sec_
                                                      : (static_cast<float>(frame_number_) * (1.0f / 30.0f));
         const bool had_water = main_has_water_;
         main_has_water_ = false;
-        const std::uint32_t soft_dslot = (soft_depth_copy_.image != VK_NULL_HANDLE && soft_depth_copy_.bindless_slot != 0)
-                                             ? soft_depth_copy_.bindless_slot
+        const std::uint32_t soft_dslot = (images.soft_depth_copy.image != VK_NULL_HANDLE && images.soft_depth_copy.bindless_slot != 0)
+                                             ? images.soft_depth_copy.bindless_slot
                                              : 0u;
-        if (lighting_.dispatch(f.cmd, ctx_, descriptors_, rt.color.image, rt.color.view, rt.color.bindless_slot,
-                               rt.depth.bindless_slot, w, h, fin, pslice.ptr, pslice.address, want_fxaa,
+        if (active_lighting().dispatch(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.view, rt.color.bindless_slot,
+                               rt.depth.bindless_slot, w, h, fin, pslice.ptr, pslice.address, aa,
                                hdr_slot, 0u, lights_bda, light_cnt, shadow_slot,
                                shadow_slot != 0u ? shadow_from_view : nullptr, rt_slot,
                                view_mat != nullptr ? view_mat->data() : nullptr, elapsed_sec,
-                               mat_view, soft_dslot, had_water)) {
+                               mat_view, soft_dslot, had_water, lighting_timing)) {
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
         }
-    } else if (want_fxaa) {
+    } else if (aa != vk::AaPass::None) {
         auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams), 16);
         if (!pslice.ptr) return;
 
         transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        if (lighting_.dispatch_fxaa_only(f.cmd, ctx_, descriptors_, rt.color.image, rt.color.view, w, h,
-                                         pslice.ptr, pslice.address)) {
+        if (active_lighting().dispatch_aa_only(recording_cmd(), ctx_, descriptors_, aa, rt.color.image, rt.color.view,
+                                               w, h, pslice.ptr, pslice.address, lighting_timing)) {
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
         }
     }
+}
 
-    if (want_taa) {
-        auto tslice = f.params.allocate(sizeof(vk::TaaComputeParams), 16);
-        if (!tslice.ptr) return;
+void VkBackend::fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_t render_w, std::uint32_t render_h,
+                                       float jx, float jy) const {
+    // Unprojected with this native frame's projection and projected into the previous frame with that one's, so a
+    // zoom is motion too.
+    const auto scale = [](float v, float fallback) { return std::fabs(v) > 1e-5f ? v : fallback; };
+    const auto &pr = native_proj_, &pp = native_prev_proj_;
+    mvp.proj_info[0] = 1.0f / scale(pr[0], 1.35f);
+    mvp.proj_info[1] = 1.0f / scale(pr[5], 2.40f);
+    mvp.proj_info[2] = pr[10];
+    mvp.proj_info[3] = pr[14];
+    mvp.vz_and_size[0] = last_light_in_.vz_scale;
+    mvp.vz_and_size[1] = last_light_in_.vz_center;
+    mvp.vz_and_size[2] = static_cast<float>(render_w);
+    mvp.vz_and_size[3] = static_cast<float>(render_h);
+    mvp.jitter_proj[0] = jx * 2.0f / static_cast<float>(render_w);
+    mvp.jitter_proj[1] = jy * 2.0f / static_cast<float>(render_h);
+    mvp.jitter_proj[2] = scale(pp[0], 1.35f);
+    mvp.jitter_proj[3] = scale(pp[5], 2.40f);
+}
 
-        transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
+                                     std::uint32_t disp_w, std::uint32_t disp_h, float jx, float jy,
+                                     bool reset_history) {
+    if (!upscaler_.ensure_context(ctx_, recording_cmd(), render_w, render_h, disp_w, disp_h)) return false;
 
-        if (lighting_.dispatch_taa(f.cmd, ctx_, descriptors_, rt.color.image, rt.color.bindless_slot,
-                                   rt.depth.bindless_slot, w, h, in, taa_prev_from_curr, taa_valid_reproj,
-                                   taa_reset, curr_jitter_uv, taa_prev_jitter_uv_, tslice.ptr, tslice.address)) {
-            rt.color.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            if (curr_jitter_uv) {
-                taa_prev_jitter_uv_[0] = curr_jitter_uv[0];
-                taa_prev_jitter_uv_[1] = curr_jitter_uv[1];
+    if (fsr_out_color_.image == VK_NULL_HANDLE || fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
+        retire_image(fsr_out_color_);
+        retire_image(fsr_out_depth_);
+        if (!fsr_out_color_.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_STORAGE_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT) ||
+            !fsr_out_depth_.create(ctx_, nullptr, disp_w, disp_h, VK_FORMAT_D32_SFLOAT,
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            return false;
+        }
+    }
+
+    FrameSlice &f = recording_frame();
+    transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    auto mv_slice = f.params.allocate(sizeof(vk::MotionVectorParams), 16);
+    if (!mv_slice.ptr) return false;
+
+    const auto &pr = native_proj_;
+    const float p11 = std::fabs(pr[5]) > 1e-5f ? pr[5] : 2.40f;
+    vk::MotionVectorParams mvp{};
+    fill_motion_projection(mvp, render_w, render_h, jx, jy);
+    mvp.slots[0] = rt.depth.bindless_slot;
+    mvp.slots[1] = render_w;
+    mvp.slots[2] = render_h;
+
+    // Reprojected with the camera change since the previous native frame; none resets the history.
+    bool valid_mv = false;
+    {
+        reset_history = reset_history || !native_prev_from_curr_;
+        if (!reset_history) {
+            const auto &prev_from_curr = *native_prev_from_curr_;
+            mvp.row0[0] = prev_from_curr[0]; mvp.row0[1] = prev_from_curr[4]; mvp.row0[2] = prev_from_curr[8];  mvp.row0[3] = prev_from_curr[12];
+            mvp.row1[0] = prev_from_curr[1]; mvp.row1[1] = prev_from_curr[5]; mvp.row1[2] = prev_from_curr[9];  mvp.row1[3] = prev_from_curr[13];
+            mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
+            valid_mv = true;
+            auto &obj_motion = scratch().obj_motion;
+            if (fsr_obj_motion_slot_ != 0u && obj_motion.bindless_slot == fsr_obj_motion_slot_) {
+                transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                mvp.obj_slots[0] = fsr_obj_motion_slot_;
             }
         }
     }
-}
+    mvp.slots[3] = valid_mv ? 1u : 0u;
 
-void VkBackend::prepare_interp_draws() {
-    const std::size_t ndraws = blend_older_.summaries.size();
-    prepared_draws_.resize(ndraws);
-    const bool new_buf_ok = raw_new_slot_ >= 0 && raw_ring_[raw_new_slot_].buf != VK_NULL_HANDLE &&
-                            raw_ring_[raw_new_slot_].cap >= blend_newer_.raw_verts.size() * sizeof(vk::RawGpuVertex);
+    if (!upscaler_.dispatch_motion_vectors(recording_cmd(), ctx_, descriptors_.set(), mvp, mv_slice.ptr, mv_slice.address)) {
+        return false;
+    }
 
-    // Count skinned draw occurrences per key_hash (low 16 bits = older frame, high 16 bits = newer frame)
-    // so unique skinned entities (boss monsters, hunter, weapons) get a generous deformation limit for
-    // fast animations while instanced herds keep a tighter guard against cross-instance stretching.
-    interp_key_counts_.clear();
-    if (new_buf_ok) {
-        for (const auto &s : blend_older_.summaries) {
-            if (s.skinned) interp_key_counts_[s.key_hash] += 1u;
-        }
-        for (const auto &s : blend_newer_.summaries) {
-            if (s.skinned) interp_key_counts_[s.key_hash] += 0x10000u;
+    transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    const float fov_y = 2.0f * std::atan(1.0f / std::max(std::fabs(p11), 0.1f));
+    const float a_p = pr[10];
+    const float b_p = pr[14];
+    float z_near = 1.0f, z_far = 10000.0f;
+    if (std::fabs(a_p - 1.0f) > 1e-4f && std::fabs(a_p + 1.0f) > 1e-4f && std::fabs(b_p) > 1e-4f) {
+        const float n_cand = std::fabs(b_p / (a_p - 1.0f));
+        const float f_cand = std::fabs(b_p / (a_p + 1.0f));
+        if (n_cand > 0.01f && f_cand > n_cand + 1.0f && f_cand < 1e7f) {
+            z_near = n_cand;
+            z_far = f_cand;
         }
     }
-    constexpr float kMaxDeformUnique = 600.0f;
-    constexpr float kMaxDeformShared = 180.0f;
-    std::uint32_t unique_deform_bits = 0;
-    std::uint32_t shared_deform_bits = 0;
-    std::memcpy(&unique_deform_bits, &kMaxDeformUnique, sizeof(float));
-    std::memcpy(&shared_deform_bits, &kMaxDeformShared, sizeof(float));
-
-    for (std::size_t i = 0; i < ndraws; ++i) {
-        PreparedDraw &pd = prepared_draws_[i];
-        const std::uint32_t old_cnt = (i < blend_older_.draw_raw_count.size()) ? blend_older_.draw_raw_count[i] : 0u;
-        if (old_cnt == 0u) {
-            pd.active = false;
-            continue;
-        }
-        pd.active = true;
-        const auto &older = blend_older_.summaries[i];
-        pd.eye_old = interpolation::multiply(older.view, older.world);
-        pd.has_inv_world_old = interpolation::affine_inverse(older.world, pd.inv_world_old);
-        pd.old_start = (i < blend_older_.draw_raw_start.size()) ? blend_older_.draw_raw_start[i] : 0u;
-        pd.new_start = 0u;
-        pd.max_deform_bits = shared_deform_bits;
-        pd.has_rigid = false;
-        pd.follow_cam = false;
-        pd.has_vertex_pair = false;
-        pd.proj_differs = false;
-
-        const std::int32_t partner = (i < last_matching_.newer_of.size()) ? last_matching_.newer_of[i] : interpolation::Matching::kNoPartner;
-        pd.has_partner = (partner >= 0 && static_cast<std::size_t>(partner) < blend_newer_.summaries.size());
-        if (pd.has_partner) {
-            const std::size_t pi = static_cast<std::size_t>(partner);
-            pd.partner = pi;
-            const auto &newer = blend_newer_.summaries[pi];
-            pd.eye_new = interpolation::multiply(newer.view, newer.world);
-            pd.has_rigid = interpolation::rigid_between(pd.eye_old, pd.eye_new, pd.rm);
-            pd.proj_differs = (older.projection != newer.projection);
-            if (older.skinned && new_buf_ok) {
-                const std::uint32_t new_cnt = (pi < blend_newer_.draw_raw_count.size()) ? blend_newer_.draw_raw_count[pi] : 0u;
-                const std::uint32_t cand_new_start = (pi < blend_newer_.draw_raw_start.size()) ? blend_newer_.draw_raw_start[pi] : 0u;
-                if (old_cnt == new_cnt &&
-                    static_cast<std::size_t>(cand_new_start) + new_cnt <= blend_newer_.raw_verts.size() &&
-                    interpolation::affine_inverse(newer.world, pd.inv_world_new)) {
-                    pd.new_start = cand_new_start;
-                    pd.has_vertex_pair = true;
-                    const auto kc = interp_key_counts_.find(older.key_hash);
-                    pd.max_deform_bits = (kc != interp_key_counts_.end() && kc->second == 0x00010001u)
-                                             ? unique_deform_bits
-                                             : shared_deform_bits;
-                }
-            }
-        } else if (older.eligible && last_cam_motion_.valid) {
-            pd.follow_cam = true;
-        }
-    }
-}
-
-bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
+    // Native frames arrive at a variable rate: give FSR the measured interval.
+    float sub_ms = (pacer_.fps_limit() > 0) ? (1000.0f / static_cast<float>(pacer_.fps_limit())) : 8.333f;
     const auto now = std::chrono::steady_clock::now();
+    if (!reset_history && native_fsr_last_ != std::chrono::steady_clock::time_point{})
+        sub_ms = std::clamp(std::chrono::duration<float, std::milli>(now - native_fsr_last_).count(), 1.0f, 50.0f);
+    native_fsr_last_ = now;
+
+    vk::UpscalerDispatchInput uin{};
+    uin.cmd = recording_cmd();
+    uin.color = rt.color.image;
+    uin.color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    uin.depth = rt.depth.image;
+    uin.depth_format = VK_FORMAT_D32_SFLOAT;
+    uin.motion_vectors = upscaler_.mv_image();
+    uin.motion_format = VK_FORMAT_R16G16_SFLOAT;
+    uin.reactive = upscaler_.reactive_image(); // 0 everywhere unless the native pass wrote object motion
+    uin.output = fsr_out_color_.image;
+    uin.output_format = VK_FORMAT_R8G8B8A8_UNORM;
+    uin.render_w = render_w;
+    uin.render_h = render_h;
+    uin.display_w = disp_w;
+    uin.display_h = disp_h;
+    uin.jitter_x = jx;
+    uin.jitter_y = jy;
+    uin.mv_scale_x = static_cast<float>(render_w);
+    uin.mv_scale_y = static_cast<float>(render_h);
+    uin.frame_time_ms = sub_ms;
+    uin.camera_near = z_near;
+    uin.camera_far = z_far;
+    uin.camera_fov_y_rad = fov_y;
+    uin.sharpness = upscaler_.sharpness();
+    uin.enable_sharpening = upscaler_.sharpness() > 0.01f;
+    uin.reset = reset_history;
+
+    if (!upscaler_.dispatch(uin)) return false;
+    fsr_out_color_.layout = VK_IMAGE_LAYOUT_GENERAL;
+    return true;
+}
+
+bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
+    auto &sun_shadows = active_sun_shadows();
+    auto &rt_shadows = active_rt_shadows();
+    const bool isolated_sun = &sun_shadows == &native_shadows_.sun;
+    const bool isolated_rt = &rt_shadows == &native_shadows_.rt;
+    auto &images = scratch();
+    const auto now = std::chrono::steady_clock::now();
+    const int placement_slot = effect_slot_ & 1;
     if (test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
         (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_)) {
         ++pace_stall_skips_;
         return false;
     }
-    if (non_blocking && !gpu_frame_slot_ready()) {
+    if (graphics_failed_ || now < present_retry_ || (submitted_image_ && !fg_render_ahead()) || fg_backlogged() ||
+        !gpu_frame_slot_ready(true, placement_slot)) {
         return false;
     }
+    struct OptionalSubmission {
+        std::uint64_t &last;
+        const std::uint64_t &current;
+        ~OptionalSubmission() { last = current; }
+    } submission{optional_submission_, ctx_.graphics_timeline_value};
     if (prof_.enabled) ++prof_.interp_calls;
     ScopedTimer prof_scope(prof_.enabled, prof_.interp_ns);
-    if (!interp_can_blend_ || blend_older_.raw_verts.empty() || raw_old_slot_ < 0 ||
-        raw_ring_[raw_old_slot_].buf == VK_NULL_HANDLE) {
-        // Cut / 2D / movie screen: present latest rendered frame at target cadence so pacing stays smooth.
-        if (last_shown_slot_ != 0) {
-            const bool presented = show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1],
-                                                     last_shown_linear_, non_blocking);
-            if (presented) pacer_.on_present(now, 1.0f);
-            return presented;
-        }
+    auto *old_raw = recording_on_native_worker_ ? &native_raw_
+                  : raw_old_slot_ >= 0 ? &raw_ring_[raw_old_slot_] : nullptr;
+    if (blend_older_.raw_verts.empty() || !old_raw || old_raw->buf == VK_NULL_HANDLE) {
+        // No retained scene to draw: show the latest rendered frame again.
+        if (last_shown_slot_ != 0)
+            return show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
+                                     {SampleKind::Repeat, last_shown_scene_}, true, 1.0f);
         return false;
     }
-    SnapRawBuf &cur_old_buf = raw_ring_[raw_old_slot_];
-    SnapRawBuf *cur_new_buf_ptr = (raw_new_slot_ >= 0) ? &raw_ring_[raw_new_slot_] : nullptr;
+    SnapRawBuf &cur_old_buf = *old_raw;
+    SnapRawBuf *cur_new_buf_ptr = nullptr;
+    // Native objects are drawn back from the newest scene toward their previous-scene partners by this weight.
+    // Paired even at the newest endpoint (weight 0), so the frame still knows where its objects were before.
+    const bool native_paired = recording_on_native_worker_ && native_pair_scene_ != 0u &&
+                               native_pair_scene_ == native_raw_prev_scene_ && native_raw_prev_.buf != VK_NULL_HANDLE;
+    const float native_back = native_paired ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
+    if (native_paired) cur_new_buf_ptr = &native_raw_prev_;
+    native_back_ = native_back;
     const FrameClocks clocks = pacer_.clocks_at(now, false, phase);
     struct AnimPhaseScope {
         float &dst_phase;
         float &dst_vtime;
         std::uint64_t &dst_rseq;
-        explicit AnimPhaseScope(float &dp, float &dt, std::uint64_t &dr, float p, float vt, std::uint64_t rs)
-            : dst_phase(dp), dst_vtime(dt), dst_rseq(dr) {
-            dst_phase = p;
-            dst_vtime = vt;
-            dst_rseq = rs;
+        bool &dst_native;
+        float previous_phase, previous_time;
+        std::uint64_t previous_sequence;
+        bool previous_native;
+        AnimPhaseScope(float &dp, float &dt, std::uint64_t &dr, bool &dn, const FrameClocks &clock,
+                       const NativeRenderSample &native)
+            : dst_phase(dp), dst_vtime(dt), dst_rseq(dr), dst_native(dn),
+              previous_phase(dp), previous_time(dt), previous_sequence(dr), previous_native(dn) {
+            dst_phase = clock.phase;
+            dst_vtime = static_cast<float>(native.visual_time_sec);
+            dst_rseq = clock.render_seq_id;
+            dst_native = true;
         }
-        ~AnimPhaseScope() { dst_phase = 0.0f; }
-    } anim_phase_scope(active_anim_phase_, active_visual_time_sec_, active_render_seq_,
-                       clocks.phase, static_cast<float>(clocks.visual_time_sec), clocks.render_seq_id);
+        ~AnimPhaseScope() {
+            dst_phase = previous_phase;
+            dst_vtime = previous_time;
+            dst_rseq = previous_sequence;
+            dst_native = previous_native;
+        }
+    } anim_phase_scope(active_anim_phase_, active_visual_time_sec_, active_render_seq_, active_native_sample_,
+                       clocks, native);
 
     ensure_recording();
     end_render_pass();
 
-    const std::uint32_t pw = blend_older_.width * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t ph = blend_older_.height * static_cast<std::uint32_t>(scale_);
+    const bool time_gpu = recording_on_native_worker_ && native_gpu_queries_;
+    const bool time_passes = time_gpu && native_pass_timing_;
+    const auto mark_pass = [&](NativeGpuTimestamp mark) {
+        if (time_passes)
+            vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, mark);
+    };
+    if (time_gpu) {
+        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, 0, native_gpu_query_count());
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_, kGpuFrameBegin);
+    }
+
+    if (upscaler_.library_loaded()) {
+        const auto want_mode = static_cast<vk::UpscalerMode>(
+            std::clamp(live_->upscaler_mode.load(std::memory_order_relaxed), 0, vk::kUpscalerModeCount - 1));
+        const auto want_qual =
+            static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5));
+        if (want_mode != upscaler_.mode() || want_qual != upscaler_.quality()) {
+            upscaler_.set_mode(want_mode);
+            upscaler_.set_quality(want_qual);
+            fsr_need_reset_ = true;
+        }
+    }
+
+    native_prev_from_curr_.reset();
+    {
+        interpolation::Matrix inverse_view;
+        if (native_history_valid_ && interpolation::affine_inverse(native.sampled_view, inverse_view)) {
+            const auto prev_from_curr = interpolation::multiply(native_history_view_, inverse_view);
+            const interpolation::CutThresholds cut{};
+            const auto angle = interpolation::rotation_angle_degrees(native_history_view_, native.sampled_view);
+            const auto distance = std::hypot(prev_from_curr[12], prev_from_curr[13], prev_from_curr[14]);
+            if (angle <= cut.max_camera_angle_degrees && distance <= cut.max_camera_distance)
+                native_prev_from_curr_ = prev_from_curr;
+        }
+        // A zoom changes the projection between native frames: the camera draws use the sampled one.
+        std::array<float, 16> frame_proj{};
+        if (native.current_projection) frame_proj = native.sampled_projection;
+        else std::copy_n(blend_older_.light_in.proj, 16, frame_proj.begin());
+        native_prev_proj_ = native_history_valid_ ? native_proj_ : frame_proj;
+        native_proj_ = frame_proj;
+        native_history_view_ = native.sampled_view;
+        native_history_valid_ = true;
+    }
+
+    const bool use_fsr = upscaler_.active() &&
+                         swapchain_.extent.width >= 480u && swapchain_.extent.height >= 272u;
+    std::uint32_t disp_w = 0, disp_h = 0;
+    std::uint32_t fsr_render_w = 0, fsr_render_h = 0;
+    std::uint32_t pw = blend_older_.width * static_cast<std::uint32_t>(scale_);
+    std::uint32_t ph = blend_older_.height * static_cast<std::uint32_t>(scale_);
+    if (use_fsr) {
+        const float sw = static_cast<float>(swapchain_.extent.width);
+        const float sh = static_cast<float>(swapchain_.extent.height);
+        const float psp_aspect = 480.0f / 272.0f;
+        if (sw / sh > psp_aspect) {
+            disp_h = swapchain_.extent.height;
+            disp_w = std::min(swapchain_.extent.width,
+                              (static_cast<std::uint32_t>(std::lround(sh * psp_aspect)) + 1u) & ~1u);
+        } else {
+            disp_w = swapchain_.extent.width;
+            disp_h = std::min(swapchain_.extent.height,
+                              (static_cast<std::uint32_t>(std::lround(sw / psp_aspect)) + 1u) & ~1u);
+        }
+        auto [rw, rh] = upscaler_.render_resolution(disp_w, disp_h);
+        fsr_render_w = rw;
+        fsr_render_h = rh;
+        pw = fsr_render_w;
+        ph = fsr_render_h;
+    }
+
     if (interp_rt_.color.image == VK_NULL_HANDLE || interp_rt_.color.width != pw || interp_rt_.color.height != ph) {
         retire_image(interp_rt_.color);
         retire_image(interp_rt_.depth);
@@ -4198,47 +4198,66 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     }
     interp_rt_.address = blend_older_.shown_addr;
 
-    // Velocity-matched cubic Hermite phase smoothing (zero extra frame latency):
-    // Applied uniformly to the entire scene (characters + terrain) so skinned models never desync from the ground.
-    float scene_phase = phase;
-    if (has_prev_cam_ && last_cam_motion_.valid && prev_cam_motion_.valid && phase > 0.0f && phase < 1.0f) {
-        const float a_curr = last_cam_motion_.angle;
-        const float a_prev = prev_cam_motion_.angle;
-        if (a_curr > 0.01f && a_prev > 0.01f) {
-            const float ratio = std::clamp(a_prev / a_curr, 0.7f, 1.3f);
-            const float m0 = 0.5f * (ratio + 1.0f);
-            const float t = phase;
-            const float t2 = t * t;
-            const float t3 = t2 * t;
-            scene_phase = std::clamp((t3 - 2.0f * t2 + t) * m0 + (-2.0f * t3 + 3.0f * t2) + (t3 - t2), 0.0f, 1.0f);
-        }
+    // Object motion (frame generation, FSR, DLSS): how much further back toward the previous scene the last native
+    // frame drew the paired objects. Frames of one scene differ by their phases; the next scene adds one whole step.
+    // A frame drawn unpaired showed its scene's newest endpoint, phase 1.
+    const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();
+    float obj_motion_dphase = 0.0f;
+    if (want_obj_motion && native_paired) {
+        const std::uint64_t scenes = blend_older_.scene - native_motion_scene_;
+        if (scenes <= 1u)
+            obj_motion_dphase = std::clamp(phase + static_cast<float>(scenes) - native_motion_phase_, 0.0f, 1.0f);
+    }
+    native_motion_scene_ = blend_older_.scene;
+    native_motion_phase_ = native_paired ? phase : 1.0f;
+
+    float fsr_jx = 0.0f, fsr_jy = 0.0f;
+    if (use_fsr) {
+        upscaler_.jitter_offset(fsr_jitter_idx_++, fsr_render_w, disp_w, fsr_jx, fsr_jy);
+        const float vp_w = static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f;
+        const float vp_h = static_cast<float>(fsr_render_h) * static_cast<float>(blend_older_.height) / 272.0f;
+        active_jitter_ndc_[0] = fsr_jx * 2.0f / vp_w;
+        active_jitter_ndc_[1] = fsr_jy * 2.0f / vp_h;
+        active_lod_bias_ = vk::VkUpscaler::mip_lod_bias(fsr_render_w, disp_w);
+    } else {
+        active_jitter_ndc_[0] = 0.0f;
+        active_jitter_ndc_[1] = 0.0f;
+        active_lod_bias_ = 0.0f;
     }
 
     // 1. Build per-draw interpolated DrawTransform array from precomputed per-frame invariants.
-    FrameSlice &f = frames_[frame_slot_];
+    FrameSlice &f = recording_frame();
     const std::size_t ndraws = blend_older_.summaries.size();
-    auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
+    const bool time_draw_cpu = native_draw_cpu_trace_ && recording_on_native_worker_;
+    const bool time_placement = time_draw_cpu || frame_trace_;
+    const auto placement_start = time_placement ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
+    const auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
     if (!tslice.ptr) {
         if (prof_.enabled) ++prof_.repeated_transform_frames;
-        const bool presented = show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1],
-                                                 last_shown_linear_, non_blocking);
-        if (presented) pacer_.on_present(std::chrono::steady_clock::now(), 1.0f);
-        return presented;
+        submit_recorded_without_present();
+        return false;
     }
-    auto pack_3x4 = [](const interpolation::Matrix &m, float out[12]) {
-        // Column-major 4x4 -> 3 vec4 rows for dot(row, vec4(p, 1.0)).
-        out[0] = m[0]; out[1] = m[4]; out[2] = m[8];  out[3] = m[12];
-        out[4] = m[1]; out[5] = m[5]; out[6] = m[9];  out[7] = m[13];
-        out[8] = m[2]; out[9] = m[6]; out[10] = m[10]; out[11] = m[14];
-    };
     auto *transforms = reinterpret_cast<vk::DrawTransform *>(tslice.ptr);
-    const bool zero_phase = (scene_phase <= 0.0f);
-    const bool has_cam_rt = !zero_phase && last_cam_motion_.valid;
-    const interpolation::Matrix cam_rt =
-        has_cam_rt ? interpolation::rigid_at(last_cam_motion_, scene_phase) : interpolation::identity();
+    const interpolation::Matrix &cam_rt = native.camera_delta;
     bool has_cached_cam_view = false;
     interpolation::Matrix cached_cam_view{};
+    interpolation::Matrix cached_cam_product{};
     float cached_cam_mv[12]{};
+    const auto cache_camera_view = [&](const interpolation::Matrix &view) {
+        if (has_cached_cam_view && std::memcmp(cached_cam_view.data(), view.data(), sizeof(cached_cam_view)) == 0)
+            return;
+        cached_cam_view = view;
+        cached_cam_product = interpolation::multiply(cam_rt, view);
+        pack_3x4(cached_cam_product, cached_cam_mv);
+        has_cached_cam_view = true;
+    };
+    const auto copy_camera_view = [&](vk::DrawTransform &tr) {
+        std::copy_n(cached_cam_mv, 12, tr.mv_old);
+        std::copy_n(cached_cam_mv, 12, tr.mv_new);
+    };
+    float identity_3x4[12];
+    pack_3x4(interpolation::identity(), identity_3x4);
 
     // Capture the EXACT interpolated world->view matrix & projection that `place_v2.comp` actually uses
     // to rasterize the terrain into `interp_rt_.depth` (eliminates any phase=0 vs phase>0 camera desync!).
@@ -4248,15 +4267,9 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     float exact_terrain_vz_scale = 32767.5f;
     float exact_terrain_vz_center = 32767.5f;
     std::uint32_t exact_terrain_vcount = 0u;
-    std::size_t exact_terrain_draw = 0u;
-    const bool collect_rt_dyn = rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
+    const bool collect_rt_dyn = rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
     interp_dyn_xforms_.clear();
     const auto &rt_flags = blend_older_.draw_rt_flags;
-
-    const bool trace_fog_draws = prof_.enabled && frame_number_ % 60u == 0u &&
-                                 want_vk_effect(LiveSettings::kVkEffectFroxelFog);
-    std::size_t largest_scene_draw = 0u;
-    std::uint32_t largest_scene_count = 0u;
 
     for (std::size_t i = 0; i < ndraws; ++i) {
         const PreparedDraw &pd = prepared_draws_[i];
@@ -4264,78 +4277,57 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
 
         const auto &older = blend_older_.summaries[i];
         vk::DrawTransform &tr = transforms[i];
+        std::copy_n(identity_3x4, 12, tr.mv_prev);
         interpolation::Matrix used_world_to_eye = older.view;
         interpolation::Matrix used_world_to_eye_new = older.view;
         bool used_has_new = false;
-        if (zero_phase) {
-            pack_3x4(older.view, tr.mv_old);
-            pack_3x4(older.view, tr.mv_new);
-            std::copy_n(older.projection.data(), 16, tr.proj);
-            tr.pair_info[0] = pd.old_start;
-            tr.pair_info[1] = pd.new_start;
-            tr.pair_info[2] = 0u;
-            tr.pair_info[3] = pd.max_deform_bits;
-        } else {
-            if (pd.has_partner && pd.has_rigid) {
-                // Algebraically: (R(t) * view * world) * inv(world) == R(t) * view (avoids a 4x4 multiply).
-                const interpolation::Matrix r_t = interpolation::rigid_at(pd.rm, scene_phase);
-                used_world_to_eye =
-                    pd.has_inv_world_old ? interpolation::multiply(r_t, older.view) : older.view;
-                pack_3x4(used_world_to_eye, tr.mv_old);
-                if (pd.has_vertex_pair) {
-                    const interpolation::Matrix eye_blend = interpolation::multiply(r_t, pd.eye_old);
-                    used_world_to_eye_new = interpolation::multiply(eye_blend, pd.inv_world_new);
-                    used_has_new = true;
-                    pack_3x4(used_world_to_eye_new, tr.mv_new);
-                } else {
-                    pack_3x4(used_world_to_eye, tr.mv_new);
-                }
-            } else if (!pd.has_partner && pd.follow_cam && has_cam_rt && pd.has_inv_world_old) {
-                // Hoisted cam_rt * older.view, cached across consecutive draws sharing the same view matrix.
-                used_world_to_eye = interpolation::multiply(cam_rt, older.view);
-                if (!has_cached_cam_view || cached_cam_view != older.view) {
-                    cached_cam_view = older.view;
-                    pack_3x4(used_world_to_eye, cached_cam_mv);
-                    has_cached_cam_view = true;
-                }
-                std::copy_n(cached_cam_mv, 12, tr.mv_old);
-                std::copy_n(cached_cam_mv, 12, tr.mv_new);
-            } else {
-                interpolation::Matrix eye_blend = pd.eye_old;
-                if (pd.has_partner) {
-                    if (last_cam_motion_.valid) {
-                        eye_blend = interpolation::blend_eye(pd.eye_old, pd.eye_new, last_cam_motion_, scene_phase);
-                    } else {
-                        eye_blend = interpolation::blend_affine(pd.eye_old, pd.eye_new, scene_phase);
-                    }
-                } else if (pd.follow_cam) {
-                    eye_blend = interpolation::multiply(cam_rt, pd.eye_old);
-                }
-
-                used_world_to_eye =
-                    pd.has_inv_world_old ? interpolation::multiply(eye_blend, pd.inv_world_old) : older.view;
-                pack_3x4(used_world_to_eye, tr.mv_old);
-
-                if (pd.has_vertex_pair) {
-                    used_world_to_eye_new = interpolation::multiply(eye_blend, pd.inv_world_new);
-                    used_has_new = true;
-                    pack_3x4(used_world_to_eye_new, tr.mv_new);
-                } else {
-                    pack_3x4(used_world_to_eye, tr.mv_new);
-                }
-            }
-
-            if (pd.proj_differs) {
-                const auto proj_blend = interpolation::blend_linear(older.projection, blend_newer_.summaries[pd.partner].projection, scene_phase);
-                std::copy_n(proj_blend.data(), 16, tr.proj);
-            } else {
-                std::copy_n(older.projection.data(), 16, tr.proj);
-            }
-            tr.pair_info[0] = pd.old_start;
-            tr.pair_info[1] = pd.new_start;
-            tr.pair_info[2] = pd.has_vertex_pair ? 1u : 0u;
-            tr.pair_info[3] = pd.max_deform_bits;
+        const bool use_camera = older.eligible;
+        if (use_camera) {
+            cache_camera_view(older.view);
+            used_world_to_eye = cached_cam_product;
         }
+        const bool blend_object = use_camera && native_paired && pd.has_partner;
+        tr.pair_info[2] = 0u;
+        if (blend_object && pd.has_vertex_pair) {
+            used_world_to_eye_new = interpolation::multiply(cam_rt, pd.prev_view);
+            used_has_new = true;
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye_new, tr.mv_new);
+            tr.pair_info[2] = 1u;
+        } else if (blend_object && (pd.has_rigid || pd.has_inv_world_old)) {
+            const auto object = pd.has_rigid
+                ? interpolation::multiply(interpolation::rigid_at(pd.rm, native_back), older.view)
+                : interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, native_back),
+                                          pd.inv_world_old);
+            used_world_to_eye = interpolation::multiply(cam_rt, object);
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye, tr.mv_new);
+            interpolation::Matrix eye_to_world{};
+            if (obj_motion_dphase > 0.0f && interpolation::affine_inverse(used_world_to_eye, eye_to_world)) {
+                // The same object one frame earlier, under the current camera.
+                const float back_prev = native_back + obj_motion_dphase;
+                const auto object_prev = pd.has_rigid
+                    ? interpolation::multiply(interpolation::rigid_at(pd.rm, back_prev), older.view)
+                    : interpolation::multiply(
+                          interpolation::blend_affine(pd.eye_old, pd.eye_new, std::min(back_prev, 1.0f)),
+                          pd.inv_world_old);
+                pack_3x4(interpolation::multiply(interpolation::multiply(cam_rt, object_prev), eye_to_world),
+                         tr.mv_prev);
+            }
+        } else if (use_camera) {
+            copy_camera_view(tr);
+        } else {
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye, tr.mv_new);
+        }
+        const bool zoomed = use_camera && native.current_projection &&
+            std::equal(older.projection.begin(), older.projection.end(), native.current_projection->begin(),
+                       [](float a, float b) { return std::fabs(a - b) <= 0.0001f * std::max(1.0f, std::fabs(b)); });
+        std::copy_n(zoomed ? native.sampled_projection.data() : older.projection.data(), 16, tr.proj);
+        tr.pair_info[0] = pd.old_start;
+        tr.pair_info[1] = pd.new_start;
+        tr.pair_info[3] = pd.max_deform_bits;
+
 
         // Cache dynamic RT draw transforms in CPU RAM (NEVER read back from write-combined GPU `transforms`!).
         if (collect_rt_dyn && i < rt_flags.size() && (rt_flags[i] & 3u) == 3u) {
@@ -4343,85 +4335,55 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
         }
 
         const auto &vp = blend_older_.viewports[i];
-        tr.vp_scale[0] = vp[0];
-        tr.vp_scale[1] = vp[1];
-        tr.vp_scale[2] = vp[2];
-        tr.vp_scale[3] = 0.0f;
-        tr.vp_center[0] = vp[3] - vp[6];
-        tr.vp_center[1] = vp[4] - vp[7];
-        tr.vp_center[2] = vp[5];
-        tr.vp_center[3] = 1.0f;
-
+        set_placement_viewport(tr, vp);
         // Pick the largest static perspective terrain draw's exact world->eye matrix (skips skybox / small props!).
         if (!older.skinned && older.perspective && pd.has_inv_world_old &&
             std::fabs(vp[0]) >= 100.0f && std::fabs(vp[1]) >= 50.0f) {
             const std::uint32_t vc = blend_older_.draw_raw_count[i];
-            if (trace_fog_draws && vc > largest_scene_count) {
-                largest_scene_draw = i;
-                largest_scene_count = vc;
-            }
-            const float tx = used_world_to_eye[12];
-            const float ty = used_world_to_eye[13];
-            const float tz = used_world_to_eye[14];
+            // A native camera delta can add translation to a skybox or an
+            // already camera-relative draw. Test its original view instead.
+            const float tx = older.view[12];
+            const float ty = older.view[13];
+            const float tz = older.view[14];
             const bool has_cam_pos = (tx * tx + ty * ty + tz * tz) > 1.0f;
             if (has_cam_pos && (!has_exact_terrain_view || vc > exact_terrain_vcount)) {
                 has_exact_terrain_view = true;
                 exact_terrain_view = used_world_to_eye;
-                std::copy_n(tr.proj, 16, exact_terrain_proj);
+                std::copy_n(tr.proj, 16, exact_terrain_proj); // tr.proj holds the sampled zoom projection when there is one
                 exact_terrain_vz_scale = vp[2];
                 exact_terrain_vz_center = vp[5];
                 exact_terrain_vcount = vc;
-                exact_terrain_draw = i;
             }
         }
+    }
+
+    const auto placement_elapsed = time_placement ? std::chrono::steady_clock::now() - placement_start
+                                                 : std::chrono::steady_clock::duration{};
+    if (frame_trace_) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(placement_elapsed);
+        std::fprintf(stderr, "[vk][native-placement] scene=%llu finalize_us=%lld\n",
+                     static_cast<unsigned long long>(blend_older_.scene),
+                     static_cast<long long>(us.count()));
     }
 
     // 2. GPU Compute: dual-stream per-vertex interpolation + Sutherland-Hodgman near-plane clipping!
     const std::uint32_t raw_count = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
     const VkDeviceAddress new_addr = cur_new_buf_ptr ? cur_new_buf_ptr->addr : 0;
-    interpolator_.dispatch_place_v2(f.cmd, frame_slot_, cur_old_buf.addr, new_addr, tslice.address, raw_count, scene_phase);
+    if (time_gpu && time_passes)
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
+    interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.addr, new_addr, tslice.address, raw_count,
+                                    native_back, want_obj_motion,
+                                    obj_motion_dphase);
+    if (time_gpu && time_passes)
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
+    f.placement_output = placement_slot;
     cur_old_buf.last_gpu_timeline = ctx_.graphics_timeline_value + 1u;
     if (cur_new_buf_ptr) cur_new_buf_ptr->last_gpu_timeline = ctx_.graphics_timeline_value + 1u;
 
     // 3. Render interpolated 3D + 2D batches into interp_rt_ via Dynamic Rendering.
     const int aa = effective_aa_mode();
     const bool want_hdr = want_enhanced_3d_hdr();
-    bool pass_msaa = (aa == LiveSettings::kAaMsaa4x) && ensure_msaa_targets(pw, ph, !want_hdr);
-    bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph, pass_msaa);
-    if (want_hdr && !pass_hdr && pass_msaa) pass_msaa = ensure_msaa_targets(pw, ph, true);
-    const bool use_taa = (aa == LiveSettings::kAaTaa);
-
-    float taa_jitter_ndc[2]{0.0f, 0.0f};
-    float taa_jitter_uv[2]{0.0f, 0.0f};
-    float taa_prev_from_curr[12]{1.0f, 0.0f, 0.0f, 0.0f,
-                                 0.0f, 1.0f, 0.0f, 0.0f,
-                                 0.0f, 0.0f, 1.0f, 0.0f};
-    bool taa_valid_reproj = false;
-    if (use_taa) {
-        float jx = 0.0f, jy = 0.0f;
-        get_taa_jitter(taa_sample_idx_++, jx, jy);
-        const std::uint32_t sw = std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
-        const std::uint32_t sh = std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
-        taa_jitter_ndc[0] = jx * 2.0f / static_cast<float>(pw);
-        taa_jitter_ndc[1] = jy * 2.0f / static_cast<float>(ph);
-        taa_jitter_uv[0] = jx / static_cast<float>(std::max(sw, 1u));
-        taa_jitter_uv[1] = jy / static_cast<float>(std::max(sh, 1u));
-        if (taa_have_prev_) {
-            if (phase > 0.0f && last_cam_motion_.valid) {
-                const float dt = scene_phase - taa_prev_phase_;
-                const interpolation::Matrix pfc = interpolation::rigid_at(last_cam_motion_, -dt);
-                pack_3x4(pfc, taa_prev_from_curr);
-                taa_valid_reproj = true;
-            } else if (phase <= 0.0f && has_prev_cam_ && prev_cam_motion_.valid) {
-                const float dt = 1.0f - taa_prev_phase_;
-                const interpolation::Matrix pfc = interpolation::rigid_at(prev_cam_motion_, -dt);
-                pack_3x4(pfc, taa_prev_from_curr);
-                taa_valid_reproj = true;
-            }
-        }
-        taa_prev_phase_ = scene_phase;
-        taa_have_prev_ = true;
-    }
+    bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph);
 
     // Update Partitioned RT BVH (static BLAS cached once per zone; dynamic character BLAS smoothly interpolated
     // every subframe at 120/180 Hz so hunter/monster shadows glide with zero 30 Hz vibration!), OR render the
@@ -4429,36 +4391,9 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     // IMPORTANT: Use the EXACT interpolated terrain `world->eye` matrix & projection captured from the
     // `place_v2.comp` transform loop above so RT world-position reconstruction matches `interp_rt_.depth`
     // identically on every single subframe (0.00 / 0.25 / 0.50 / 0.75) — zero 30 Hz shadow oscillation!
-    const bool have_interp_view = has_exact_terrain_view || blend_older_.has_view_mat;
-    const interpolation::Matrix interp_view =
-        has_exact_terrain_view
-            ? exact_terrain_view
-            : ((blend_older_.has_view_mat && has_cam_rt) ? interpolation::multiply(cam_rt, blend_older_.view_mat)
-                                                         : blend_older_.view_mat);
-    if (prof_.enabled && want_vk_effect(LiveSettings::kVkEffectFroxelFog) && frame_number_ % 60u == 0u) {
-        std::fprintf(stderr,
-                     "[vk][fog-view-source] frame=%llu phase=%.3f source=%s terrain_draw=%zu vertices=%u cam_motion=%d\n",
-                     static_cast<unsigned long long>(frame_number_), static_cast<double>(phase),
-                     has_exact_terrain_view ? "terrain" : (have_interp_view ? "snapshot" : "missing"),
-                     exact_terrain_draw, exact_terrain_vcount, static_cast<int>(has_cam_rt));
-    }
-    if (trace_fog_draws && largest_scene_count != 0u) {
-        const auto log_draw = [&](std::size_t index, const char *role) {
-            const auto &draw = blend_older_.summaries[index];
-            std::fprintf(stderr,
-                         "[vk][fog-draw] frame=%llu phase=%.3f role=%s draw=%zu vertex=%08x "
-                         "world_t=(%.3f,%.3f,%.3f) view_t=(%.3f,%.3f,%.3f) world_y=(%.3f,%.3f,%.3f)\n",
-                         static_cast<unsigned long long>(frame_number_), static_cast<double>(phase), role,
-                         index, draw.vertex_address, draw.world[12], draw.world[13], draw.world[14],
-                         draw.view[12], draw.view[13], draw.view[14], draw.world[4], draw.world[5], draw.world[6]);
-        };
-        log_draw(largest_scene_draw, "largest");
-        if (has_exact_terrain_view && exact_terrain_draw != largest_scene_draw) {
-            log_draw(exact_terrain_draw, "selected");
-        }
-    }
+    const interpolation::Matrix interp_view = has_exact_terrain_view ? exact_terrain_view : native.sampled_view;
     vk::LightingFrameInput interp_light_in = blend_older_.light_in;
-    if (interp_light_in.fog_camera.valid && has_cam_rt) {
+    if (interp_light_in.fog_camera.valid) {
         interp_light_in.fog_camera.world_to_eye =
             interpolation::multiply(cam_rt, interp_light_in.fog_camera.world_to_eye);
     }
@@ -4467,95 +4402,109 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
         interp_light_in.vz_scale = exact_terrain_vz_scale;
         interp_light_in.vz_center = exact_terrain_vz_center;
     }
-    if (have_interp_view) {
-        const float *m = interp_view.data();
-        interp_light_in.view_rot[0] = m[0]; interp_light_in.view_rot[1] = m[4]; interp_light_in.view_rot[2] = m[8];
-        interp_light_in.view_rot[3] = m[1]; interp_light_in.view_rot[4] = m[5]; interp_light_in.view_rot[5] = m[9];
-        interp_light_in.view_rot[6] = m[2]; interp_light_in.view_rot[7] = m[6]; interp_light_in.view_rot[8] = m[10];
-        interp_light_in.has_view_rot = true;
-    }
-    if (have_interp_view) {
-        if (rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
-            // Build per-draw interpolated Dynamic BLAS from CPU-cached `interp_dyn_xforms_` (ZERO WC GPU reads!)
-            // in exact lockstep with `place_v2.comp` — includes both skinned characters AND small rigid weapons/props
-            // whether moving or standing still (no shadow pop when stopping!).
-            interp_rt_dyn_verts_.clear();
-            interpolation::Matrix inv_interp_view{interpolation::identity()};
-            const bool have_inv_view = interpolation::affine_inverse(interp_view, inv_interp_view);
-            auto xform_pt = [](const interpolation::Matrix &m, const float p[3]) noexcept -> vk::RtVertex {
-                return {
-                    m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12],
-                    m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13],
-                    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-                };
+    const float *m = interp_view.data();
+    interp_light_in.view_rot[0] = m[0]; interp_light_in.view_rot[1] = m[4]; interp_light_in.view_rot[2] = m[8];
+    interp_light_in.view_rot[3] = m[1]; interp_light_in.view_rot[4] = m[5]; interp_light_in.view_rot[5] = m[9];
+    interp_light_in.view_rot[6] = m[2]; interp_light_in.view_rot[7] = m[6]; interp_light_in.view_rot[8] = m[10];
+    interp_light_in.has_view_rot = true;
+    mark_pass(kGpuShadowBegin);
+    if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
+        // Build per-draw interpolated Dynamic BLAS from CPU-cached `interp_dyn_xforms_` (ZERO WC GPU reads!)
+        // in exact lockstep with `place_v2.comp` — includes both skinned characters AND small rigid weapons/props
+        // whether moving or standing still (no shadow pop when stopping!).
+        interp_rt_dyn_verts_.clear();
+        interpolation::Matrix inv_interp_view{interpolation::identity()};
+        const bool have_inv_view = interpolation::affine_inverse(interp_view, inv_interp_view);
+        auto xform_pt = [](const interpolation::Matrix &m, const float p[3]) noexcept -> vk::RtVertex {
+            return {
+                m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12],
+                m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13],
+                m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
             };
-            const auto &raw_old = blend_older_.raw_verts;
-            const auto &raw_new = blend_newer_.raw_verts;
-            const float inv_p = 1.0f - scene_phase;
-            for (const DynRtXform &dx : interp_dyn_xforms_) {
-                const std::size_t i = dx.draw_idx;
-                const PreparedDraw &pd = prepared_draws_[i];
-                const auto &older = blend_older_.summaries[i];
-                const std::uint32_t vcnt = (blend_older_.draw_raw_count[i] / 3u) * 3u;
-                if (vcnt < 3u || static_cast<std::size_t>(pd.old_start) + vcnt > raw_old.size()) continue;
-                // For non-skinned non-identity meshes, keep small rigid props/weapons (< 220 cm extent) ALWAYS
-                // in dyn_blas_ (even when standing still!) and skip large static houses/trees already in zone cache.
-                if (!older.skinned) {
-                    float minx = raw_old[pd.old_start].world_pos[0], maxx = minx;
-                    float miny = raw_old[pd.old_start].world_pos[1], maxy = miny;
-                    float minz = raw_old[pd.old_start].world_pos[2], maxz = minz;
-                    const std::uint32_t step = std::max<std::uint32_t>(1u, vcnt / 16u);
-                    for (std::uint32_t k = step; k < vcnt; k += step) {
-                        const float *wp = raw_old[pd.old_start + k].world_pos;
-                        if (wp[0] < minx) minx = wp[0]; else if (wp[0] > maxx) maxx = wp[0];
-                        if (wp[1] < miny) miny = wp[1]; else if (wp[1] > maxy) maxy = wp[1];
-                        if (wp[2] < minz) minz = wp[2]; else if (wp[2] > maxz) maxz = wp[2];
-                    }
-                    if (std::max({maxx - minx, maxy - miny, maxz - minz}) >= 220.0f) continue;
+        };
+        const auto &raw_old = blend_older_.raw_verts;
+        // Native frames blend per-vertex pairs back toward the previous scene, as place_v2 does.
+        const bool native_pairs = native_prior_ready();
+        const auto &raw_new = native_pairs ? native_pair_prior_raw_ : blend_newer_.raw_verts;
+        const float pair_w = native_back_;
+        const float inv_p = 1.0f - pair_w;
+        for (const DynRtXform &dx : interp_dyn_xforms_) {
+            const std::size_t i = dx.draw_idx;
+            const PreparedDraw &pd = prepared_draws_[i];
+            const auto &older = blend_older_.summaries[i];
+            const std::uint32_t vcnt = (blend_older_.draw_raw_count[i] / 3u) * 3u;
+            if (vcnt < 3u || static_cast<std::size_t>(pd.old_start) + vcnt > raw_old.size()) continue;
+            // For non-skinned non-identity meshes, keep small rigid props/weapons (< 220 cm extent) ALWAYS
+            // in dyn_blas_ (even when standing still!) and skip large static houses/trees already in zone cache.
+            if (!older.skinned) {
+                float minx = raw_old[pd.old_start].world_pos[0], maxx = minx;
+                float miny = raw_old[pd.old_start].world_pos[1], maxy = miny;
+                float minz = raw_old[pd.old_start].world_pos[2], maxz = minz;
+                const std::uint32_t step = std::max<std::uint32_t>(1u, vcnt / 16u);
+                for (std::uint32_t k = step; k < vcnt; k += step) {
+                    const float *wp = raw_old[pd.old_start + k].world_pos;
+                    if (wp[0] < minx) minx = wp[0]; else if (wp[0] > maxx) maxx = wp[0];
+                    if (wp[1] < miny) miny = wp[1]; else if (wp[1] > maxy) maxy = wp[1];
+                    if (wp[2] < minz) minz = wp[2]; else if (wp[2] > maxz) maxz = wp[2];
                 }
-                if (interp_rt_dyn_verts_.size() + vcnt > 150000u) break;
-
-                const interpolation::Matrix m_old =
-                    have_inv_view ? interpolation::multiply(inv_interp_view, dx.mv_old)
-                                  : interpolation::identity();
-                const bool use_pair = !zero_phase && dx.has_new &&
-                                      static_cast<std::size_t>(pd.new_start) + vcnt <= raw_new.size();
-                const interpolation::Matrix m_new =
-                    (use_pair && have_inv_view) ? interpolation::multiply(inv_interp_view, dx.mv_new)
-                                                : interpolation::identity();
-                const std::size_t dst_off = interp_rt_dyn_verts_.size();
-                interp_rt_dyn_verts_.resize(dst_off + vcnt);
-                vk::RtVertex *dst = interp_rt_dyn_verts_.data() + dst_off;
-                if (use_pair) {
-                    for (std::uint32_t k = 0u; k < vcnt; ++k) {
-                        const vk::RtVertex p0 = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
-                        const vk::RtVertex p1 = xform_pt(m_new, raw_new[pd.new_start + k].world_pos);
-                        const float ddx = p1.x - p0.x, ddy = p1.y - p0.y, ddz = p1.z - p0.z;
-                        if (ddx * ddx + ddy * ddy + ddz * ddz < 600.0f * 600.0f) {
-                            dst[k] = {p0.x * inv_p + p1.x * scene_phase,
-                                      p0.y * inv_p + p1.y * scene_phase,
-                                      p0.z * inv_p + p1.z * scene_phase};
-                        } else {
-                            dst[k] = p0;
-                        }
-                    }
-                } else {
-                    for (std::uint32_t k = 0u; k < vcnt; ++k) {
-                        dst[k] = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
-                    }
-                }
+                if (std::max({maxx - minx, maxy - miny, maxz - minz}) >= 220.0f) continue;
             }
-            const std::vector<vk::RtVertex> &dyn_ref =
-                !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
-            rt_shadows_.update_bvh(f.cmd, ctx_, frame_slot_, blend_older_.rt_static_verts,
-                                   blend_older_.rt_static_batches, dyn_ref, interp_view.data(), phase <= 0.0f);
-            sun_shadows_.invalidate();
-        } else if (phase <= 0.0f) {
-            rt_shadows_.invalidate();
-            render_sun_shadow_pass(interp_view, interp_light_in, blend_older_.shadow_verts, blend_older_.shadow_batches);
+            if (interp_rt_dyn_verts_.size() + vcnt > 150000u) break;
+
+            const interpolation::Matrix m_old =
+                have_inv_view ? interpolation::multiply(inv_interp_view, dx.mv_old)
+                              : interpolation::identity();
+            const bool use_pair = native_pairs && dx.has_new &&
+                                  static_cast<std::size_t>(pd.new_start) + vcnt <= raw_new.size();
+            const interpolation::Matrix m_new =
+                (use_pair && have_inv_view) ? interpolation::multiply(inv_interp_view, dx.mv_new)
+                                            : interpolation::identity();
+            const std::size_t dst_off = interp_rt_dyn_verts_.size();
+            interp_rt_dyn_verts_.resize(dst_off + vcnt);
+            vk::RtVertex *dst = interp_rt_dyn_verts_.data() + dst_off;
+            if (use_pair) {
+                for (std::uint32_t k = 0u; k < vcnt; ++k) {
+                    const vk::RtVertex p0 = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
+                    const vk::RtVertex p1 = xform_pt(m_new, raw_new[pd.new_start + k].world_pos);
+                    const float ddx = p1.x - p0.x, ddy = p1.y - p0.y, ddz = p1.z - p0.z;
+                    if (ddx * ddx + ddy * ddy + ddz * ddz < 600.0f * 600.0f) {
+                        dst[k] = {p0.x * inv_p + p1.x * pair_w,
+                                  p0.y * inv_p + p1.y * pair_w,
+                                  p0.z * inv_p + p1.z * pair_w};
+                    } else {
+                        dst[k] = p0;
+                    }
+                }
+            } else {
+                for (std::uint32_t k = 0u; k < vcnt; ++k)
+                    dst[k] = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
+            }
         }
+        const std::vector<vk::RtVertex> &dyn_ref =
+            !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
+        const bool check_static = isolated_rt ? native_shadows_.rt_scene != blend_older_.scene : phase <= 0.0f;
+        rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
+                              blend_older_.rt_static_batches, dyn_ref, interp_view.data(), check_static);
+        if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
+        sun_shadows.invalidate();
+        if (isolated_sun) native_shadows_.sun_scene = 0u;
+    } else {
+        // The sun shadow map follows every native view.
+        rt_shadows.invalidate();
+        render_sun_shadow_pass(interp_view, interp_light_in, blend_older_.shadow_verts, blend_older_.shadow_batches,
+                               &native);
+        if (isolated_sun) native_shadows_.sun_scene = blend_older_.scene;
     }
 
+    const auto cpu_time = [&] {
+        return time_draw_cpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    };
+    struct {
+        std::uint64_t state_ns{}, emit_ns{}, water_ns{}, reflection_ns{}, soft_depth_ns{}, lighting_ns{};
+        unsigned draws{}, through_draws{}, reflection_draws{};
+    } draw_cpu;
+    const auto setup_begin = cpu_time();
+    mark_pass(kGpuSceneBegin);
     if (!pass_hdr) {
         transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -4565,103 +4514,61 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
-    // If MSAA 4x is active and no mid-pass snapshot (soft particles or forward water) will suspend & resume
-    // this render pass, discard the 4x multisample tile after hardware resolve to save ~16-64 MB/subframe writeback!
-    bool msaa_needs_store = false;
-    if (pass_msaa) {
-        for (const auto &rb : blend_older_.batches) {
-            if (rb.setup.soft_billboard ||
-                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::Water ||
-                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::ShallowWater ||
-                static_cast<MaterialClass>(rb.setup.material_id) == MaterialClass::CutoutPuddle) {
-                msaa_needs_store = true;
-                break;
-            }
-        }
-    }
-    const VkAttachmentStoreOp msaa_store_op =
-        (pass_msaa && !msaa_needs_store) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-
-    std::array<VkRenderingAttachmentInfo, 2> color_atts{};
+    const bool obj_motion = want_obj_motion && pass_hdr && ensure_obj_motion_target(pw, ph);
+    fsr_obj_motion_slot_ = obj_motion ? images.obj_motion.bindless_slot : 0u;
+    std::array<VkRenderingAttachmentInfo, 3> color_atts{};
     color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_atts[0].storeOp = msaa_store_op;
+    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     color_atts[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
 
     color_atts[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_atts[1].storeOp = msaa_store_op;
+    color_atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     color_atts[1].clearValue.color.uint32[0] = 0u;
+
+    color_atts[2] = color_atts[1];
+    color_atts[2].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
 
     VkRenderingAttachmentInfo depth_att{};
     depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depth_att.storeOp = msaa_store_op;
+    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     depth_att.clearValue.depthStencil = {1.0f, 0u};
 
     if (pass_hdr) {
-        transition_resource(hdr_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        transition_resource(images.hdr_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        transition_resource(mat_id_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        transition_resource(images.mat_id, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        if (pass_msaa) {
-            transition_resource(msaa_hdr_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        color_atts[0].imageView = images.hdr_color.view;
+        color_atts[1].imageView = images.mat_id.view;
+        depth_att.imageView = interp_rt_.depth.view;
+        if (obj_motion) {
+            transition_resource(images.obj_motion, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            transition_resource(msaa_mat_id_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            transition_resource(msaa_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-            color_atts[0].imageView = msaa_hdr_color_.view;
-            color_atts[0].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-            color_atts[0].resolveImageView = hdr_color_.view;
-            color_atts[0].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            color_atts[1].imageView = msaa_mat_id_.view;
-            color_atts[1].resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            color_atts[1].resolveImageView = mat_id_.view;
-            color_atts[1].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-            depth_att.imageView = msaa_depth_.view;
-            depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            depth_att.resolveImageView = interp_rt_.depth.view;
-            depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        } else {
-            color_atts[0].imageView = hdr_color_.view;
-            color_atts[1].imageView = mat_id_.view;
-            depth_att.imageView = interp_rt_.depth.view;
+            color_atts[2].imageView = images.obj_motion.view;
         }
-    } else if (pass_msaa) {
-        transition_resource(msaa_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        transition_resource(msaa_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-        color_atts[0].imageView = msaa_color_.view;
-        color_atts[0].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-        color_atts[0].resolveImageView = interp_rt_.color.view;
-        color_atts[0].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        depth_att.imageView = msaa_depth_.view;
-        depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-        depth_att.resolveImageView = interp_rt_.depth.view;
-        depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     } else {
         color_atts[0].imageView = interp_rt_.color.view;
         depth_att.imageView = interp_rt_.depth.view;
     }
 
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {pw, ph}}, 1, 0,
-                       pass_hdr ? 2u : 1u, color_atts.data(), &depth_att, nullptr};
-    sync_rendering_attachments(f.cmd);
-    vkCmdBeginRendering(f.cmd, &ri);
+                       pass_hdr ? (obj_motion ? 3u : 2u) : 1u, color_atts.data(), &depth_att, nullptr};
+    struct ObjMotionPass {
+        bool &flag;
+        ~ObjMotionPass() { flag = false; }
+    } obj_motion_scope{obj_motion_pass_};
+    obj_motion_pass_ = obj_motion;
+    sync_rendering_attachments(recording_cmd());
+    vkCmdBeginRendering(recording_cmd(), &ri);
 
     // Upload 2D/flat vertices once for this subframe.
     VkDeviceSize flat_base_off = 0;
@@ -4671,15 +4578,33 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
         auto vsl = f.vertices.allocate(fb, 16);
         if (vsl.ptr) {
             std::memcpy(vsl.ptr, blend_older_.flat_verts.data(), fb);
+            if (pace_trace_) pace_flat_bytes_ += fb;
             flat_base_off = vsl.offset;
             flat_uploaded = true;
         }
     }
 
     VkDescriptorSet set0 = descriptors_.set();
-    vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
-    VkViewport vp_full{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph), 0.0f, 1.0f};
-    vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
+    vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+    // Frame generation keeps each real native frame's picture before the HUD, its depth and motion.
+    const bool fg_frame = frame_gen_active();
+    bool interp_upscaled = false;
+    const auto fg_capture_pre_hud = [&] {
+        if (!fg_frame || fg_pre_captured_) return;
+        const std::uint32_t vis_w = std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
+        const std::uint32_t vis_h = std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
+        if (interp_upscaled)
+            fg_capture_pre(fsr_out_color_, interp_rt_.depth, disp_w, disp_h, fsr_render_w, fsr_render_h, fsr_jx, fsr_jy);
+        else
+            fg_capture_pre(interp_rt_.color, interp_rt_.depth, vis_w, vis_h, vis_w, vis_h, 0.0f, 0.0f);
+    };
+    VkViewport vp_full = use_fsr
+        ? VkViewport{0.0f, 0.0f,
+                     static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f,
+                     static_cast<float>(fsr_render_h) * static_cast<float>(blend_older_.height) / 272.0f,
+                     0.0f, 1.0f}
+        : VkViewport{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph), 0.0f, 1.0f};
+    vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
     PassStateCache interp_state{};
     VkBuffer last_vb = VK_NULL_HANDLE;
     VkDeviceSize last_vb_off = UINT64_MAX;
@@ -4687,37 +4612,42 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     bool interp_lit = false;
     bool interp_depth_snapped = false;
     bool interp_water_snapped = false;
-    VkDeviceAddress interp_water_params_addr = 0u;
+    vk::RingRef interp_water_params{};
     const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
-                                   !lighting_.active_is_snowy_peak();
+                                   !active_lighting().active_is_snowy_peak();
 
     std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> interp_vlights{};
     std::uint32_t interp_vl_count = 0u;
-    if (have_interp_view) {
-        interp_vl_count = build_view_lights(interp_view, blend_older_.vfx_lights, interp_vlights);
-    }
+    interp_vl_count = build_view_lights(interp_view, blend_older_.vfx_lights, interp_vlights,
+                                       &blend_older_.scene_lights);
 
-    const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft, bool msaa,
-                                         VkDeviceAddress water_params_addr, bool reflection_replay) {
+    const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft,
+                                         VkDeviceAddress water_params_addr, bool reflection_replay,
+                                         VkDeviceAddress mirror_addr = 0u) {
         VkDeviceAddress params_addr = 0;
-        const bool apply_taa_jitter = use_taa && !clear && !rb.setup.through;
-        if (!bind_ge_draw_state(f.cmd, rb.setup, blend_older_.width, blend_older_.height, soft, msaa,
-                                pass_hdr,
-                                apply_taa_jitter ? taa_jitter_ndc[0] : 0.0f,
-                                apply_taa_jitter ? taa_jitter_ndc[1] : 0.0f,
-                                apply_taa_jitter ? -0.5f : 0.0f,
-                                params_addr, interp_state, water_params_addr, reflection_replay)) {
-            return;
+        const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through;
+        const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : 0.0f;
+        const float jy_ndc = apply_fsr_jitter ? active_jitter_ndc_[1] : 0.0f;
+        const float lod_b = apply_fsr_jitter ? active_lod_bias_ : 0.0f;
+        {
+            ScopedTimer timer(time_draw_cpu && !reflection_replay, draw_cpu.state_ns);
+            if (!bind_ge_draw_state(recording_cmd(), rb.setup, blend_older_.width, blend_older_.height, soft,
+                                    pass_hdr, jx_ndc, jy_ndc, lod_b,
+                                    params_addr, interp_state, water_params_addr, reflection_replay)) {
+                return;
+            }
         }
 
+        ScopedTimer timer(time_draw_cpu && !reflection_replay, draw_cpu.emit_ns);
         std::uint32_t draw_vcount = rb.v_count;
         std::uint32_t first_vertex = 0;
         if (rb.use_gpu_raw) {
             if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) return;
-            VkBuffer gpu_vb = interpolator_.out_vertex_buffer(frame_slot_);
+            recording_frame().placement_output = placement_slot;
+            VkBuffer gpu_vb = interpolator_.out_vertex_buffer(placement_slot);
             if (last_vb != gpu_vb || last_vb_off != 0) {
                 const VkDeviceSize zero = 0;
-                vkCmdBindVertexBuffers(f.cmd, 0, 1, &gpu_vb, &zero);
+                vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &gpu_vb, &zero);
                 last_vb = gpu_vb;
                 last_vb_off = 0;
             }
@@ -4727,16 +4657,31 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
         } else {
             if (!flat_uploaded) return;
             if (last_vb != f.vertices.buffer || last_vb_off != flat_base_off) {
-                vkCmdBindVertexBuffers(f.cmd, 0, 1, &f.vertices.buffer, &flat_base_off);
+                vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &f.vertices.buffer, &flat_base_off);
                 last_vb = f.vertices.buffer;
                 last_vb_off = flat_base_off;
             }
             first_vertex = rb.v_offset;
         }
         vk::DrawPush push{params_addr, 0u};
-        vkCmdPushConstants(f.cmd, pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        if (mirror_addr != 0u) {
+            push.motion_on = 2u;
+            push.motion_addr = mirror_addr;
+        } else if (rb.use_gpu_raw && obj_motion_pass_ && !reflection_replay) {
+            push.motion_on = 1u;
+            push.motion_addr = interpolator_.out_motion_address(placement_slot);
+        }
+        vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
-        vkCmdDraw(f.cmd, draw_vcount, 1, first_vertex, 0);
+        vkCmdDraw(recording_cmd(), draw_vcount, 1, first_vertex, 0);
+        if (time_draw_cpu) {
+            if (reflection_replay) {
+                ++draw_cpu.reflection_draws;
+            } else {
+                ++draw_cpu.draws;
+                draw_cpu.through_draws += rb.setup.through;
+            }
+        }
         if (reflection_replay && prof_.enabled) {
             ++prof_.reflection_replay_batches;
             if (rb.setup.is_skinned) ++prof_.reflection_replay_skinned;
@@ -4746,58 +4691,54 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     // Seed the reflection source at the original water boundary, then add later
     // depth-writing geometry using the same interpolated vertices as the main scene.
     const auto replay_reflection_scene = [&](auto first) {
-        const std::uint32_t rw = water_bg_color_.width;
-        const std::uint32_t rh = water_bg_color_.height;
+        ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
+        const std::uint32_t rw = images.water_bg_color.width;
+        const std::uint32_t rh = images.water_bg_color.height;
         if (pass_hdr) {
-            if (water_replay_mat_.image == VK_NULL_HANDLE ||
-                water_replay_mat_.width != rw || water_replay_mat_.height != rh) {
-                retire_image(water_replay_mat_);
-                if (!water_replay_mat_.create(ctx_, nullptr, rw, rh, VK_FORMAT_R8_UINT,
+            if (images.water_replay_mat.image == VK_NULL_HANDLE ||
+                images.water_replay_mat.width != rw || images.water_replay_mat.height != rh) {
+                retire_image(images.water_replay_mat);
+                if (!images.water_replay_mat.create(ctx_, nullptr, rw, rh, VK_FORMAT_R8_UINT,
                                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return;
             }
-            if (water_replay_mat_.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                vk::Context::cmd_transition_image(f.cmd, water_replay_mat_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+            if (images.water_replay_mat.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                vk::Context::cmd_transition_image(recording_cmd(), images.water_replay_mat.image, VK_IMAGE_ASPECT_COLOR_BIT,
                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             }
-            transition_resource(water_replay_mat_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            transition_resource(images.water_replay_mat, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         }
         const auto depth_stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                                   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
         const auto depth_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        transition_resource(water_bg_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        transition_resource(water_bg_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, depth_stages, depth_access);
+        transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, depth_stages, depth_access);
 
         auto reflection_colors = color_atts;
-        for (auto &att : reflection_colors) {
-            att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            att.resolveMode = VK_RESOLVE_MODE_NONE;
-            att.resolveImageView = VK_NULL_HANDLE;
-        }
-        reflection_colors[0].imageView = water_bg_color_.view;
+        for (auto &att : reflection_colors) att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        reflection_colors[0].imageView = images.water_bg_color.view;
         // The GE HDR pipeline requires its material attachment. Replay masks its writes.
         if (pass_hdr) {
-            reflection_colors[1].imageView = water_replay_mat_.view;
+            reflection_colors[1].imageView = images.water_replay_mat.view;
             reflection_colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             reflection_colors[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         }
         auto reflection_depth = depth_att;
-        reflection_depth.imageView = water_bg_depth_.view;
+        reflection_depth.imageView = images.water_bg_depth.view;
         reflection_depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        reflection_depth.resolveMode = VK_RESOLVE_MODE_NONE;
-        reflection_depth.resolveImageView = VK_NULL_HANDLE;
         auto reflection_pass = ri;
+        reflection_pass.colorAttachmentCount = pass_hdr ? 2u : 1u; // replay pipelines carry no object motion
         reflection_pass.renderArea = {{0, 0}, {rw, rh}};
         reflection_pass.pColorAttachments = reflection_colors.data();
         reflection_pass.pDepthAttachment = &reflection_depth;
-        vkCmdBeginRendering(f.cmd, &reflection_pass);
+        vkCmdBeginRendering(recording_cmd(), &reflection_pass);
         VkViewport vp_refl{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
-        vkCmdSetViewport(f.cmd, 0, 1, &vp_refl);
+        vkCmdSetViewport(recording_cmd(), 0, 1, &vp_refl);
         interp_state.reset();
 
         for (auto it = first; it != blend_older_.batches.end(); ++it) {
@@ -4812,15 +4753,149 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
                 material == MaterialClass::CutoutPuddle ||
                 material == MaterialClass::WaterSparkle || material == MaterialClass::HazeIgnore ||
                 material == MaterialClass::WeatherSheet || material == MaterialClass::Fire) continue;
-            draw_recorded_batch(later, false, false, false, 0, true);
+            draw_recorded_batch(later, false, false, 0, true);
         }
-        vkCmdEndRendering(f.cmd);
-        transition_resource(water_bg_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        vkCmdEndRendering(recording_cmd());
+        transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        transition_resource(water_bg_depth_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     };
 
+    // Planar water mirror: the opaque 3D draws again, mirrored in the water plane, into a target as large as the
+    // water snapshot. The water samples it where the screen-space trace cannot see, e.g. treetops off the top of the
+    // screen when the camera looks down. The plane is the median height of the scene's open water.
+    bool planar_ready = false;
+    VkDeviceAddress planar_mirror_addr = 0;
+    const auto render_planar_reflection = [&] {
+        ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
+        // The plane's height comes from the placed water triangles on the GPU (water_plane.comp): what the screen
+        // shows, whatever space each draw's vertices were captured in.
+        planar_ranges_.clear();
+        for (const auto &rb : blend_older_.batches) {
+            if (!rb.use_gpu_raw || rb.v_count == 0 || rb.setup.through || rb.setup.target != blend_older_.shown_addr)
+                continue;
+            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (cls != MaterialClass::Water && cls != MaterialClass::ShallowWater) continue;
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) continue;
+            planar_ranges_.push_back(rb.v_offset * 2u);
+            planar_ranges_.push_back(rb.v_count * 2u);
+        }
+        if (planar_ranges_.empty()) return;
+        const float *v = interp_view.data();
+        const float ux = v[4], uy = -v[5], uz = v[6]; // world up in the +Y-down view space of ge_draw_water.frag
+        const float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
+        if (ul < 1e-4f) return;
+        const float *pr = interp_light_in.proj;
+        vk::MirrorParams mirror{};
+        mirror.proj[0] = 1.0f / std::max(std::fabs(pr[0]), 1e-4f);
+        mirror.proj[1] = 1.0f / std::max(std::fabs(pr[5]), 1e-4f);
+        mirror.proj[2] = pr[10];
+        mirror.proj[3] = pr[14];
+        mirror.depth[0] = std::fabs(interp_light_in.vz_scale);
+        mirror.depth[1] = interp_light_in.vz_center;
+        mirror.plane[0] = ux / ul;
+        mirror.plane[1] = uy / ul;
+        mirror.plane[2] = uz / ul;
+        auto msl = recording_frame().params.allocate(sizeof(mirror), 16);
+        auto rsl = recording_frame().params.allocate(planar_ranges_.size() * sizeof(std::uint32_t), 16);
+        if (!msl.ptr || !rsl.ptr) return;
+        std::memcpy(msl.ptr, &mirror, sizeof(mirror));
+        std::memcpy(rsl.ptr, planar_ranges_.data(), planar_ranges_.size() * sizeof(std::uint32_t));
+        if (!interpolator_.dispatch_water_plane(recording_cmd(), placement_slot, rsl.address,
+                                                static_cast<std::uint32_t>(planar_ranges_.size() / 2u), msl.address,
+                                                static_cast<float>(blend_older_.width),
+                                                static_cast<float>(blend_older_.height)))
+            return;
+        planar_mirror_addr = msl.address;
+
+        const auto &bg = images.water_bg_color;
+        const std::uint32_t rw = bg.width, rh = bg.height;
+        if (images.water_planar_color.image == VK_NULL_HANDLE || images.water_planar_color.width != rw ||
+            images.water_planar_color.height != rh || images.water_planar_color.format != bg.format) {
+            retire_image(images.water_planar_color);
+            if (!images.water_planar_color.create(ctx_, &descriptors_, rw, rh, bg.format,
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                                  VK_IMAGE_ASPECT_COLOR_BIT)) return;
+        }
+        if (images.water_planar_depth.image == VK_NULL_HANDLE || images.water_planar_depth.width != rw ||
+            images.water_planar_depth.height != rh) {
+            retire_image(images.water_planar_depth);
+            if (!images.water_planar_depth.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                                  VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+        }
+        if (pass_hdr) {
+            if (images.water_replay_mat.image == VK_NULL_HANDLE) return;
+            // The reflection replay wrote it just before: order the two passes' writes.
+            vk::Context::cmd_transition_image(recording_cmd(), images.water_replay_mat.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        }
+        transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        transition_resource(images.water_planar_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        auto mirror_colors = color_atts;
+        mirror_colors[0].imageView = images.water_planar_color.view;
+        mirror_colors[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mirror_colors[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mirror_colors[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        if (pass_hdr) {
+            mirror_colors[1].imageView = images.water_replay_mat.view;
+            mirror_colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            mirror_colors[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
+        auto mirror_depth = depth_att;
+        mirror_depth.imageView = images.water_planar_depth.view;
+        mirror_depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mirror_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mirror_depth.clearValue.depthStencil = {1.0f, 0u};
+        auto mirror_pass = ri;
+        mirror_pass.colorAttachmentCount = pass_hdr ? 2u : 1u; // replay pipelines carry no object motion
+        mirror_pass.renderArea = {{0, 0}, {rw, rh}};
+        mirror_pass.pColorAttachments = mirror_colors.data();
+        mirror_pass.pDepthAttachment = &mirror_depth;
+        vkCmdBeginRendering(recording_cmd(), &mirror_pass);
+        VkViewport vp_mirror{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
+        vkCmdSetViewport(recording_cmd(), 0, 1, &vp_mirror);
+        interp_state.reset();
+        for (const auto &rb : blend_older_.batches) {
+            if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr || rb.setup.through ||
+                rb.setup.self_sampled || rb.setup.soft_billboard || rb.setup.is_additive_vfx) continue;
+            const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
+            // As the reflection replay: no sky dome or other untested layers. Where the mirror is empty the water
+            // keeps its own sky fallback, which weighs the sky physically instead of as a mirror hit.
+            if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) continue;
+            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater ||
+                cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
+                cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
+                continue;
+            draw_recorded_batch(rb, false, false, 0, true, msl.address);
+        }
+        vkCmdEndRendering(recording_cmd());
+        transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        transition_resource(images.water_planar_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        planar_ready = true;
+    };
+
+    const auto finish_scene_lighting = [&] {
+        ScopedTimer timer(time_draw_cpu, draw_cpu.lighting_ns);
+        mark_pass(kGpuPostBegin);
+        const vk::LightingGpuTiming timing{
+            time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE, kGpuTimestampCount};
+        apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
+                      &interp_view, /*force_skip_aa=*/use_fsr, timing);
+        mark_pass(kGpuPostEnd);
+    };
+    bool timed_water = false;
+    const auto loop_begin = cpu_time();
     for (auto it = blend_older_.batches.begin(); it != blend_older_.batches.end(); ++it) {
         const auto &rb = *it;
         if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr) continue;
@@ -4828,7 +4903,7 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
         const bool clear = (R(kClearMode) & 1u) != 0;
 
         const auto mat_cls = static_cast<MaterialClass>(rb.setup.material_id);
-        const bool is_untex_rain_streak = !clear && lighting_.active_weather_is_rain() &&
+        const bool is_untex_rain_streak = !clear && active_lighting().active_weather_is_rain() &&
                                           !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&
                                           (((R(kBlendMode) >> 8u) & 0xFu) == 0u) &&
                                           (R(kZWriteDisable) & 1u) && rb.setup.through && rb.v_count >= 24u;
@@ -4853,53 +4928,75 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
                                       rb.setup.soft_billboard &&
                                       want_vk_effect(LiveSettings::kVkEffectSoftParticles);
         if (is_soft_particle && !interp_depth_snapped) {
-            vkCmdEndRendering(f.cmd);
+            ScopedTimer timer(time_draw_cpu, draw_cpu.soft_depth_ns);
+            vkCmdEndRendering(recording_cmd());
+            mark_pass(kGpuSoftDepthBegin);
             snapshot_soft_depth(interp_rt_);
+            mark_pass(kGpuSoftDepthEnd);
             interp_depth_snapped = true;
             color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            color_atts[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            sync_rendering_attachments(f.cmd);
-            vkCmdBeginRendering(f.cmd, &ri);
-            vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
-            vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
+            sync_rendering_attachments(recording_cmd());
+            vkCmdBeginRendering(recording_cmd(), &ri);
+            vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+            vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
             interp_state.reset();
             last_vb = VK_NULL_HANDLE;
         }
 
         VkDeviceAddress water_params_addr = 0u;
         if (is_water_surf && want_modern_water && !interp_lit) {
+            ScopedTimer timer(time_draw_cpu, draw_cpu.water_ns);
             if (!interp_water_snapped) {
-                vkCmdEndRendering(f.cmd);
+                vkCmdEndRendering(recording_cmd());
+                if (!timed_water) mark_pass(kGpuWaterBegin);
                 interp_water_snapped = snapshot_water_bg(interp_rt_, pass_hdr);
                 if (interp_water_snapped) replay_reflection_scene(it + 1);
+                if (interp_water_snapped) render_planar_reflection();
+                if (!timed_water) mark_pass(kGpuWaterEnd);
+                timed_water = true;
                 color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                color_atts[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                sync_rendering_attachments(f.cmd);
-                vkCmdBeginRendering(f.cmd, &ri);
-                vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
-                vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
+                sync_rendering_attachments(recording_cmd());
+                vkCmdBeginRendering(recording_cmd(), &ri);
+                vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+                vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
                 interp_state.reset();
                 last_vb = VK_NULL_HANDLE;
             }
             if (interp_water_snapped) {
-                if (interp_water_params_addr == 0u) {
-                    auto wslice = f.params.allocate(sizeof(vk::WaterFrameParams), 16);
+                auto &params = recording_frame().params;
+                water_params_addr = interp_water_params.in(params);
+                if (water_params_addr == 0u) {
+                    auto wslice = params.allocate(sizeof(vk::WaterFrameParams), 16);
                     if (wslice.ptr) {
                         vk::WaterFrameParams wp{};
-                        const float vp_w = static_cast<float>(std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_));
-                        const float vp_h = static_cast<float>(std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
+                        const float vp_w = use_fsr
+                            ? static_cast<float>(fsr_render_w)
+                            : static_cast<float>(std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_));
+                        const float vp_h = use_fsr
+                            ? static_cast<float>(fsr_render_h)
+                            : static_cast<float>(std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
                         const float elapsed_sec = active_visual_time_sec_;
-                        lighting_.fill_water_frame_params(wp, interp_light_in,
-                                                          have_interp_view ? interp_view.data() : nullptr,
+                        active_lighting().fill_water_frame_params(wp, interp_light_in,
+                                                          interp_view.data(),
                                                           vp_w, vp_h, elapsed_sec,
-                                                          water_bg_color_.bindless_slot, water_bg_depth_.bindless_slot);
+                                                          images.water_bg_color.bindless_slot, images.water_bg_depth.bindless_slot);
+                        if (planar_ready) {
+                            wp.planar[0] = images.water_planar_color.bindless_slot;
+                            wp.planar[1] = images.water_planar_depth.bindless_slot;
+                            wp.planar[2] = 1u;
+                            wp.planar_mirror = planar_mirror_addr;
+                        }
                         std::memcpy(wslice.ptr, &wp, sizeof(wp));
-                        interp_water_params_addr = wslice.address;
+                        interp_water_params = {&params, params.generation, wslice.address};
+                        water_params_addr = wslice.address;
                     }
                 }
-                water_params_addr = interp_water_params_addr;
             }
         }
 
@@ -4908,57 +5005,144 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
             if (!rb.setup.through) {
                 interp_saw_3d = true;
             } else if (interp_saw_3d && !interp_lit && !rb.setup.self_sampled) {
-                const bool need_boundary = pass_msaa || pass_hdr ||
-                                           (lighting_.ready() &&
+                const bool need_boundary = pass_hdr || use_fsr ||
+                                           (active_lighting().ready() &&
                                             (live_->enhanced_lighting.load(std::memory_order_relaxed) ||
-                                             aa == LiveSettings::kAaFxaa || aa == LiveSettings::kAaTaa));
+                                             aa != LiveSettings::kAaOff));
                 if (need_boundary) {
-                    vkCmdEndRendering(f.cmd);
-                    apply_post_3d(interp_rt_, interp_light_in, taa_prev_from_curr, taa_valid_reproj, false,
-                                  taa_jitter_uv, pass_hdr, interp_vlights.data(), interp_vl_count,
-                                  have_interp_view ? &interp_view : nullptr);
+                    vkCmdEndRendering(recording_cmd());
+                    finish_scene_lighting();
                     interp_lit = true;
-                    if (phase <= 0.0f) {
+                    // The killcam snapshot comes from the first lit native frame of each scene.
+                    if (killcam_native_scene_ != blend_older_.scene) {
                         capture_clean_3d_snapshot(interp_rt_);
+                        // The game copies its own shown framebuffer for the killcam; match that address.
+                        killcam_native_scene_ = blend_older_.scene;
+                        if (killcam_clean_valid_) killcam_clean_target_ = blend_older_.shown_addr;
+                        killcam_clean_native_ = killcam_clean_valid_;
                     }
-                    // Switch to 1x single-sample RGBA8 attachments for crisp 2D HUD draws!
-                    pass_msaa = false;
+                    // The 2D HUD draws into the single RGBA8 target.
                     pass_hdr = false;
+                    obj_motion_pass_ = false;
                     ri.colorAttachmentCount = 1u;
-                    color_atts[0].imageView = interp_rt_.color.view;
-                    color_atts[0].resolveMode = VK_RESOLVE_MODE_NONE;
-                    color_atts[0].resolveImageView = VK_NULL_HANDLE;
-                    depth_att.imageView = interp_rt_.depth.view;
-                    depth_att.resolveMode = VK_RESOLVE_MODE_NONE;
-                    depth_att.resolveImageView = VK_NULL_HANDLE;
-                    transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-                    transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-                    color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                    sync_rendering_attachments(f.cmd);
-                    vkCmdBeginRendering(f.cmd, &ri);
-                    vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
-                    vkCmdSetViewport(f.cmd, 0, 1, &vp_full);
+                    if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
+                                                        fsr_jx, fsr_jy, fsr_need_reset_)) {
+                        interp_upscaled = true;
+                        fsr_need_reset_ = false;
+                        active_jitter_ndc_[0] = 0.0f;
+                        active_jitter_ndc_[1] = 0.0f;
+                        active_lod_bias_ = 0.0f;
+                        transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        transition_resource(fsr_out_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        color_atts[0].imageView = fsr_out_color_.view;
+                        color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        depth_att.imageView = fsr_out_depth_.view;
+                        depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        depth_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                        ri.renderArea = {{0, 0}, {disp_w, disp_h}};
+                        vp_full = {0.0f, 0.0f,
+                                   static_cast<float>(disp_w) * static_cast<float>(blend_older_.width) / 480.0f,
+                                   static_cast<float>(disp_h) * static_cast<float>(blend_older_.height) / 272.0f,
+                                   0.0f, 1.0f};
+                    } else {
+                        color_atts[0].imageView = interp_rt_.color.view;
+                        depth_att.imageView = interp_rt_.depth.view;
+                        transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    }
+                    if (fg_frame) {
+                        fg_capture_pre_hud();
+                        // Back to drawing the HUD into the same targets.
+                        auto &hud_color = interp_upscaled ? fsr_out_color_ : interp_rt_.color;
+                        transition_resource(hud_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        if (!interp_upscaled)
+                            transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                    }
+                    sync_rendering_attachments(recording_cmd());
+                    vkCmdBeginRendering(recording_cmd(), &ri);
+                    vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+                    vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
                     interp_state.reset();
                     last_vb = VK_NULL_HANDLE;
                 }
             }
         }
 
-        draw_recorded_batch(rb, clear, is_soft_particle, pass_msaa, water_params_addr, false);
+        draw_recorded_batch(rb, clear, is_soft_particle, water_params_addr, false);
     }
 
-    vkCmdEndRendering(f.cmd);
+    vkCmdEndRendering(recording_cmd());
+    mark_pass(kGpuSceneEnd);
+    const auto loop_end = cpu_time();
+    const auto lighting_in_loop_ns = draw_cpu.lighting_ns;
+    active_jitter_ndc_[0] = 0.0f;
+    active_jitter_ndc_[1] = 0.0f;
+    active_lod_bias_ = 0.0f;
     if (interp_saw_3d && !interp_lit) {
-        apply_post_3d(interp_rt_, interp_light_in, taa_prev_from_curr, taa_valid_reproj, false, taa_jitter_uv,
-                      pass_hdr, interp_vlights.data(), interp_vl_count,
-                      have_interp_view ? &interp_view : nullptr);
+        finish_scene_lighting();
+        if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
+                                            fsr_jx, fsr_jy, fsr_need_reset_)) {
+            interp_upscaled = true;
+            fsr_need_reset_ = false;
+        }
+    }
+    if (time_gpu)
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, kGpuFrameEnd);
+    const PresentSource source{SampleKind::NativeCamera, blend_older_.scene, 0u};
+    const auto present_scene = [&](std::uint32_t slot, float uv_x, float uv_y) {
+        const auto seq = submit_sequence_;
+        const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, true, phase);
+        if (time_draw_cpu && submit_sequence_ != seq) {
+            using Us = std::chrono::duration<double, std::micro>;
+            std::fprintf(stderr,
+                         "[vk][native-placement-cpu] seq=%llu scene=%llu total_us=%.2f draws=%zu\n",
+                         static_cast<unsigned long long>(submit_sequence_),
+                         static_cast<unsigned long long>(blend_older_.scene),
+                         Us(placement_elapsed).count(), ndraws);
+            std::fprintf(stderr,
+                         "[vk][native-draw-cpu] seq=%llu scene=%llu setup_us=%.2f loop_us=%.2f "
+                         "state_us=%.2f emit_us=%.2f water_us=%.2f reflection_us=%.2f soft_depth_us=%.2f "
+                         "lighting_in_loop_us=%.2f lighting_tail_us=%.2f draws=%u through_draws=%u reflection_draws=%u\n",
+                         static_cast<unsigned long long>(submit_sequence_),
+                         static_cast<unsigned long long>(blend_older_.scene),
+                         Us(loop_begin - setup_begin).count(), Us(loop_end - loop_begin).count(),
+                         draw_cpu.state_ns / 1000.0, draw_cpu.emit_ns / 1000.0,
+                         draw_cpu.water_ns / 1000.0, draw_cpu.reflection_ns / 1000.0, draw_cpu.soft_depth_ns / 1000.0,
+                         lighting_in_loop_ns / 1000.0, (draw_cpu.lighting_ns - lighting_in_loop_ns) / 1000.0,
+                         draw_cpu.draws, draw_cpu.through_draws, draw_cpu.reflection_draws);
+        }
+        return presented;
+    };
+    if (fg_frame) {
+        // No HUD drawn: the picture before the HUD is the final one.
+        fg_capture_pre_hud();
+        if (fg_pre_captured_) {
+            fg_capture_final(interp_upscaled ? fsr_out_color_ : interp_rt_.color);
+            return fg_present_bundle(blend_older_.scene);
+        }
+    }
+    if (interp_upscaled) {
+        transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        maybe_save_vk_snapshot(fsr_out_color_, disp_w, disp_h);
+        return present_scene(fsr_out_color_.bindless_slot, 1.0f, 1.0f);
     }
     transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -4968,18 +5152,35 @@ bool VkBackend::render_interpolated_subframe(float phase, bool non_blocking) {
     maybe_save_vk_snapshot(interp_rt_.color,
                            std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_),
                            std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
-    const bool presented = show_to_swapchain(interp_rt_.color.bindless_slot, uv_x, uv_y, true, non_blocking);
-    if (presented) {
-        pacer_.on_present(std::chrono::steady_clock::now(), phase);
-    }
-    return presented;
+    return present_scene(interp_rt_.color.bindless_slot, uv_x, uv_y);
 }
 
-void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32_t pixel_format) {
+void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32_t pixel_format,
+                        std::uint64_t guest_flip) {
+    begin_list_recording();
+    if (native_lock_trace_ && native_render_worker_.joinable()) ge_lock_is_flip_ = true;
+    struct ReleaseRecording {
+        VkBackend &backend;
+        ~ReleaseRecording() { backend.end_list_recording(); }
+    } release{*this};
+    present_ready_image(std::chrono::steady_clock::now());
+    if (graphics_failed_) return;
+    pending_present_.reset();
     draw_batch();
+    const bool is_vram_addr = (address & 0x0F000000u) == 0x04000000u;
+    const std::uint32_t off = (address & 0x1FFFFFFFu) & 0x001FFFFFu;
     have_state_ = false;
     last_state_gen_ = 0;
     ++frame_number_;
+    if (frame_trace_) {
+        const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr, "[vk][scene] scene=%llu guest_flip=%llu host_us=%lld\n",
+                     static_cast<unsigned long long>(frame_number_), static_cast<unsigned long long>(guest_flip),
+                     static_cast<long long>(host_us));
+    }
+    active_visual_time_sec_ = static_cast<float>(frame_number_) / 30.0f;
+    active_render_seq_ = pacer_.render_seq_id();
 
     // Publish quest HUD detection for Better Sharpness, Gathering Assistance, and Hunting Horn Songs.
     live_->quest_hud.store(quest_hud_this_flip_, std::memory_order_relaxed);
@@ -4988,42 +5189,39 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     const float wide = live_->wide_aspect.load(std::memory_order_relaxed);
     frame_stretch_ = wide > 0.0f ? (wide / (480.0f / 272.0f)) : 1.0f;
 
-    const bool is_vram_addr = (address & 0x0F000000u) == 0x04000000u;
-    const std::uint32_t off = (address & 0x1FFFFFFFu) & 0x001FFFFFu;
     if (is_vram_addr && off != shown_addrs_[0]) {
         shown_addrs_[1] = shown_addrs_[0];
         shown_addrs_[0] = off;
     }
     auto it = is_vram_addr ? targets_.find(off) : targets_.end();
     bool have_gpu_frame = (it != targets_.end() && it->second.color.image != VK_NULL_HANDLE && it->second.last_draw + 4 >= frame_number_);
-    const bool main_rt_was_skipped = (pacer_.decoupled() && interp_can_blend_);
     if (have_gpu_frame) {
         RenderTarget &rt = it->second;
-        if (frame_had_3d_ && !lit_3d_this_frame_ && !main_rt_was_skipped) {
+        if (frame_had_3d_ && !lit_3d_this_frame_) {
             const bool had_hdr = main_hdr_started_;
             end_render_pass();
             std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
             const std::uint32_t vl_count = has_cur_view_mat_
                                                ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                : 0u;
-            apply_post_3d(rt, cur_light_in_, nullptr, false, false, main_taa_jitter_uv_, had_hdr,
-                          vlights.data(), vl_count);
+            apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count);
             lit_3d_this_frame_ = true;
         }
-        if (frame_had_3d_ && !captured_clean_3d_) {
-            capture_clean_3d_snapshot(rt);
-        }
-        ensure_recording();
+        if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
         end_render_pass();
         copy_shown_to_vram(&rt);
-        transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        const float uv_x = std::min(1.0f, 480.0f / static_cast<float>(rt.width));
-        const float uv_y = std::min(1.0f, 272.0f / static_cast<float>(rt.height));
-        last_shown_slot_ = rt.color.bindless_slot;
-        last_shown_uv_[0] = uv_x;
-        last_shown_uv_[1] = uv_y;
-        last_shown_linear_ = true;
+        if (rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            ensure_recording();
+            transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
+        if (rt.color.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            last_shown_slot_ = rt.color.bindless_slot;
+            last_shown_scene_ = rt.content_scene;
+            last_shown_uv_[0] = std::min(1.0f, 480.0f / static_cast<float>(rt.width));
+            last_shown_uv_[1] = std::min(1.0f, 272.0f / static_cast<float>(rt.height));
+            last_shown_linear_ = true;
+        }
     } else {
         copy_shown_to_vram(nullptr);
         // CPU-drawn screen (boot logos, PSMF intro videos in VRAM 0x04xxxxxx OR main RAM 0x08xxxxxx).
@@ -5046,6 +5244,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         }
         if (upload_texture_2d(cpu_display_tex_, 480u, 272u, decode_buf_.data())) {
             last_shown_slot_ = cpu_display_tex_.bindless_slot;
+            last_shown_scene_ = frame_number_;
             last_shown_uv_[0] = 1.0f;
             last_shown_uv_[1] = 1.0f;
             last_shown_linear_ = true;
@@ -5053,28 +5252,23 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     }
 
     const auto now = std::chrono::steady_clock::now();
-    if (flip_time_.time_since_epoch().count() != 0) {
-        const auto dt = now - flip_time_;
-        if (dt >= std::chrono::milliseconds(16) && dt <= std::chrono::milliseconds(60)) {
-            // EMA-smoothed flip period eliminates OS wakeup jitter from subframe cadence.
-            const auto prev_us = std::chrono::duration_cast<std::chrono::microseconds>(flip_period_).count();
-            const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(dt).count();
-            const auto ema_us = (prev_us * 85 + dt_us * 15) / 100;
-            flip_period_ = std::chrono::microseconds(std::clamp<long long>(ema_us, 16000, 50000));
-        }
-    }
-    flip_time_ = now;
+    const PresentSource shown_source{
+        last_shown_scene_ == frame_number_ ? SampleKind::Guest : SampleKind::Repeat, last_shown_scene_};
 
-    if (pacer_.decoupled()) {
+    if (native_camera_capture_) {
+        cur_snap_.scene = frame_number_;
         cur_snap_.shown_addr = off;
         std::swap(cur_snap_.shadow_verts, cur_shadow_verts_);
         std::swap(cur_snap_.shadow_batches, cur_shadow_batches_);
+        std::swap(cur_snap_.shadow_sources, cur_shadow_sources_);
         std::swap(cur_snap_.rt_static_verts, cur_rt_static_verts_);
         std::swap(cur_snap_.rt_static_batches, cur_rt_static_batches_);
         std::swap(cur_snap_.rt_dyn_verts, cur_rt_dyn_verts_);
         cur_snap_.view_mat = cur_view_mat_;
         cur_snap_.has_view_mat = has_cur_view_mat_;
         cur_snap_.light_in = cur_light_in_;
+        // Native frames replace view_rot with the sampled camera: fix light 0 in the world with this frame's own.
+        vk::to_world_light0(cur_snap_.light_in);
         cur_snap_.vfx_lights = cur_vfx_lights_;
         cur_shadow_verts_.clear();
         cur_shadow_batches_.clear();
@@ -5088,244 +5282,159 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             cur_snap_.height = it->second.height;
         }
         interpolation::mark_eligible(cur_snap_.summaries, off);
-        const bool was_blending = interp_can_blend_ && last_cam_motion_.valid;
-        prev_cam_motion_ = last_cam_motion_;
-        has_prev_cam_ = was_blending;
-        interp_can_blend_ = false;
-        if (have_newer_snap_) {
-            // Rotate snapshots in-place via swap + clear to retain multi-MB vector capacities (zero heap churn).
-            std::swap(blend_older_, blend_newer_);
-            std::swap(blend_newer_, cur_snap_);
-            cur_snap_.clear();
-            cur_raw_batch_start_ = 0;
-
-            raw_old_slot_ = raw_new_slot_;
-            raw_new_slot_ = -1;
-            if (!blend_newer_.raw_verts.empty()) {
-                ScopedTimer up_scope(prof_.enabled, prof_.up_raw_ns);
-                const int slot = pick_ready_raw_slot(raw_old_slot_, -1);
-                if (slot >= 0 && upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts, true)) {
-                    raw_new_slot_ = slot;
-                    raw_next_slot_ = (slot + 1) % 3;
-                }
-            }
-
-            if (have_gpu_frame && !blend_older_.unblendable && !blend_newer_.unblendable &&
-                !blend_older_.raw_verts.empty() && interpolator_.ready()) {
-                interpolation::CutThresholds thr{};
-                const auto mt0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                last_matching_ = interpolator_.matcher().match(blend_older_.summaries, blend_newer_.summaries, thr);
-                if (prof_.enabled) {
-                    prof_.match_ns += static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - mt0).count());
-                }
-                if (last_matching_.cut == nullptr) {
-                    last_cam_motion_ = last_matching_.camera_found ? interpolation::rigid_motion(last_matching_.camera)
-                                                                   : interpolation::RigidMotion{};
-                    bool ok_old = (raw_old_slot_ >= 0 && raw_ring_[raw_old_slot_].buf != VK_NULL_HANDLE);
-                    if (!ok_old) {
-                        ScopedTimer up_scope(prof_.enabled, prof_.up_raw_ns);
-                        const int slot = pick_ready_raw_slot(raw_new_slot_, -1);
-                        if (slot >= 0 && upload_snap_raw(raw_ring_[slot], blend_older_.raw_verts, true)) {
-                            raw_old_slot_ = slot;
-                            raw_next_slot_ = (slot + 1) % 3;
-                            ok_old = true;
-                        }
-                    }
-                    if (prof_.enabled) {
-                        prof_.raw_verts += blend_older_.raw_verts.size();
-                        prof_.flat_verts += blend_older_.flat_verts.size();
-                    }
-                    interp_can_blend_ = ok_old;
-                    if (interp_can_blend_) {
-                        prepare_interp_draws();
-                    }
-                } else {
-                    interpolator_.matcher().forget_motion();
-                    has_prev_cam_ = false;
-                    lighting_.reset_taa_history();
-                    taa_have_prev_ = false;
-                }
-            } else {
-                interpolator_.matcher().forget_motion();
-                has_prev_cam_ = false;
-                lighting_.reset_taa_history();
-                taa_have_prev_ = false;
-            }
-        } else {
-            std::swap(blend_newer_, cur_snap_);
-            cur_snap_.clear();
-            cur_raw_batch_start_ = 0;
-            raw_old_slot_ = -1;
-            raw_new_slot_ = -1;
-            if (!blend_newer_.raw_verts.empty()) {
-                const int slot = raw_next_slot_;
-                raw_next_slot_ = (raw_next_slot_ + 1) % 3;
-                if (upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts)) {
-                    raw_new_slot_ = slot;
-                }
-            }
-            have_newer_snap_ = true;
-        }
-        if (pacer_.presents_in_tick() >= 2u) ++pace_multi_tick_count_;
-        pacer_.on_sim_tick(now, interp_can_blend_);
-        ++pace_sim_ticks_;
-
-        // Monotonic forward motion: present t = 0.0 now if GPU/swapchain are ready (non-blocking so a
-        // GPU/swapchain stall NEVER slows the 30 Hz gameplay thread!), then tick() synthesizes continuous
-        // alpha in (0.0, 1.0] at the target FPS or uncapped host rate.
-        const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
-                                  (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
-        if (interp_can_blend_) {
-            render_interpolated_subframe(0.0f, true);
-        } else if (stall_active) {
-            ++pace_stall_skips_;
-        } else if (main_rt_was_skipped && interp_rt_.color.bindless_slot != 0u) {
-            // main_rt was skipped during draw_batch() while decoupled pacing was active, so its pixels are stale
-            // from before the last cut (e.g. quest HUD before QUEST CLEAR/RETIRE). Hold the latest fresh
-            // interp_rt_ for this 1 transition frame; the next frame renders main_rt cleanly.
-            const float iuv_x = std::min(1.0f, 480.0f / static_cast<float>(std::max(interp_rt_.width, 1u)));
-            const float iuv_y = std::min(1.0f, 272.0f / static_cast<float>(std::max(interp_rt_.height, 1u)));
-            if (show_to_swapchain(interp_rt_.color.bindless_slot, iuv_x, iuv_y, true, true)) {
-                pacer_.on_present(now, 1.0f);
-            }
-        } else {
-            // If lighting on main_rt was skipped assuming frame-gen would present interp_rt_,
-            // run it now before falling back to main_rt on a camera cut (prevents 1-frame unlit flash).
-            if (have_gpu_frame && frame_had_3d_ && !lit_3d_this_frame_ && it != targets_.end()) {
-                const bool had_hdr = main_hdr_started_;
-                end_render_pass();
-                std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
-                const std::uint32_t vl_count = has_cur_view_mat_
-                                                   ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
-                                                   : 0u;
-                apply_post_3d(it->second, cur_light_in_, nullptr, false, true, main_taa_jitter_uv_, had_hdr,
-                              vlights.data(), vl_count);
-                transition_resource(it->second.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                lit_3d_this_frame_ = true;
-            }
-            if (it != targets_.end()) {
-                maybe_save_vk_snapshot(it->second.color,
-                                       std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                       std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
-            }
-            if (show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_, true)) {
-                pacer_.on_present(now, 1.0f);
-            }
-        }
-        interp_active_ = true;
+    }
+    const bool vote_before_native = native_lighting_ && native_camera_capture_;
+    if (vote_before_native) lighting_.end_frame_zone_vote();
+    pacer_.on_sim_tick(now, false);
+    ++pace_sim_ticks_;
+    if (native_camera_capture_ && have_gpu_frame && frame_had_3d_) {
+        publish_native_scene(guest_flip, now);
     } else {
-        pacer_.on_sim_tick(now, false);
-        ++pace_sim_ticks_;
-        const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
-                                  (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
-        if (stall_active) {
-            ++pace_stall_skips_;
-        } else {
-            if (it != targets_.end()) {
-                maybe_save_vk_snapshot(it->second.color,
-                                       std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                       std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
-            }
-            if (show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
-                                  test_render_stall_ms_ > 0)) {
-                pacer_.on_present(now, 1.0f);
-            }
+        discard_native_scene();
+    }
+    if (native_camera_capture_) {
+        cur_snap_.clear();
+        cur_raw_batch_start_ = 0;
+    }
+    const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
+                              (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
+    if (stall_active) {
+        ++pace_stall_skips_;
+    } else if (native_scene_pending_) {
+        // The consumer activates the scene on its next render opportunity.
+    } else {
+        if (it != targets_.end()) {
+            maybe_save_vk_snapshot(it->second.color,
+                                   std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
+                                   std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
         }
+        present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_, shown_source);
     }
 
+
+    submit_recorded_without_present();
     last_menu_draw_ = now;
     if (frame_had_3d_) {
         last_light_in_ = cur_light_in_;
     } else {
         // Loading screen / area transition (e.g. Swamp Area 5 -> Area 6): reset static ground-mist floor!
         lighting_.reset_froxel_history();
+        if (native_lighting_) native_lighting_->reset_display_history();
+        native_shadows_.area = 0u;
     }
     cur_vfx_lights_.clear();
     cur_shadow_verts_.clear();
     cur_shadow_batches_.clear();
+    cur_shadow_sources_.clear();
     cur_rt_static_verts_.clear();
     cur_rt_static_batches_.clear();
     cur_rt_dyn_verts_.clear();
     cur_shadow_batch_start_ = 0u;
     cur_rt_static_batch_start_ = 0u;
     has_cur_view_mat_ = false;
-    lighting_.end_frame_zone_vote();
-    {
-        static const bool s_wtrace = [] {
-            const char *v = std::getenv("MHF_VK_TRACE_WATER");
-            return v != nullptr && v[0] == '1';
-        }();
-        static const bool s_highlight_cave_layer = [] {
-            const char *v = std::getenv("MHF_VK_HIGHLIGHT_CAVE_LAYER");
-            return v != nullptr && v[0] == '1';
-        }();
-        wtrace_.enabled = s_wtrace;
-        wtrace_.highlight_cave_layer = s_highlight_cave_layer;
-        if (s_wtrace || s_highlight_cave_layer) {
-            const int z = lighting_.active_zone();
-            unsigned area = 0;
-            {
-                std::lock_guard<std::mutex> lock(live_->semantic_mutex);
-                if (live_->scene_camera.valid) area = live_->scene_camera.ground_area;
-            }
-            if (z != wtrace_.last_zone || area != wtrace_.game_area) {
-                wtrace_.last_zone = z;
-                wtrace_.game_area = area;
-                wtrace_.stable_frames = 0;
-                wtrace_.frames_left = 0;
-            } else if (z >= 0 || area != 0u) {
-                ++wtrace_.stable_frames;
-                if (wtrace_.stable_frames == 45 || (area != 0u && wtrace_.stable_frames == 240)) {
-                    wtrace_.frames_left = 2; // 2 consecutive frames to observe UV scrolling!
-                }
-            }
-            wtrace_.active_frame = s_wtrace && wtrace_.frames_left > 0;
-            if (wtrace_.frames_left > 0) --wtrace_.frames_left;
-            wtrace_.batch_idx = 0;
-            wtrace_.reset_batch();
-        }
-    }
-    frame_had_3d_ = false;
-    captured_clean_3d_ = false;
-    lit_3d_this_frame_ = false;
-    main_depth_snapped_ = false;
-    main_water_snapped_ = false;
-    main_water_params_addr_ = 0u;
-    main_msaa_started_ = false;
-    main_hdr_started_ = false;
-    main_backdrop_target_ = UINT32_MAX;
-    main_3d_finished_ = false;
-    main_taa_jitter_set_ = false;
+    if (!vote_before_native) lighting_.end_frame_zone_vote();
+    reset_main_raster_state();
     cur_light_in_ = vk::LightingFrameInput{};
     frame_tex_cache_.clear();
     if ((frame_number_ % 60u) == 0u) {
-        const std::uint64_t margin = pacer_.decoupled() ? 24u : 7u;
-        if (pack_streamer_.trim_vram(ctx_, descriptors_, ctx_.graphics_timeline_value + margin, frame_number_)) {
+        if (pack_streamer_.trim_vram(ctx_, descriptors_, ctx_.graphics_timeline_value + 7u, frame_number_,
+                                     leased_scene_textures())) {
             pack_cache_.clear();
         }
     }
     apply_live_scale();
     apply_live_fps();
+    native_camera_capture_ = native_camera_probe_ &&
+                             (native_retain_scene_ || pacer_.fps_limit() == 0);
 
     if (pace_trace_ && pace_sim_ticks_ >= 30u) {
         const auto pnow = std::chrono::steady_clock::now();
         const double sec = std::chrono::duration<double>(pnow - pace_window_start_).count();
+        auto &gaps = pace_gaps_us_;
+        const auto gap_at = [&gaps](double q) -> std::uint32_t {
+            if (gaps.empty()) return 0u;
+            const auto nth = gaps.begin() + static_cast<std::ptrdiff_t>(q * static_cast<double>(gaps.size() - 1u));
+            std::nth_element(gaps.begin(), nth, gaps.end());
+            return *nth;
+        };
+        // Share of intervals within 0.8 ms of one or two 59.94 Hz refreshes: a sign of vsync-locked cadence.
+        const auto locked = std::count_if(gaps.begin(), gaps.end(), [](std::uint32_t gap) {
+            return (gap > 15883u && gap < 17483u) || (gap > 32567u && gap < 34167u);
+        });
+        const double harmonic = gaps.empty() ? 0.0 : static_cast<double>(locked) / static_cast<double>(gaps.size());
+        auto &scan = pace_scanout_gaps_us_;
+        const auto scan_at = [&scan](double q) -> std::uint32_t {
+            if (scan.empty()) return 0u;
+            const auto nth = scan.begin() + static_cast<std::ptrdiff_t>(q * static_cast<double>(scan.size() - 1u));
+            std::nth_element(scan.begin(), nth, scan.end());
+            return *nth;
+        };
+        const auto abs_p95 = [](std::vector<std::int32_t> &v) -> std::uint32_t {
+            if (v.empty()) return 0u;
+            const auto mid = v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2u);
+            std::nth_element(v.begin(), mid, v.end());
+            const auto median = *mid;
+            for (auto &x : v) x = std::abs(x - median);
+            const auto nth = v.begin() + static_cast<std::ptrdiff_t>(0.95 * static_cast<double>(v.size() - 1u));
+            std::nth_element(v.begin(), nth, v.end());
+            return static_cast<std::uint32_t>(*nth);
+        };
+        // Spread (p95 distance from the median) of display minus content time.
+        const auto content_spread = abs_p95(pace_content_us_);
+        const char *fallback = nullptr;
+        unsigned fallback_count = 0;
+        for (const auto &[name, count] : pace_fallbacks_) {
+            if (name && count > fallback_count) {
+                fallback = name;
+                fallback_count = count;
+            }
+        }
         std::fprintf(stderr,
-                     "[vk][pace] simFPS=%.2f presentFPS=%.2f simTicks=%llu presents=%llu multiTicks=%llu stallSkips=%llu target=%d\n",
+                     "[vk][pace] guestSceneFPS=%.2f queuedFPS=%.2f guestScenes=%llu presents=%llu "
+                     "stallSkips=%llu taggedDraws=%llu target=%d frame_gen=%d guest_presents=%u native_presents=%u "
+                     "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u "
+                     "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu "
+                     "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
+                     "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
+                     "content_spread_us=%u display_latency_us=%lld "
+                     "wait_shared=%u wait_native=%u wait_other=%u guest_gpu_ms=%.1f "
+                     "pair_eligible=%u pair_matched=%u pair_vertex=%u pair_late=%u\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
                      static_cast<unsigned long long>(pace_presents_),
-                     static_cast<unsigned long long>(pace_multi_tick_count_),
                      static_cast<unsigned long long>(pace_stall_skips_),
-                     pacer_.target_fps());
+                     static_cast<unsigned long long>(pace_tagged_draws_),
+                     pacer_.fps_limit(), native_fg_,
+                     pace_samples_[static_cast<std::size_t>(SampleKind::Guest)],
+                     pace_samples_[static_cast<std::size_t>(SampleKind::Native)],
+                     pace_samples_[static_cast<std::size_t>(SampleKind::NativeCamera)],
+                     pace_samples_[static_cast<std::size_t>(SampleKind::Interpolated)],
+                     pace_samples_[static_cast<std::size_t>(SampleKind::Repeat)],
+                     pace_samples_[static_cast<std::size_t>(SampleKind::Overlay)],
+                     pace_acquire_retries_, pace_present_retries_,
+                     pace_raw_bytes_, pace_flat_bytes_, pace_area_,
+                     gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
+                     scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
+                     content_spread, static_cast<long long>(native_display_latency_ns_ / 1000),
+                     pace_wait_shared_, pace_wait_native_, pace_wait_other_, guest_gpu_ms_,
+                     pace_pair_eligible_, pace_pair_matched_, pace_pair_vertex_, pace_pair_late_);
+        pace_pair_eligible_ = pace_pair_matched_ = pace_pair_vertex_ = pace_pair_late_ = 0;
+        guest_gpu_ms_ = 0.0;
+        pace_wait_shared_ = pace_wait_native_ = pace_wait_other_ = 0;
+        pace_content_us_.clear();
+        pace_unlit_guest_ = 0;
         std::fflush(stderr);
+        pace_gaps_us_.clear();
+        pace_scanout_gaps_us_.clear();
+        pace_fallbacks_.fill({});
         pace_sim_ticks_ = 0;
         pace_presents_ = 0;
         pace_stall_skips_ = 0;
-        pace_multi_tick_count_ = 0;
+        pace_tagged_draws_ = 0;
+        pace_samples_.fill(0);
+        pace_acquire_retries_ = pace_present_retries_ = 0;
+        pace_raw_bytes_ = pace_flat_bytes_ = 0;
         pace_window_start_ = pnow;
     }
 
@@ -5390,45 +5499,156 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
 }
 
 std::optional<std::chrono::steady_clock::time_point> VkBackend::next_wakeup() const {
-    if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0) {
+    if (!native_render_worker_.joinable()) return display_wakeup();
+    std::unique_lock lock(render_access_mutex_, std::try_to_lock);
+    if (!lock) return std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+    return native_worker_has_scene() ? std::nullopt : display_wakeup();
+}
+
+std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup(const char **wait_reason) const {
+    auto wake = display_wakeup_for(wait_reason, false);
+    if (submitted_image_ && fg_render_ahead()) {
+        const char *ahead_reason = nullptr;
+        if (const auto ahead = display_wakeup_for(&ahead_reason, true); ahead && (!wake || *ahead < *wake)) {
+            if (wait_reason) *wait_reason = ahead_reason;
+            wake = ahead;
+        }
+    }
+    return wake;
+}
+
+std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_for(const char **wait_reason,
+                                                                                   bool render_ahead) const {
+    const auto reason = [wait_reason](const char *value) {
+        if (wait_reason) *wait_reason = value;
+    };
+    if (graphics_failed_ || live_->window_pixels.load(std::memory_order_relaxed) == 0u) {
+        reason("inactive");
         return std::nullopt;
     }
     const auto now = std::chrono::steady_clock::now();
     if (test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0) {
         const auto stall_end = last_present_wall_ + std::chrono::milliseconds(test_render_stall_ms_);
         if (now < stall_end) {
+            reason("test_stall");
             return stall_end;
         }
     }
-    if (auto due = pacer_.next_wakeup(now, interp_active_, gpu_frame_slot_ready())) {
-        return due;
+    if (!render_ahead && !submitted_image_ && !fg_queue_.empty()) {
+        reason("frame_gen");
+        return now;
+    }
+    if (render_ahead) {
+        // Only the native render can run beside a pending present.
+        if (!native_scene_pending_ && !native_camera_window_) return std::nullopt;
+    } else if (submitted_image_) {
+        if (submitted_image_->queued_to_worker) {
+            reason("present_return");
+            std::lock_guard lock(present_worker_mutex_);
+            return present_completion_ ? now : now + std::chrono::microseconds(500);
+        }
+        if (submitted_image_->ready && fg_display_paced()) {
+            // Held back by the FIFO backlog: the next refresh frees it.
+            reason("present_deadline");
+            return now + std::chrono::microseconds(300);
+        }
+        if (submitted_image_->ready || may_queue_native_present_early()) {
+            reason("present_deadline");
+            return submitted_image_->fg_spacing.count() >= 0
+                       ? fg_present_at_ + submitted_image_->fg_spacing
+                       : pacer_.present_deadline(now);
+        }
+        reason("present_gpu");
+        return now + std::chrono::microseconds(500);
+    }
+    if (pending_present_) {
+        const auto slot_ready = gpu_frame_slot_ready() ? now : now + std::chrono::microseconds(500);
+        return std::max(slot_ready, present_retry_);
+    }
+    if (now < native_test_deadline_ &&
+        (native_scene_pending_ || (native_camera_window_ && now < native_camera_window_->expires))) {
+        reason("native_deadline");
+        return native_test_deadline_;
+    }
+    if (native_scene_pending_) {
+        const int active_slot = native_camera_window_ ? raw_old_slot_ : -1;
+        const bool can_render = native_camera_window_ && now < native_camera_window_->expires;
+        const bool ready = gpu_frame_slot_ready(true) &&
+                           (can_render || native_render_worker_.joinable() ||
+                            pick_ready_raw_slot(active_slot, -1) >= 0);
+        reason(ready || present_retry_ > now + std::chrono::microseconds(500) ? "present_retry" : "gpu_reuse");
+        return std::max(ready ? now : now + std::chrono::microseconds(500), present_retry_);
+    }
+    if (native_camera_window_) {
+        const auto &window = *native_camera_window_;
+        if (now < window.expires) {
+            const auto slot_ready = gpu_frame_slot_ready(true) ? now : now + std::chrono::microseconds(500);
+            reason(slot_ready == now || present_retry_ > slot_ready ? "present_retry" : "gpu_reuse");
+            return std::min(window.expires, std::max(slot_ready, present_retry_));
+        }
+        return now;
     }
     if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
-        return last_menu_draw_ + std::chrono::milliseconds(16);
+        return std::max({last_menu_draw_ + std::chrono::milliseconds(16), present_retry_, pacer_.present_deadline(now)});
     }
     return std::nullopt;
 }
 
 void VkBackend::tick() {
-    if ((SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0) {
-        interp_active_ = false;
-        return;
+    if (native_render_worker_.joinable()) {
+        std::unique_lock lock(render_access_mutex_, std::try_to_lock);
+        if (lock && !native_worker_has_scene()) service_display();
+    } else {
+        service_display();
     }
+}
+
+void VkBackend::service_display(bool native_only) {
+    if (live_->window_pixels.load(std::memory_order_relaxed) == 0u) return;
     const auto now = std::chrono::steady_clock::now();
-    if (pacer_.should_present(now, interp_active_, gpu_frame_slot_ready(), false)) {
-        const float phase = pacer_.compute_alpha(now);
-        if (render_interpolated_subframe(phase, true)) {
-            last_menu_draw_ = now;
-        }
+    present_ready_image(now);
+    if (graphics_failed_ || (submitted_image_ && !fg_render_ahead()) || fg_backlogged()) return;
+    if (pending_present_) {
+        if (submitted_image_ || !fg_queue_.empty()) return;
+        const auto pending = *pending_present_;
+        present_ordinary(pending.slot, pending.uv_x, pending.uv_y, pending.linear, pending.source);
         return;
     }
+    if (now < native_test_deadline_ &&
+        (native_scene_pending_ || (native_camera_window_ && now < native_camera_window_->expires))) return;
+    if (native_scene_pending_) {
+        if (now >= present_retry_ && gpu_frame_slot_ready(true) && activate_native_scene()) {
+            render_native_camera(std::chrono::steady_clock::now());
+            return;
+        }
+        if (!native_camera_window_) return;
+    }
+    if (native_camera_window_) {
+        if (now < native_camera_window_->expires) {
+            render_native_camera(now);
+            return;
+        }
+        const bool needs_fallback = native_camera_window_->last_phase < 0.0f;
+        native_camera_window_.reset();
+        native_test_deadline_ = {};
+        if (!native_scene_pending_ && needs_fallback && last_shown_slot_ != 0) {
+            present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
+                             {SampleKind::Guest, last_shown_scene_});
+            return;
+        }
+    }
+    if (native_scene_pending_ || submitted_image_ || !fg_queue_.empty()) return;
+    if (native_only) return;
     if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
-        show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_, true);
+        show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
+                          {SampleKind::Overlay, last_shown_scene_}, true, std::nullopt);
         last_menu_draw_ = now;
     }
 }
 
-} // namespace
+} // namespace vkimpl
+
+using vkimpl::VkBackend;
 
 std::unique_ptr<gpu::Backend> make_vk_backend(SDL_Window *window, int scale, psprecomp::GuestMemory &memory,
                                               bool smooth_textures, OverlayImage *overlay, int target_fps,

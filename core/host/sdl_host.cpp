@@ -80,20 +80,8 @@ bool SdlHost::open(const HostOptions &options) {
     // Debugging: MHF_WINDOW_HIDDEN=1 keeps the window hidden (unattended runs that dump what it shows).
     const bool hidden = options.hidden || std::getenv("MHF_WINDOW_HIDDEN") != nullptr;
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | (hidden ? SDL_WINDOW_HIDDEN : 0);
-    const GraphicsApi api = (options.graphics_api != GraphicsApi::Software)
-                                ? options.graphics_api
-                                : (options.opengl ? GraphicsApi::OpenGL : GraphicsApi::Software);
-    if (api == GraphicsApi::OpenGL || api == GraphicsApi::Vulkan) {
-        if (api == GraphicsApi::OpenGL) {
-            flags |= SDL_WINDOW_OPENGL;
-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-            SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-            SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
-        } else {
-            flags |= SDL_WINDOW_VULKAN;
-        }
+    if (options.graphics_api == GraphicsApi::Vulkan) {
+        flags |= SDL_WINDOW_VULKAN;
         // Debugging: MHF_WINDOW_SIZE=<width>x<height> opens the window at that size (a wide window, say, to see the
         // widescreen setting without a wide screen).
         int width = options.width * options.scale, height = options.height * options.scale;
@@ -325,6 +313,11 @@ void *SdlHost::window_handle() const { return impl_->window; }
 void SdlHost::toggle_fullscreen() {
     if (impl_->window == nullptr) return;
     const bool full = (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0;
+    // Some Wayland compositors (Gamescope) keep the window's size in fullscreen: ask for the display's size.
+    if (!full) {
+        if (const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(impl_->window)))
+            SDL_SetWindowSize(impl_->window, mode->w, mode->h);
+    }
     SDL_SetWindowFullscreen(impl_->window, !full);
 }
 
@@ -385,6 +378,8 @@ GamepadState SdlHost::input() const {
         s.start |= pad_pressed(g, p.buttons[6]);
         s.select |= pad_pressed(g, p.buttons[7]);
         s.guide |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_GUIDE);
+        s.mark |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_LEFT_STICK) &&
+                  SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
         s.up |= pad_pressed(g, p.buttons[8]);
         s.down |= pad_pressed(g, p.buttons[9]);
         s.left |= pad_pressed(g, p.buttons[10]);

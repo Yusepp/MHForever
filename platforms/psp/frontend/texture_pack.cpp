@@ -244,16 +244,6 @@ std::uint32_t quick_hash(const std::uint8_t *p, std::uint32_t size, bool aligned
     return check;
 }
 
-std::vector<std::string> games_of(const fs::path &ini_path) {
-    Ini ini;
-    std::vector<std::string> games;
-    if (!read_ini(ini_path, ini)) return games;
-    if (const auto *s = ini.section("games")) {
-        for (const auto &[k, v] : *s) games.push_back(k);
-    }
-    return games;
-}
-
 fs::path Pack::locate(const fs::path &chosen, const std::string &game_id) {
     std::error_code ec;
     const auto has_ini = [&](const fs::path &dir) {

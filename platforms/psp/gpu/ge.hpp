@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 // PSP Graphics Engine: display-list processor and software renderer (docs/05-runtime-hle.md §6).
 //
 // The software renderer is the reference implementation: it draws straight into guest VRAM, so every framebuffer
@@ -52,7 +54,8 @@ public:
         bool stalled{};
     };
     // Executes commands from `pc` until END or until `stall` (0 = none) is reached.
-    ListResult run(std::uint32_t pc, std::uint32_t stall, const ListEvent &on_event);
+    ListResult run(std::uint32_t pc, std::uint32_t stall, const ListEvent &on_event,
+                   std::span<const DrawCommandTag> tags = {});
 
     // Statistics for logs and tests.
     struct Stats {
@@ -63,6 +66,8 @@ public:
     };
     [[nodiscard]] const Stats &stats() const noexcept { return stats_; }
     [[nodiscard]] std::uint32_t reg(std::uint32_t cmd) const noexcept { return regs_[cmd & 0xFF]; }
+    [[nodiscard]] std::uint32_t list_segment_address() const noexcept { return layers_start_; }
+    [[nodiscard]] std::uint32_t command_address() const noexcept { return command_address_; }
 
     // Hardware drawing: with a backend installed, rasterization goes there instead of guest VRAM.
     void set_backend(Backend *backend) noexcept { backend_ = backend; }
@@ -94,7 +99,6 @@ public:
     // The current camera, for backends that place vertices again (frame interpolation).
     [[nodiscard]] const Matrix43 &world_matrix() const noexcept { return world_; }
     [[nodiscard]] const Matrix43 &view_matrix() const noexcept { return view_; }
-    [[nodiscard]] const Matrix44 &proj_matrix() const noexcept { return proj_; }
     // Incremented whenever the view or projection matrix, the viewport or the screen offset is written.
     [[nodiscard]] std::uint64_t camera_generation() const noexcept { return camera_generation_; }
     // Incremented whenever any GE register or CLUT changes (O(1) fast-path for hardware backends).
@@ -118,7 +122,6 @@ private:
         bool has_normal{};
     };
     [[nodiscard]] DecodedVertex decode_vertex(std::uint32_t address, const VertexLayout &layout) const;
-    [[nodiscard]] std::uint32_t vertex_size() const;
     [[nodiscard]] Vertex transform(const DecodedVertex &in) const;
     void light(const float world_pos[3], const float world_normal[3], Vertex &out, const DecodedVertex &in) const;
     // Lighting's values that do not change within a draw (registers are only written between draws), worked out once
@@ -169,6 +172,19 @@ private:
 
 
     Backend *backend_{};
+    bool backend_list_access_{};
+    bool backend_decode_yield_{};
+    unsigned backend_decode_vertices_{};
+    unsigned backend_decode_max_draw_{};
+    unsigned backend_decode_candidates_{};
+    unsigned backend_decode_yields_{};
+    std::uint64_t backend_unlocked_decode_us_{};
+    void begin_backend_list() {
+        if (!backend_list_access_) {
+            backend_->begin_list_recording();
+            backend_list_access_ = true;
+        }
+    }
     std::uint64_t clut_generation_{};
     std::uint32_t clut_last_bytes_{}, clut_max_bytes_{};
     std::uint64_t camera_generation_{};
@@ -220,8 +236,13 @@ private:
     std::array<float, 8> morph_{1, 0, 0, 0, 0, 0, 0, 0};
     std::uint32_t base_{}, offset_{};
     std::uint32_t layers_start_{}, layers_end_{}, layer_{DrawInfo::kNoLayer}; // the list's table of layers (see run)
+    std::uint32_t command_address_{};
     static constexpr std::uint32_t kMaxLayers = 256u;
     std::vector<std::uint32_t> call_stack_;
+    std::span<const DrawCommandTag> command_tags_;
+    std::vector<std::uint64_t> call_tags_;
+    std::uint64_t active_draw_tag_{};
+    [[nodiscard]] std::uint64_t draw_tag_at(std::uint32_t pc) const;
     std::array<std::uint32_t, 256> clut_{};
     std::vector<Vertex> verts_; // draw_primitive's vertices, kept between draws so that a draw allocates nothing
     std::uint64_t state_generation_{1};

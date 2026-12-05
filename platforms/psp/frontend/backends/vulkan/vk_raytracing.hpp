@@ -43,7 +43,9 @@ class RayTracedShadows {
 public:
     static constexpr int kRingSlots = 2; // matches VkBackend::kFramesInFlight
 
-    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout);
+    // `static_slots`: static BLAS copies kept so a rebuild never touches one an in-flight frame uses (1 when the
+    // caller's previous frame has always retired before the next records).
+    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, int static_slots = kRingSlots);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
     [[nodiscard]] bool ready() const noexcept { return pipe_ != VK_NULL_HANDLE; }
@@ -123,6 +125,7 @@ private:
 
     BlasSlot static_blas_[kRingSlots]{};
     int active_static_slot_ = -1;
+    int static_slots_ = kRingSlots;
     std::uint64_t use_seq_ = 10u;
 
     BlasSlot dyn_blas_[kRingSlots]{};

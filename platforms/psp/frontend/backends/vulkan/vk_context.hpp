@@ -34,12 +34,14 @@ struct Capabilities {
     bool present_fifo_latest_ready = false;
     bool present_id = false;
     bool present_wait = false;
-    bool msaa_4x = false;
+    bool surface_capabilities2 = false; // instance: VK_KHR_get_surface_capabilities2
+    bool present_id2 = false;           // present_id2 + present_wait2
+    bool present_timing = false;        // VK_EXT_present_timing (needs a supporting surface too)
     bool ray_query = false;
     bool depth_clamp = false;
-    bool independent_blend = false;
-    bool storage_image_ext_formats = false;
-    bool b10g11r11_storage = false;
+    bool fsr4_features = false;
+    bool cooperative_matrix = false;
+    bool int64_buffer_atomics = false; // shaderInt64 + shaderBufferInt64Atomics (frame generation splats)
     std::string device_name;
     std::uint32_t vendor_id = 0;
     std::uint32_t device_id = 0;

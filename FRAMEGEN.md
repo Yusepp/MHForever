@@ -1,61 +1,53 @@
-# MHForever Next-Gen Frame Generation & Pacing Architecture (Vulkan 1.3+)
+# Smooth frame rates: the native render clock and frame generation (Vulkan)
 
-This document specifies MHForever's geometry-level frame generation and hardware-grade frame pacing architecture on the Vulkan 1.3+ backend (`feat/vulkan_backedn`).
+The PSP game keeps its own clock: the game logic, the GE display lists and the netplay timing tick at ~29.97 Hz as on
+the console. Smoothness above 30 fps comes from two layers in the Vulkan backend, both chosen in the launcher (Game
+settings → Video) or the in-game Display menu.
 
-Unlike post-process neural frame generators (FSR 3/4 FG, DLSS 3/4 MFG, Lossless Scaling) that infer 2D screen-space motion via optical flow and suffer from HUD ghosting, disocclusion halos, and foliage smearing, MHForever owns the **exact 3D scene graph** (`ge.cpp` + `vk_backend.cpp`): vertices, skinned meshes, camera/world matrices, UVs, vertex colors, fog, depth, and a cleanly separated 2D HUD pass.
+## 1. Native render clock (real frames at the GPU's rate)
 
----
+On by default (launcher **Native render clock**; `MHF_NATIVE_RENDER=0` turns it off and the game shows its 30 Hz frames).
 
-## 5-Pillar Upgrade Architecture
+- Each game tick's 3D scene is kept (`vk_native.cpp`: retained scenes). A native render worker draws it again as often
+  as the GPU allows, with the camera sampled at the frame's own time inside the window between two ticks.
+- Objects move between ticks too (the RT64 / Zelda64Recomp idea, generalized): the draws of two consecutive ticks are
+  paired by `frame_matching.cpp` (`Matcher`, known game camera). Skinned meshes with the same vertex count blend per
+  vertex in `place_v2.comp`, other moving draws blend rigidly or affinely, still scenery is left as it is. A draw holds
+  at the newest tick when it has no partner, its vertex count changed (particles, ribbons, respawns), it moved too far
+  (teleport) or the camera cut. Shadows (sun shadow casters, ray traced shadow BLAS) blend the same way.
+  `MHF_NATIVE_OBJECT_BLEND=0` keeps the camera smooth and holds every object (A/B only).
+- Effect clocks (draw animation, water, weather, lighting) run on the sampled visual time, not the frame count.
+- The guest's own frame is drawn unlit while native frames are shown: it is only kept for what the game reads back
+  (render to texture, VRAM copies, the killcam).
+- **Frame rate limit**: Uncapped, or a cap from 30 to 240 fps.
 
-### Pillar 1 — True 120/180 FPS Skinned Character & Monster Interpolation
-- **Problem:** Rigid-only matrix interpolation (`proj * blended_eye * inv(older_world)`) moves the camera and static scenery at 120/180 FPS, but skeletal deformations (hunter swings, monster wings/tails/claws, Palicos, particles) remain stepped at 30 Hz.
-- **Solution:**
-  - Record per-draw raw vertex ranges (`draw_raw_start`, `draw_raw_count`) in both `blend_older_` and `blend_newer_` snapshots and keep both raw vertex buffers persistently mapped in GPU-accessible memory.
-  - For every matched draw (`partner >= 0`) with identical raw vertex count, pass both `mv_old = eye_blend * inv(older_world)` and `mv_new = eye_blend * inv(newer_world)` (as compact 3×4 affine matrices) plus `proj` and `(older_raw_start, newer_raw_start, flags, max_deform_dist)` to `place_v2.comp`.
-  - Inside `place_v2.comp`, map both `rv_old.world_pos` and `rv_new.world_pos` into the **same** blended eye space (`eye0`, `eye1`) so rigid camera/body arc motion is factored out and `eye1 - eye0` is purely local skeletal/morph deformation.
-  - Blend `mix(eye0, eye1, phase)` with a triangle-level deformation distance guard (`max_deform_dist`) that automatically falls back to rigid `eye0` if topology/order shifts or an object teleports.
-  - Blend **UVs** (when `abs(du), abs(dv) < 0.1`, matching `interpolation::kMaxScrollStep` so water/lava/glows scroll smoothly while flipbooks don't smear), **vertex color RGBA**, **specular RGBA**, and **fog** at 120/180 FPS.
+## 2. Frame generation (images between real frames)
 
-### Pillar 2 — Hardware-Grade Frame Pacing (DLSS 4 Flip Metering Equivalent on Vulkan)
-- **Problem:** Raw last-frame delta timing jitters on OS wakeup variance, and unbounded `MAILBOX`/`IMMEDIATE` submission can queue extra frames or drop work inconsistently.
-- **Solution:**
-  - Enable modern Vulkan presentation extensions when supported by the host driver:
-    - `VK_EXT_present_mode_fifo_latest_ready` (preferred over `MAILBOX`/`IMMEDIATE`/`FIFO`): tear-free vblank-evaluated latest image.
-    - `VK_KHR_present_id` + `VK_KHR_present_wait`: attach monotonically increasing `VkPresentIdKHR` to every `vkQueuePresentKHR` and use `vkWaitForPresentKHR` for hardware scanout backpressure (frame queue depth locked to 1).
-  - Replace raw `flip_period_ = dt` with an **EMA-smoothed, drift-clamped phase-locked scheduler** so 30 Hz game ticks subdivide into uniform 8.33 ms (120 FPS) / 5.55 ms (180 FPS) intervals without beat jitter.
-  - Future step (FG-2B): Dedicated Presenter thread with lock-free triple-buffered `(older, newer, matching)` snapshots and `VK_EXT_present_timing` absolute scanout deadlines.
+Menu: **Off / Auto / ×2 / ×3 / ×4** (`vk_frame_gen.cpp`, `shaders/frame_gen.comp`). It needs the native render clock
+and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
 
-### Pillar 3 — Higher-Order Motion Quality (Hermite Splines + GPU Near-Plane Clipping)
-- **Velocity-Matched Cubic Hermite Motion (Zero Extra Latency):**
-  - Track `prev_cam_motion_` (`F[n-2] -> F[n-1]`) alongside `last_cam_motion_` (`F[n-1] -> F[n]`).
-  - When consecutive frames are continuous (no cut), evaluate a velocity-matched Hermite curve for camera rotation/translation phase so curved camera pans and monster arcs are $C^1$-continuous across 30 Hz boundaries without adding any extra frame of latency.
-- **True GPU Sutherland-Hodgman Near-Plane Clipping:**
-  - Replace triangle culling (`if w <= 1e-4 return`) in `place_v2.comp` with exact clip-space Sutherland-Hodgman clipping against `w = 1e-4`.
-  - Deterministically emit 2 output triangles (6 vertices) per input triangle (`out_base = tri * 6`):
-    - 0 in front → 2 degenerate triangles
-    - 3 in front → 1 triangle + 1 degenerate
-    - 1 in front → 1 clipped triangle + 1 degenerate
-    - 2 in front → 2 clipped triangles (clipped quad)
-  - Zero atomics, zero indirect sync hazards, and **zero foreground ground/fence popping**.
+- Interpolation, not extrapolation: between the last two real native frames A and B. Per real frame the 3D colour
+  before the HUD, its depth and full-screen motion are kept; the HUD is kept apart (final ≠ pre-HUD) and composited
+  from B onto every generated frame.
+- Motion is exact geometry motion, not optical flow: camera reprojection plus each paired object's own motion (the
+  same per-vertex or rigid delta that blends it), written to an object-motion target by `ge_draw.frag`. The same
+  vectors feed DLSS and FSR4. Each generated frame forward-splats A's and B's pixels to its time (64-bit
+  depth/motion atomics, nearest surface wins), fills disocclusions from the side that sees them, and blends A and B
+  where both agree on depth (otherwise the one that sees the surface).
+- **×N**: N frames per real frame, evenly spaced at real interval / N, with a feedback trim from how late or early the
+  GPU was for each slot. The present worker thread times them (it waits for the GPU and the slot itself), so a busy
+  game tick cannot delay them; a frame more than 1 ms late restarts the spacing instead of catching up. Above the
+  screen's refresh the extra frames are never shown: the menu then says so and points to Auto.
+- **Auto**: one frame per screen refresh (FIFO) on a content clock, whatever the real frame rate.
+- No generation across a camera cut, area change, pause, menu or killcam.
 
-### Pillar 4 — GPU-Driven Subframe Efficiency
-- Persistent host-mapped snapshot vertex buffers (`snap_raw_old_`, `snap_raw_new_`) — no per-frame `vmaMapMemory`/`vmaUnmapMemory` churn.
-- Redundant Vulkan state elimination in `render_interpolated_subframe()` (bind descriptor set once, cache active `VkPipeline`, vertex buffer, scissor, depth state, and blend state across batches) — cuts subframe CPU recording time by 60–80%.
-- Future step (FG-4B): Async Compute queue (`families.compute`) + timeline semaphore overlap and `vkCmdDrawIndirect` bucketed batching.
+## 3. Upscalers
 
-### Pillar 5 — Input Responsiveness (Optional Low-Latency Mode)
-- Keep 1-frame buffered interpolation as the default for zero overshoot artifacts on skinned meshes and monster attacks.
-- Future experimental option: Zero-Latency Camera Extrapolation (VR Async Timewarp style micro-rotation from live right-stick/mouse delta on subframes).
+**Off / DLSS / FSR4**, both from HelixSR (installed by the launcher, never shipped): DLSS is offered on NVIDIA GPUs
+only, FSR4 on every GPU. They take the same motion vectors plus a reactive mask for fire, sparks, particles, rain and
+water (`motion_vectors.comp`). Antialiasing (Off / FXAA / SMAA) applies when no upscaler is on.
 
----
+## Measuring
 
-## Implementation Status
-
-| Phase | Scope | Status |
-| :--- | :--- | :--- |
-| **FG-1** | Dual-stream per-vertex skinned/deforming + UV/color/fog interpolation in `place_v2.comp` with safety clamp | Implemented |
-| **FG-2** | `VK_EXT_present_mode_fifo_latest_ready` + `VK_KHR_present_id`/`VK_KHR_present_wait` + EMA phase-locked pacing | Implemented |
-| **FG-3** | Velocity-matched Hermite camera/motion smoothing + GPU Sutherland-Hodgman near-plane clipping | Implemented |
-| **FG-4** | Persistent mapped dual snapshot buffers + state-cached subframe recording | Implemented |
-| **FG-5** | Optional Async Compute overlap, `VK_EXT_present_timing`, and Bone-Matrix SLERP/DLB | Planned |
+`MHF_PACE_TRACE=1` prints a per-second pace summary (`=2` adds per-frame lines); `scripts/pace_report.py <game.log>`
+digests a log per area and per mark (F9 or L3+R3 in game).

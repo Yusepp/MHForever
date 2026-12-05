@@ -1,18 +1,9 @@
 #pragma once
 
-// Decoupled Independent Frame Pacing & Three-Clock Engine Scheduler (RT64-inspired).
-//
-// Separates the authoritative 30 Hz PSP simulation clock (`sim_tick_id`) from the unlocked
-// host presentation clock (`render_seq_id`) and continuous visual animation clock (`visual_time_sec`):
-//
-// - `target_fps == 30`:  Native 30 Hz (no intermediate synthesis).
-// - `target_fps == 0`:   Uncapped / VRR (synthesizes as fast as GPU + shallow swapchain allow).
-// - `target_fps > 30`:   Any arbitrary FPS cap (45, 60, 75, 90, 120, 144, 165, 180, 240, ...),
-//                        using drift-free monotonic deadlines instead of rigid 30-multiple subframes.
-//
-// Stall immunity: `on_sim_tick()` never blocks on presentation, and `should_present()` yields
-// immediately when GPU slots are busy or guest GE work is queued, keeping gameplay at 29.97 Hz
-// even during severe GPU/swapchain stalls (<30 FPS).
+// Three clocks for host presentation (RT64-inspired): the authoritative 30 Hz PSP simulation clock
+// (`sim_tick_id`), the host presentation counter (`render_seq_id`) and the continuous visual
+// animation clock (`visual_time_sec`), plus the host FPS limit (0 = uncapped, 30..360 = cap).
+// `on_sim_tick()` never blocks on presentation, so gameplay keeps 29.97 Hz through GPU stalls.
 
 #include <algorithm>
 #include <chrono>
@@ -36,42 +27,11 @@ public:
 
     static constexpr int kNativeFps = 30;
     static constexpr int kUncappedFps = 0;
-    static constexpr int kFrameGenOff = 0;
-    static constexpr int kFrameGenAuto = -1; // Continuous unlocked 3D interpolation
     static constexpr long long kDefaultTickUs = 33367; // 29.97 Hz (2 PSP VBlanks)
     static constexpr long long kMinTickUs = 16000;
     static constexpr long long kMaxTickUs = 50000;
 
-    explicit FramePacer(int target_fps = kNativeFps, int frame_gen = -2) noexcept {
-        if (frame_gen == -2) {
-            set_target_fps(target_fps);
-        } else {
-            set_frame_gen(frame_gen);
-            set_fps_limit(target_fps);
-        }
-    }
-
-    // Legacy combined setter (maps fps=0 -> Auto+Uncapped, fps=30 -> Off+30, fps>30 -> Auto+fps).
-    void set_target_fps(int fps) noexcept {
-        if (fps <= 0) {
-            set_frame_gen(kFrameGenAuto);
-            set_fps_limit(kUncappedFps);
-        } else if (fps <= kNativeFps) {
-            set_frame_gen(kFrameGenOff);
-            set_fps_limit(kNativeFps);
-        } else {
-            set_frame_gen(kFrameGenAuto);
-            set_fps_limit(fps);
-        }
-    }
-
-    // Frame generation mode: 0 = Off, 2..6 = x2..x6 (1..5 additional interpolated frames per tick), -1 = Auto (unlocked).
-    void set_frame_gen(int mode) noexcept {
-        if (mode < 0) frame_gen_ = kFrameGenAuto;
-        else if (mode <= 1) frame_gen_ = kFrameGenOff;
-        else frame_gen_ = std::clamp(mode, 2, 6);
-        next_present_at_ = TimePoint{};
-    }
+    explicit FramePacer(int fps_limit = kNativeFps) noexcept { set_fps_limit(fps_limit); }
 
     // Independent host FPS cap: 0 = Uncapped (VRR / full speed), 30..360 = host presentation cap.
     void set_fps_limit(int fps) noexcept {
@@ -82,16 +42,13 @@ public:
             fps_limit_ = std::clamp(fps, kNativeFps, 360);
             limit_period_ = std::chrono::microseconds(1'000'000LL / fps_limit_);
         }
-        next_present_at_ = TimePoint{};
     }
 
-    [[nodiscard]] int frame_gen() const noexcept { return frame_gen_; }
     [[nodiscard]] int fps_limit() const noexcept { return fps_limit_; }
-    [[nodiscard]] int target_fps() const noexcept { return fps_limit_; }
 
-    // True when 3D frame generation (x2..x6 or Auto) is enabled.
-    [[nodiscard]] bool decoupled() const noexcept { return frame_gen_ != kFrameGenOff; }
-    [[nodiscard]] bool uncapped() const noexcept { return frame_gen_ == kFrameGenAuto && fps_limit_ == kUncappedFps; }
+    [[nodiscard]] TimePoint present_deadline(TimePoint now) const noexcept {
+        return has_present_time_ ? std::max(now, last_present_at_ + limit_period_) : now;
+    }
 
     // Called once per authoritative 30 Hz guest flip (after GE decode publishes SceneSnapshot).
     // Updates the EMA-smoothed guest tick period and resets the per-tick monotonic alpha floor.
@@ -108,7 +65,6 @@ public:
         ++sim_tick_id_;
         blendable_ = blendable;
         last_alpha_ = 0.0f;
-        presents_in_tick_ = 0u;
     }
 
     // Computes monotonic continuous alpha in [0.0, 1.0] for the current host wall-clock time.
@@ -137,15 +93,14 @@ public:
             const double base_tick = (blendable_ && sim_tick_id_ > 0u)
                                          ? static_cast<double>(sim_tick_id_ - 1u)
                                          : static_cast<double>(sim_tick_id_);
-            const double t_sec = (base_tick + static_cast<double>(c.phase)) / 30.0;
+            const double t_sec = (base_tick + (blendable_ ? static_cast<double>(c.phase) : 0.0)) / 30.0;
             c.visual_time_sec = std::max(t_sec, last_visual_time_sec_);
         }
         return c;
     }
 
     // Records a completed host presentation at `now` with its actual synthesized `phase`.
-    // Advances `render_seq_id`, updates monotonic `last_alpha_` and `last_visual_time_sec_`,
-    // and schedules the next drift-free presentation deadline (for capped arbitrary FPS).
+    // Advances `render_seq_id` and updates monotonic `last_alpha_` and `last_visual_time_sec_`.
     void on_present(TimePoint now, float phase, bool paused = false) noexcept {
         const FrameClocks c = clocks_at(now, paused, phase);
         if (blendable_) {
@@ -154,90 +109,39 @@ public:
             last_alpha_ = 1.0f;
         }
         last_visual_time_sec_ = c.visual_time_sec;
+        on_overlay_present(now);
+    }
+
+    void on_overlay_present(TimePoint now) noexcept {
         ++render_seq_id_;
-        ++presents_in_tick_;
         last_present_at_ = now;
-        const Duration pace_period = effective_period();
-        if (pace_period > Duration::zero()) {
-            if (next_present_at_.time_since_epoch().count() == 0 || now > next_present_at_ + pace_period * 2) {
-                next_present_at_ = now + pace_period;
-            } else {
-                next_present_at_ += pace_period;
-            }
-        }
-    }
-
-    // Returns when the GE/render worker should next wake to synthesize a frame, or std::nullopt if
-    // frame generation is off, its per-tick budget is complete, or no blendable scene is available.
-    [[nodiscard]] std::optional<TimePoint> next_wakeup(TimePoint now, bool active, bool gpu_slot_ready) const noexcept {
-        if (!active || !decoupled() || !blendable_ || !has_tick_time_) return std::nullopt;
-        // For fixed multiplier modes (x2..x6), stop once the requested count for this 30 Hz tick is emitted.
-        if (frame_gen_ >= 2 && presents_in_tick_ >= static_cast<std::uint32_t>(frame_gen_)) return std::nullopt;
-        // Stop synthesizing extra frames once we've already presented the endpoint (alpha >= 0.999)
-        // for this sim tick — prevents wasting GPU power presenting identical duplicates during a guest pause.
-        if (presents_in_tick_ > 0u && last_alpha_ >= 0.999f) return std::nullopt;
-        if (!gpu_slot_ready) {
-            // Brief backoff while GPU finishes an in-flight frame; guest GE work still wakes immediately!
-            return now + std::chrono::microseconds(500);
-        }
-        if (effective_period() == Duration::zero()) {
-            return now;
-        }
-        if (next_present_at_.time_since_epoch().count() == 0) {
-            return now;
-        }
-        return next_present_at_;
-    }
-
-    // Returns true if a synthesized frame is due right now without starving queued guest GE work.
-    [[nodiscard]] bool should_present(TimePoint now, bool active, bool gpu_slot_ready,
-                                      bool guest_work_pending) const noexcept {
-        if (guest_work_pending || !gpu_slot_ready) return false;
-        const auto due = next_wakeup(now, active, gpu_slot_ready);
-        return due.has_value() && now >= *due;
+        has_present_time_ = true;
     }
 
     [[nodiscard]] std::uint64_t sim_tick_id() const noexcept { return sim_tick_id_; }
     [[nodiscard]] std::uint64_t render_seq_id() const noexcept { return render_seq_id_; }
     [[nodiscard]] double visual_time_sec() const noexcept { return last_visual_time_sec_; }
     [[nodiscard]] long long tick_period_us() const noexcept { return tick_period_us_; }
-    [[nodiscard]] std::uint32_t presents_in_tick() const noexcept { return presents_in_tick_; }
-    [[nodiscard]] float last_alpha() const noexcept { return last_alpha_; }
 
     void reset() noexcept {
         has_tick_time_ = false;
         blendable_ = false;
         last_alpha_ = 0.0f;
-        presents_in_tick_ = 0u;
-        next_present_at_ = TimePoint{};
     }
 
 private:
-    [[nodiscard]] Duration effective_period() const noexcept {
-        Duration mult_period = Duration::zero();
-        if (frame_gen_ >= 2) {
-            mult_period = std::chrono::microseconds(tick_period_us_ / frame_gen_);
-        }
-        if (limit_period_ > Duration::zero()) {
-            return std::max(mult_period, limit_period_);
-        }
-        return mult_period;
-    }
-
-    int frame_gen_{kFrameGenOff};
     int fps_limit_{kNativeFps};
     Duration limit_period_{Duration::zero()};
     TimePoint tick_time_{};
     TimePoint last_present_at_{};
-    TimePoint next_present_at_{};
     bool has_tick_time_{false};
+    bool has_present_time_{false};
     bool blendable_{false};
     long long tick_period_us_{kDefaultTickUs};
     std::uint64_t sim_tick_id_{0};
     std::uint64_t render_seq_id_{0};
     double last_visual_time_sec_{0.0};
     float last_alpha_{0.0f};
-    std::uint32_t presents_in_tick_{0u};
 };
 
 } // namespace mhf::psp

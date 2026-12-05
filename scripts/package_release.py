@@ -2,15 +2,17 @@
 """Assemble a release archive from binaries built elsewhere.
 
   package_release.py --launcher <MHForever[.exe]> --game <mhfu[.exe]> --fonts <fonts dir>
-                     [--ffmpeg-dlls <dir>] [--platform windows|linux] [--version <version>] [--out <dir>]
+                     [--ffmpeg-dlls <dir>] [--fsr-plugins <build>/plugins/fsr] [--platform windows|linux] [--version <version>] [--out <dir>]
 
 The version defaults to the one in `project(MHForever VERSION ...)` (CMakeLists.txt), so archives, the launcher and the
 core program never drift apart; pass --version only to override it.
 
 The archive contains our programs, the free fonts, the project and third-party licenses and a player README. On Windows
 it also carries FFmpeg's DLLs (--ffmpeg-dlls, the folder CMake copies them to), because the game loads them from its own
-folder and a clean PC has none. It never contains game data: the script refuses disc images, executables other than the
-two programs and those DLLs, and anything it does not know.
+folder and a clean PC has none. On Linux it carries tools/install-helixsr.sh, with which the launcher fetches HelixSR's
+upscalers (DLSS, FSR4) on the player's PC: HelixSR itself is never in the archive. With --fsr-plugins it carries
+plugins/fsr: on Linux, the bridge built from third_party/ffx_vk_linux. It never contains game data: the script refuses
+disc images, executables other than the two programs, and anything it does not know.
 
 Windows produces MHForever-<version>-windows-x64.zip; Linux produces MHForever-<version>-linux-x64.tar.gz.
 """
@@ -21,12 +23,19 @@ import hashlib
 import io
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import time
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+HELIXSR_INSTALLER = "tools/install-helixsr.sh"  # where the launcher looks for it (Launcher::helixsr_script)
+FSR_BRIDGE = "libffx_vk_linux.so"
+# What the bridge may need from the player's system (anything else, such as a shared SPIR-V Tools, few PCs have).
+FSR_BRIDGE_NEEDS = {"libcrypto.so.3", "libdrm.so.2", "libdrm_amdgpu.so.1", "libstdc++.so.6", "libm.so.6", "libgcc_s.so.1",
+                    "libc.so.6", "ld-linux-x86-64.so.2"}
 LICENSES = {
     "LICENSE": ROOT / "LICENSE",
     "THIRD_PARTY.md": ROOT / "THIRD_PARTY.md",
@@ -109,6 +118,10 @@ def check_inputs(args, launcher_name: str, game_name: str) -> dict[str, pathlib.
     elif args.ffmpeg_dlls is not None:
         print("error: --ffmpeg-dlls is for the Windows archive; Linux links FFmpeg statically", file=sys.stderr)
         return None
+    if args.platform == "linux":
+        files[HELIXSR_INSTALLER] = ROOT / "scripts/helixsr/install-helixsr.sh"
+    if args.fsr_plugins is not None and not add_fsr_plugins(args, files):
+        return None
     files.update(LICENSES)
     for name, path in files.items():
         if not path.is_file():
@@ -118,6 +131,28 @@ def check_inputs(args, launcher_name: str, game_name: str) -> dict[str, pathlib.
             print(f"error: refusing to package {path.name}", file=sys.stderr)
             return None
     return files
+
+
+def add_fsr_plugins(args, files: dict[str, pathlib.Path]) -> bool:
+    folder = args.fsr_plugins
+    files["licenses/FidelityFX-SDK-LICENSE.txt"] = ROOT / "third_party/ffx_api/LICENSE.txt"  # (its API headers)
+    if args.platform == "linux":
+        bridge = folder / FSR_BRIDGE
+        if not bridge.is_file():
+            print(f"error: missing {bridge}", file=sys.stderr)
+            return False
+        readelf = shutil.which("readelf")
+        if readelf is not None:
+            dynamic = subprocess.run([readelf, "-d", str(bridge)], capture_output=True, text=True, check=True).stdout
+            needed = set(re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dynamic))
+            if needed - FSR_BRIDGE_NEEDS:
+                print(f"error: {bridge} needs {', '.join(sorted(needed - FSR_BRIDGE_NEEDS))}, which most PCs lack "
+                      "(build it where SPIR-V Tools is static and OpenSSL is 3.x)", file=sys.stderr)
+                return False
+        files[f"plugins/fsr/{FSR_BRIDGE}"] = bridge
+        files["licenses/ffx-vk-linux-LICENSE.txt"] = ROOT / "third_party/ffx_vk_linux/LICENSE"
+        files["licenses/ffx-vk-linux-NOTICE.md"] = ROOT / "third_party/ffx_vk_linux/NOTICE.md"
+    return True
 
 
 def write_zip(path: pathlib.Path, folder: str, readme: str, files: dict[str, pathlib.Path]) -> None:
@@ -186,6 +221,9 @@ def main() -> int:
     ap.add_argument("--fonts", required=True, type=pathlib.Path)
     ap.add_argument("--ffmpeg-dlls", type=pathlib.Path, default=None,
                     help="Windows: the folder holding FFmpeg's DLLs (CMake copies them to <build>/bin)")
+    ap.add_argument("--fsr-plugins", type=pathlib.Path, default=None,
+                    help="the plugins/fsr folder the build made (<build>/plugins/fsr): on Linux, the bridge to HelixSR's "
+                         "upscalers; without it the archive has no upscaling")
     ap.add_argument("--platform", choices=sorted(PLATFORMS), default="windows",
                     help="target platform of the programs (default: windows)")
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("."))
@@ -238,7 +276,7 @@ def main() -> int:
         write_zip(path, folder, readme, files)
     else:
         path = args.out / f"{folder}-{suffix}.tar.gz"
-        write_tarball(path, folder, readme, files, {launcher_name} | programs)
+        write_tarball(path, folder, readme, files, {launcher_name, HELIXSR_INSTALLER} | programs)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     (args.out / f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
     print(f"{path} ({path.stat().st_size / 1e6:.1f} MB)\nsha256 {digest}")

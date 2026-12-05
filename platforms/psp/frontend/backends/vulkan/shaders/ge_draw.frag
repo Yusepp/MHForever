@@ -45,9 +45,12 @@ layout(location = 2) in vec3 v_spec;
 layout(location = 3) in float v_fog;
 layout(location = 4) in vec3 v_normal;
 layout(location = 5) in float v_has_normal;
+layout(location = 6) in vec3 v_obj_motion;
 
 layout(location = 0) out vec4 o_color;
 layout(location = 1) out uint o_mat_id;
+// Native FSR pass only: eye-space object motion, masked to the draws that write o_mat_id.
+layout(location = 2) out vec4 o_obj_motion;
 
 bool alpha_compare(uint f, uint a, uint b) {
     if (f == 0u) return false;
@@ -119,6 +122,7 @@ vec3 blackbody_hdr(float heat, bool is_hdr) {
 }
 
 void main() {
+    o_obj_motion = vec4(v_obj_motion, 0.0);
     vec4 c = v_color;
     uint mat_id = 0u;
     if (kSpecClear == 0u) {
@@ -420,4 +424,11 @@ void main() {
     // so water reflections & ripples fade smoothly along vertex-alpha shorelines with zero hard quad edges!
     uint a4 = uint(clamp(c.a, 0.0, 1.0) * 15.0 + 0.5);
     o_mat_id = (out_mat & 0xFu) | (a4 << 4u);
+    // Reactive mask for the upscaler (alpha_bits 24..31, set by reactive_bits): how much this surface's look changes
+    // without moving (fire, sparks, smoke, water), by its coverage: colour for additive effects, alpha otherwise.
+    if (kSpecHdr != 0u && kSpecClear == 0u) {
+        uint rb = pc.params.items[pc.draw_idx].alpha_bits >> 24u;
+        float cover = (rb & 0x80u) != 0u ? max(max(c.r, c.g), c.b) : c.a;
+        o_obj_motion.w = min(float(rb & 0x7Fu) / 127.0 * clamp(cover, 0.0, 1.0), 0.9);
+    }
 }

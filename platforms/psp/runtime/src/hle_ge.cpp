@@ -13,6 +13,7 @@
 
 #include "ge.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <atomic>
 #include <functional>
@@ -45,6 +46,8 @@ struct DisplayList {
     int callback{-1};
     std::uint32_t argument{};
     bool done{};
+    std::uint64_t queued_flip{};
+    std::shared_ptr<const std::vector<gpu::DrawCommandTag>> tags;
 };
 
 // A signal or finish raised by a list, waiting to be delivered to the game.
@@ -57,6 +60,7 @@ struct GeEvent {
 
 struct PresentRequest {
     std::uint32_t address{}, stride{}, format{};
+    std::uint64_t guest_flip{};
 };
 
 struct GeState {
@@ -73,6 +77,9 @@ struct GeState {
     std::mutex mutex;
     std::condition_variable wake;
     std::map<int, DisplayList> lists;
+    std::uint64_t tag_source{};
+    std::uint32_t tagged_enqueue_caller{};
+    std::vector<gpu::DrawCommandTag> draw_tags;
     std::deque<int> queue; // lists not finished yet, in execution order
     std::vector<GeEvent> events;
     int next_list{1};
@@ -80,6 +87,7 @@ struct GeState {
     std::atomic<int> pending{0}; // lists queued or running
     std::thread worker;
     bool synchronous{};
+    bool pace_trace{};
 
     ~GeState() { shutdown(); }
 
@@ -108,7 +116,8 @@ struct GeState {
         std::vector<GeEvent> raised;
         const auto result = renderer().run(list.pc, list.stall, [&](bool finish, std::uint32_t value) {
             raised.push_back({list.callback, finish, value, list.pc});
-        });
+        }, list.tags ? std::span<const gpu::DrawCommandTag>(*list.tags) : std::span<const gpu::DrawCommandTag>{});
+        if (backend && list.tags && result.ended) backend->world_list_completed(list.queued_flip);
         hle::perf().ge_us += rt->now_us() - started;
         lock.lock();
         auto &stored = lists[id];
@@ -119,7 +128,15 @@ struct GeState {
             abi::interrupt_pending.notify_all();
         }
         if (result.ended) {
+            if (pace_trace) {
+                const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                std::fprintf(stderr, "[ge][list-complete] list=%d queued_flip=%llu callback=%d host_us=%lld\n", id,
+                             static_cast<unsigned long long>(list.queued_flip), list.callback,
+                             static_cast<long long>(host_us));
+            }
             stored.done = true;
+            stored.tags.reset();
             queue.pop_front();
             --pending;
             // Keep the table small: completed lists are only needed for ListSync.
@@ -140,12 +157,6 @@ struct GeState {
         }
         hle::profiler_register_thread("drawing");
         std::unique_lock lock(mutex);
-        // Waits for work, but not past the moment the backend wants to be called (a second picture for a flip).
-        const auto wait_for_work = [&] {
-            const auto due = backend ? backend->next_wakeup() : std::nullopt;
-            if (due) wake.wait_until(lock, *due);
-            else wake.wait(lock);
-        };
         // The list at the head stalled with nothing to draw: the GE is idle until the game adds to it.
         int stalled_id = -1;
         std::uint32_t stalled_pc = 0, stalled_stall = 0;
@@ -156,6 +167,20 @@ struct GeState {
             const DisplayList &l = lists[id];
             return id == stalled_id && l.pc == stalled_pc && l.stall == stalled_stall;
         };
+        const auto tick_backend = [&] {
+            lock.unlock();
+            backend->tick();
+            lock.lock();
+        };
+        // Honor the deadline we waited for. Some backends compute a new relative retry on each query.
+        const auto wait_for_work = [&] {
+            const auto due = backend ? backend->next_wakeup() : std::nullopt;
+            if (!due) {
+                wake.wait(lock);
+            } else if (wake.wait_until(lock, *due) == std::cv_status::timeout && !stop && idle()) {
+                tick_backend();
+            }
+        };
         while (!stop) {
             hle::ge_thread_cpu_us().store(hle::thread_cpu_us(), std::memory_order_relaxed);
             hle::ge_detail().transform_us.store(renderer().stats().transform_ns / 1000u, std::memory_order_relaxed);
@@ -165,9 +190,7 @@ struct GeState {
                 // Pictures the backend adds on its own (frame interpolation) only take time the game's drawing does
                 // not need: a busy scene shows fewer of them instead of slowing the game down.
                 if (due && std::chrono::steady_clock::now() >= *due && idle()) {
-                    lock.unlock();
-                    backend->tick();
-                    lock.lock();
+                    tick_backend();
                     continue;
                 }
             }
@@ -181,7 +204,7 @@ struct GeState {
                 queue.pop_front();
                 if (backend) {
                     lock.unlock();
-                    backend->present(p.address, p.stride, p.format);
+                    backend->present(p.address, p.stride, p.format, p.guest_flip);
                     lock.lock();
                 }
                 continue;
@@ -198,7 +221,7 @@ struct GeState {
         }
         lock.unlock();
         if (gpu) gpu->set_backend(nullptr);
-        backend.reset(); // its OpenGL context belongs to this thread
+        backend.reset();
         backend_active = false;
     }
 
@@ -242,6 +265,8 @@ GeState &ge(Runtime &rt) {
         slot->rt = &rt;
         const char *sync = std::getenv("MHF_GE_SYNC");
         slot->synchronous = sync != nullptr && sync[0] == '1';
+        const char *trace = std::getenv("MHF_PACE_TRACE");
+        slot->pace_trace = trace != nullptr && trace[0] == '1';
         GeState *state = slot.get();
         rt.kernel().pollers.push_back([state] { state->deliver_events(); });
     }
@@ -294,6 +319,17 @@ void enqueue(Runtime &rt, Context &ctx, bool head) {
         list.stall = arg(ctx, 1) & 0x0FFFFFFFu;
         list.callback = sarg(ctx, 2);
         list.argument = arg(ctx, 3);
+        list.queued_flip = display_state(rt).frames;
+        if (s.tagged_enqueue_caller == ctx.gpr[31] && !s.draw_tags.empty() &&
+            s.tag_source == display_state(rt).frames) {
+            std::sort(s.draw_tags.begin(), s.draw_tags.end(),
+                      [](const auto &a, const auto &b) { return a.begin < b.begin; });
+            const auto overlap = std::adjacent_find(s.draw_tags.begin(), s.draw_tags.end(),
+                [](const auto &a, const auto &b) { return a.end > b.begin; });
+            if (overlap == s.draw_tags.end())
+                list.tags = std::make_shared<const std::vector<gpu::DrawCommandTag>>(s.draw_tags);
+            s.draw_tags.clear();
+        }
         s.lists[id] = list;
         // A list added at the head runs next, but never interrupts the one already being drawn.
         if (head && s.queue.size() > 1) s.queue.insert(s.queue.begin() + 1, id);
@@ -398,7 +434,7 @@ void ge_present(Runtime &rt, std::uint32_t address, std::uint32_t stride, std::u
     if (!s.backend_factory || s.synchronous) return;
     {
         std::lock_guard lock(s.mutex);
-        s.presents.push_back({address, stride, format});
+        s.presents.push_back({address, stride, format, display_state(rt).frames});
         s.queue.push_back(-1);
     }
     s.submit_changed();
@@ -413,7 +449,18 @@ void set_gpu_backend_factory(Runtime &rt, std::function<std::unique_ptr<gpu::Bac
     ge(rt).backend_factory = std::move(factory);
 }
 
-bool gpu_backend_active(Runtime &rt) { return ge(rt).backend_active.load(); }
+void tag_gpu_draw_commands(Runtime &rt, std::uint64_t source, std::uint32_t enqueue_caller,
+                           std::uint32_t begin, std::uint32_t end, std::uint64_t tag) {
+    auto &state = ge(rt);
+    if (!state.backend_active.load(std::memory_order_relaxed) || begin >= end || tag == 0u) return;
+    // Draw hooks and list submission both run on the guest scheduler thread.
+    if (state.tag_source != source) {
+        state.tag_source = source;
+        state.tagged_enqueue_caller = enqueue_caller;
+        state.draw_tags.clear();
+    }
+    if (state.draw_tags.size() < 256u) state.draw_tags.push_back({begin, end, tag});
+}
 
 void stop_gpu_backend(Runtime &rt) { hle::ge_shutdown(rt); }
 

@@ -108,8 +108,6 @@ private:
     void shut(Socket &s);
 
     Config config_;
-    std::uint32_t relay_ip_ = 0;           // network order; 0 until the name was resolved
-    bool relay_ip_resolved_ = false;
     mutable std::mutex mutex_;             // the table; the sockets themselves are used by one guest thread at a time
     std::array<std::shared_ptr<Socket>, kMaxSockets> table_{};
     bool library_up_ = false;

@@ -21,7 +21,12 @@ struct MappedRingBuffer {
 
     bool create(const Context &ctx, std::size_t bytes, VkBufferUsageFlags usage);
     void destroy(const Context &ctx);
-    void reset() noexcept { offset = 0; }
+    // Each reset starts a generation: data allocated before it may already be overwritten.
+    std::uint64_t generation = 0;
+    void reset() noexcept {
+        offset = 0;
+        ++generation;
+    }
 
     struct Slice {
         std::uint8_t *ptr = nullptr;
@@ -29,6 +34,21 @@ struct MappedRingBuffer {
         VkDeviceAddress address = 0;
     };
     [[nodiscard]] Slice allocate(std::size_t bytes, std::size_t alignment = 16);
+    // Whether [address, address + bytes) was allocated from this ring in its current generation.
+    [[nodiscard]] bool holds(VkDeviceAddress address, std::size_t bytes) const noexcept {
+        return address >= device_address && address + bytes <= device_address + offset;
+    }
+};
+
+// An allocation kept across draws. It stays usable only while the ring that is being recorded is the one it
+// came from, in the same generation: a mid-frame submit moves recording to another frame slot's rings.
+struct RingRef {
+    const MappedRingBuffer *ring = nullptr;
+    std::uint64_t generation = 0;
+    VkDeviceAddress address = 0;
+    [[nodiscard]] VkDeviceAddress in(const MappedRingBuffer &current) const noexcept {
+        return ring == &current && generation == current.generation ? address : 0u;
+    }
 };
 
 } // namespace mhf::psp::vk

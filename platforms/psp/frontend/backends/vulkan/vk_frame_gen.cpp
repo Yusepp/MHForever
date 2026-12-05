@@ -1,0 +1,600 @@
+// Frame generation on top of the native render clock (Phase G). Real native frames render exactly as with frame
+// generation off, as fast as the GPU allows. When a real frame B is done, the same submission builds N - 1 frames
+// between the real frame before it, A, and B, from pictures, motion and depth (frame_gen.comp), and draws them and B
+// into swapchain images. Those wait in fg_queue_ and are presented evenly across the measured real frame interval,
+// while the GPU already renders the next real frame. Shown frames = N x real frames; one real interval of latency.
+
+#include "vk_backend_impl.hpp"
+
+#include "vk_shaders_spv.hpp"
+
+#include <cstdio>
+#include <cstring>
+
+namespace mhf::psp::vkimpl {
+
+namespace {
+
+// frame_gen.comp's modes and push constants.
+enum FrameGenMode : std::uint32_t {
+    kFgCaptureMotion = 0,
+    kFgCapturePre = 1,
+    kFgCaptureFinal = 2,
+    kFgClear = 3,
+    kFgSplat = 4,
+    kFgFill = 5,
+    kFgResolve = 6,
+    kFgCaptureLo = 7,
+};
+
+struct FrameGenPush {
+    VkDeviceAddress params;
+    VkDeviceAddress keys;
+    std::uint32_t mode;
+    std::uint32_t cur;
+    std::uint32_t src_slot; // capture: bindless source
+    std::uint32_t outs;     // generation: generated frames
+    std::uint32_t render_size[2];
+    std::uint32_t disp_size[2];
+    float phases[4];        // generation: output k is at t = phases[k] between A (0) and B (1)
+};
+static_assert(sizeof(FrameGenPush) == 64);
+
+constexpr std::uint32_t kFgBindings = 7u;
+constexpr std::uint32_t kFgOuts = 3u;
+constexpr std::uint32_t kFgImages = 2u * 4u + kFgOuts * 2u + 2u;
+
+// pre, final, linz, mv, lo: per real frame; fill, out: per generated frame.
+constexpr std::uint32_t binding_count(std::uint32_t binding) { return binding == 4u || binding == 5u ? kFgOuts : 2u; }
+
+} // namespace
+
+bool VkBackend::init_frame_gen() {
+    // The splat keeps depth and motion in one 64-bit atomic.
+    if (!ctx_.caps.int64_buffer_atomics) {
+        std::fprintf(stderr, "[vk][frame-gen] unavailable: no 64-bit buffer atomics\n");
+        return false;
+    }
+    // Set 1: pre[2], final[2], linz[2], mv[2], fill[3], out[3], lo[2] (storage images).
+    VkDescriptorSetLayoutBinding b[kFgBindings]{};
+    for (std::uint32_t i = 0; i < kFgBindings; ++i)
+        b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, binding_count(i), VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    const VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+                                                kFgBindings, b};
+    if (vkCreateDescriptorSetLayout(ctx_.device, &dslci, nullptr, &fg_set_layout_) != VK_SUCCESS) return false;
+    const VkDescriptorSetLayout sets[2] = {descriptors_.layout(), fg_set_layout_};
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FrameGenPush)};
+    const VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, sets, 1, &pcr};
+    if (vkCreatePipelineLayout(ctx_.device, &plci, nullptr, &fg_pipe_layout_) != VK_SUCCESS) return false;
+    VkShaderModule mod = ctx_.create_shader_module(vk::shaders::kFrameGenCompSpv);
+    if (mod == VK_NULL_HANDLE) return false;
+    VkComputePipelineCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod,
+                  "main", nullptr};
+    cpci.layout = fg_pipe_layout_;
+    const VkResult pr = vkCreateComputePipelines(ctx_.device, ctx_.pipeline_cache, 1, &cpci, nullptr, &fg_pipe_);
+    vkDestroyShaderModule(ctx_.device, mod, nullptr);
+    if (pr != VK_SUCCESS) return false;
+    // Two sets used in turn: a resize rewrites the one the frames in flight no longer use.
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u * kFgImages};
+    const VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 1, &ps};
+    if (vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &fg_pool_) != VK_SUCCESS) return false;
+    const VkDescriptorSetLayout layouts[2] = {fg_set_layout_, fg_set_layout_};
+    const VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fg_pool_, 2, layouts};
+    if (vkAllocateDescriptorSets(ctx_.device, &dsai, fg_sets_.data()) != VK_SUCCESS) return false;
+    const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2u, 0};
+    if (vkCreateQueryPool(ctx_.device, &qpci, nullptr, &fg_queries_) != VK_SUCCESS) fg_queries_ = VK_NULL_HANDLE;
+    for (auto &present : fg_present_cmds_) {
+        const VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                           VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx_.families.graphics};
+        if (vkCreateCommandPool(ctx_.device, &cpci, nullptr, &present.pool) != VK_SUCCESS) return false;
+        const VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, present.pool,
+                                               VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        if (vkAllocateCommandBuffers(ctx_.device, &cbai, &present.cmd) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+void VkBackend::fg_images(const std::function<void(VkImageResource &, bool shown)> &fn) {
+    for (auto &h : fg_hist_) {
+        fn(h.pre, false);
+        fn(h.final, true);
+        fn(h.linz, false);
+        fn(h.mv, false);
+        fn(h.lo, false);
+    }
+    for (auto &r : fg_fill_) fn(r, false);
+    for (auto &out : fg_out_) fn(out, true);
+}
+
+void VkBackend::destroy_frame_gen() {
+    fg_images([&](VkImageResource &r, bool shown) { r.destroy_immediate(ctx_, shown ? &descriptors_ : nullptr); });
+    fg_retired_keys_.push_back(fg_keys_);
+    fg_keys_ = {};
+    for (auto &k : fg_retired_keys_)
+        if (k.buffer != VK_NULL_HANDLE) vmaDestroyBuffer(ctx_.allocator, k.buffer, k.alloc);
+    fg_retired_keys_.clear();
+    if (fg_queries_ != VK_NULL_HANDLE) vkDestroyQueryPool(ctx_.device, fg_queries_, nullptr);
+    fg_queries_ = VK_NULL_HANDLE;
+    for (auto &pc : fg_present_cmds_)
+        if (pc.pool != VK_NULL_HANDLE) vkDestroyCommandPool(ctx_.device, pc.pool, nullptr);
+    fg_present_cmds_ = {};
+    if (fg_pipe_ != VK_NULL_HANDLE) vkDestroyPipeline(ctx_.device, fg_pipe_, nullptr);
+    if (fg_pipe_layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx_.device, fg_pipe_layout_, nullptr);
+    if (fg_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(ctx_.device, fg_pool_, nullptr);
+    if (fg_set_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(ctx_.device, fg_set_layout_, nullptr);
+    fg_pipe_ = VK_NULL_HANDLE;
+    fg_pipe_layout_ = VK_NULL_HANDLE;
+    fg_pool_ = VK_NULL_HANDLE;
+    fg_sets_ = {};
+    fg_set_ = VK_NULL_HANDLE;
+    fg_set_layout_ = VK_NULL_HANDLE;
+}
+
+bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp_h, std::uint32_t render_w,
+                                        std::uint32_t render_h) {
+    if (fg_sets_[0] == VK_NULL_HANDLE) return false;
+    if (fg_set_ != VK_NULL_HANDLE && fg_disp_w_ == disp_w && fg_disp_h_ == disp_h && fg_render_w_ == render_w &&
+        fg_render_h_ == render_h)
+        return true;
+    // Old images are destroyed once the frames that use them retire; the other descriptor set takes the new ones.
+    fg_images([&](VkImageResource &r, bool) { retire_image(r); });
+    std::uint64_t completed = 0;
+    vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed);
+    std::erase_if(fg_retired_keys_, [&](const FrameGenKeys &k) {
+        if (k.retire_at > completed) return false;
+        vmaDestroyBuffer(ctx_.allocator, k.buffer, k.alloc);
+        return true;
+    });
+    if (fg_keys_.buffer != VK_NULL_HANDLE) {
+        fg_keys_.retire_at = ctx_.graphics_timeline_value;
+        fg_retired_keys_.push_back(fg_keys_);
+        fg_keys_ = {};
+    }
+    fg_set_ = VK_NULL_HANDLE;
+    reset_frame_gen();
+    constexpr VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
+    constexpr VkImageUsageFlags shown = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    constexpr VkImageAspectFlags color = VK_IMAGE_ASPECT_COLOR_BIT;
+    bool ok = true;
+    const auto field_w = (render_w + 1u) / 2u, field_h = (render_h + 1u) / 2u;
+    for (auto &h : fg_hist_) {
+        ok = ok && h.pre.create(ctx_, nullptr, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, storage, color) &&
+             h.final.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color) &&
+             h.linz.create(ctx_, nullptr, render_w, render_h, VK_FORMAT_R32_SFLOAT, storage, color) &&
+             h.mv.create(ctx_, nullptr, render_w, render_h, VK_FORMAT_R16G16_SFLOAT, storage, color) &&
+             h.lo.create(ctx_, nullptr, field_w, field_h, VK_FORMAT_R32G32B32A32_SFLOAT, storage, color);
+    }
+    for (auto &fill : fg_fill_)
+        ok = ok && fill.create(ctx_, nullptr, field_w, field_h, VK_FORMAT_R16G16B16A16_SFLOAT, storage, color);
+    if (ok) {
+        fg_keys_.bytes = VkDeviceSize{field_w} * field_h * kFgOuts * sizeof(std::uint64_t);
+        const VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, fg_keys_.bytes,
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                     VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        VmaAllocationCreateInfo vaci{};
+        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        ok = vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &fg_keys_.buffer, &fg_keys_.alloc, nullptr) == VK_SUCCESS;
+        if (ok) {
+            const VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, fg_keys_.buffer};
+            fg_keys_.address = vkGetBufferDeviceAddress(ctx_.device, &bdai);
+        } else {
+            fg_keys_ = {};
+        }
+    }
+    for (auto &out : fg_out_)
+        ok = ok && out.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color);
+    if (!ok) {
+        fg_images([&](VkImageResource &r, bool) { retire_image(r); });
+        fg_disp_w_ = fg_disp_h_ = fg_render_w_ = fg_render_h_ = 0;
+        return false;
+    }
+    std::array<VkDescriptorImageInfo, kFgImages> ii{};
+    std::size_t n = 0;
+    const auto info = [&](const VkImageResource &r) { ii[n++] = {VK_NULL_HANDLE, r.view, VK_IMAGE_LAYOUT_GENERAL}; };
+    for (auto &h : fg_hist_) info(h.pre);
+    for (auto &h : fg_hist_) info(h.final);
+    for (auto &h : fg_hist_) info(h.linz);
+    for (auto &h : fg_hist_) info(h.mv);
+    for (auto &r : fg_fill_) info(r);
+    for (auto &out : fg_out_) info(out);
+    for (auto &h : fg_hist_) info(h.lo);
+    fg_set_index_ ^= 1u;
+    fg_set_ = fg_sets_[fg_set_index_];
+    VkWriteDescriptorSet w[kFgBindings]{};
+    for (std::uint32_t i = 0, first = 0; i < kFgBindings; ++i) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fg_set_, i, 0, binding_count(i),
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[first], nullptr, nullptr};
+        first += binding_count(i);
+    }
+    vkUpdateDescriptorSets(ctx_.device, kFgBindings, w, 0, nullptr);
+    fg_disp_w_ = disp_w;
+    fg_disp_h_ = disp_h;
+    fg_render_w_ = render_w;
+    fg_render_h_ = render_h;
+    return true;
+}
+
+void VkBackend::fg_storage_layout() {
+    fg_images([&](VkImageResource &r, bool) {
+        transition_resource(r, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    });
+    // An earlier submission may still read the history this one overwrites (the layouts do not change, so the
+    // transitions above emit nothing for it).
+    const VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                              VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+    const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(recording_cmd(), &dep);
+}
+
+void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint32_t src_slot, VkDeviceAddress params) {
+    const bool display = mode == kFgCapturePre || mode == kFgCaptureFinal || mode == kFgResolve;
+    const bool field = (mode >= kFgClear && mode <= kFgFill) || mode == kFgCaptureLo; // the half-size motion field
+    const std::uint32_t w = display ? fg_disp_w_ : field ? (fg_render_w_ + 1u) / 2u : fg_render_w_;
+    const std::uint32_t h = display ? fg_disp_h_ : field ? (fg_render_h_ + 1u) / 2u : fg_render_h_;
+    const FrameGenPush push{params, fg_keys_.address, mode, fg_cur_, src_slot, fg_outs_, {fg_render_w_, fg_render_h_},
+                            {fg_disp_w_, fg_disp_h_}, {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]}};
+    VkCommandBuffer cmd = recording_cmd();
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg_pipe_);
+    const VkDescriptorSet sets[2] = {descriptors_.set(), fg_set_};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg_pipe_layout_, 0, 2, sets, 0, nullptr);
+    vkCmdPushConstants(cmd, fg_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, layers);
+    // Each mode reads what the one before it wrote (images and the key buffer).
+    const VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                              VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+    const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+bool VkBackend::fg_capture_pre(VkImageResource &color, VkImageResource &depth, std::uint32_t disp_w,
+                               std::uint32_t disp_h, std::uint32_t render_w, std::uint32_t render_h, float jx,
+                               float jy) {
+    end_render_pass();
+    if (!ensure_frame_gen_images(disp_w, disp_h, render_w, render_h)) return false;
+    auto slice = recording_frame().params.allocate(sizeof(vk::MotionVectorParams), 16);
+    if (!slice.ptr) return false;
+
+    // The same reprojection as the upscaler's motion vectors (run_fsr_upscale_pass), from this frame to the real
+    // native frame before it.
+    vk::MotionVectorParams mvp{};
+    fill_motion_projection(mvp, render_w, render_h, jx, jy);
+    mvp.slots[0] = depth.bindless_slot;
+    mvp.slots[1] = render_w;
+    mvp.slots[2] = render_h;
+    if (native_prev_from_curr_) {
+        const auto &m = *native_prev_from_curr_;
+        for (int c = 0; c < 4; ++c) {
+            mvp.row0[c] = m[c * 4 + 0];
+            mvp.row1[c] = m[c * 4 + 1];
+            mvp.row2[c] = m[c * 4 + 2];
+        }
+        mvp.slots[3] = 1u;
+        auto &obj_motion = scratch().obj_motion;
+        if (fsr_obj_motion_slot_ != 0u && obj_motion.bindless_slot == fsr_obj_motion_slot_) {
+            transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            mvp.obj_slots[0] = fsr_obj_motion_slot_;
+        }
+    }
+    std::memcpy(slice.ptr, &mvp, sizeof(mvp));
+
+    // The new frame goes into the other history slot; the pair is usable when the camera continued from the last one.
+    fg_pair_valid_ = fg_cur_valid_ && native_prev_from_curr_.has_value();
+    fg_cur_ ^= 1u;
+    fg_cur_valid_ = false;
+    transition_resource(color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_resource(depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    fg_storage_layout();
+    fg_dispatch(kFgCaptureMotion, 1u, 0u, slice.address);
+    fg_dispatch(kFgCaptureLo, 1u, 0u, 0u);
+    fg_dispatch(kFgCapturePre, 1u, color.bindless_slot, 0u);
+    fg_pre_captured_ = true;
+    return true;
+}
+
+void VkBackend::fg_capture_final(VkImageResource &color) {
+    end_render_pass();
+    transition_resource(color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    fg_storage_layout();
+    fg_dispatch(kFgCaptureFinal, 1u, color.bindless_slot, 0u);
+    fg_cur_valid_ = true;
+    fg_pre_captured_ = false;
+
+    // The real frame rate, from the interval between real frames (a long gap is a pause, not a rate).
+    const auto now = std::chrono::steady_clock::now();
+    if (fg_last_real_.time_since_epoch().count() != 0) {
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(now - fg_last_real_);
+        if (dt >= std::chrono::milliseconds(2) && dt <= std::chrono::milliseconds(100))
+            fg_real_period_ = fg_real_period_.count() == 0 ? dt : (fg_real_period_ * 7 + dt) / 8;
+    }
+    fg_last_real_ = now;
+}
+
+void VkBackend::fg_generate(const float *phases, std::uint32_t outs) {
+    // Every generated frame of the bundle in the same dispatches, one per z layer (splats: two layers each, B and A).
+    fg_outs_ = outs;
+    std::copy_n(phases, outs, fg_phases_.begin());
+    fg_storage_layout();
+    fg_dispatch(kFgClear, outs, 0u, 0u);
+    fg_dispatch(kFgSplat, 2u * outs, 0u, 0u);
+    fg_dispatch(kFgFill, outs, 0u, 0u);
+    fg_dispatch(kFgResolve, outs, 0u, 0u);
+}
+
+std::int64_t VkBackend::fg_refresh_ns() const noexcept {
+    if (swapchain_.timing.refresh_ns) return static_cast<std::int64_t>(swapchain_.timing.refresh_ns);
+    return native_refresh_ns_ > 0 ? native_refresh_ns_ : 16'666'667;
+}
+
+std::uint32_t VkBackend::fg_plan_bundle(std::array<float, 4> &phases) {
+    // The content time each shown frame stands for, between A (the real frame before) and B (this one).
+    const std::int64_t ta = fg_last_sample_ns_, tb = native_frame_timing_.sample_ns;
+    fg_last_sample_ns_ = tb;
+    if (native_fg_ >= 2) {
+        // xN: N frames per real frame, evenly between A and B, ending with B.
+        const std::uint32_t frames = fg_pair_valid_ && fg_real_period_.count() > 0 ? static_cast<std::uint32_t>(native_fg_)
+                                                                                   : 1u;
+        for (std::uint32_t k = 0; k < frames; ++k) phases[k] = static_cast<float>(k + 1u) / static_cast<float>(frames);
+        return frames;
+    }
+    // Auto: one frame per refresh, each a refresh of content time after the one before, so motion advances evenly
+    // whatever the real rate (the shown content trails B by less than one real interval). B itself is shown only when
+    // a refresh lands on it; with real frames faster than the refresh some are never shown.
+    const std::int64_t refresh = fg_refresh_ns();
+    if (!fg_pair_valid_ || tb <= ta || fg_auto_content_ns_ == 0) {
+        fg_auto_content_ns_ = tb;
+        phases[0] = 1.0f;
+        return 1u;
+    }
+    // Content older than A can no longer be shown: start again from A.
+    fg_auto_content_ns_ = std::max(fg_auto_content_ns_, ta - refresh);
+    // Latency: the queue normally holds what covers the display until the next real frame. Only a queue past that
+    // (more than a real interval plus kFgAutoQueue refreshes) skips one refresh of content so it shrinks; counting
+    // frames alone would skip on nearly every bundle when real frames are slow, and motion would jump.
+    if (static_cast<std::int64_t>(fg_queue_.size()) * refresh >
+        fg_real_period_.count() + static_cast<std::int64_t>(kFgAutoQueue) * refresh)
+        fg_auto_content_ns_ += refresh;
+    const double span = static_cast<double>(tb - ta);
+    std::uint32_t count = 0, generated = 0;
+    // Within a quarter refresh of B, B is shown.
+    while (count < phases.size() && fg_auto_content_ns_ + refresh <= tb + refresh / 4) {
+        fg_auto_content_ns_ += refresh;
+        float t = static_cast<float>(std::clamp(static_cast<double>(fg_auto_content_ns_ - ta) / span, 0.0, 1.0));
+        if (t < 0.999f && generated == fg_out_.size()) t = 1.0f; // out of generated images: B ends the bundle
+        if (t >= 0.999f) {
+            phases[count++] = 1.0f;
+            fg_auto_content_ns_ = tb;
+            break;
+        }
+        phases[count++] = t;
+        ++generated;
+    }
+    return count;
+}
+
+void VkBackend::fg_trim_spacing(std::chrono::steady_clock::time_point ready, std::chrono::steady_clock::time_point due,
+                                std::chrono::nanoseconds spacing) {
+    // A bundle's first frame ready after its slot: the display waited, so the frames are spaced too tightly; ready
+    // before it: it waited and added latency, so too loosely. A quarter of the error per bundle, at most a tenth of
+    // the spacing either way.
+    if (native_fg_ < 2 || spacing <= std::chrono::nanoseconds::zero() || fg_real_period_.count() == 0) return;
+    const auto error = std::clamp(std::chrono::duration_cast<std::chrono::nanoseconds>(ready - due), -spacing, spacing);
+    const auto bound = fg_real_period_ / (10 * native_fg_);
+    fg_spacing_trim_ = std::clamp(fg_spacing_trim_ + error / (4 * native_fg_), -bound, bound);
+}
+
+bool VkBackend::fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing) {
+    // Spaced on an absolute grid from the previous present; a late present restarts the grid instead of catching up
+    // (catching up shows the next frame early: an uneven pair). Wake-up delays below kFgGridSlack stay on the grid.
+    const auto due = fg_present_at_ + spacing;
+    if (now < due) return false;
+    fg_present_at_ = now > due + std::min<std::chrono::nanoseconds>(spacing / 2, kFgGridSlack) ? now : due;
+    return true;
+}
+
+bool VkBackend::fg_present_bundle(std::uint64_t scene) {
+    // Show the frames between the last two real frames (and the newest one when its time comes).
+    std::array<float, 4> phases{};
+    if (const int limit = pacer_.fps_limit(); limit > 0) {
+        const std::int64_t period = 1'000'000'000LL / limit;
+        fg_real_due_ns_ = std::max(fg_real_due_ns_, native_frame_timing_.start_ns - period) + period;
+    }
+    std::uint32_t frames = fg_plan_bundle(phases);
+    // Auto with real frames faster than the refresh: this one's content time is not shown; its picture still serves
+    // as the next pair's A. A queue the display fell far behind on is not added to either.
+    if (frames == 0u || fg_queue_.size() >= 2u * phases.size()) {
+        native_frame_timing_ = {};
+        return true;
+    }
+    const auto [pw, ph] = window_size();
+    if (swapchain_.handle == VK_NULL_HANDLE || swapchain_dirty_ || pw <= 0 || ph <= 0 ||
+        static_cast<std::uint32_t>(pw) != swapchain_.extent.width ||
+        static_cast<std::uint32_t>(ph) != swapchain_.extent.height) {
+        // Recreated once every image of the old swapchain has been presented.
+        swapchain_dirty_ = true;
+        if (submitted_image_ || !fg_queue_.empty() || pw <= 0 || ph <= 0) return false;
+        submit_recorded_without_present();
+        if (!swapchain_.recreate(ctx_, pw, ph)) return false;
+        pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format);
+        swapchain_dirty_ = false;
+        ensure_recording();
+    }
+    upload_overlay_if_needed();
+
+    // Acquire every image first: the number acquired is the number of frames shown.
+    FrameSlice &f = recording_frame();
+    std::array<std::uint32_t, 4> images{};
+    std::array<VkSemaphore, 4> acquired{};
+    std::uint32_t count = 0;
+    for (; count < frames; ++count) {
+        const VkSemaphore sem = count + 1u == frames ? f.image_available : f.fg_image_available[count];
+        const VkResult acq =
+            vkAcquireNextImageKHR(ctx_.device, swapchain_.handle, 0u, sem, VK_NULL_HANDLE, &images[count]);
+        if (acq == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
+        else if (acq == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
+        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) break;
+        acquired[count] = sem;
+    }
+    if (count == 0u) {
+        if (pace_trace_) ++pace_acquire_retries_;
+        present_retry_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+        return false;
+    }
+    if (count < frames) {
+        // Fewer images than planned: the ones there are reach B sooner.
+        if (native_fg_ >= 2)
+            for (std::uint32_t k = 0; k < count; ++k) phases[k] = static_cast<float>(k + 1u) / static_cast<float>(count);
+        phases[count - 1u] = 1.0f;
+        fg_auto_content_ns_ = fg_last_sample_ns_;
+        frames = count;
+    }
+    std::uint32_t generated = 0;
+    while (generated < count && phases[generated] < 0.999f) ++generated;
+
+    // GPU time of generation and blits, read back at the next real frame (the native slice has retired by then).
+    const std::uint32_t query = 0u;
+    const bool time_gpu = pace_trace_ && fg_queries_ != VK_NULL_HANDLE && recording_native_;
+    if (time_gpu) {
+        std::array<std::uint64_t, 2> ticks{};
+        if (fg_query_written_ &&
+            vkGetQueryPoolResults(ctx_.device, fg_queries_, query, 2u, sizeof(ticks), ticks.data(),
+                                  sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            fg_gpu_us_sum_ += static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) * native_gpu_ns_per_tick_ / 1000.0;
+            if (++fg_gpu_samples_ == 120u) {
+                std::fprintf(stderr, "[vk][frame-gen-gpu] avg_us=%.1f real_period_us=%lld\n",
+                             fg_gpu_us_sum_ / fg_gpu_samples_,
+                             static_cast<long long>(fg_real_period_.count() / 1000));
+                fg_gpu_us_sum_ = 0.0;
+                fg_gpu_samples_ = 0;
+            }
+        }
+        vkCmdResetQueryPool(recording_cmd(), fg_queries_, query, 2u);
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query);
+        fg_query_written_ = true;
+    }
+    if (generated > 0u) fg_generate(phases.data(), generated);
+    for (std::uint32_t k = 0; k < generated; ++k) {
+        transition_resource(fg_out_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+    auto &final = fg_hist_[fg_cur_].final;
+    transition_resource(final, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (generated > 0u) {
+        maybe_save_vk_snapshot(fg_out_[0], fg_disp_w_, fg_disp_h_); // a saved snapshot submits the recording
+        ensure_recording();
+    }
+    // The real frame and its generated ones go to the GPU in a batch of their own; only the blits into the swapchain
+    // images wait for those images (under FIFO an acquired image can still be on screen), so real frames are never
+    // held to the display's cadence.
+    end_render_pass();
+    end_guest_gpu_timing();
+    vkEndCommandBuffer(recording_cmd());
+    FrameSlice &slice = recording_frame();
+    const VkCommandBuffer render_cmd = slice.cmd;
+    auto &blits = fg_present_cmds_[fg_present_next_++ % fg_present_cmds_.size()];
+    ctx_.wait_timeline(ctx_.graphics_timeline, blits.timeline); // four bundles back: long done
+    vkResetCommandPool(ctx_.device, blits.pool, 0);
+    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    vkBeginCommandBuffer(blits.cmd, &begin);
+    std::swap(slice.cmd, blits.cmd); // record_swapchain_blit records into recording_cmd()
+    for (std::uint32_t k = 0; k < count; ++k) {
+        const auto slot = k < generated ? fg_out_[k].bindless_slot : final.bindless_slot;
+        record_swapchain_blit(images[k], slot, 1.0f, 1.0f, true);
+    }
+    if (time_gpu)
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query + 1u);
+    end_render_pass();
+    vkEndCommandBuffer(recording_cmd());
+    std::swap(slice.cmd, blits.cmd);
+    slice.recording = false;
+    // The render batch signals rendered (what the native slot waits for before reuse); the blits wait for it as well,
+    // so the timeline's values are signalled in order.
+    const std::uint64_t rendered = ctx_.graphics_timeline_value + 1u;
+    const std::uint64_t sig = rendered + 1u;
+    std::array<VkSemaphoreSubmitInfo, 5> waits{};
+    std::array<VkSemaphoreSubmitInfo, 5> signals{};
+    for (std::uint32_t k = 0; k < count; ++k) {
+        waits[k] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, acquired[k], 0,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
+        signals[k] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, swapchain_.render_finished[images[k]], 0,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    }
+    signals[count] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, sig,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    waits[count] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, rendered,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    const VkSemaphoreSubmitInfo rendered_signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline,
+                                                rendered, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    const VkCommandBufferSubmitInfo render_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, render_cmd, 0};
+    const VkCommandBufferSubmitInfo blit_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, blits.cmd, 0};
+    const VkSubmitInfo2 render_si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &render_info, 1,
+                                  &rendered_signal};
+    const VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, count + 1u, waits.data(), 1, &blit_info,
+                           count + 1u, signals.data()};
+    {
+        std::lock_guard lock(ctx_.graphics_queue_mutex);
+        if (!submit_graphics(si, sig, &render_si, rendered)) return false;
+    }
+    blits.timeline = sig;
+    advance_submission_slots();
+
+    // The previous bundle normally still waits for the GPU (two real frames in flight), with the end of the one before
+    // it on screen, and each is shown over its own real interval. More than two bundles waiting means the display fell
+    // behind: the old frames go out at once.
+    const auto waiting = fg_queue_.size() + (submitted_image_ ? 1u : 0u);
+    const bool behind = waiting > 2u * count;
+    if (behind)
+        for (auto &queued : fg_queue_) queued.fg_spacing = std::chrono::nanoseconds::zero();
+    // xN: the measured real interval split evenly, trimmed by how early or late the bundles before this one were ready
+    // for their slot (fg_trim_spacing), so the display neither waits for real frames nor falls behind them (a late
+    // bundle restarts the grid). Auto: one refresh each; under FIFO the display spaces them.
+    auto spacing = native_fg_ >= 2 ? fg_real_period_ / static_cast<std::int64_t>(count) + fg_spacing_trim_
+                 : fg_display_paced() ? std::chrono::nanoseconds::zero()
+                                      : std::chrono::nanoseconds(fg_refresh_ns());
+    const auto submitted = std::chrono::steady_clock::now();
+    for (std::uint32_t k = 0; k < count; ++k) {
+        const bool real = k >= generated;
+        SubmittedImage image{images[k], sig, frame_number_, pacer_.sim_tick_id(), submitted, std::nullopt,
+                             {real ? SampleKind::NativeCamera : SampleKind::Interpolated, scene}, ++submit_sequence_};
+        if (k == 0u) image.fg_render_start_ns = native_frame_timing_.start_ns;
+        if (real) image.native_timing = std::exchange(native_frame_timing_, {});
+        // The first image follows the previous real frame's last one by one spacing as well.
+        image.fg_spacing = count == 1u && native_fg_ >= 2 ? std::chrono::nanoseconds::zero() : spacing;
+        fg_queue_.push_back(image);
+    }
+    return true;
+}
+
+void VkBackend::set_frame_gen_mode(int mode) {
+    // Auto or x2..x4, generated on top of the native render clock's real frames.
+    reset_frame_gen();
+    // x2..x4 present without vsync so they can run past the refresh; Auto fills each refresh exactly, so it presents
+    // with FIFO (always supported) and holds the backlog at two.
+    native_fg_ = native_camera_probe_ && mode >= 1 ? std::min(mode, 4) : 0;
+    if (swapchain_.prefer_fifo != (native_fg_ == 1)) {
+        swapchain_.prefer_fifo = native_fg_ == 1;
+        swapchain_dirty_ = true;
+    }
+    std::fprintf(stderr, "[vk][frame-gen] requested=%d native=%d\n", mode, native_fg_);
+}
+
+void VkBackend::reset_frame_gen() noexcept {
+    fg_cur_valid_ = fg_pair_valid_ = fg_pre_captured_ = false;
+    fg_last_real_ = {};
+    fg_last_sample_ns_ = fg_auto_content_ns_ = 0;
+    fg_spacing_trim_ = {};
+}
+
+} // namespace mhf::psp::vkimpl

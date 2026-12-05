@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 namespace {
@@ -296,13 +297,13 @@ int main() {
         MHF_CHECK(std::fabs(dot02) < 1e-4f);
     }
 
-    // FramePacer: arbitrary non-30-multiple FPS (45/144/Uncapped), continuous monotonic alpha, 3-clock separation,
-    // pause freeze, and stall immunity (10 sim ticks advance cleanly while GPU is stalled).
+    // FramePacer: arbitrary FPS limits, continuous monotonic alpha, 3-clock separation, pause freeze,
+    // and stall immunity (sim ticks advance without presents).
     {
         using Clock = FramePacer::Clock;
         const auto t0 = Clock::time_point{std::chrono::seconds(100)};
         FramePacer pacer(144);
-        MHF_CHECK(pacer.decoupled() && !pacer.uncapped() && pacer.target_fps() == 144);
+        MHF_CHECK(pacer.fps_limit() == 144);
         pacer.on_sim_tick(t0, true);
         MHF_CHECK(pacer.sim_tick_id() == 1u);
 
@@ -319,7 +320,6 @@ int main() {
         MHF_CHECK(c2.sim_tick_id == c1.sim_tick_id && c2.render_seq_id == c1.render_seq_id + 1u);
         MHF_CHECK(c2.visual_time_sec > c1.visual_time_sec);
         pacer.on_present(t2, a2);
-        MHF_CHECK(pacer.presents_in_tick() == 2u);
 
         // Monotonic alpha guard: backward jitter never reverses animation phase.
         MHF_CHECK(pacer.compute_alpha(t1) >= a2);
@@ -328,30 +328,22 @@ int main() {
         const FrameClocks cp = pacer.clocks_at(t2 + std::chrono::milliseconds(10), true);
         MHF_CHECK(std::fabs(cp.visual_time_sec - c2.visual_time_sec) < 1e-9);
 
-        // Stall immunity: 10 sim ticks complete while GPU is stalled (gpu_slot_ready == false).
-        pacer.set_target_fps(0); // Uncapped
-        MHF_CHECK(pacer.uncapped() && pacer.decoupled());
-        for (int k = 1; k <= 10; ++k) {
-            const auto tk = t0 + std::chrono::microseconds(k * 33367LL);
-            pacer.on_sim_tick(tk, true);
-            MHF_CHECK(!pacer.should_present(tk, true, false, false));
-            MHF_CHECK(!pacer.should_present(tk, true, true, true)); // guest GE work preempts present
-        }
-        MHF_CHECK(pacer.sim_tick_id() == 11u);
-        // Once GPU recovers and GE is idle, uncapped immediately wants to present.
-        const auto trec = t0 + std::chrono::microseconds(10 * 33367LL + 5000LL);
-        MHF_CHECK(pacer.should_present(trec, true, true, false));
-
-        // Independent frame_gen (x2) + fps_limit (Uncapped): emits at most 2 frames per 30 Hz tick.
-        pacer.set_frame_gen(2);
+        // Stall immunity: 10 sim ticks complete with no presents in between.
         pacer.set_fps_limit(0);
-        MHF_CHECK(pacer.decoupled() && !pacer.uncapped() && pacer.frame_gen() == 2 && pacer.fps_limit() == 0);
-        const auto tx0 = t0 + std::chrono::seconds(2);
-        pacer.on_sim_tick(tx0, true);
-        pacer.on_present(tx0, 0.0f);
-        MHF_CHECK(pacer.next_wakeup(tx0 + std::chrono::milliseconds(17), true, true).has_value());
-        pacer.on_present(tx0 + std::chrono::milliseconds(17), 0.5f);
-        MHF_CHECK(!pacer.next_wakeup(tx0 + std::chrono::milliseconds(25), true, true).has_value());
+        MHF_CHECK(pacer.fps_limit() == 0);
+        for (int k = 1; k <= 10; ++k) pacer.on_sim_tick(t0 + std::chrono::microseconds(k * 33367LL), true);
+        MHF_CHECK(pacer.sim_tick_id() == 11u);
+        MHF_CHECK(std::abs(pacer.tick_period_us() - 33367LL) < 50LL);
+    }
+    {
+        using namespace std::chrono_literals;
+        const auto now = FramePacer::TimePoint{} + 1s;
+        FramePacer pacer(90);
+        pacer.on_sim_tick(now, false);
+        MHF_CHECK(std::fabs(pacer.clocks_at(now).visual_time_sec - 1.0 / 30.0) < 1e-9);
+        pacer.on_present(now, 1.0f);
+        MHF_CHECK(pacer.present_deadline(now + 1ms) == now + 11'111us);
+        MHF_CHECK(pacer.present_deadline(now + 20ms) == now + 20ms);
     }
 
     return mhf::test::finish("frame_matching");

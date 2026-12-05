@@ -115,20 +115,4 @@ bool dump_display(Runtime &rt, const std::filesystem::path &path) {
     return true;
 }
 
-void enable_frame_dumps(Runtime &rt, const std::filesystem::path &folder, unsigned every) {
-    std::filesystem::create_directories(folder);
-    auto *runtime = &rt;
-    auto last = std::make_shared<std::uint64_t>(0);
-    auto count = std::make_shared<unsigned>(0);
-    rt.kernel().host_poll = [runtime, folder, every, last, count]() {
-        const std::uint64_t vblank = runtime->kernel().now_us() / kVblankPeriodUs;
-        if (vblank == *last) return;
-        *last = vblank;
-        if (vblank % (every == 0 ? 1 : every) != 0) return;
-        char name[32];
-        std::snprintf(name, sizeof name, "frame_%06u.png", ++*count);
-        dump_display(*runtime, folder / name);
-    };
-}
-
 } // namespace mhf::psp

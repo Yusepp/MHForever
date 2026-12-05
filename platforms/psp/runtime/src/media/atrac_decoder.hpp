@@ -7,7 +7,6 @@
 // A PSMF audio frame carries an 8-byte header of its own (0x0FD0 and the codec parameters) which the demultiplexer
 // strips: what is handed to decode() is the raw ATRAC3+ frame, and what comes out is 2048 samples per channel.
 
-#include <array>
 #include <cstdint>
 #include <span>
 
@@ -38,8 +37,6 @@ public:
 private:
     AVCodecContext *context_{};
     unsigned channels_{2};
-    std::array<float, 4096> left_{};
-    std::array<float, 4096> right_{};
 };
 
 } // namespace mhf::psp::media

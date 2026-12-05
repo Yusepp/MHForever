@@ -2,7 +2,7 @@
 
 #include "dialog_overlay.hpp"
 #include <SDL3/SDL_keyboard.h>
-#include "backends/opengl/gl_backend.hpp"
+#include <SDL3/SDL_video.h>
 #include "backends/vulkan/vk_backend.hpp"
 #include "game_overlay_policy.hpp"
 #include "host/keymap.hpp"
@@ -63,6 +63,15 @@ SongAnchor song_anchor(const overlay::SongSpot &spot, int hud_size) {
 
 struct Frontend::Impl {
     host::SdlHost host;
+    void publish_window_pixels(int width, int height) {
+        auto *window = static_cast<SDL_Window *>(host.window_handle());
+        if (!gpu || !window) return;
+        const auto flags = SDL_GetWindowFlags(window);
+        const auto pixels = width > 0 && height > 0 && (flags & SDL_WINDOW_MINIMIZED) == 0
+                                ? (static_cast<std::uint64_t>(width) << 32u) | static_cast<std::uint32_t>(height)
+                                : 0u;
+        live.window_pixels.store(pixels, std::memory_order_relaxed);
+    }
     std::vector<std::uint32_t> frame = std::vector<std::uint32_t>(480 * 272);
     std::uint64_t last_vblank{};
     std::uint64_t last_audio_us{};
@@ -81,6 +90,8 @@ struct Frontend::Impl {
     std::atomic<bool> menu_open{false};
     bool menu_confirming_quit{};
     bool snap_key_down{false};
+    bool mark_key_down{false};
+    unsigned marks{0};
     std::unique_ptr<overlay::MenuRenderer> menu_layouter; // the mouse needs to know where everything is drawn
     bool menu_requested{};
     bool guide_down{};
@@ -129,11 +140,11 @@ struct Frontend::Impl {
     bool open{};
     bool gpu{};
     std::optional<GraphicsBackend> requested_backend;
-    GraphicsBackend backend{GraphicsBackend::OpenGL};
+    GraphicsBackend backend{GraphicsBackend::Vulkan};
     int render_scale{4};
     bool smooth_textures{};
     int target_fps{30};
-    int frame_gen{0}; // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
+    int frame_gen{0}; // 0 = Off, 2..4 = x2..x4
     bool frame_gen_known{};
     std::atomic<int> gpu_state{0};
     // System dialogs drawn over the game. Drawing one takes a few tens of milliseconds at 4x, so a worker thread
@@ -461,27 +472,26 @@ void Frontend::set_graphics_backend(GraphicsBackend backend) { impl_->requested_
 bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int render_scale, bool fullscreen,
                     bool smooth_textures, int target_fps) {
     const GraphicsBackend chosen =
-        impl_->requested_backend.value_or(gpu ? GraphicsBackend::OpenGL : GraphicsBackend::Software);
+        impl_->requested_backend.value_or(gpu ? GraphicsBackend::Vulkan : GraphicsBackend::Software);
     host::HostOptions o;
     o.title = title;
     o.hidden = hidden;
     o.scale = scale;
-    o.graphics_api = chosen == GraphicsBackend::Vulkan   ? host::GraphicsApi::Vulkan
-                     : chosen == GraphicsBackend::OpenGL ? host::GraphicsApi::OpenGL
-                                                         : host::GraphicsApi::Software;
-    o.opengl = (chosen == GraphicsBackend::OpenGL);
+    o.graphics_api = chosen == GraphicsBackend::Vulkan ? host::GraphicsApi::Vulkan : host::GraphicsApi::Software;
     impl_->backend = chosen;
     impl_->gpu = (chosen != GraphicsBackend::Software);
     impl_->render_scale = render_scale;
     impl_->smooth_textures = smooth_textures;
     impl_->target_fps = target_fps;
-    if (!impl_->frame_gen_known) {
-        impl_->frame_gen = (target_fps <= 0) ? -1 : (target_fps <= 30 ? 0 : -1);
-    }
     impl_->live.frame_gen.store(impl_->frame_gen, std::memory_order_relaxed);
     impl_->title = title;
     impl_->open = impl_->host.open(o);
     if (impl_->open && fullscreen && !hidden) impl_->host.toggle_fullscreen();
+    if (impl_->open && impl_->gpu) {
+        int width = 0, height = 0;
+        impl_->host.window_pixel_size(width, height);
+        impl_->publish_window_pixels(width, height);
+    }
     return impl_->open;
 }
 
@@ -494,13 +504,6 @@ void Frontend::set_texture_pack(const std::string &folder, const std::string &ga
     impl_->live.texture_pack_anisotropy = std::clamp(anisotropy, 1, 16);
 }
 
-void Frontend::set_shadow_textures(std::vector<std::uint64_t> air, std::vector<std::uint64_t> solid, std::vector<std::uint64_t> cave) {
-    impl_->live.shadow_air_textures = std::move(air);
-    impl_->live.shadow_solid_textures = std::move(solid);
-    impl_->live.shadow_cave_textures = std::move(cave);
-}
-
-void Frontend::set_shadow_haze_textures(std::vector<std::uint64_t> textures) { impl_->live.shadow_haze_textures = std::move(textures); }
 void Frontend::set_shadow_zone_suns(std::vector<std::pair<std::string, std::array<float, 3>>> suns) { impl_->live.shadow_zone_suns = std::move(suns); }
 void Frontend::set_shadow_cave_zones(std::vector<std::string> zones) { impl_->live.shadow_cave_zones = std::move(zones); }
 
@@ -550,15 +553,21 @@ void Frontend::set_vulkan_effects_mask(std::uint32_t mask) {
     impl_->vulkan_lighting_known = true;
 }
 
+void Frontend::set_upscaler(int mode, int quality) {
+    impl_->live.upscaler_mode.store(LiveSettings::normalize_upscaler(mode), std::memory_order_relaxed);
+    impl_->live.fsr_quality.store(std::clamp(quality, 0, 5), std::memory_order_relaxed);
+    impl_->vulkan_lighting_known = true;
+}
+
 void Frontend::set_frame_gen(int mode) {
-    const int norm = (mode < 0) ? -1 : (mode <= 1 ? 0 : std::clamp(mode, 2, 6));
+    const int norm = LiveSettings::normalize_frame_gen(mode);
     impl_->frame_gen = norm;
     impl_->frame_gen_known = true;
     impl_->live.frame_gen.store(norm, std::memory_order_relaxed);
 }
 
 void Frontend::set_aa_mode(int mode) {
-    impl_->live.aa_mode.store(std::clamp(mode, 0, 3), std::memory_order_relaxed);
+    impl_->live.aa_mode.store(LiveSettings::normalize_aa_mode(mode), std::memory_order_relaxed);
     impl_->vulkan_lighting_known = true;
 }
 
@@ -567,12 +576,17 @@ void Frontend::set_scene_camera(const SceneCamera &camera) {
     impl_->live.scene_camera = camera;
 }
 
+void Frontend::set_render_camera(const RenderCameraInput &camera) {
+    std::lock_guard<std::mutex> lock(impl_->live.semantic_mutex);
+    auto &inputs = impl_->live.render_cameras;
+    inputs[camera.flip % inputs.size()] = camera;
+}
+
 void Frontend::set_semantic_frame(const SemanticSceneFrame &frame) {
     std::lock_guard<std::mutex> lock(impl_->live.semantic_mutex);
     impl_->live.semantic_frame = frame;
 }
 
-void Frontend::set_song_spot(overlay::SongSpot spot) { impl_->song_spot = spot; }
 
 void Frontend::offer_songs(bool on, overlay::SongSpot spot) {
     impl_->song_spot = spot;
@@ -937,7 +951,7 @@ void update_dialogs(Frontend::Impl &impl, Runtime &rt) {
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
-    kVkPreset, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
+    kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
@@ -1025,7 +1039,16 @@ constexpr std::size_t kPadButtons = 12; // the pad actions before the stick
 constexpr std::string_view kStickChoices[] = {"left", "right", ""};
 
 constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
-constexpr int kFrameGenChoices[] = {0, 2, 3, 4, 5, 6, -1}; // Off, x2..x6, Auto (unlocked)
+constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
+
+// The upscaler modes this GPU's vendor is offered (LiveSettings::upscalers_for_vendor), in menu order.
+std::vector<int> offered_upscalers(const Frontend::Impl &impl) {
+    const std::uint32_t mask = impl.live.upscalers_offered.load(std::memory_order_relaxed);
+    std::vector<int> modes;
+    for (int m = 0; m < LiveSettings::kUpscalerModes; ++m)
+        if (mask & (1u << m)) modes.push_back(m);
+    return modes;
+}
 constexpr int kFpsChoices[] = {0, 30, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or host FPS cap
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
@@ -1274,13 +1297,19 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     int fg_index = 0;
     for (std::size_t i = 0; i < std::size(kFrameGenChoices); ++i) {
         const int mode = kFrameGenChoices[i];
-        if (mode == 0) fg.options.push_back("Off");
-        else if (mode < 0) fg.options.push_back("Auto");
-        else fg.options.push_back("x" + std::to_string(mode));
+        fg.options.push_back(mode == 0 ? "Off" : mode == 1 ? "Auto" : "x" + std::to_string(mode));
         if (mode == impl.frame_gen) fg_index = static_cast<int>(i);
     }
     fg.value = fg_index;
-    fg.detail = "3D interpolation multiplier (x2..x6) or Auto (continuous unlocked synthesis) while gameplay stays 30 Hz.";
+    fg.detail = "Adds generated frames between real native frames. Auto fills every screen refresh, whatever the real frame rate; x2..x4 show that many frames per real frame, also beyond the refresh rate.";
+    // Frames beyond the refresh never reach the screen (5% of slack for measurement noise).
+    if (const int real = impl.live.native_fps.load(std::memory_order_relaxed),
+        hz = impl.live.display_hz.load(std::memory_order_relaxed);
+        impl.frame_gen >= 2 && real > 0 && hz > 0 && real * impl.frame_gen > hz + hz / 20) {
+        fg.detail += " Now: " + std::to_string(real) + " real fps x" + std::to_string(impl.frame_gen) + " = " +
+                     std::to_string(real * impl.frame_gen) + " fps on a " + std::to_string(hz) +
+                     " Hz screen, so frames past " + std::to_string(hz) + " fps are never shown. Auto fits the screen.";
+    }
     overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate limit");
     int fps_index = 0;
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {
@@ -1291,7 +1320,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         }
     }
     fps.value = fps_index;
-    fps.detail = "Host presentation FPS cap (or Uncapped for VRR / full speed).";
+    fps.detail = "Limits presentation rate. Uncapped removes the software limit.";
     overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fg, fps,
                                       menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
                                       menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},
@@ -1372,8 +1401,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     if (impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) {
         const bool lit_on = impl.live.enhanced_lighting.load(std::memory_order_relaxed);
         const std::uint32_t mask = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
-        const int aa_mode = std::clamp(impl.live.aa_mode.load(std::memory_order_relaxed), 0, 3);
-        const bool msaa_ok = impl.live.msaa_4x_supported.load(std::memory_order_relaxed);
+        const int aa_mode = LiveSettings::normalize_aa_mode(impl.live.aa_mode.load(std::memory_order_relaxed));
         const bool rq_ok = impl.live.ray_query_supported.load(std::memory_order_relaxed);
         constexpr std::uint32_t kPresetCheckMask = LiveSettings::kVkEffectAll & ~LiveSettings::kVkEffectFxaa;
         constexpr std::uint32_t kPresetMediumMask =
@@ -1386,20 +1414,19 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         if (!lit_on && aa_mode == 0) preset_val = 0;
         else if (lit_on && aa_mode == 1 && (mask & kPresetCheckMask) == kPresetMediumMask) preset_val = 1;
         else if (lit_on && aa_mode == 1 && (mask & kPresetCheckMask) == kPresetHighMask) preset_val = 2;
-        else if (lit_on && aa_mode == 2 && (mask & kPresetCheckMask) == kPresetUltraMask) preset_val = 3;
+        else if (lit_on && aa_mode == LiveSettings::kAaSmaa && (mask & kPresetCheckMask) == kPresetUltraMask) preset_val = 3;
         static constexpr const char *kPresetNames[5] = {"Original", "Medium", "High", "Ultra", "Custom"};
         static constexpr const char *kPresetDetails[5] = {
             "Classic PSP presentation with modern resolution scaling and no post-processing.",
             "Balanced Vulkan lighting, shadows, water, weather, and combat VFX with FXAA.",
             "Full modern Vulkan renderer with SSGI, PBR, froxel volumetrics, and FXAA.",
-            "Everything enabled with MSAA 4x and VK_KHR_ray_query hardware ray-traced shadows.",
+            "Everything enabled with SMAA and VK_KHR_ray_query hardware ray-traced shadows.",
             "Custom mix of anti-aliasing and Vulkan rendering features.",
         };
-        static constexpr const char *kAaDetails[4] = {
+        static constexpr const char *kAaDetails[3] = {
             "No anti-aliasing (sharpest native pixels).",
-            "Fast post-process edge smoothing applied before the 2D HUD.",
-            "4x hardware multisampling on 3D geometry edges.",
-            "Temporal anti-aliasing with subpixel jitter and reprojection.",
+            "FXAA: fast edge smoothing before the 2D HUD; slightly softens textures.",
+            "SMAA: reconstructs edge shapes before the 2D HUD; keeps textures sharp.",
         };
         overlay::MenuTab vk_tab{"Graphics", {}, "Changes apply immediately.", kPresetNames[preset_val]};
         auto add_toggle = [&](int id, const char *label, const char *detail, bool on) {
@@ -1412,11 +1439,44 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         if (preset_val == 4) preset_item.options.push_back("Custom");
         preset_item.detail = kPresetDetails[preset_val];
         vk_tab.items.push_back(std::move(preset_item));
+        const bool fsr_loaded = impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed);
+        const std::uint32_t upscalers = impl.live.upscalers_available.load(std::memory_order_relaxed);
+        const int fsr_mode = std::clamp(impl.live.upscaler_mode.load(std::memory_order_relaxed), 0, LiveSettings::kUpscalerModes - 1);
+        const std::vector<int> offered = offered_upscalers(impl);
+        const auto shown_mode = std::ranges::find(offered, fsr_mode) != offered.end() ? fsr_mode : LiveSettings::kUpscalerFsr4;
+        const int shown_index = static_cast<int>(std::ranges::find(offered, shown_mode) - offered.begin());
+        const int fsr_qual = std::clamp(impl.live.fsr_quality.load(std::memory_order_relaxed), 0, 5);
+        overlay::MenuItem fsr_item = menu_item(Kind::Choice, kVkFsrMode, "Upscaling", fsr_loaded ? shown_index : 0);
+        if (fsr_loaded) {
+            // (both HelixSR's, which the launcher installs)
+            static constexpr const char *kUpscalers[] = {"Off", "DLSS", "FSR4"};
+            static constexpr const char *kUpscalerDetails[] = {
+                "Renders at display resolution; pick an upscaler to render the 3D at a lower one.",
+                "HelixSR's DLSS: NVIDIA's DLSS network.",
+                "HelixSR's FSR 4: a light FSR 4 network, fast on integrated GPUs."};
+            for (const int m : offered) {
+                std::string name = kUpscalers[m];
+                if (!(upscalers & (1u << m))) name += " (install in launcher)";
+                fsr_item.options.push_back(std::move(name));
+            }
+            fsr_item.detail = kUpscalerDetails[shown_mode];
+        } else {
+            fsr_item.options = {"Off (no plugin)"};
+            fsr_item.detail = "Install DLSS or FSR4 from the launcher (Settings > Graphics > Upscaling); needs plugins/fsr/libffx_vk_linux.so.";
+        }
+        vk_tab.items.push_back(std::move(fsr_item));
+        if (fsr_loaded && fsr_mode != 0) {
+            overlay::MenuItem fq_item = menu_item(Kind::Choice, kVkFsrQuality, "Upscaling quality", fsr_qual);
+            fq_item.options = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Perf"};
+            fq_item.detail = "Internal 3D render scale before upscaling to display resolution.";
+            vk_tab.items.push_back(std::move(fq_item));
+        }
+        const bool fsr_resolves_aa = fsr_loaded && fsr_mode != 0;
         overlay::MenuItem aa_item = menu_item(Kind::Choice, kVkAaMode, "Anti-aliasing", aa_mode);
-        aa_item.options = {"Off", "FXAA", msaa_ok ? "MSAA 4x" : "MSAA 4x (N/A)", "TAA"};
-        aa_item.detail = (aa_mode == 2 && !msaa_ok)
-                             ? "MSAA 4x is not supported on this GPU; falls back to FXAA."
-                             : kAaDetails[aa_mode];
+        aa_item.options = {"Off", "FXAA", "SMAA"};
+        aa_item.enabled = !fsr_resolves_aa;
+        aa_item.detail = fsr_resolves_aa ? "The upscaler anti-aliases; turn upscaling off to choose a method."
+                                         : kAaDetails[aa_mode];
         vk_tab.items.push_back(std::move(aa_item));
         add_toggle(kVkEnhancedLighting, "Enhanced Vulkan lighting", "Master switch for modern Vulkan lighting, shadows, and visual effects.", lit_on);
         if (lit_on) {
@@ -1500,6 +1560,8 @@ void save_controls(const Frontend::Impl &impl) {
             };
             const std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             out << "option.aaMode=" << impl.live.aa_mode.load(std::memory_order_relaxed) << "\n";
+            out << "option.upscaler=" << impl.live.upscaler_mode.load(std::memory_order_relaxed) << "\n";
+            out << "option.fsrQuality=" << impl.live.fsr_quality.load(std::memory_order_relaxed) << "\n";
             out << "option.enhancedLighting=" << (impl.live.enhanced_lighting ? "true" : "false") << "\n";
             for (unsigned bit = 0u; bit < std::size(kVkEffectNames); ++bit) {
                 out << "option." << kVkEffectNames[bit] << "=" << ((m & (1u << bit)) ? "true" : "false") << "\n";
@@ -1903,7 +1965,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
                 impl.live.vulkan_effects_mask.store(LiveSettings::kVkEffectDefault, std::memory_order_relaxed);
             } else if (e.value == 3) {
                 impl.live.enhanced_lighting.store(true, std::memory_order_relaxed);
-                impl.live.aa_mode.store(LiveSettings::kAaMsaa4x, std::memory_order_relaxed);
+                impl.live.aa_mode.store(LiveSettings::kAaSmaa, std::memory_order_relaxed);
                 impl.live.vulkan_effects_mask.store(LiveSettings::kVkEffectAll, std::memory_order_relaxed);
             }
             impl.vulkan_lighting_known = true;
@@ -1911,6 +1973,24 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             refresh_menu(impl);
             break;
         }
+        case kVkFsrMode: {
+            // The menu lists only this GPU's upscalers: e.value is a position in that list.
+            const std::vector<int> offered = offered_upscalers(impl);
+            const int mode = offered[std::clamp(e.value, 0, static_cast<int>(offered.size()) - 1)];
+            if (impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed) &&
+                (impl.live.upscalers_available.load(std::memory_order_relaxed) & (1u << mode))) {
+                impl.live.upscaler_mode.store(mode, std::memory_order_relaxed);
+                impl.vulkan_lighting_known = true;
+                save_controls(impl);
+            }
+            refresh_menu(impl); // (an upscaler that isn't here: back to the one in use)
+            break;
+        }
+        case kVkFsrQuality:
+            impl.live.fsr_quality.store(std::clamp(e.value, 0, 5), std::memory_order_relaxed);
+            impl.vulkan_lighting_known = true;
+            save_controls(impl);
+            break;
         case kVkEnhancedLighting:
             impl.live.enhanced_lighting.store(e.value != 0, std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;
@@ -1918,7 +1998,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             refresh_menu(impl); // per-effect rows unfold under the master switch
             break;
         case kVkAaMode:
-            impl.live.aa_mode.store(std::clamp(e.value, 0, 3), std::memory_order_relaxed);
+            impl.live.aa_mode.store(LiveSettings::normalize_aa_mode(e.value), std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;
             save_controls(impl);
             refresh_menu(impl);
@@ -2004,6 +2084,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.frame_gen_known = true;
             impl.live.frame_gen.store(impl.frame_gen, std::memory_order_relaxed);
             save_controls(impl);
+            refresh_menu(impl); // the detail tells whether the new mode fits the screen
             break;
         case kFps:
             impl.target_fps = kFpsChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kFpsChoices)) - 1)];
@@ -2417,17 +2498,12 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
     }
     if (impl->gpu && impl->open) {
         set_gpu_backend_factory(rt, [impl, runtime]() -> std::unique_ptr<gpu::Backend> {
-            std::unique_ptr<gpu::Backend> backend;
-            if (impl->backend == GraphicsBackend::Vulkan) {
-                backend = make_vk_backend(static_cast<SDL_Window *>(impl->host.window_handle()), impl->render_scale,
-                                          runtime->memory(), impl->smooth_textures, &impl->overlay, impl->target_fps,
-                                          &impl->live);
-                if (!backend) std::fprintf(stderr, "[frontend] Vulkan 1.3 unavailable: using the software renderer\n");
-            } else {
-                backend = make_gl_backend(static_cast<SDL_Window *>(impl->host.window_handle()), impl->render_scale,
-                                          runtime->memory(), impl->smooth_textures, &impl->overlay, impl->target_fps,
-                                          &impl->live);
-                if (!backend) std::fprintf(stderr, "[frontend] no OpenGL 3.3: using the software renderer\n");
+            auto backend = make_vk_backend(static_cast<SDL_Window *>(impl->host.window_handle()), impl->render_scale,
+                                           runtime->memory(), impl->smooth_textures, &impl->overlay, impl->target_fps,
+                                           &impl->live);
+            if (!backend) {
+                std::fprintf(stderr, "[frontend] Vulkan initialization failed\n");
+                impl->live.gpu_failed.store(true, std::memory_order_release);
             }
             impl->gpu_state = backend ? 1 : 2;
             return backend;
@@ -2436,6 +2512,10 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
         impl->gpu_state = 2;
     }
     rt.kernel_host_poll([impl, runtime, extra]() {
+        if (impl->live.gpu_failed.load(std::memory_order_acquire)) {
+            runtime->exit_program_from_host(1);
+            return;
+        }
         if (impl->open) {
             if (!impl->host.poll()) {
                 runtime->exit_program_from_host(0);
@@ -2447,6 +2527,7 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                 float aspect = 0.0f;
                 int pixel_w = 0, pixel_h = 0;
                 impl->host.window_pixel_size(pixel_w, pixel_h);
+                impl->publish_window_pixels(pixel_w, pixel_h);
                 if (impl->live.widescreen.load(std::memory_order_relaxed) && impl->gpu_state == 1 && pixel_w > 0 && pixel_h > 0) {
                     const float window = static_cast<float>(pixel_w) / static_cast<float>(pixel_h);
                     if (window > 480.0f / 272.0f * 1.01f) aspect = std::min(window, 32.0f / 9.0f);
@@ -2488,6 +2569,13 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                     request_input_tape_snap(*runtime);
                 }
                 impl->snap_key_down = f10_now;
+                // F9 or L3+R3 stamps the log so a moment in play (a menu, a stutter) can be found in the pace summary.
+                const bool f9_now = (kb && kb[SDL_SCANCODE_F9]) || pad.mark;
+                if (f9_now && !impl->mark_key_down) {
+                    std::fprintf(stderr, "[mark] n=%u\n", ++impl->marks);
+                    std::fflush(stderr);
+                }
+                impl->mark_key_down = f9_now;
                 set_controller_state(*runtime, suppressed ? idle : state);
                 if (const std::uint64_t snap_id = take_input_tape_snap_request(*runtime); snap_id != 0u) {
                     impl->live.snap_request_frame.store(snap_id, std::memory_order_relaxed);

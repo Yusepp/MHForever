@@ -77,9 +77,7 @@ public:
     // True when the hunter is in Village / Gathering Hall (not on an active quest or post-quest countdown).
     [[nodiscard]] bool can_use_loadouts(const psprecomp::GuestMemory &memory) const noexcept;
     [[nodiscard]] bool has_preset(std::size_t index) const noexcept;
-    [[nodiscard]] bool has_armor_preset(std::size_t index) const noexcept;
     [[nodiscard]] const ItemLoadoutPreset &preset(std::size_t index) const noexcept;
-    [[nodiscard]] const ArmorLoadoutPreset &armor_preset(std::size_t index) const noexcept;
 
     // Item Pouch Sets (0..4)
     LoadoutResult save_preset(const psprecomp::GuestMemory &memory, std::size_t index);

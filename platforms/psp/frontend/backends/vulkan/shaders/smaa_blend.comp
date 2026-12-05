@@ -1,0 +1,16 @@
+#version 460
+// SMAA 1x pass 3: neighborhood blending (color + weights -> scene color).
+#include "smaa_common.glsl"
+
+void main() {
+    ivec2 ip;
+    vec2 texcoord;
+    if (!smaa_begin(ip, texcoord)) return;
+    const SmaaParams p = pc.buf.p;
+    vec4 offset;
+    SMAANeighborhoodBlendingVS(texcoord, offset);
+    const vec3 rgb = SMAANeighborhoodBlendingPS(texcoord, offset, u_textures[p.slots.x], u_textures[p.slots.z]).rgb;
+    // Alpha carries renderer data rather than coverage, so it stays the pixel's own value.
+    const float a = texelFetch(sampler2D(u_textures[p.slots.x], u_samplers[p.samplers.z]), ip, 0).a;
+    imageStore(u_out, ip, vec4(rgb, a));
+}

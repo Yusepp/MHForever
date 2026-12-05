@@ -1,6 +1,6 @@
 #pragma once
 
-// Backend-agnostic types and GE register/pixel helpers shared between the OpenGL and Vulkan hardware renderers.
+// Backend-agnostic types and GE register/pixel helpers used by the Vulkan renderer.
 
 #include "backend.hpp"
 #include "../semantic_scene.hpp"
@@ -36,13 +36,19 @@ struct OverlayImage {
 
 // What the player can change while the game runs (read by the drawing thread).
 struct LiveSettings {
+    std::atomic<bool> gpu_failed{false};
     std::atomic<bool> smooth_textures{false};
     // Requests for the drawing thread, taken at the start of the next picture:
     // scale (0 = none, 1..10), fps (-1 = none, 0 = Uncapped/VRR, 30..360 = FPS cap),
-    // and frame_gen (-2 = none, -1 = Auto unlocked, 0 = Off, 2..6 = x2..x6 multiplier).
+    // and frame_gen (-2 = none, 0 = Off, 1 = Auto: one frame per refresh, 2..4 = x2..x4 frames per real frame).
     std::atomic<int> scale{0};
     std::atomic<int> fps{-1};
     std::atomic<int> frame_gen{-2};
+    // Published by the Vulkan backend for the frame generation menu: real native frames per second, screen refresh.
+    std::atomic<int> native_fps{0};
+    std::atomic<int> display_hz{0};
+    // Frame generation as stored by older builds: -1 (Auto) is Off, x5 and x6 become x4.
+    static constexpr int normalize_frame_gen(int mode) noexcept { return mode <= 0 ? 0 : mode >= 4 ? 4 : mode; }
     // Texture pack (frontend/texture_pack.hpp): drawn or not while the game runs; and, set before the backend is made,
     // the pack's folder (empty: none, or MHF_TEXTURE_PACK) and the release it is drawn for ("ULES01213").
     std::atomic<bool> texture_pack{true};
@@ -62,9 +68,6 @@ struct LiveSettings {
     std::atomic<bool> shadow{false};
     std::atomic<bool> shadow_whole_map{true};
     std::atomic<int> shadow_quality{0};
-    // What the game knows about its own textures (Frontend::set_shadow_textures), set before the backend is made: air (mist,
-    // haze), solid (rock that looks like mist to the guesses), and the insides of caves, where only objects cast.
-    std::vector<std::uint64_t> shadow_air_textures, shadow_solid_textures, shadow_cave_textures, shadow_haze_textures;
     // Where the game is: the zones of its maps ("areas/hunting/desert/area6"), the game's textures that only a zone uses (a hash
     // of the game's own texture, as packs key them, and an index into the names), and the zones that are caves.
     std::vector<std::string> shadow_zone_names, shadow_cave_zones;
@@ -77,10 +80,6 @@ struct LiveSettings {
     // Clean-room deterministic texture-identity -> MaterialClass registry (supplied by the game host).
     std::vector<MaterialRegistryEntry> material_registry;
     std::atomic<float> shadow_strength{0.5f};
-    // What casts, set by the backend as it goes in and out of caves: objects up to shadow_max_object long (world units), and
-    // inside the scenery slender pieces up to shadow_max_piece (0: none).
-    std::atomic<float> shadow_max_object{39450.0f};
-    std::atomic<float> shadow_max_piece{39450.0f};
     // HUD size in percent (100: as the game draws it): in quests, the HUD shrinks into the corners it sits in.
     std::atomic<int> hud_size{100};
     // Widescreen (enhancement, off by default): the game's 3D is drawn at the window's shape and the picture stretched
@@ -88,6 +87,8 @@ struct LiveSettings {
     // 0 while off, with the software renderer or in a window no wider than 480:272.
     std::atomic<bool> widescreen{false};
     std::atomic<float> wide_aspect{0.0f};
+    // Main-thread SDL drawable size, packed as width:height. Zero while minimized.
+    std::atomic<std::uint64_t> window_pixels{0u};
     // Written by the drawing thread at every flip: that flip drew the quest HUD (its clock). The hunting horn's song
     // panel is only shown over it.
     std::atomic<bool> quest_hud{false};
@@ -123,22 +124,45 @@ struct LiveSettings {
     };
     std::atomic<bool> enhanced_lighting{false};
     std::atomic<std::uint32_t> vulkan_effects_mask{kVkEffectDefault};
-    // Vulkan 3D anti-aliasing mode: 0 = Off, 1 = FXAA, 2 = MSAA 4x, 3 = TAA.
+    // Vulkan 3D anti-aliasing mode: 0 = Off, 1 = FXAA, 2 = SMAA. Ignored while FSR upscales (FSR resolves AA).
+    // Saved values 2 (MSAA 4x) and 3 (TAA) come from older builds and map to SMAA.
     enum AaMode : int {
         kAaOff = 0,
         kAaFxaa = 1,
-        kAaMsaa4x = 2,
-        kAaTaa = 3,
+        kAaSmaa = 2,
     };
+    static constexpr int normalize_aa_mode(int mode) noexcept {
+        return mode <= kAaOff ? kAaOff : mode == kAaFxaa ? kAaFxaa : kAaSmaa;
+    }
     std::atomic<int> aa_mode{kAaFxaa};
-    std::atomic<bool> msaa_4x_supported{false};
     std::atomic<bool> ray_query_supported{false};
+    // Vulkan upscaling (changed live in-game from the Graphics tab or via launcher/CLI):
+    // upscaler_mode: 0 = Off (Native), 1 = DLSS, 2 = FSR4 (both HelixSR's).
+    // fsr_quality: 0 = Native AA (1.0x), 1 = Ultra Quality (1.3x), 2 = Quality (1.5x),
+    //              3 = Balanced (1.7x), 4 = Performance (2.0x), 5 = Ultra Performance (3.0x).
+    static constexpr int kUpscalerModes = 3;
+    static constexpr int kUpscalerFsr4 = 2;
+    // A saved mode from before: 3 (FSR4 Full) and 4 (FSR3) are FSR4 now.
+    static constexpr int normalize_upscaler(int mode) noexcept {
+        return mode >= kUpscalerFsr4 ? kUpscalerFsr4 : mode < 0 ? 0 : mode;
+    }
+    std::atomic<int> upscaler_mode{0};
+    std::atomic<int> fsr_quality{2};
+    std::atomic<bool> fsr_plugin_loaded{false};             // any upscaler's DLLs are here
+    std::atomic<std::uint32_t> upscalers_available{1u};     // bit n: upscaler_mode n's DLLs are here (Off always)
+    std::atomic<std::uint32_t> upscalers_offered{0b101u};   // bit n: upscaler_mode n is offered for this GPU's vendor
+    // The upscalers offered per GPU vendor (PCI id): DLSS on NVIDIA only, FSR4 on every GPU. A saved mode outside
+    // them runs (and shows) as FSR4.
+    static constexpr std::uint32_t upscalers_for_vendor(std::uint32_t vendor_id) noexcept {
+        return vendor_id == 0x10DEu ? 0b111u : 0b101u;
+    }
     // Developer/testing aid: non-zero PSP frame number requests a full-resolution Vulkan PNG snapshot.
     std::atomic<std::uint64_t> snap_request_frame{0};
     // Optional game-supplied world-space dynamic lights (updated from the host poll, read by Vulkan).
     mutable std::mutex semantic_mutex;
     SemanticSceneFrame semantic_frame{};
     SceneCamera scene_camera{};
+    std::array<RenderCameraInput, 3> render_cameras{};
 };
 
 namespace gpu_common {
@@ -180,7 +204,7 @@ constexpr std::array<int, 256> kKeyIndex = [] {
     return i >= 0 ? key[static_cast<std::size_t>(i)] : 0u;
 }
 
-// Screen-space vertex layout shared by both OpenGL and Vulkan draw pipelines (40 bytes).
+// Screen-space vertex layout used by the Vulkan draw pipelines (40 bytes).
 struct GpuVertex {
     float x, y, z, inv_w;
     float u, v;

@@ -26,8 +26,6 @@
 
 namespace mhf::psp {
 
-// Debug trace phase used by MHFU's modern-carving investigation. The display-list worker reads it between draws.
-
 // Error codes returned to the guest (subset of SceKernelErrorCode).
 namespace error {
 inline constexpr std::uint32_t kUnknownUid = 0x800200CBu;
@@ -158,9 +156,6 @@ public:
     // Runs the module entry in a new thread and schedules until the program exits. Returns the exit code.
     int run(const Program &program, std::string_view boot_path);
 
-    // Overlay activations so far (diagnostics).
-    [[nodiscard]] std::uint64_t overlay_activations() const noexcept { return overlay_activations_; }
-
     // Generated code interface.
     void call(Context &ctx, std::uint32_t address);  // indirect call; returns when the callee returns
     void jump(Context &ctx, std::uint32_t address) { call(ctx, address); } // indirect tail transfer
@@ -260,7 +255,6 @@ private:
     std::unordered_map<std::string, bool, StringHash, std::equal_to<>> patches_;
     std::unordered_map<std::uint64_t, const HleFunction *> hle_;
     std::unordered_map<std::uint64_t, bool> reported_unimplemented_;
-    std::uint64_t overlay_activations_{};
 };
 
 // Room codes (docs/14-rooms-and-friends.md section 3): "k7qf-29xm" -> "K7QF29XM", "" when not a valid code; a new

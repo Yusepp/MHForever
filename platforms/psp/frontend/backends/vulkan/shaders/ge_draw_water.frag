@@ -5,7 +5,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 
-// Preserve the GE water shading and add reflections only where the scene trace hits.
+// Preserve the GE water shading and add reflections: the scene where the screen-space trace hits, the area's sky
+// where it misses (a screen-space ray cannot see what is off screen, such as the sky when the camera looks down).
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 0, binding = 1) uniform sampler u_samplers[];
@@ -45,6 +46,16 @@ struct WaterFrameParams {
     float storm_night_mood;
     uint pad2;
     vec4 ripples[24];     // xy = world (x, z), z = age_sec, w = radius_cm
+    uvec4 planar;         // x = mirror colour slot, y = mirror depth slot, z = on
+    uvec2 planar_mirror;  // MirrorBuf address
+    uvec2 planar_pad;
+};
+
+// The planar mirror's parameters; water_plane.comp found the plane on the GPU when depth.z is 1.
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer MirrorBuf {
+    vec4 proj;
+    vec4 depth;
+    vec4 plane; // xyz = world up (+Y down view), w = the mirrored water height along it
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer WaterFrameBuf {
@@ -68,9 +79,12 @@ layout(location = 2) in vec3 v_spec;
 layout(location = 3) in float v_fog;
 layout(location = 4) in vec3 v_normal;
 layout(location = 5) in float v_has_normal;
+layout(location = 6) in vec3 v_obj_motion;
 
 layout(location = 0) out vec4 o_color;
 layout(location = 1) out uint o_mat_id;
+// Native FSR pass only: eye-space object motion, masked to the draws that write o_mat_id.
+layout(location = 2) out vec4 o_obj_motion;
 
 vec3 srgb_to_linear(vec3 c) {
     vec3 a = max(c, vec3(0.0));
@@ -164,8 +178,12 @@ bool alpha_compare(uint f, uint a, uint b) {
     return a >= b;
 }
 
+// Strength of the sky in a screen-space miss at grazing angles: below 1 so MHFU's water colour still shows through.
+const float kSkyReflection = 0.8;
+
 void main() {
     DrawParams p = pc.params.items[pc.draw_idx];
+    o_obj_motion = vec4(v_obj_motion, min(float((p.alpha_bits >> 24u) & 0x7Fu) / 127.0, 0.9)); // reactive (ge_draw.frag)
     uint mat_id = p.pbr_slots.w & 0xFu;
     bool shallow = (p.pbr_slots.z & 1u) != 0u;
     bool cutout_puddle = (p.pbr_slots.z & 2u) != 0u;
@@ -325,7 +343,7 @@ void main() {
         //   steps 18..31: exponential horizon reach (distant trees, hills, cliffs, snowy mountains up to 200m+)
         float step_len = max(4.0, z_water * 0.007);
         float prev_t = 0.0;
-        float ray_t = step_len * (0.45 + 0.55 * ign(gl_FragCoord.xy));
+        float ray_t = step_len * (0.78 + 0.22 * ign(gl_FragCoord.xy));
         if (dot(ray, U) > -0.02) {
             if (dot(ray, U) < 0.01) ray = normalize(ray + U * (0.01 - dot(ray, U)));
             for (int i = 0; i < 32; ++i) {
@@ -339,11 +357,13 @@ void main() {
                 float sample_d = texelFetch(u_textures[bg_dep_slot], sample_ip, 0).r;
                 float scene_z = linear_eye_z(wf, sample_d);
                 float delta = eye_z - scene_z;
-                float tolerance = max(28.0, step_len * 2.6);
-                if (sample_d < 0.99998 && delta > 0.0 && delta < tolerance) {
+                float coarse_tol = max(32.0, step_len * 2.5);
+                if (sample_d < 0.99998 && delta > 0.0 && delta < coarse_tol) {
                     float lo = prev_t;
                     float hi = ray_t;
-                    for (int j = 0; j < 4; ++j) {
+                    float best_delta = delta;
+                    float best_eye_z = eye_z;
+                    for (int j = 0; j < 5; ++j) {
                         float mid = (lo + hi) * 0.5;
                         vec3 qmid = P + ray * mid;
                         float mid_z = -qmid.z;
@@ -351,26 +371,36 @@ void main() {
                         ivec2 mid_ip = clamp(ivec2(mid_uv * bg_vp), ivec2(0), bg_max);
                         float mid_d = texelFetch(u_textures[bg_dep_slot], mid_ip, 0).r;
                         float mid_scene_z = (mid_d < 0.99998) ? linear_eye_z(wf, mid_d) : 1e9;
-                        if (mid_d < 0.99998 && mid_z > mid_scene_z) {
+                        float mid_delta = mid_z - mid_scene_z;
+                        if (mid_d < 0.99998 && mid_delta > 0.0 && mid_delta < coarse_tol) {
                             hi = mid;
                             sample_uv = mid_uv;
                             sample_ip = mid_ip;
                             scene_z = mid_scene_z;
-                            delta = mid_z - scene_z;
+                            best_delta = mid_delta;
+                            best_eye_z = mid_z;
                         } else {
                             lo = mid;
                         }
                     }
+                    // After 5 binary-search steps (hi - lo = step_len / 32), true surface hits converge
+                    // to a tiny residual depth error, whereas rays passing behind a foreground silhouette
+                    // (monster/character bottom edge or puddle rock rim) stay stuck at a large depth cliff.
+                    // Rejecting non-converged silhouette hits eliminates vertical curtain/filament streaks.
+                    float post_tol = max(6.0, min(step_len * 0.45, 18.0 + best_eye_z * 0.010));
                     vec2 sample_ndc = ((vec2(sample_ip) + 0.5) / bg_vp) * 2.0 - 1.0;
                     vec3 scene_p = vec3(sample_ndc * inv_proj * scene_z, -scene_z);
                     float above_water = dot(scene_p - P, U);
-                    if (above_water > 0.0 && delta < tolerance) {
+                    if (above_water > 0.0 && best_delta < post_tol) {
                         vec2 edge = smoothstep(vec2(0.0), vec2(0.05), sample_uv) *
                                     (1.0 - smoothstep(vec2(0.95), vec2(1.0), sample_uv));
+                        float min_h = cutout_puddle ? 8.0 : 2.0;
                         ssr_conf = edge.x * edge.y * (1.0 - smoothstep(12000.0, 18000.0, z_water)) *
-                                   smoothstep(0.0, 2.0, above_water) *
-                                   (1.0 - smoothstep(tolerance * 0.78, tolerance, delta));
-                        ssr_col = srgb_to_linear(texelFetch(u_textures[bg_col_slot], sample_ip, 0).rgb);
+                                   smoothstep(0.0, min_h, above_water) *
+                                   (1.0 - smoothstep(post_tol * 0.55, post_tol, best_delta));
+                        vec2 bg_uv = clamp(sample_uv * bg_vp, vec2(0.5), bg_vp - vec2(0.5)) /
+                                     vec2(max(bg_sz, ivec2(1)));
+                        ssr_col = srgb_to_linear(texture(sampler2D(u_textures[bg_col_slot], u_samplers[wf.slots.w]), bg_uv).rgb);
                         break;
                     }
                 }
@@ -381,7 +411,43 @@ void main() {
         }
     }
 
-    float reflection_weight = clamp(fresnel * ssr_conf, 0.0, 0.82);
+    // Planar mirror (the scene redrawn mirrored in this area's water plane): sees what the screen-space trace cannot,
+    // trees and cliffs off the top of the screen when the camera looks down. Only for water at the mirrored height.
+    // The mirror only gives a better reflection colour: how much of the surface shows (its alpha) stays as the trace
+    // and the sky set it, or the game's translucent marsh water turns into opaque slabs of mirrored sky.
+    float trace_conf = ssr_conf;
+    MirrorBuf mirror = MirrorBuf(wf.planar_mirror);
+    if (wf.planar.z != 0u && !cutout_puddle && mirror.depth.z > 0.5 &&
+        abs(dot(mirror.plane.xyz, P) - mirror.plane.w) < 60.0) {
+        vec2 puv = clamp(uv + (N_water.xy - U.xy) * 0.05, vec2(0.001), vec2(0.999));
+        float pd = textureLod(sampler2D(u_textures[wf.planar.y], u_samplers[wf.slots.w]), puv, 0.0).r;
+        if (pd < 0.99998) {
+            vec3 planar_col = srgb_to_linear(
+                textureLod(sampler2D(u_textures[wf.planar.x], u_samplers[wf.slots.w]), puv, 0.0).rgb);
+            // Weaker looking down, where water shows what lies under it more than what it reflects.
+            float planar_conf = (1.0 - smoothstep(12000.0, 18000.0, z_water)) *
+                                mix(0.35, 1.0, smoothstep(0.85, 0.45, ndotv));
+            ssr_col = mix(ssr_col, planar_col, planar_conf);
+            ssr_conf = max(ssr_conf, planar_conf);
+        }
+    }
+
+    // Sky fallback for open water: the reflected ray's elevation picks between the area's horizon and zenith tint.
+    float sky_conf = 0.0, sky_strength = 0.0;
+    vec3 sky_lin = wf.sky_horizon.rgb;
+    if (!cutout_puddle) {
+        vec3 sky_ray = reflect(-V, normalize(mix(U, N_water, 0.12)));
+        float elevation = dot(sky_ray, U);
+        sky_lin = mix(wf.sky_horizon.rgb, wf.sky_zenith.rgb, smoothstep(0.0, 0.7, elevation));
+        // Physical (Schlick, water F0 = 0.02) strength: the sky shows on distant, grazing water and barely below
+        // the camera, where the game's own water colour stays.
+        float sky_fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+        sky_strength = kSkyReflection * sky_fresnel * smoothstep(-0.05, 0.05, elevation);
+        sky_conf = (1.0 - ssr_conf) * sky_strength;
+    }
+    vec3 reflected = (ssr_col * fresnel * ssr_conf + sky_lin * sky_conf) / max(fresnel * ssr_conf + sky_conf, 1e-4);
+    float reflection_weight = clamp(fresnel * ssr_conf + sky_conf, 0.0, 0.82);
+    float coverage_weight = clamp(fresnel * trace_conf + (1.0 - trace_conf) * sky_strength, 0.0, 0.82);
 
     if (cutout_puddle) {
         // Inside an alpha-cutout puddle hole: blend dynamic SSR reflections (hunter, monsters, pillars) + 3D ripples
@@ -413,7 +479,7 @@ void main() {
         base_water_lin = mix(base_water_lin, stormy, wf.storm_night_mood * 0.92);
         base_water_lin *= mix(1.0, 0.76, wf.storm_night_mood);
     }
-    vec3 water_lin = mix(base_water_lin, ssr_col, reflection_weight);
+    vec3 water_lin = mix(base_water_lin, reflected, reflection_weight);
     // Crisp, glassy expanding footstep & raindrop ripple ring highlight (SDR-safe, readable even in dark night rain).
     if (ripple_crest > 0.008) {
         vec3 ring_col = mix(vec3(0.42, 0.46, 0.50), wf.sky_horizon.rgb * 1.10, 0.35);
@@ -436,7 +502,7 @@ void main() {
     // In stormy/night weather (e.g. Jungle Night ocean where va <= 0.53 exposes a bright tropical turquoise seabed),
     // increase water turbidity smoothly across the water body so the murky stormy ocean covers the bright seabed!
     float water_presence = smoothstep(0.06, 0.30, shore_alpha);
-    float out_alpha = mix(shore_alpha, 1.0, clamp(reflection_weight * 0.85 + ripple_crest * 0.65, 0.0, 1.0) * water_presence);
+    float out_alpha = mix(shore_alpha, 1.0, clamp(coverage_weight * 0.85 + ripple_crest * 0.65, 0.0, 1.0) * water_presence);
     if (wf.storm_night_mood > 0.01) {
         out_alpha = mix(out_alpha, 0.94, wf.storm_night_mood * 0.85 * water_presence);
     }

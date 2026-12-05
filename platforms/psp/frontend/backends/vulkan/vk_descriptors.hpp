@@ -6,6 +6,7 @@
 
 #include "vk_context.hpp"
 
+#include <bitset>
 #include <cstdint>
 #include <deque>
 #include <vector>
@@ -15,6 +16,7 @@ namespace mhf::psp::vk {
 class BindlessDescriptors {
 public:
     static constexpr std::uint32_t kMaxTextures = 16384u;
+    using TextureSlots = std::bitset<kMaxTextures>;
     // Sampler index encoding: bit 0 = linear, bit 1 = mipmap, bit 2 = clamp_s, bit 3 = clamp_t, bits 4..5 = aniso tier (0=1x, 1=4x, 2=8x, 3=16x)
     static constexpr std::uint32_t kSamplerCount = 64u;
 

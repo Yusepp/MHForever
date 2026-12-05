@@ -31,7 +31,7 @@ constexpr const char *kBoolSettings[] = {"fullscreen", "smoothTextures", "packMi
                                          "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx", "widescreen"};
 constexpr const char *kNumberSettings[] = {"scale", "fps", "hudSize", "musicVolume", "sfxVolume",
                                            "analogCameraTurnSpeed", "analogCameraTiltSpeed", "mouseCameraSpeed", "anisotropy",
-                                           "shadowQuality", "shadowDarkness"};
+                                           "shadowQuality", "shadowDarkness", "upscaler", "fsrQuality"};
 
 void usage() {
     std::fprintf(stderr,
@@ -226,9 +226,9 @@ int set(const std::vector<std::string> &args) {
             }
             partial[name] = static_cast<double>(number);
         } else if (name == "graphicsBackend") {
-            if (value == "opengl" || value == "vulkan" || value == "software") partial[name] = value;
-            else {
-                std::fprintf(stderr, "error: graphicsBackend is opengl, vulkan or software\n");
+            // Vulkan is the only hardware renderer; older values are accepted and ignored.
+            if (value != "opengl" && value != "vulkan" && value != "software") {
+                std::fprintf(stderr, "error: graphicsBackend is always vulkan (opengl and software are ignored)\n");
                 return 2;
             }
         } else {

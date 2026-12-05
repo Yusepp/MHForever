@@ -153,7 +153,4 @@ private:
 std::string utf8(const std::filesystem::path &path);
 std::filesystem::path from_utf8(const std::string &text);
 
-// The game ids an ini's [games] lists, read without opening the pack. Empty when there is no such section.
-std::vector<std::string> games_of(const std::filesystem::path &ini);
-
 } // namespace mhf::psp::textures

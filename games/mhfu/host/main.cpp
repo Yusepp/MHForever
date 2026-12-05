@@ -2,7 +2,7 @@
 //
 // usage: mhfu --iso <image.iso> --exe <decrypted executable> [--trace] [--memstick <dir>]
 //             [--window] [--auto-dialogs] [--dump-frames <dir> [--dump-every N] [--dump-from S]] [--seconds S] [--quiet-overlays]
-//             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--backend opengl|vulkan|software] [--scale N] [--fullscreen]
+//             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--backend vulkan|software] [--scale N] [--fullscreen]
 //             [--smooth-textures] [--texture-pack <folder> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--quest-autoclear]
 //             [--smithy-browse [--smithy-layout]]
 //             [--analog-camera [--analog-camera-turn-speed 50-200] [--analog-camera-tilt-speed 50-200]]
@@ -28,6 +28,7 @@
 #include "mhf/psp/generated.hpp"
 #include "mhf/psp/host.hpp"
 #include "mhf/psp/runtime.hpp"
+#include "mhf/psp/trace.hpp"
 #include "iso9660.hpp"
 #include "key_quests.hpp"
 #include "param_sfo.hpp"
@@ -47,6 +48,7 @@
 #include "item_loadouts.hpp"
 #include "monster_tracker.hpp"
 #include "quest_autoclear.hpp"
+#include "quest_player.hpp"
 #include "quest_timer_skip.hpp"
 
 #include <algorithm>
@@ -59,6 +61,7 @@
 #include <functional>
 
 #if defined(MHF_HAS_FRONTEND)
+#include "frame_matching.hpp"
 #include "horn_songs.hpp"
 #include "overlay/painter.hpp"
 #include "psp_frontend.hpp"
@@ -70,6 +73,7 @@
 #include <cstring>
 #include <exception>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -97,8 +101,28 @@ namespace {
 using mhf::psp::Context;
 using mhf::psp::Runtime;
 namespace region = mhf::psp::generated::mhfu_region_data;
+
+// The native render clock draws between game ticks at the GPU's own rate; MHF_NATIVE_RENDER=0 turns it off.
+bool native_render_enabled() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("MHF_NATIVE_RENDER");
+        return !value || value[0] != '0';
+    }();
+    return enabled;
+}
+
 mhf::mhfu::Gathering g_gathering;
-void on_gathering_update(Runtime &rt, Context &ctx) { g_gathering.update(rt, ctx); }
+void on_gathering_update(Runtime &rt, Context &ctx) {
+    static const bool trace = std::getenv("MHF_PACE_TRACE") != nullptr;
+    static std::uint64_t count = 0;
+    if (trace) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        std::fprintf(stderr, "[mhfu][gameplay] update=%llu host_us=%lld\n",
+            static_cast<unsigned long long>(++count),
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(now).count()));
+    }
+    g_gathering.update(rt, ctx);
+}
 bool preserve_modern_carving_action(Runtime &rt, Context &ctx) { return g_gathering.preserve_action(rt, ctx); }
 void choose_modern_carving_pose(Runtime &rt, Context &ctx) { g_gathering.choose_crouched_pose(rt, ctx); }
 bool modern_carving_animation_sample(Runtime &rt, Context &ctx) { g_gathering.animation_sample(rt, ctx); return false; }
@@ -151,6 +175,39 @@ constexpr bool kFucomplete = true;
 #else
 constexpr bool kFucomplete = false;
 #endif
+
+constexpr std::uint64_t world_draw_tag(std::uint32_t object, std::uint32_t target) {
+    return target ? (static_cast<std::uint64_t>(target) << 32u) | object : 0u;
+}
+
+#if defined(MHF_HAS_FRONTEND)
+#endif
+
+struct WorldDrawScope {
+    std::uint32_t begin{}, object{}, target{};
+    std::uint64_t source{};
+} g_world_draw_scope;
+
+void on_world_draw_begin(Runtime &rt, Context &ctx) {
+    if (!region::mh_world_command_cursor) return;
+    auto &scope = g_world_draw_scope;
+    scope = {};
+    const auto &memory = rt.memory();
+    const auto vtable = ctx.gpr[25];
+    if (!vtable || !ctx.gpr[19] || !memory.contains(vtable, 16u)) return;
+    scope = {memory.load32(*region::mh_world_command_cursor) & 0x0FFFFFFFu, ctx.gpr[19],
+             memory.load32(vtable + 12u), mhf::psp::display_state(rt).frames + 1u};
+}
+
+void on_world_draw_end(Runtime &rt, Context &ctx) {
+    const auto scope = std::exchange(g_world_draw_scope, WorldDrawScope{});
+    if (!scope.begin || !scope.target || scope.object != ctx.gpr[19] ||
+        !region::mh_world_command_cursor || !region::mh_world_list_enqueue_caller) return;
+    const auto end = rt.memory().load32(*region::mh_world_command_cursor) & 0x0FFFFFFFu;
+    if (end <= scope.begin || !rt.memory().contains(scope.begin, end - scope.begin)) return;
+    mhf::psp::tag_gpu_draw_commands(rt, scope.source, *region::mh_world_list_enqueue_caller,
+                                   scope.begin, end, world_draw_tag(scope.object, scope.target));
+}
 
 constexpr bool kTrueWeaponValuesMapped =
     region::mh_attack_display_multipliers &&
@@ -941,6 +998,87 @@ constexpr std::uint32_t kCameraBuiltCopy = 16;         // float, kCameraBuilt as
 constexpr std::uint32_t kPspAspectBits = 0x3FE1E1E2u;  // 480 / 272, as the game builds it
 std::atomic<std::uint32_t> g_wanted_aspect{kPspAspectBits}; // from the frontend at every poll
 std::vector<std::uint32_t> g_cameras;                   // the cameras set up so far (the latest last)
+#if defined(MHF_HAS_FRONTEND)
+constexpr std::uint32_t kRenderCameraViewOffset = 2944;
+constexpr std::uint32_t kRenderPlayerAreaOffset = 0x29Au;
+mhf::psp::Frontend *g_render_camera_frontend{};
+mhf::psp::RenderCameraInput g_render_camera_inputs{};
+
+void capture_render_camera_inputs(Runtime &rt, Context &ctx) {
+    if (!region::mh_render_camera_ptr) return;
+    const auto &memory = rt.memory();
+    const auto camera = memory.load32(*region::mh_render_camera_ptr);
+    if (!camera || ctx.gpr[4] != camera + kRenderCameraViewOffset) return;
+    auto &inputs = g_render_camera_inputs;
+    inputs = {};
+    const std::array vectors{&inputs.eye, &inputs.target, &inputs.up};
+    for (unsigned i = 0; i < vectors.size(); ++i) {
+        const auto address = ctx.gpr[5u + i];
+        if (!memory.contains(address, 3u * sizeof(float))) return;
+        for (unsigned j = 0; j < vectors[i]->size(); ++j) {
+            (*vectors[i])[j] = std::bit_cast<float>(memory.load32(address + j * 4u));
+        }
+    }
+    inputs.camera = camera;
+    inputs.flip = mhf::psp::display_state(rt).frames + 1u;
+    inputs.has_look_at = true;
+}
+
+void publish_render_camera_inputs(Runtime &rt, Context &) {
+    if (!region::mh_render_camera_ptr || !g_render_camera_frontend) return;
+    auto inputs = g_render_camera_inputs;
+    const auto &memory = rt.memory();
+    constexpr std::uint32_t kProjectionOffset = 3072;
+    constexpr std::uint32_t kInverseOffset = 3136;
+    const auto camera = memory.load32(*region::mh_render_camera_ptr);
+    const auto flip = mhf::psp::display_state(rt).frames + 1u;
+    if (!camera ||
+        !memory.contains(camera + kRenderCameraViewOffset, kInverseOffset + 64u - kRenderCameraViewOffset)) return;
+    inputs.has_look_at = inputs.has_look_at && inputs.camera == camera && inputs.flip == flip;
+    inputs.camera = camera;
+    inputs.flip = flip;
+    inputs.area = g_monster_tracker.player_area();
+    if (!g_monster_tracker.in_active_quest()) {
+        const auto player = local_player(memory);
+        if (!player || !memory.contains(player + kRenderPlayerAreaOffset, 2u)) return;
+        inputs.area = memory.load16(player + kRenderPlayerAreaOffset);
+    }
+    if (!inputs.area) return;
+    static const bool trace_menu = mhf::psp::trace_enabled("menu");
+    if (trace_menu && region::mh_game_sys && region::mh_cockpit) {
+        const bool open = mhf::mhfu::quest_menu_open(memory, memory.load32(*region::mh_game_sys),
+                                                    memory.load32(*region::mh_cockpit));
+        static std::uint16_t last_area = 0u;
+        static bool last_open = false;
+        if (inputs.area != last_area || open != last_open) {
+            std::fprintf(stderr, "[mhfu][native-world-menu] flip=%llu area=%u open=%d\n",
+                         static_cast<unsigned long long>(inputs.flip), static_cast<unsigned>(inputs.area), open);
+            last_area = inputs.area;
+            last_open = open;
+        }
+    }
+    for (unsigned i = 0; i < inputs.view.size(); ++i) {
+        inputs.view[i] = std::bit_cast<float>(memory.load32(inputs.camera + kRenderCameraViewOffset + i * 4u));
+        inputs.projection[i] = std::bit_cast<float>(memory.load32(inputs.camera + kProjectionOffset + i * 4u));
+    }
+    if (!inputs.has_look_at) {
+        // A world pass can reuse its view without calling the look-at builder.
+        // Verify the live view against the game's inverse before publishing it.
+        std::array<float, 16> inverse{};
+        for (unsigned i = 0; i < inverse.size(); ++i)
+            inverse[i] = std::bit_cast<float>(memory.load32(camera + kInverseOffset + i * 4u));
+        for (unsigned col = 0; col < 4u; ++col) {
+            for (unsigned row = 0; row < 4u; ++row) {
+                float value = 0.0f;
+                for (unsigned k = 0; k < 4u; ++k)
+                    value += inputs.view[k * 4u + row] * inverse[col * 4u + k];
+                if (!(std::fabs(value - (row == col ? 1.0f : 0.0f)) < 0.02f)) return;
+            }
+        }
+    }
+    g_render_camera_frontend->set_render_camera(inputs);
+}
+#endif
 std::vector<std::uint32_t> g_aspects_put;               // the shapes put into them so far (wider than 480:272)
 
 void set_camera_aspect(Context &ctx, std::uint32_t camera) {
@@ -973,30 +1111,11 @@ struct MistGroundSample {
 
 std::optional<MistGroundSample> g_mist_ground;
 
-void trace_swamp_effect(Runtime &rt, const Context &ctx, unsigned effect) {
-    static const bool profile = [] {
-        const char *value = std::getenv("MHF_VK_PROFILE");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (!profile || !g_monster_tracker.in_active_quest() || g_monster_tracker.player_area() != 71u) return;
-    auto &memory = rt.memory();
-    const auto object = ctx.gpr[4];
-    if (object == 0 || !memory.contains(object, 104u)) return;
-    const auto flags = memory.load32(object + 40u);
-    const auto state = memory.load32(object + 92u);
-    const auto phase = memory.load32(object + 96u);
-    const auto value = memory.load32(object + 100u);
-    std::fprintf(stderr, "[mhfu][swamp-effect] ms=%llu type=%u instance=%08x flags=%08x "
-                         "state=%08x phase=%08x value=%08x\n",
-                 static_cast<unsigned long long>(rt.now_us() / 1000u), effect, object, flags, state, phase, value);
-}
-
 float g_swamp_whitening = 0.0f;
 std::uint16_t g_swamp_whitening_area = 0u;
 std::uint64_t g_swamp_whitening_sample_us = 0;
 
 void on_swamp_effect13_update(Runtime &rt, Context &ctx) {
-    trace_swamp_effect(rt, ctx, 13u);
     if (!g_monster_tracker.in_active_quest()) return;
     const auto area = g_monster_tracker.player_area();
     if (area == 0u) return;
@@ -1009,7 +1128,6 @@ void on_swamp_effect13_update(Runtime &rt, Context &ctx) {
     g_swamp_whitening_area = area;
     g_swamp_whitening_sample_us = rt.now_us();
 }
-void on_swamp_effect19_update(Runtime &rt, Context &ctx) { trace_swamp_effect(rt, ctx, 19u); }
 
 std::uint32_t g_stage_effect_mode = 0u;
 std::uint32_t g_stage_flash_word = 0u;
@@ -1027,23 +1145,6 @@ void on_stage_fog_draw(Runtime &rt, Context &ctx) {
     g_stage_flash_word = flash_word;
     g_stage_weather_area = g_monster_tracker.player_area();
     g_stage_weather_sample_us = rt.now_us();
-
-    static const bool profile = [] {
-        const char *value = std::getenv("MHF_VK_PROFILE");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (!profile) return;
-    const std::array state{stage, static_cast<std::uint32_t>(g_stage_weather_area),
-                           memory.load32(stage + 0x448), memory.load32(stage + 0x44c),
-                           memory.load32(stage + 0x450), flash_word, effect_mode};
-    static std::array<std::uint32_t, 7> previous{};
-    if (state == previous) return;
-    previous = state;
-    std::fprintf(stderr, "[mhfu][stage-fog] ms=%llu area=%u begin=%.2f end=%.2f "
-                         "color=%08x flash=%u timer=%u effect_mode=%u\n",
-                 static_cast<unsigned long long>(rt.now_us() / 1000u), state[1],
-                 std::bit_cast<float>(state[2]), std::bit_cast<float>(state[3]), state[4],
-                 state[5] & 0xffffu, state[5] >> 16u, state[6]);
 }
 
 // World-locked per-area 64x64 cached terrain heightfield probed progressively via HitManager::GetGroundHit().
@@ -1082,53 +1183,6 @@ struct AreaHeightCache {
 };
 AreaHeightCache g_area_height_cache;
 
-#if MHF_MHFU_FUC
-void trace_water_contact(Runtime &rt, std::uint16_t area, const std::array<float, 3> &point, float ground) {
-    static const bool enabled = [] {
-        const char *value = std::getenv("MHF_TRACE_WATER_CONTACT");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (!enabled) return;
-
-    // FUComplete ObjBase::pl_flag_ck at 0x08865C80 reads this word for low flags.
-    constexpr std::uint32_t kActorFlags = 0x288u;
-    constexpr std::uint32_t kInWater = 0x20u;
-    const auto player = g_monster_tracker.player_address();
-    auto &memory = rt.memory();
-    if (player == 0u || !memory.contains(player + kActorFlags, 4u)) return;
-
-    // game_task's hunter collision call to game_sub:09C39588 passes these output fields.
-    constexpr std::uint32_t kContactRecord = 0x290u;
-    constexpr std::uint32_t kSurfaceHeight = 0x2A0u;
-    constexpr std::uint32_t kGroundHeight = 0x2CCu;
-    if (!memory.contains(player + kGroundHeight, 4u)) return;
-
-    const auto contact = memory.load32(player + kContactRecord);
-    const auto surface_y = std::bit_cast<float>(memory.load32(player + kSurfaceHeight));
-    const auto ground_y = std::bit_cast<float>(memory.load32(player + kGroundHeight));
-    const auto flags = memory.load32(player + kActorFlags);
-    const bool in_water = (flags & kInWater) != 0;
-    static std::uint16_t previous_area = 0;
-    static bool previous_in_water = false;
-    static std::uint32_t previous_contact = 0;
-    static std::uint64_t last_us = 0;
-    const auto now = rt.now_us();
-    if (area == previous_area && in_water == previous_in_water && contact == previous_contact &&
-        now >= last_us && now - last_us < 500'000u) {
-        return;
-    }
-    previous_area = area;
-    previous_in_water = in_water;
-    previous_contact = contact;
-    last_us = now;
-    std::fprintf(stderr, "[mhfu][water-contact] ms=%llu area=%u in_water=%u flags=%08x "
-                         "pos=(%.1f,%.1f,%.1f) probe_ground=%.1f contact=%08x ground=%.1f surface=%.1f\n",
-                 static_cast<unsigned long long>(now / 1000u), static_cast<unsigned>(area),
-                 in_water ? 1u : 0u, flags, point[0], point[1], point[2], ground, contact, ground_y, surface_y);
-}
-#endif
-
-
 void sample_mist_ground(Runtime &rt, const Context &ctx) {
     g_mist_ground.reset();
     const auto area = g_monster_tracker.player_area();
@@ -1138,10 +1192,6 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
     }
 
     auto &memory = rt.memory();
-    static const bool profile = [] {
-        const char *value = std::getenv("MHF_VK_PROFILE");
-        return value != nullptr && value[0] == '1';
-    }();
 #if MHF_MHFU_FUC
     if (!region::mh_hit_manager || !region::mh_ground_height_query ||
         !memory.contains(*region::mh_hit_manager, 4)) return;
@@ -1170,14 +1220,7 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
     };
 
     const float ground = probe_ground(point[0], point[1] + 40.0f, point[2]);
-    trace_water_contact(rt, area, point, ground);
     if (!std::isfinite(ground) || std::fabs(ground - point[1]) > 120.0f) return;
-    if (profile) {
-        static unsigned samples = 0;
-        if (++samples % 60u == 0u) {
-            std::fprintf(stderr, "[mhfu][mist-ground] area=%u feet=%.2f collision=%.2f\n", area, point[1], ground);
-        }
-    }
     point[1] = ground;
     g_mist_ground = MistGroundSample{point, area};
 
@@ -1212,7 +1255,9 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
                     g_area_height_cache.state[idx] = 1u;
                     dirty = true;
                 } else {
+                    g_area_height_cache.heights[idx] = mhf::psp::GroundHeightField::kVoidHeight;
                     g_area_height_cache.state[idx] = 2u;
+                    dirty = true;
                 }
                 ++probed;
             }
@@ -1681,19 +1726,20 @@ int main(int argc, char **argv) {
     bool window = false;
     bool auto_dialogs = false;
     bool software = false; // --software: draw with the CPU renderer even in a window
-    std::string backend_name; // --backend opengl|vulkan|software (empty: OpenGL unless --software)
+    std::string backend_name; // --backend vulkan|software (empty: Vulkan unless --software)
     int render_scale = 4;  // --scale N: internal resolution = N x 480x272 (GPU renderer)
     bool fullscreen = false;
     bool smooth_textures = false;
     int target_fps = 30; // --fps N: 0 = Uncapped/VRR, or 30..360 fps host presentation cap
-    int frame_gen = -2;  // --frame-gen M: -1 = Auto (unlocked 3D interp), 0 = Off, 2..6 = x2..x6 (-2 = derive from --fps)
+    int frame_gen = -2;  // --frame-gen M: 0 = Off, 2..4 = x2..x4 (-2 = the saved setting)
     int hud_size = 100; // --hud-size N: the quest HUD's size in percent (enhancement)
     bool widescreen = false; // --widescreen: the 3D fills a window wider than the PSP's screen (enhancement)
     // The projected shadows (enhancement): --projected-shadows turns them on, --no-whole-map-shadows leaves only the hunter and
     // monsters casting, --shadow-quality 0..2 (low by default), --shadow-darkness 0..100 (50: as each zone was tuned).
     bool projected_shadows = false, whole_map_shadows = true, enhanced_lighting = false;
     std::uint32_t vulkan_effects_mask = 0x3BFFFu;
-    int aa_mode = 1; // 0=Off, 1=FXAA, 2=MSAA 4x, 3=TAA
+    int upscaler = 0, fsr_quality = 2;
+    int aa_mode = 1; // 0=Off, 1=FXAA, 2=SMAA (3, formerly TAA, also selects SMAA)
     int shadow_quality = 0, shadow_darkness = 50;
     bool true_weapon_values = false; // --true-weapon-values: menus show attack and element without display multipliers
     bool fast_supply_box = false; // --fast-supply-box: the supply box takes the next button soon after a take-out
@@ -1742,15 +1788,29 @@ int main(int argc, char **argv) {
         }
         else if (a == "--frame-gen" && i + 1 < argc) {
             const int v = std::stoi(argv[++i]);
-            frame_gen = (v < 0) ? -1 : (v <= 1 ? 0 : std::clamp(v, 2, 6));
+            frame_gen = v <= 0 ? 0 : std::min(v, 4); // 1 = Auto
         }
         else if (a == "--hud-size" && i + 1 < argc) hud_size = std::clamp(std::stoi(argv[++i]), 50, 100); // enhancement
         else if (a == "--widescreen") widescreen = true; // enhancement, off by default
+        else if (a == "--no-native-render") {
+            // The launcher's switch; the renderer, the GE and this host all read MHF_NATIVE_RENDER.
+#ifdef _WIN32
+            _putenv_s("MHF_NATIVE_RENDER", "0");
+#else
+            setenv("MHF_NATIVE_RENDER", "0", 1);
+#endif
+        }
         else if (a == "--projected-shadows") projected_shadows = true; // enhancement, off by default
         else if (a == "--enhanced-lighting") enhanced_lighting = true;
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;
         else if (a == "--vulkan-effects-mask" && i + 1 < argc)
             vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & 0x3FFFFu;
+        else if (a == "--upscaler" && i + 1 < argc) // 0 off, 1 DLSS, 2 FSR4 (an older 3 or 4: FSR4)
+            upscaler = std::clamp(std::stoi(argv[++i]), 0, 2);
+        else if (a == "--fsr-mode" && i + 1 < argc) // (before --upscaler: 0 off, else FSR4)
+            upscaler = std::stoi(argv[++i]) != 0 ? 2 : 0;
+        else if (a == "--fsr-quality" && i + 1 < argc)
+            fsr_quality = std::clamp(std::stoi(argv[++i]), 0, 5);
         else if (a == "--aa-mode" && i + 1 < argc)
             aa_mode = std::clamp(std::stoi(argv[++i]), 0, 3);
         else if (a == "--no-whole-map-shadows") whole_map_shadows = false;
@@ -1825,6 +1885,14 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "usage: %s --iso <image.iso> --exe <decrypted executable> [--trace] [--memstick <dir>]\n",
                          argv[0]);
             return 2;
+        }
+    }
+    if (const char *baseline = std::getenv("MHF_PACE_BASELINE")) {
+        const std::string_view profile = baseline;
+        if (profile == "off" || profile == "auto" || profile == "75" || profile == "native-75") {
+            target_fps = (profile == "75" || profile == "native-75") ? 75 : 0;
+            frame_gen = 0;
+            std::fprintf(stderr, "[mhfu][pace-baseline] target=%d frame_gen=%d\n", target_fps, frame_gen);
         }
     }
     if (options.disc_image.empty() || exe.empty()) {
@@ -1923,8 +1991,11 @@ int main(int argc, char **argv) {
         }
         if constexpr (kFucomplete) {
             runtime.register_hook("mh_stage_fog_draw", &on_stage_fog_draw);
+            if (window && !software) {
+                runtime.register_hook("mh_world_draw_begin", &on_world_draw_begin);
+                runtime.register_hook("mh_world_draw_end", &on_world_draw_end);
+            }
             runtime.register_hook("mh_swamp_effect13_update", &on_swamp_effect13_update);
-            runtime.register_hook("mh_swamp_effect19_update", &on_swamp_effect19_update);
             runtime.register_hook("mh_stage_flash_draw", &on_stage_fog_draw);
         }
         runtime.register_hook("mh_draw_wait", &on_draw_wait); // sleeps through the game's wait for its drawing
@@ -2080,7 +2151,7 @@ int main(int argc, char **argv) {
             if (const auto parsed = mhf::psp::parse_graphics_backend(backend_name)) {
                 frontend.set_graphics_backend(*parsed);
             } else {
-                std::fprintf(stderr, "error: unknown --backend '%s' (opengl, vulkan, software)\n", backend_name.c_str());
+                std::fprintf(stderr, "error: unknown --backend '%s' (vulkan, software)\n", backend_name.c_str());
                 return 2;
             }
         }
@@ -2088,11 +2159,7 @@ int main(int argc, char **argv) {
             frontend.set_controls_file(controls_file);
             frontend.set_friends_files(friends_file, friend_actions_file);
             if (!texture_pack.empty()) frontend.set_texture_pack(texture_pack, product_code, pack_mipmaps, anisotropy);
-            frontend.set_shadow_textures({std::begin(kShadowAirTextures), std::end(kShadowAirTextures)},
-                                         {std::begin(kShadowSolidTextures), std::end(kShadowSolidTextures)},
-                                         {}); // caves go by the zones below
             frontend.set_shadow_cave_zones({std::begin(kShadowCaveZones), std::end(kShadowCaveZones)});
-            frontend.set_shadow_haze_textures({std::begin(kShadowHazeTextures), std::end(kShadowHazeTextures)});
             frontend.set_shadow_zone_suns(shadow_zone_suns());
             frontend.set_shadow_zones({std::begin(kShadowZoneNames), std::end(kShadowZoneNames)}, shadow_zone_textures());
             frontend.set_shadow_zone_biomes(shadow_zone_biomes());
@@ -2106,6 +2173,7 @@ int main(int argc, char **argv) {
             frontend.set_enhanced_lighting(enhanced_lighting);
             frontend.set_vulkan_effects_mask(vulkan_effects_mask);
             frontend.set_aa_mode(aa_mode);
+            frontend.set_upscaler(upscaler, fsr_quality);
             if (frame_gen != -2) frontend.set_frame_gen(frame_gen);
             // The horn's songs over the quest HUD, read from the game a few times a second (horn_songs.hpp). The
             // in-game menu turns them on and off, so they are read even while off.
@@ -2533,6 +2601,13 @@ int main(int argc, char **argv) {
                 if constexpr (kFucomplete) publish_fog_camera(*rt, *fe);
                 if (previous) previous();
             };
+            if constexpr (kFucomplete) {
+                if (!software && native_render_enabled() && region::mh_render_camera_ptr) {
+                    g_render_camera_frontend = &frontend;
+                    runtime.register_hook("mh_render_camera_inputs", &capture_render_camera_inputs);
+                    runtime.register_hook("mh_render_camera_scene", &publish_render_camera_inputs);
+                }
+            }
             frontend.attach(runtime, extra);
         } else if (window) {
             // A player asked for a window: never keep running invisibly.

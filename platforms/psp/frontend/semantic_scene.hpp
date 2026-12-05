@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace mhf::psp {
 
@@ -68,7 +69,8 @@ struct GroundMistProfile {
 
 struct GroundHeightField {
     static constexpr std::uint32_t kSize = 64u;
-    static constexpr float kInvalidHeight = -9000.0f;
+    static constexpr float kInvalidHeight = -9000.0f; // not probed yet
+    static constexpr float kVoidHeight = -9500.0f;    // probed: no walkable ground (off the map, cliff, deep water)
     float origin_x = 0.0f;
     float origin_z = 0.0f;
     float cell_size = 150.0f; // 64 * 150 = 9600 cm (96m x 96m)
@@ -148,6 +150,16 @@ struct SemanticSceneFrame {
     static constexpr std::size_t kMaxLights = 32;
     std::uint32_t light_count{0};
     std::array<SemanticPointLight, kMaxLights> lights{};
+};
+
+// Immutable inputs to the render-only camera probe, tied to one published guest scene.
+struct RenderCameraInput {
+    std::uint64_t flip{};
+    std::uint32_t camera{};
+    std::uint16_t area{};
+    std::array<float, 3> eye{}, target{}, up{};
+    std::array<float, 16> view{}, projection{};
+    bool has_look_at{};
 };
 
 } // namespace mhf::psp
