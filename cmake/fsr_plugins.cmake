@@ -1,9 +1,9 @@
 # The upscalers' plugin folder, <build>/plugins/fsr (plugins/fsr beside the game in a release): on Linux, the bridge
-# that runs HelixSR's DLSS and FSR4 DLLs there (third_party/ffx_vk_linux, MIT). HelixSR's DLLs are never here: the
-# player's PC installs those (scripts/helixsr/install-helixsr.sh). Without the bridge the game runs without upscaling.
+# that runs HelixSR's FSR4 DLL there (third_party/ffx_vk_linux, MIT). HelixSR's DLL is never here: the
+# player's PC installs it (scripts/helixsr/install-helixsr.sh). Without the bridge the game runs without upscaling.
 include_guard(GLOBAL)
 
-option(MHF_FSR_PLUGINS "Build the plugins/fsr folder (the Linux bridge to HelixSR's upscalers)" ON)
+option(MHF_FSR_PLUGINS "Build the plugins/fsr folder (the Linux bridge to HelixSR's FSR4)" ON)
 set(MHF_FSR_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugins/fsr")
 
 function(mhf_fsr_plugins)

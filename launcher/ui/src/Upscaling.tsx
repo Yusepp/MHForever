@@ -1,26 +1,19 @@
 import { useEffect, useState } from 'react';
 import { api, onEvent, type State } from './bridge';
 
-// Settings > Graphics > Upscaling, in this order: Off, DLSS and FSR4 (both HelixSR's, which MHForever doesn't ship:
-// the player's PC fetches them, and builds DLSS).
+// Settings > Graphics > Upscaling: Off and FSR4 (HelixSR's, which MHForever doesn't ship: the player's PC fetches it).
 export const upscalers = [
   { value: 0, label: 'Off' },
-  { value: 1, label: 'DLSS' },
   { value: 2, label: 'FSR4' },
 ] as const;
 
 export const upscalerHelp = [
   'Off — the 3D renders at the display resolution.',
-  'DLSS — NVIDIA\'s DLSS network run by HelixSR. Best image at low render scales.',
-  'FSR4 — HelixSR\'s FSR 4.1.2 Lite network, for any Vulkan GPU. Lighter than DLSS.',
+  'FSR4 — HelixSR\'s FSR 4.1.2 Lite network, for any Vulkan GPU.',
 ];
 
-// By GPU vendor: DLSS on NVIDIA only, FSR4 on every GPU. The game applies the same rule and runs a saved mode outside
-// it as FSR4 (a saved 3 or 4, FSR4 Full and FSR3 before, too).
-export const upscalerOffered = (state: State, mode: number) =>
-  mode === 1 ? state.gpuVendor === 'nvidia' : mode === 0 || mode === 2;
-export const shownUpscaler = (state: State, mode: number) =>
-  upscalerOffered(state, mode) ? mode : 2;
+// A saved mode from before (1 DLSS, 3 FSR4 Full, 4 FSR3) is FSR4 now, as in the game.
+export const shownUpscaler = (mode: number) => (mode === 0 ? 0 : 2);
 
 type Progress = { percent: number; text: string };
 
@@ -34,8 +27,8 @@ onEvent((e) => {
   watchers.forEach((w) => w());
 });
 
-// What DLSS or FSR4 needs and its install (with the licenses accepted first), shown under the Upscaling choice
-// while the chosen one is missing or being installed.
+// FSR4's install (with HelixSR's license accepted first), shown under the Upscaling choice while FSR4 is chosen and
+// missing, or being installed.
 export function HelixSrInstall({ state, mode, onState, say }: {
   state: State;
   mode: number;
@@ -55,10 +48,9 @@ export function HelixSrInstall({ state, mode, onState, say }: {
   }, [say]);
 
   const h = state.helixsr;
-  const dlss = mode === 1;
-  const missing = dlss ? !h?.dlss : mode === 2 && !h?.fsr4;
+  const missing = mode !== 0 && !h?.fsr4;
   if (!progress && !missing) return null;
-  const run = (what: 'dlss' | 'lite' | 'cancel') => api.mhf_helixsr(what).then((r) => {
+  const run = (what: 'install' | 'cancel') => api.mhf_helixsr(what).then((r) => {
     onState(r.state);
     if (r.error) say(r.error);
     else if (what !== 'cancel') installing = progress ?? { percent: 0, text: 'starting' };
@@ -83,7 +75,7 @@ export function HelixSrInstall({ state, mode, onState, say }: {
     return (
       <div className="srow">
         <div className="slabel">
-          <b>{dlss ? 'DLSS' : 'FSR4'} is not installed</b>
+          <b>FSR4 is not installed</b>
           <span className="prose">This copy of MHForever has no HelixSR installer (tools/install-helixsr).</span>
         </div>
       </div>
@@ -92,26 +84,12 @@ export function HelixSrInstall({ state, mode, onState, say }: {
   return (
     <div className="srow" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
       <div className="slabel">
-        <b>{dlss ? 'DLSS' : 'FSR4'} is not installed</b>
-        <span className="prose">
-          {dlss
-            ? 'MHForever downloads HelixSR (about 280 MB) and NVIDIA\'s DLSS from NVIDIA, then builds DLSS for your PC: about 25 minutes, '
-              + '3 GB of free memory and 3 GB of disk space while it builds, 100 MB once done. FSR4 comes with it.'
-              + (state.platform === 'windows'
-                ? ' On Windows the build also fetches Python and Microsoft\'s shader compiler (about 80 MB, removed afterwards).'
-                : '')
-            : 'MHForever downloads HelixSR (about 280 MB) and keeps its FSR4 (40 MB). A minute or two.'}
-        </span>
+        <b>FSR4 is not installed</b>
+        <span className="prose">MHForever downloads HelixSR (about 280 MB) and keeps its FSR4 (40 MB). A minute or two.</span>
         {asking && (
           <>
-            <span className="prose">
-              {dlss
-                ? 'Installing means you accept HelixSR\'s Freeware License and NVIDIA\'s DLSS SDK license:'
-                : 'Installing means you accept HelixSR\'s Freeware License:'}
-            </span>
+            <span className="prose">Installing means you accept HelixSR's Freeware License:</span>
             <span className="path">https://github.com/lonewolf0622/HelixSR</span>
-            {dlss && <span className="path">https://github.com/NVIDIA/DLSS/blob/v310.7.0/LICENSE.txt</span>}
-            {dlss && <span className="prose">The DLSS built here is for this PC only: don't share it.</span>}
           </>
         )}
       </div>
@@ -119,7 +97,7 @@ export function HelixSrInstall({ state, mode, onState, say }: {
         {!asking && <button className="ghost mid" onClick={() => setAsking(true)}>Install…</button>}
         {asking && (
           <>
-            <button className="ghost mid" onClick={() => { setAsking(false); run(dlss ? 'dlss' : 'lite'); }}>Accept and install</button>
+            <button className="ghost mid" onClick={() => { setAsking(false); run('install'); }}>Accept and install</button>
             <button className="ghost mid" onClick={() => setAsking(false)}>Not now</button>
           </>
         )}

@@ -6,7 +6,7 @@ import { FdxOptions } from './FdxOptions';
 import { FucOptions } from './FucOptions';
 import { OnlineSettings } from './OnlineSettings';
 import { TexturePackSection } from './TexturePack';
-import { HelixSrInstall, shownUpscaler, upscalerHelp, upscalerOffered, upscalers } from './Upscaling';
+import { HelixSrInstall, shownUpscaler, upscalerHelp, upscalers } from './Upscaling';
 import { anisotropyLevels, frameGenModes, frameRates, hudSizes, resolutions, songPlaces } from './format';
 import { setNavigationPaused } from './gamepad';
 import { keyGroups, keyLabel, reservedKeys } from './keys';
@@ -683,7 +683,7 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
   // interpolation is the frontend's and works for every game.
   const enhanced = !game || game.id === 'mhfu';
   const preset = detectGraphicsPreset(s);
-  const upscaler = shownUpscaler(state, s.upscaler ?? 0);
+  const upscaler = shownUpscaler(s.upscaler ?? 0);
 
   const applyPreset = (p: Exclude<GraphicsPreset, 'custom'>) => {
     const cfg = vkPresetMasks[p];
@@ -848,12 +848,12 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               <div className="srow">
                 <div className="slabel">
                   <b>Upscaling</b>
-                  <span>{upscalerHelp[upscaler] ?? upscalerHelp[0]}</span>
+                  <span>{upscalerHelp[upscaler === 0 ? 0 : 1]}</span>
                 </div>
                 <Segmented
                   label="Upscaling"
                   value={upscaler}
-                  options={upscalers.filter((u) => upscalerOffered(state, u.value))}
+                  options={upscalers}
                   onSelect={(v) => onChange({ upscaler: v })}
                 />
               </div>

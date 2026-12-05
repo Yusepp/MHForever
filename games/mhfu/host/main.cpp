@@ -1805,8 +1805,8 @@ int main(int argc, char **argv) {
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;
         else if (a == "--vulkan-effects-mask" && i + 1 < argc)
             vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & 0x3FFFFu;
-        else if (a == "--upscaler" && i + 1 < argc) // 0 off, 1 DLSS, 2 FSR4 (an older 3 or 4: FSR4)
-            upscaler = std::clamp(std::stoi(argv[++i]), 0, 2);
+        else if (a == "--upscaler" && i + 1 < argc) // 0 off, 2 FSR4 (an older 1, 3 or 4: FSR4)
+            upscaler = std::stoi(argv[++i]) != 0 ? 2 : 0;
         else if (a == "--fsr-mode" && i + 1 < argc) // (before --upscaler: 0 off, else FSR4)
             upscaler = std::stoi(argv[++i]) != 0 ? 2 : 0;
         else if (a == "--fsr-quality" && i + 1 < argc)

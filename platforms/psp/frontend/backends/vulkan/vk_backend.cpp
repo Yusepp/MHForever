@@ -35,19 +35,13 @@ bool VkBackend::init() {
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
     rt_shadows_.init(ctx_, descriptors_.layout());
     interpolator_.init(ctx_);
-    // The upscaler (DLSS / FSR4) from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
+    // The upscaler (FSR4) from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
     upscaler_.set_mode(static_cast<vk::UpscalerMode>(
         LiveSettings::normalize_upscaler(live_->upscaler_mode.load(std::memory_order_relaxed))));
     upscaler_.set_quality(
         static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5)));
     const bool fsr_loaded = upscaler_.init(ctx_, descriptors_.layout());
     if (!init_frame_gen()) std::fprintf(stderr, "[vk][frame-gen] pipeline unavailable\n");
-    // Upscalers by GPU vendor; a saved one outside them runs as FSR4.
-    live_->upscalers_offered.store(LiveSettings::upscalers_for_vendor(ctx_.caps.vendor_id), std::memory_order_relaxed);
-    if (!(live_->upscalers_offered.load(std::memory_order_relaxed) & (1u << static_cast<int>(upscaler_.mode())))) {
-        live_->upscaler_mode.store(LiveSettings::kUpscalerFsr4, std::memory_order_relaxed);
-        upscaler_.set_mode(vk::UpscalerMode::Fsr4);
-    }
     live_->fsr_plugin_loaded.store(fsr_loaded, std::memory_order_relaxed);
     live_->upscalers_available.store(upscaler_.available_mask(), std::memory_order_relaxed);
     if (!fsr_loaded) {
@@ -3928,7 +3922,7 @@ void VkBackend::fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_
 bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
                                      std::uint32_t disp_w, std::uint32_t disp_h, float jx, float jy,
                                      bool reset_history) {
-    if (!upscaler_.ensure_context(ctx_, recording_cmd(), render_w, render_h, disp_w, disp_h)) return false;
+    if (!upscaler_.ensure_context(ctx_, render_w, render_h, disp_w, disp_h)) return false;
 
     if (fsr_out_color_.image == VK_NULL_HANDLE || fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
         retire_image(fsr_out_color_);
@@ -4123,7 +4117,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
     if (upscaler_.library_loaded()) {
         const auto want_mode = static_cast<vk::UpscalerMode>(
-            std::clamp(live_->upscaler_mode.load(std::memory_order_relaxed), 0, vk::kUpscalerModeCount - 1));
+            LiveSettings::normalize_upscaler(live_->upscaler_mode.load(std::memory_order_relaxed)));
         const auto want_qual =
             static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5));
         if (want_mode != upscaler_.mode() || want_qual != upscaler_.quality()) {
@@ -4198,7 +4192,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     }
     interp_rt_.address = blend_older_.shown_addr;
 
-    // Object motion (frame generation, FSR, DLSS): how much further back toward the previous scene the last native
+    // Object motion (frame generation, FSR): how much further back toward the previous scene the last native
     // frame drew the paired objects. Frames of one scene differ by their phases; the next scene adds one whole step.
     // A frame drawn unpaired showed its scene's newest endpoint, phase 1.
     const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();

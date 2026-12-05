@@ -126,7 +126,7 @@ export interface Settings {
   vkWaterReflections?: boolean;
   vkWeather?: boolean;
   vkCombatVfx?: boolean;
-  upscaler?: number;   // 0 = Off (Native), 1 = DLSS, 2 = FSR4 (both HelixSR's)
+  upscaler?: number;   // 0 = Off (Native), 2 = FSR4 (HelixSR's)
   fsrQuality?: number; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
   // This copy's text font: MHForever's copy of a font file the player chose, and its file name (missing: the default,
   // Liberation Sans with the HD text).
@@ -160,7 +160,6 @@ export interface Stats {
 export interface State {
   version: string;
   platform: string;
-  gpuVendor: string; // the game GPU's vendor: 'amd', 'nvidia', 'intel' or '' (unknown)
   pseudonym: string;
   nostrKey: string; // the secret key of the player's friends identity (hex), derived from the identity seed
   friends: FriendEntry[];
@@ -176,8 +175,8 @@ export interface State {
   savesFolderCustom: boolean; // the player chose it; false: the default one
   texturePackInstalled: boolean; // the shown copy's texture pack is MHForever's copy of it (removing it deletes it)
   fdxData?: boolean; // the shown copy's saves hold Freedom DX's FDXDAT folder
-  // HelixSR's upscalers installed in MHForever's folder, and whether this launcher can install them (Linux)
-  helixsr?: { dlss: boolean; fsr4: boolean; installable: boolean };
+  // HelixSR's FSR4 installed in MHForever's folder, and whether this launcher can install it
+  helixsr?: { fsr4: boolean; installable: boolean };
 }
 
 // What a texture pack in a chosen folder holds for the shown copy of the game (Game settings > Texture pack), before
@@ -271,10 +270,9 @@ type Native = {
   mhf_texturePack(mode: 'review' | 'use' | 'copy' | 'cancel' | 'on' | 'off' | 'none'): Promise<{ picked?: boolean; review?: PackReview; error?: string; state: State }>;
   // Text font: 'choose' asks for a font file and uses it for the chosen copy, 'default' goes back to the default font.
   mhf_textFont(mode: 'choose' | 'default'): Promise<{ picked?: boolean; error?: string; state: State }>;
-  // HelixSR's upscalers: 'dlss' downloads HelixSR and builds DLSS on this PC (FSR4 comes with it), 'lite' installs
-  // FSR4 alone, 'cancel' stops the install (events: helixsrProgress, then helixsrDone or helixsrFailed). Installing
-  // means the player accepted the licenses the UI showed.
-  mhf_helixsr(mode: 'dlss' | 'lite' | 'cancel'): Promise<{ running: boolean; error?: string; state: State }>;
+  // HelixSR's FSR4: 'install' downloads HelixSR and keeps its FSR4, 'cancel' stops the install (events:
+  // helixsrProgress, then helixsrDone or helixsrFailed). Installing means the player accepted the license the UI showed.
+  mhf_helixsr(mode: 'install' | 'cancel'): Promise<{ running: boolean; error?: string; state: State }>;
   // Freedom DX: asks for the FDXDAT folder of the player's download and copies it into the copy's saves.
   mhf_fdxData(): Promise<{ picked?: boolean; error?: string; state: State }>;
 };
@@ -308,7 +306,6 @@ function simulated(): Native {
   const state: State = {
     version: '0.12.0-dev',
     platform: 'browser',
-    gpuVendor: '',
     pseudonym: 'Hunter',
     nostrKey: Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join(''),
     friends: [],
@@ -329,7 +326,7 @@ function simulated(): Native {
     savesFolder: 'C:\\Users\\Hunter\\Documents\\MHForever\\saves',
     savesFolderCustom: false,
     texturePackInstalled: false,
-    helixsr: { dlss: false, fsr4: false, installable: true },
+    helixsr: { fsr4: false, installable: true },
   };
   const copy = () => JSON.parse(JSON.stringify(state)) as State;
   return {
@@ -416,10 +413,10 @@ function simulated(): Native {
         let p = 0;
         const tick = setInterval(() => {
           p = Math.min(100, p + 9);
-          emit({ type: 'helixsrProgress', percent: p, text: p < 15 ? 'downloading HelixSR 3.4.1' : 'building the network' });
+          emit({ type: 'helixsrProgress', percent: p, text: p < 80 ? 'downloading HelixSR 3.4.1' : 'unpacking HLX FSR 4' });
           if (p >= 100) {
             clearInterval(tick);
-            state.helixsr = { dlss: state.helixsr!.dlss || mode === 'dlss', fsr4: true, installable: true };
+            state.helixsr = { fsr4: true, installable: true };
             emit({ type: 'helixsrDone' });
             emit({ type: 'state', state: copy() });
           }

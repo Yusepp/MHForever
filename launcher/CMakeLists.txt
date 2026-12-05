@@ -148,12 +148,6 @@ add_executable(mhf_launcher
 )
 target_include_directories(mhf_launcher PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(mhf_launcher PRIVATE mhf_core mhf_psp_tools mhf_webview mhf_prx mhf_texture_pack)
-# Which GPU vendor's options Settings shows (Upscaling), asked of the Vulkan loader at startup.
-if(TARGET mhf_vulkan_deps)
-    target_sources(mhf_launcher PRIVATE native/gpu_probe.cpp)
-    target_link_libraries(mhf_launcher PRIVATE mhf_vulkan_deps ${CMAKE_DL_LIBS})
-    target_compile_definitions(mhf_launcher PRIVATE MHF_LAUNCHER_GPU_PROBE)
-endif()
 target_compile_definitions(mhf_launcher PRIVATE MHF_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(mhf_launcher PROPERTIES OUTPUT_NAME MHForever) # MHForever.exe on Windows
 if(WIN32)

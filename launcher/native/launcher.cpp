@@ -152,7 +152,7 @@ Json default_settings() {
     s["vkWaterReflections"] = true;
     s["vkWeather"] = true;
     s["vkCombatVfx"] = true;
-    s["upscaler"] = 0;   // 0 = Off (Native), 1 = DLSS, 2 = FSR4 (both HelixSR's)
+    s["upscaler"] = 0;   // 0 = Off (Native), 2 = FSR4 (HelixSR's)
     s["fsrQuality"] = 2; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
     s["fullscreen"] = false;
     s["smoothTextures"] = false;
@@ -889,13 +889,14 @@ void Launcher::load() {
                 changed = true;
             }
         }
-        if (stored["fsrMode"].is_number()) { // the upscaler setting before DLSS: any FSR is FSR4 now
+        if (stored["fsrMode"].is_number()) { // the upscaler setting before "upscaler": any FSR is FSR4 now
             if (!stored["upscaler"].is_number())
                 dst["upscaler"] = static_cast<int>(stored["fsrMode"].as_number()) != 0 ? 2 : 0;
             dst.object().erase("fsrMode");
             changed = true;
         }
-        if (stored["upscaler"].is_number() && stored["upscaler"].as_number() > 2) { // FSR4 Full and FSR3: FSR4 now
+        if (stored["upscaler"].is_number() && stored["upscaler"].as_number() != 0 &&
+            stored["upscaler"].as_number() != 2) { // DLSS, FSR4 Full and FSR3: FSR4 now
             dst["upscaler"] = 2;
             changed = true;
         }
@@ -1078,7 +1079,6 @@ Json Launcher::state() {
 #else
     s["platform"] = "linux";
 #endif
-    s["gpuVendor"] = gpu_vendor_;
     s["pseudonym"] = data_["pseudonym"];
     s["nostrKey"] = nostr_key();
     s["friends"] = data_["friends"].is_array() ? data_["friends"] : Json(Json::Array{});
@@ -1097,13 +1097,12 @@ Json Launcher::state() {
     s["texturePackInstalled"] = shown != nullptr && !pack.empty() && platform::from_utf8(pack) == installed_texture_pack(shown->disc_id);
     s["fdxData"] = shown != nullptr && has_fdx_data(shown->disc_id); // Freedom DX's folder in the shown copy's saves
     {
-        // HelixSR's upscalers: what is installed (install-helixsr's files and its manifest), and whether this launcher
-        // can install them
+        // HelixSR's FSR4: whether it is installed (install-helixsr's files and its manifest), and whether this launcher
+        // can install it
         std::error_code ec;
         const fs::path dir = helixsr_dir();
         const bool manifest = fs::is_regular_file(dir / "manifest.json", ec);
         Json h;
-        h["dlss"] = manifest && fs::is_regular_file(dir / "dlss" / "helixsr.dll", ec);
         h["fsr4"] = manifest && fs::is_regular_file(dir / "fsr4" / "amd_fidelityfx_upscaler_vk.dll", ec);
         h["installable"] = !helixsr_script().empty();
         s["helixsr"] = h;

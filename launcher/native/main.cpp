@@ -6,9 +6,6 @@
 #include "launcher.hpp"
 #include "platform.hpp"
 #include "probe.hpp"
-#if defined(MHF_LAUNCHER_GPU_PROBE)
-#include "gpu_probe.hpp"
-#endif
 #include "updater.hpp"
 
 #include "webview/webview.h"
@@ -307,12 +304,11 @@ void on_texture_pack(const char *id, const Json &args) {
     reply(id, r);
 }
 
-// HelixSR's upscalers (Launcher::helixsr_script): 'dlss' fetches the release and builds HLX DLSS on this PC (about 25
-// minutes; FSR4 comes with it), 'lite' installs HLX FSR 4 alone (a download), 'cancel' stops an install. Either
-// install means the player accepted the licenses the UI showed. Events: helixsrProgress (percent, text) while it runs,
+// HelixSR's FSR4 (Launcher::helixsr_script): 'install' downloads the release and keeps HLX FSR 4, 'cancel' stops an
+// install. Installing means the player accepted the license the UI showed. Events: helixsrProgress (percent, text) while it runs,
 // then helixsrDone or helixsrFailed (message).
 std::mutex g_helixsr_mutex;
-std::optional<platform::Process> g_helixsr; // the running install-helixsr.sh
+std::optional<platform::Process> g_helixsr; // the running install-helixsr.sh (.ps1 on Windows)
 bool g_helixsr_cancelled = false;
 
 void on_helixsr(const char *id, const Json &args) {
@@ -322,7 +318,7 @@ void on_helixsr(const char *id, const Json &args) {
     std::lock_guard lock(g_helixsr_mutex);
     if (mode == "cancel") {
         if (g_helixsr) g_helixsr->stop(), g_helixsr_cancelled = true;
-    } else if (mode == "dlss" || mode == "lite") {
+    } else if (mode == "install") {
         const fs::path script = g_app.launcher->helixsr_script();
         const fs::path dir = g_app.launcher->helixsr_dir();
         const fs::path log = dir.parent_path() / "helixsr-progress.log";
@@ -335,7 +331,6 @@ void on_helixsr(const char *id, const Json &args) {
             r["error"] = std::string("This MHForever has no HelixSR installer.");
         } else {
             std::vector<std::string> a{platform::to_utf8(script), "--accept-licenses", "--dest", platform::to_utf8(dir)};
-            if (mode == "lite") a.push_back("--fsr4-only");
 #if defined(_WIN32)
             // (Windows PowerShell, which every Windows 10 and 11 has, from the system folder)
             wchar_t windir[MAX_PATH]{};
@@ -741,9 +736,6 @@ int main(int argc, char **argv) {
     if (argc > 1 && mhf::launcher::cli::handles(argv[1])) return mhf::launcher::cli::run(std::vector<std::string>(argv, argv + argc));
 #endif
     g_app.launcher = std::make_unique<Launcher>(platform::executable_dir());
-#if defined(MHF_LAUNCHER_GPU_PROBE)
-    g_app.launcher->set_gpu_vendor(mhf::launcher::probe_gpu_vendor());
-#endif
     g_app.view = webview_create(debug ? 1 : 0, nullptr);
     if (g_app.view == nullptr) {
 #if defined(_WIN32)

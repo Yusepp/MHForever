@@ -10,10 +10,10 @@ core program never drift apart; pass --version only to override it.
 The archive contains our programs, the free fonts, the project and third-party licenses and a player README. On Windows
 it also carries FFmpeg's DLLs (--ffmpeg-dlls, the folder CMake copies them to), because the game loads them from its own
 folder and a clean PC has none. It carries tools/install-helixsr.sh (Linux) or tools/install-helixsr.ps1 (Windows),
-with which the launcher fetches HelixSR's upscalers (DLSS, FSR4) on the player's PC: HelixSR itself is never in the
-archive. With --fsr-plugins it carries plugins/fsr: on Linux, the bridge built from third_party/ffx_vk_linux (Windows
-loads HelixSR's DLLs itself). It never contains game data: the script refuses
-disc images, executables other than the two programs, and anything it does not know.
+with which the launcher fetches HelixSR's FSR4 on the player's PC: HelixSR itself is never in the archive. With
+--fsr-plugins it carries plugins/fsr: on Linux, the bridge built from third_party/ffx_vk_linux (Windows loads HelixSR's
+DLL itself). It never contains game data: the script refuses disc images, executables other than the two programs, and
+anything it does not know.
 
 Windows produces MHForever-<version>-windows-x64.zip; Linux produces MHForever-<version>-linux-x64.tar.gz.
 """
@@ -225,7 +225,7 @@ def main() -> int:
                     help="Windows: the folder holding FFmpeg's DLLs (CMake copies them to <build>/bin)")
     ap.add_argument("--fsr-plugins", type=pathlib.Path, default=None,
                     help="the plugins/fsr folder the build made (<build>/plugins/fsr): on Linux, the bridge to HelixSR's "
-                         "upscalers; without it the archive has no upscaling")
+                         "FSR4; without it the archive has no upscaling")
     ap.add_argument("--platform", choices=sorted(PLATFORMS), default="windows",
                     help="target platform of the programs (default: windows)")
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("."))

@@ -8,7 +8,7 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc
 
 add_library(ffx_vk_linux SHARED
     src/pe.cpp src/teb.cpp src/win32.cpp src/win32_runtime.cpp src/win32_security.cpp src/win32_services.cpp
-    src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp src/ngxvk.cpp
+    src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc)
 target_include_directories(ffx_vk_linux PRIVATE include third_party/ffx/api/include third_party/ffx/upscalers/include src
                            ${CMAKE_CURRENT_BINARY_DIR} ${MHF_FSR_SPIRV_HEADERS} ${vulkan_headers_SOURCE_DIR}/include)

@@ -5,7 +5,7 @@
 
 
 > **Historical design document.** The backend shipped differently in places: frame interpolation is now the native
-> render clock plus image-based frame generation, and the upscalers are DLSS and FSR4. The current design is in
+> render clock plus image-based frame generation, and the upscaler is FSR4. The current design is in
 > [FRAMEGEN.md](FRAMEGEN.md).
 ---
 

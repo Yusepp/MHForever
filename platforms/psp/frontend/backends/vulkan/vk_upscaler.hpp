@@ -1,9 +1,9 @@
 #pragma once
 
-// Optional Vulkan upscalers: DLSS and FSR4, HelixSR's HLX DLSS (helixsr.dll, NVIDIA's DLSS network) and HLX FSR 4
-// (its Vulkan amd_fidelityfx_upscaler_vk.dll, AMD's FSR 4.1.2 Lite network), which scripts/helixsr/install-helixsr.sh
-// builds on the player's PC into <data>/plugins/helixsr/ (they are not shipped). Linux only: both load through
-// `libffx_vk_linux.so` (MIT bridge, dlopen, in plugins/fsr/), which runs the unmodified Windows DLLs.
+// Optional Vulkan upscaler: FSR4, HelixSR's HLX FSR 4 (its Vulkan amd_fidelityfx_upscaler_vk.dll, AMD's FSR 4.1.2
+// Lite network), which scripts/helixsr/install-helixsr.{sh,ps1} installs on the player's PC into
+// <data>/plugins/helixsr/fsr4/ (it is not shipped). Windows loads the DLL itself; Linux loads it through
+// `libffx_vk_linux.so` (MIT bridge, dlopen, in plugins/fsr/), which runs the unmodified Windows DLL.
 //
 // When DLLs or bridge are absent, or when the GPU/driver declines context creation, every method
 // degrades gracefully so MHForever falls back cleanly to its native Vulkan renderer + FXAA.
@@ -13,14 +13,12 @@
 #include <cstdint>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace mhf::psp::vk {
 
 enum class UpscalerMode : std::uint8_t {
     Off = 0,
-    Dlss = 1, // HelixSR's HLX DLSS (NGX's Vulkan API)
-    Fsr4 = 2, // HelixSR's HLX FSR 4 (FSR's API)
+    Fsr4 = 2, // HelixSR's HLX FSR 4 (FSR's API); 1 was DLSS
 };
 inline constexpr int kUpscalerModeCount = 3;
 
@@ -41,7 +39,7 @@ struct UpscalerDispatchInput {
     VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
     VkImage motion_vectors = VK_NULL_HANDLE;
     VkFormat motion_format = VK_FORMAT_R16G16_SFLOAT;
-    VkImage reactive = VK_NULL_HANDLE; // optional R8 mask: 1 = trust this frame over history (FSR reactive, DLSS bias)
+    VkImage reactive = VK_NULL_HANDLE; // optional R8 mask: 1 = trust this frame over history (FSR reactive)
     VkFormat reactive_format = VK_FORMAT_R8_UNORM;
     VkImage output = VK_NULL_HANDLE;
     VkFormat output_format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -84,8 +82,8 @@ public:
     VkUpscaler(const VkUpscaler &) = delete;
     VkUpscaler &operator=(const VkUpscaler &) = delete;
 
-    // Probes for the bridge and HelixSR's DLLs and creates the motion-vector compute pipeline.
-    // Returns true if the bridge was loaded with at least one of them.
+    // Probes for HelixSR's FSR 4 DLL (and on Linux the bridge) and creates the motion-vector compute pipeline.
+    // Returns true if it is here.
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout);
     void shutdown(const Context &ctx);
 
@@ -93,7 +91,7 @@ public:
     [[nodiscard]] bool active() const noexcept {
         return lib_loaded_ && mode_ != UpscalerMode::Off && available(mode_) && !create_failed_;
     }
-    [[nodiscard]] bool ready() const noexcept { return ffx_ctx_ != nullptr || ngx_feature_ != nullptr; }
+    [[nodiscard]] bool ready() const noexcept { return ffx_ctx_ != nullptr; }
     // whether `m`'s DLLs are here (Off always is); a mode whose context the GPU declines stays listed
     [[nodiscard]] bool available(UpscalerMode m) const noexcept;
     // bit n set: UpscalerMode n available
@@ -117,8 +115,7 @@ public:
         std::uint32_t display_w, std::uint32_t display_h) const noexcept;
 
     // Ensures an upscaler context exists for (render_w x render_h) -> (display_w x display_h) and current mode.
-    // `cmd` is recording: DLSS records the feature's setup into it.
-    bool ensure_context(const Context &ctx, VkCommandBuffer cmd, std::uint32_t render_w, std::uint32_t render_h,
+    bool ensure_context(const Context &ctx, std::uint32_t render_w, std::uint32_t render_h,
                         std::uint32_t display_w, std::uint32_t display_h);
 
     // Generates un-jittered screen-space motion vectors (VK_FORMAT_R16G16_SFLOAT) from depth + camera delta, and the
@@ -141,12 +138,6 @@ public:
 
 private:
     void destroy_context(const Context &ctx);
-    bool ensure_ngx(const Context &ctx);
-    bool create_dlss(VkCommandBuffer cmd, std::uint32_t render_w, std::uint32_t render_h,
-                     std::uint32_t display_w, std::uint32_t display_h);
-    bool dispatch_dlss(const UpscalerDispatchInput &in);
-    VkImageView transient_view(VkImage image, VkFormat format, VkImageAspectFlags aspect);
-    void destroy_views(bool all);
     bool ensure_mv_image(const Context &ctx, std::uint32_t w, std::uint32_t h);
     void destroy_mv_image(const Context &ctx);
 
@@ -180,35 +171,16 @@ private:
     void *fn_linux_load_upscaler_ = nullptr;
     void *fn_linux_use_upscaler_ = nullptr;
 
-    // Where each of HelixSR's DLLs is (empty: not here); loaded when first chosen.
+    // Where HelixSR's FSR 4 DLL is (empty: not here); loaded when first chosen.
     std::string hlx_fsr4_dll_;
-    std::string dlss_dll_;
     bool hlx_fsr4_loaded_ = false;
     bool hlx_fsr4_failed_ = false;
-
-    // DLSS through NGX's API as the Linux bridge exports it (ngx_vk_linux.h; on Windows the same calls straight into
-    // helixsr.dll): entry points, state, the feature and its parameters.
-    struct NgxApi {
-        void *load = nullptr, *error = nullptr, *init = nullptr, *shutdown = nullptr, *allocate = nullptr,
-             *destroy = nullptr, *set_i = nullptr, *set_ui = nullptr, *set_f = nullptr, *set_ptr = nullptr,
-             *create = nullptr, *evaluate = nullptr, *release = nullptr;
-    } ngx_;
-    bool ngx_ready_ = false;
-    bool ngx_failed_ = false;
-    void *ngx_params_ = nullptr;
-    void *ngx_feature_ = nullptr;
-    VkDevice ngx_device_ = VK_NULL_HANDLE;
-    // Image views DLSS reads its images through, made per dispatch and destroyed once no frame can still use them.
-    VkDevice device_ = VK_NULL_HANDLE;
-    std::uint64_t dispatch_count_ = 0;
-    std::vector<std::pair<std::uint64_t, VkImageView>> views_;
 
     UpscalerMode mode_ = UpscalerMode::Off;
     UpscalerQuality quality_ = UpscalerQuality::Quality;
     float sharpness_ = 0.2f;
 
     UpscalerMode ctx_mode_ = UpscalerMode::Off;
-    UpscalerQuality ctx_quality_ = UpscalerQuality::Quality; // (DLSS's feature is made for one quality)
     std::uint32_t ctx_max_render_w_ = 0;
     std::uint32_t ctx_max_render_h_ = 0;
     std::uint32_t ctx_max_display_w_ = 0;

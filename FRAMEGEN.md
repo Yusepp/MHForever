@@ -31,7 +31,7 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
   from B onto every generated frame.
 - Motion is exact geometry motion, not optical flow: camera reprojection plus each paired object's own motion (the
   same per-vertex or rigid delta that blends it), written to an object-motion target by `ge_draw.frag`. The same
-  vectors feed DLSS and FSR4. Each generated frame forward-splats A's and B's pixels to its time (64-bit
+  vectors feed FSR4. Each generated frame forward-splats A's and B's pixels to its time (64-bit
   depth/motion atomics, nearest surface wins), fills disocclusions from the side that sees them, and blends A and B
   where both agree on depth (otherwise the one that sees the surface).
 - **×N**: N frames per real frame, evenly spaced at real interval / N, with a feedback trim from how late or early the
@@ -43,10 +43,10 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
 
 ## 3. Upscalers
 
-**Off / DLSS / FSR4**, both from HelixSR (installed by the launcher, never shipped): DLSS is offered on NVIDIA GPUs
-only, FSR4 on every GPU. HelixSR's DLLs are Windows Vulkan DLLs: the Windows game loads them from
-`<data>/plugins/helixsr` itself, the Linux game through the `plugins/fsr` bridge (`third_party/ffx_vk_linux`). They take the same motion vectors plus a reactive mask for fire, sparks, particles, rain and
-water (`motion_vectors.comp`). Antialiasing (Off / FXAA / SMAA) applies when no upscaler is on.
+**Off / FSR4**: FSR4 is HelixSR's HLX FSR 4 (AMD's FSR 4.1.2 Lite network; installed by the launcher, never
+shipped), on every GPU. It is a Windows Vulkan DLL: the Windows game loads it from `<data>/plugins/helixsr` itself, the
+Linux game through the `plugins/fsr` bridge (`third_party/ffx_vk_linux`). It takes the motion vectors plus a reactive
+mask for fire, sparks, particles, rain and water (`motion_vectors.comp`). Antialiasing (Off / FXAA / SMAA) applies when no upscaler is on.
 
 ## Measuring
 
