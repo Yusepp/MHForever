@@ -4,6 +4,7 @@
 #include "quest_player.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -589,6 +590,20 @@ void ItemLoadouts::set_icons(LoadoutIcons icons) {
     icons_ = std::move(icons);
 }
 
+namespace {
+
+// 24 hex digits, as save_to_disk() writes a piece; false for anything else.
+bool parse_piece(std::string_view hex, EquipPiece &piece) {
+    if (hex.size() != piece.size() * 2u) return false;
+    for (std::size_t b = 0; b < piece.size(); ++b) {
+        const char *first = hex.data() + b * 2u;
+        if (std::from_chars(first, first + 2, piece[b], 16).ptr != first + 2) return false;
+    }
+    return true;
+}
+
+} // namespace
+
 void ItemLoadouts::load_from_disk() {
     presets_.fill({});
     armor_presets_.fill({});
@@ -646,11 +661,10 @@ void ItemLoadouts::load_from_disk() {
             for (std::size_t s = 0; s < kEquipSlots; ++s) {
                 std::uint16_t box_idx = kEquipIndexNone;
                 std::string hex;
-                if (!(iss >> box_idx >> hex) || hex.size() != kEquipPieceSize * 2u) break;
+                EquipPiece piece{};
+                if (!(iss >> box_idx >> hex) || !parse_piece(hex, piece)) break; // a damaged slot ends the set
                 a.box_indices[s] = box_idx;
-                for (std::size_t b = 0; b < kEquipPieceSize; ++b) {
-                    a.pieces[s][b] = static_cast<std::uint8_t>(std::stoul(hex.substr(b * 2u, 2u), nullptr, 16));
-                }
+                a.pieces[s] = piece;
             }
             armor_presets_[idx] = std::move(a);
         }

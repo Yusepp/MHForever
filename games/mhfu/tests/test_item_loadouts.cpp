@@ -2,6 +2,10 @@
 #include "check.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 namespace {
 
@@ -188,6 +192,24 @@ void test_rename_loadout_and_osk() {
     MHF_CHECK(loadouts.preset(0).name.empty());
 }
 
+// A damaged armor file (hand-edited, cut short) loads what it can instead of stopping the game.
+void test_damaged_armor_file_loads() {
+    const auto dir = std::filesystem::temp_directory_path() / "mhf_test_item_loadouts";
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "loadouts.txt").string();
+    std::ofstream(path, std::ios::trunc) << "0 10:1\n";
+    std::ofstream(path + ".armor", std::ios::trunc) << "0 3 0102030405060708090a0b0c 4 zz02030405060708090a0b0c\n"
+                                                    << "1 5 1g02030405060708090a0b0c\n";
+    mhf::mhfu::ItemLoadouts loadouts({}, path);
+    loadouts.load_from_disk();
+    loadouts.save_to_disk();
+    std::ifstream in(path + ".armor");
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    MHF_CHECK(text.find("0102030405060708090a0b0c") != std::string::npos); // the good piece stays
+    MHF_CHECK(text.find("zz") == std::string::npos && text.find("1g") == std::string::npos);
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -196,5 +218,6 @@ int main() {
     test_armor_set_save_and_equip_after_box_sort();
     test_select_tap_sorts_and_hold_opens();
     test_rename_loadout_and_osk();
+    test_damaged_armor_file_loads();
     return 0;
 }
