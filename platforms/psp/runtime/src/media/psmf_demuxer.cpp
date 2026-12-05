@@ -29,20 +29,6 @@ std::int64_t timestamp(const std::uint8_t *bytes) noexcept {
 
 } // namespace
 
-std::int64_t frame_ticks(std::uint32_t frame_rate_code) noexcept {
-    switch (frame_rate_code) {
-    case 1: return 3754; // 23.976
-    case 2: return 3750; // 24
-    case 3: return 3600; // 25
-    case 4: return kDefaultFrameTicks;
-    case 5: return 3000; // 30
-    case 6: return 1800; // 50
-    case 7: return 1502; // 59.94
-    case 8: return 1500; // 60
-    default: return kDefaultFrameTicks;
-    }
-}
-
 void PsmfDemuxer::reset() { *this = PsmfDemuxer{}; }
 
 bool PsmfDemuxer::push_pack(std::span<const std::uint8_t> pack) {

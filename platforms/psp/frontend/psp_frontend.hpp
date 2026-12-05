@@ -66,10 +66,8 @@ public:
     // 8 or 16) filters them. Before attach(). The Video tab of the in-game menu then
     // turns the pack on and off.
     void set_texture_pack(const std::string &folder, const std::string &game_id, bool mipmaps = false, int anisotropy = 16);
-    // What a game knows about its textures, for the projected shadows (LiveSettings). Before attach().
-    void set_shadow_textures(std::vector<std::uint64_t> air, std::vector<std::uint64_t> solid, std::vector<std::uint64_t> cave);
+    // What a game knows about its zones, for the lighting (LiveSettings). Before attach().
     void set_shadow_cave_zones(std::vector<std::string> zones);
-    void set_shadow_haze_textures(std::vector<std::uint64_t> textures); // the shadows are worked out before these
     void set_shadow_zone_suns(std::vector<std::pair<std::string, std::array<float, 3>>> suns); // zone: height in degrees, darkness (< 0: 0.4), turn in degrees
     void set_shadow_zones(std::vector<std::string> names, std::vector<std::pair<std::uint32_t, int>> textures);
     void set_shadow_zone_biomes(std::vector<std::pair<std::uint8_t, bool>> biomes); // (biome_id, is_cave) aligned with shadow_zone_names
@@ -98,12 +96,9 @@ public:
     void set_scene_camera(const SceneCamera &camera);
     void set_render_camera(const RenderCameraInput &camera);
     void set_semantic_frame(const SemanticSceneFrame &frame);
-    // Turns the hunting horn's songs on (an enhancement, off unless called) at the place the player chose; the Game tab
-    // of the in-game menu changes the place or lets the player drag them anywhere, and the controls file keeps the new
-    // spot for the launcher.
-    void set_song_spot(overlay::SongSpot spot);
-    // The songs can be shown at all (the game maps them): the Game tab then turns them on and off, and the controls file
-    // keeps the choice (`horn-songs`). Without a call, set_song_spot turns them on with no switch.
+    // The hunting horn's songs can be shown at all (the game maps them), at the place the player chose: the Game tab
+    // then turns them on and off, changes the place or lets the player drag them anywhere, and the controls file keeps
+    // the choice (`horn-songs`) and the spot for the launcher.
     void offer_songs(bool on, overlay::SongSpot spot);
 
     // An option of the game the Game tab changes while playing (an enhancement whose hook reads it every time). The

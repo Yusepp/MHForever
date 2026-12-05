@@ -98,9 +98,7 @@ public:
     [[nodiscard]] std::uint32_t clut_lookup(std::uint32_t index) const;
     // The current camera, for backends that place vertices again (frame interpolation).
     [[nodiscard]] const Matrix43 &world_matrix() const noexcept { return world_; }
-    [[nodiscard]] const Matrix43 &bone_matrix(unsigned slot) const noexcept { return bones_[slot]; }
     [[nodiscard]] const Matrix43 &view_matrix() const noexcept { return view_; }
-    [[nodiscard]] const Matrix44 &proj_matrix() const noexcept { return proj_; }
     // Incremented whenever the view or projection matrix, the viewport or the screen offset is written.
     [[nodiscard]] std::uint64_t camera_generation() const noexcept { return camera_generation_; }
     // Incremented whenever any GE register or CLUT changes (O(1) fast-path for hardware backends).
@@ -124,7 +122,6 @@ private:
         bool has_normal{};
     };
     [[nodiscard]] DecodedVertex decode_vertex(std::uint32_t address, const VertexLayout &layout) const;
-    [[nodiscard]] std::uint32_t vertex_size() const;
     [[nodiscard]] Vertex transform(const DecodedVertex &in) const;
     void light(const float world_pos[3], const float world_normal[3], Vertex &out, const DecodedVertex &in) const;
     // Lighting's values that do not change within a draw (registers are only written between draws), worked out once

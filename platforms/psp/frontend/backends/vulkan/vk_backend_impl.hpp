@@ -218,7 +218,6 @@ struct FrameSlice {
     vk::MappedRingBuffer params;
     vk::MappedRingBuffer staging;
     int placement_output = -1;
-    bool prepared = false;
     bool recording = false;
     bool in_render_pass = false;
     bool pass_hdr = false;
@@ -318,10 +317,10 @@ private:
 
     void ensure_recording(std::source_location from = std::source_location::current());
     [[nodiscard]] FrameSlice &recording_frame() noexcept {
-        return recording_native_ ? native_frames_[native_frame_slot_] : frames_[frame_slot_];
+        return recording_native_ ? native_frame_ : frames_[frame_slot_];
     }
     [[nodiscard]] VkCommandBuffer recording_cmd() const noexcept {
-        return recording_native_ ? native_frames_[native_frame_slot_].cmd : frames_[frame_slot_].cmd;
+        return recording_native_ ? native_frame_.cmd : frames_[frame_slot_].cmd;
     }
     [[nodiscard]] DisplayScratch &scratch() noexcept {
         return recording_native_ ? native_scratch_ : guest_scratch_;
@@ -342,8 +341,8 @@ private:
         return recording_native_ && native_shadows_.rt.ready() ? native_shadows_.rt : rt_shadows_;
     }
     [[nodiscard]] int active_rt_slot() const noexcept {
-        // The isolated native stream uses its command slot, so two native frames never share BVH buffers.
-        return recording_native_ && native_shadows_.rt.ready() ? static_cast<int>(native_frame_slot_) : effect_slot_;
+        // The isolated native stream has its own BVH buffers (slot 0 of native_shadows_.rt).
+        return recording_native_ && native_shadows_.rt.ready() ? 0 : effect_slot_;
     }
     void end_render_pass();
     void begin_target_pass(RenderTarget &rt, bool use_hdr = false);
@@ -388,7 +387,6 @@ private:
     void present_worker_main(std::stop_token stop);
     void native_render_worker_main(std::stop_token stop);
     [[nodiscard]] bool stage_native_vertices(std::unique_lock<std::mutex> &lock);
-    void prepare_native_commands();
     [[nodiscard]] bool native_worker_has_scene() const noexcept;
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     display_wakeup(const char **wait_reason = nullptr) const;
@@ -396,9 +394,9 @@ private:
     display_wakeup_for(const char **wait_reason, bool render_ahead) const;
     // Frame generation: real native frames render without waiting for the generated frames' presents, but never more
     // than one bundle ahead (Auto: at most a few refreshes queued, so real frames stay free of the display's cadence).
-    // Under a frame-rate limit the GPU has time to spare, so the next one also starts just in time (as Reflex and
-    // Anti-Lag do): once the frames still queued cover no more than its measured render time, so it is done as the
-    // queue runs dry and shows the newest input.
+    // Under a frame-rate limit the GPU has time to spare, so the next one also starts just in time: once the frames
+    // still queued cover no more than its measured render time, so it is done as the queue runs dry and shows the
+    // newest input.
     [[nodiscard]] bool fg_backlogged() const noexcept {
         if (!frame_gen_active()) return false;
         // Auto emits frames at the content rate, so the queue holds steady by itself (the planner drops content past
@@ -469,9 +467,7 @@ private:
         effect_slot_ = (effect_slot_ + 1) % kFramesInFlight;
         frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
     }
-    [[nodiscard]] std::uint64_t native_frame_signal() const noexcept {
-        return std::max(native_frames_[0].timeline_value, native_frames_[1].timeline_value);
-    }
+    [[nodiscard]] std::uint64_t native_frame_signal() const noexcept { return native_frame_.timeline_value; }
     [[nodiscard]] bool raw_slot_ready(int slot) const;
     [[nodiscard]] int pick_ready_raw_slot(int exclude_a, int exclude_b) const;
     void apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr = false,
@@ -645,7 +641,7 @@ private:
     std::optional<PendingPresent> pending_present_;
     struct NativeFrameTiming {
         std::uint64_t present_id = 0;
-        std::int64_t start_ns = 0, predicted_ns = 0, sample_ns = 0;
+        std::int64_t start_ns = 0, sample_ns = 0;
     };
     struct SubmittedImage {
         std::uint32_t image;
@@ -659,7 +655,7 @@ private:
         bool early_present = false;
         bool ready = false;
         bool queued_to_worker = false;
-        NativeFrameTiming native_timing{};   // render start, predicted display and content time (native frames)
+        NativeFrameTiming native_timing{};   // render start and content time (native frames)
         std::chrono::nanoseconds fg_spacing{-1}; // frame generation: time after the previous present (< 0: none)
         std::int64_t fg_render_start_ns = 0;      // frame generation, a bundle's first image: its real frame's start
     };
@@ -688,10 +684,8 @@ private:
     };
     PresentCompletion queue_present(const PresentJob &job);
     void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
-    // Display-time sampling (Phase B2): each native frame is sampled for the refresh it is predicted to
-    // reach, learned from present-timing reports (real display stages only). Opt-in with
-    // MHF_NATIVE_DISPLAY_SAMPLING=1: without paced delivery the target refresh is not predictable yet.
-    bool native_display_sampling_ = false;
+    // Display feedback from present-timing reports (real display stages only): render start -> display latency and
+    // the refresh interval, for frame generation and the pace summary.
     NativeFrameTiming native_frame_timing_{};             // the native frame awaiting presentation
     std::array<NativeFrameTiming, 16> native_timing_ring_{}; // presented, awaiting a display report
     unsigned native_timing_next_ = 0;
@@ -700,18 +694,9 @@ private:
     std::int64_t native_refresh_ns_ = 0;          // driver refresh, or the shortest recent scanout interval
     std::int64_t native_refresh_probe_ns_ = 0;    // shortest interval in the current window of reports
     unsigned native_refresh_samples_ = 0;
-    std::vector<std::int32_t> pace_predict_err_us_, pace_content_us_;
+    std::vector<std::int32_t> pace_content_us_;
     static std::int64_t steady_ns(std::chrono::steady_clock::time_point t) noexcept {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-    }
-    // The first refresh at or after now + the learned latency, or 0 without display feedback.
-    [[nodiscard]] std::int64_t predict_native_display(std::chrono::steady_clock::time_point now) const noexcept {
-        const auto refresh = native_refresh_ns_;
-        if (!native_display_sampling_ || !native_vblank_ns_ || !native_display_latency_ns_ || refresh <= 0) return 0;
-        const auto ready = steady_ns(now) + native_display_latency_ns_;
-        const auto ahead = ready - native_vblank_ns_;
-        const auto refreshes = ahead <= 0 ? 0 : (ahead + refresh - 1) / refresh;
-        return native_vblank_ns_ + refreshes * refresh;
     }
     void record_native_display(const ScanoutReport &report, std::int64_t shown_ns) {
         for (auto &frame : native_timing_ring_) {
@@ -720,11 +705,7 @@ private:
             if (latency > 0 && latency < 60'000'000)
                 native_display_latency_ns_ = native_display_latency_ns_ ? (native_display_latency_ns_ * 7 + latency) / 8
                                                                         : latency;
-            if (pace_trace_) {
-                if (frame.predicted_ns)
-                    pace_predict_err_us_.push_back(static_cast<std::int32_t>((shown_ns - frame.predicted_ns) / 1000));
-                pace_content_us_.push_back(static_cast<std::int32_t>((shown_ns - frame.sample_ns) / 1000));
-            }
+            if (pace_trace_) pace_content_us_.push_back(static_cast<std::int32_t>((shown_ns - frame.sample_ns) / 1000));
             frame.present_id = 0;
             return;
         }
@@ -957,8 +938,7 @@ private:
     std::array<FrameSlice, kFramesInFlight> frames_{};
     int frame_slot_ = 0;
     int effect_slot_ = 0;
-    std::array<FrameSlice, 2> native_frames_{};
-    unsigned native_frame_slot_ = 0;
+    FrameSlice native_frame_{};
     bool recording_native_ = false;
 
     // Frame generation on the native render clock (vk_frame_gen.cpp). native_fg_ is 0 (off), 1 (Auto: one frame per
@@ -1014,8 +994,8 @@ private:
     std::array<VkDescriptorSet, 2> fg_sets_{};
     VkDescriptorSet fg_set_ = VK_NULL_HANDLE; // the one of fg_sets_ naming the current images
     std::uint32_t fg_set_index_ = 0;
-    VkQueryPool fg_queries_ = VK_NULL_HANDLE; // begin/end of the generation per native slot (pace trace)
-    std::array<bool, 2> fg_query_written_{};
+    VkQueryPool fg_queries_ = VK_NULL_HANDLE; // begin/end of the generation (pace trace)
+    bool fg_query_written_ = false;
     double fg_gpu_us_sum_ = 0.0;
     std::uint32_t fg_gpu_samples_ = 0;
     bool init_frame_gen();
@@ -1074,29 +1054,6 @@ private:
     VkImageResource copy_tex_;
     DisplayScratch guest_scratch_, native_scratch_;
     bool main_has_water_ = false;
-    // Forensic water draw-call tracer (gated strictly on MHF_VK_TRACE_WATER=1; 0 overhead when off).
-    struct WaterTraceState {
-        bool active_frame = false;
-        int last_zone = -2;
-        unsigned game_area = 0;
-        int stable_frames = 0;
-        int frames_left = 0;
-        std::uint32_t batch_idx = 0;
-        float wmin[3]{1e20f, 1e20f, 1e20f};
-        float wmax[3]{-1e20f, -1e20f, -1e20f};
-        float umin = 1e20f, umax = -1e20f, vmin = 1e20f, vmax = -1e20f;
-        std::uint32_t amin = 255u, amax = 0u;
-        std::uint32_t wcnt = 0u;
-        void reset_batch() noexcept {
-            wmin[0] = wmin[1] = wmin[2] = 1e20f;
-            wmax[0] = wmax[1] = wmax[2] = -1e20f;
-            umin = vmin = 1e20f;
-            umax = vmax = -1e20f;
-            amin = 255u;
-            amax = 0u;
-            wcnt = 0u;
-        }
-    } wtrace_{};
     VkImageResource overlay_tex_;
     bool main_depth_snapped_ = false;
     bool main_water_snapped_ = false;
@@ -1161,12 +1118,11 @@ private:
     bool guest_unlit_ = false;          // this guest frame skipped lighting because native display replaces it
     std::uint64_t killcam_native_scene_ = 0; // scene of the last native killcam snapshot
     bool killcam_clean_native_ = false;      // killcam_clean_ came from a native frame
-    bool native_guest_lighting_ = false; // MHF_NATIVE_GUEST_LIGHTING=1: light guest frames anyway (A/B)
     bool native_last_publish_ok_ = false; // the latest guest scene was admitted for native display
     // Guest frames that native rendering will replace: the previous scene was admitted, this one has no
     // framebuffer feedback (killcam, self-sampling) and no host overlay covers it, so it will not be shown.
     [[nodiscard]] bool native_presents_guest_scenes() const noexcept {
-        return !native_guest_lighting_ && native_camera_capture_ && native_last_publish_ok_ &&
+        return native_camera_capture_ && native_last_publish_ok_ &&
                !cur_snap_.unblendable && !(overlay_visible_ && overlay_continuous_) && native_camera_window_.has_value() &&
                std::chrono::steady_clock::now() < native_camera_window_->expires;
     }

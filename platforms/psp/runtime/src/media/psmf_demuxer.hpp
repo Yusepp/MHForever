@@ -84,8 +84,4 @@ private:
     unsigned audio_channels_{};
 };
 
-// The 90 kHz duration of one picture at the stream's frame rate, from the PSMF header's rate code (0x24). Falls back to
-// 29.97 Hz, the rate the movies use.
-[[nodiscard]] std::int64_t frame_ticks(std::uint32_t frame_rate_code) noexcept;
-
 } // namespace mhf::psp::media

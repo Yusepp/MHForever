@@ -63,7 +63,8 @@ void RayTracedShadows::BlasSlot::destroy(const Context &ctx) noexcept {
     cached_tris = 0;
 }
 
-bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) {
+bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, int static_slots) {
+    static_slots_ = std::clamp(static_slots, 1, kRingSlots);
     if (!ctx.caps.ray_query || !vkCreateAccelerationStructureKHR || !vkCmdBuildAccelerationStructuresKHR ||
         !vkGetAccelerationStructureBuildSizesKHR || !vkGetAccelerationStructureDeviceAddressKHR) {
         return false;
@@ -360,10 +361,10 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
             static_addr = static_blas_[active_static_slot_].device_addr;
             have_static = true;
         } else {
-            // Find a slot guaranteed NOT referenced by any in-flight TLAS (use_seq_ - last_used_seq >= kRingSlots).
+            // Find a slot guaranteed NOT referenced by any in-flight TLAS (use_seq_ - last_used_seq >= static_slots_).
             int free_slot = -1;
-            for (int s = 0; s < kRingSlots; ++s) {
-                if (use_seq_ >= static_blas_[s].last_used_seq + static_cast<std::uint64_t>(kRingSlots)) {
+            for (int s = 0; s < static_slots_; ++s) {
+                if (use_seq_ >= static_blas_[s].last_used_seq + static_cast<std::uint64_t>(static_slots_)) {
                     free_slot = s;
                     break;
                 }

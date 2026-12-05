@@ -998,7 +998,6 @@ constexpr std::uint32_t kCameraBuiltCopy = 16;         // float, kCameraBuilt as
 constexpr std::uint32_t kPspAspectBits = 0x3FE1E1E2u;  // 480 / 272, as the game builds it
 std::atomic<std::uint32_t> g_wanted_aspect{kPspAspectBits}; // from the frontend at every poll
 std::vector<std::uint32_t> g_cameras;                   // the cameras set up so far (the latest last)
-constexpr std::uint32_t kHunterContactRecord = 0x290u, kHunterGroundHeight = 0x2CCu;
 #if defined(MHF_HAS_FRONTEND)
 constexpr std::uint32_t kRenderCameraViewOffset = 2944;
 constexpr std::uint32_t kRenderPlayerAreaOffset = 0x29Au;
@@ -1112,30 +1111,11 @@ struct MistGroundSample {
 
 std::optional<MistGroundSample> g_mist_ground;
 
-void trace_swamp_effect(Runtime &rt, const Context &ctx, unsigned effect) {
-    static const bool profile = [] {
-        const char *value = std::getenv("MHF_VK_PROFILE");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (!profile || !g_monster_tracker.in_active_quest() || g_monster_tracker.player_area() != 71u) return;
-    auto &memory = rt.memory();
-    const auto object = ctx.gpr[4];
-    if (object == 0 || !memory.contains(object, 104u)) return;
-    const auto flags = memory.load32(object + 40u);
-    const auto state = memory.load32(object + 92u);
-    const auto phase = memory.load32(object + 96u);
-    const auto value = memory.load32(object + 100u);
-    std::fprintf(stderr, "[mhfu][swamp-effect] ms=%llu type=%u instance=%08x flags=%08x "
-                         "state=%08x phase=%08x value=%08x\n",
-                 static_cast<unsigned long long>(rt.now_us() / 1000u), effect, object, flags, state, phase, value);
-}
-
 float g_swamp_whitening = 0.0f;
 std::uint16_t g_swamp_whitening_area = 0u;
 std::uint64_t g_swamp_whitening_sample_us = 0;
 
 void on_swamp_effect13_update(Runtime &rt, Context &ctx) {
-    trace_swamp_effect(rt, ctx, 13u);
     if (!g_monster_tracker.in_active_quest()) return;
     const auto area = g_monster_tracker.player_area();
     if (area == 0u) return;
@@ -1148,7 +1128,6 @@ void on_swamp_effect13_update(Runtime &rt, Context &ctx) {
     g_swamp_whitening_area = area;
     g_swamp_whitening_sample_us = rt.now_us();
 }
-void on_swamp_effect19_update(Runtime &rt, Context &ctx) { trace_swamp_effect(rt, ctx, 19u); }
 
 std::uint32_t g_stage_effect_mode = 0u;
 std::uint32_t g_stage_flash_word = 0u;
@@ -1166,23 +1145,6 @@ void on_stage_fog_draw(Runtime &rt, Context &ctx) {
     g_stage_flash_word = flash_word;
     g_stage_weather_area = g_monster_tracker.player_area();
     g_stage_weather_sample_us = rt.now_us();
-
-    static const bool profile = [] {
-        const char *value = std::getenv("MHF_VK_PROFILE");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (!profile) return;
-    const std::array state{stage, static_cast<std::uint32_t>(g_stage_weather_area),
-                           memory.load32(stage + 0x448), memory.load32(stage + 0x44c),
-                           memory.load32(stage + 0x450), flash_word, effect_mode};
-    static std::array<std::uint32_t, 7> previous{};
-    if (state == previous) return;
-    previous = state;
-    std::fprintf(stderr, "[mhfu][stage-fog] ms=%llu area=%u begin=%.2f end=%.2f "
-                         "color=%08x flash=%u timer=%u effect_mode=%u\n",
-                 static_cast<unsigned long long>(rt.now_us() / 1000u), state[1],
-                 std::bit_cast<float>(state[2]), std::bit_cast<float>(state[3]), state[4],
-                 state[5] & 0xffffu, state[5] >> 16u, state[6]);
 }
 
 // World-locked per-area 64x64 cached terrain heightfield probed progressively via HitManager::GetGroundHit().
@@ -1221,51 +1183,6 @@ struct AreaHeightCache {
 };
 AreaHeightCache g_area_height_cache;
 
-#if MHF_MHFU_FUC
-void trace_water_contact(Runtime &rt, std::uint16_t area, const std::array<float, 3> &point, float ground) {
-    static const bool enabled = [] {
-        const char *value = std::getenv("MHF_TRACE_WATER_CONTACT");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (!enabled) return;
-
-    // FUComplete ObjBase::pl_flag_ck at 0x08865C80 reads this word for low flags.
-    constexpr std::uint32_t kActorFlags = 0x288u;
-    constexpr std::uint32_t kInWater = 0x20u;
-    const auto player = g_monster_tracker.player_address();
-    auto &memory = rt.memory();
-    if (player == 0u || !memory.contains(player + kActorFlags, 4u)) return;
-
-    // game_task's hunter collision call to game_sub:09C39588 passes these output fields.
-    constexpr std::uint32_t kSurfaceHeight = 0x2A0u;
-    if (!memory.contains(player + kHunterGroundHeight, 4u)) return;
-
-    const auto contact = memory.load32(player + kHunterContactRecord);
-    const auto surface_y = std::bit_cast<float>(memory.load32(player + kSurfaceHeight));
-    const auto ground_y = std::bit_cast<float>(memory.load32(player + kHunterGroundHeight));
-    const auto flags = memory.load32(player + kActorFlags);
-    const bool in_water = (flags & kInWater) != 0;
-    static std::uint16_t previous_area = 0;
-    static bool previous_in_water = false;
-    static std::uint32_t previous_contact = 0;
-    static std::uint64_t last_us = 0;
-    const auto now = rt.now_us();
-    if (area == previous_area && in_water == previous_in_water && contact == previous_contact &&
-        now >= last_us && now - last_us < 500'000u) {
-        return;
-    }
-    previous_area = area;
-    previous_in_water = in_water;
-    previous_contact = contact;
-    last_us = now;
-    std::fprintf(stderr, "[mhfu][water-contact] ms=%llu area=%u in_water=%u flags=%08x "
-                         "pos=(%.1f,%.1f,%.1f) probe_ground=%.1f contact=%08x ground=%.1f surface=%.1f\n",
-                 static_cast<unsigned long long>(now / 1000u), static_cast<unsigned>(area),
-                 in_water ? 1u : 0u, flags, point[0], point[1], point[2], ground, contact, ground_y, surface_y);
-}
-#endif
-
-
 void sample_mist_ground(Runtime &rt, const Context &ctx) {
     g_mist_ground.reset();
     const auto area = g_monster_tracker.player_area();
@@ -1275,10 +1192,6 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
     }
 
     auto &memory = rt.memory();
-    static const bool profile = [] {
-        const char *value = std::getenv("MHF_VK_PROFILE");
-        return value != nullptr && value[0] == '1';
-    }();
 #if MHF_MHFU_FUC
     if (!region::mh_hit_manager || !region::mh_ground_height_query ||
         !memory.contains(*region::mh_hit_manager, 4)) return;
@@ -1307,7 +1220,6 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
     };
 
     const float ground = probe_ground(point[0], point[1] + 40.0f, point[2]);
-    trace_water_contact(rt, area, point, ground);
     if (!std::isfinite(ground) || std::fabs(ground - point[1]) > 120.0f) return;
     point[1] = ground;
     g_mist_ground = MistGroundSample{point, area};
@@ -1893,12 +1805,10 @@ int main(int argc, char **argv) {
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;
         else if (a == "--vulkan-effects-mask" && i + 1 < argc)
             vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & 0x3FFFFu;
-        else if (a == "--upscaler" && i + 1 < argc) // 0 off, 1 DLSS, 2 FSR4 Lite, 3 FSR4 Full, 4 FSR3
-            upscaler = std::clamp(std::stoi(argv[++i]), 0, 4);
-        else if (a == "--fsr-mode" && i + 1 < argc) { // (before --upscaler: 1 auto, 2 FSR 4 Lite, 3 FSR 3)
-            const int old = std::clamp(std::stoi(argv[++i]), 0, 3);
-            upscaler = old == 1 ? 3 : old == 3 ? 4 : old;
-        }
+        else if (a == "--upscaler" && i + 1 < argc) // 0 off, 1 DLSS, 2 FSR4 (an older 3 or 4: FSR4)
+            upscaler = std::clamp(std::stoi(argv[++i]), 0, 2);
+        else if (a == "--fsr-mode" && i + 1 < argc) // (before --upscaler: 0 off, else FSR4)
+            upscaler = std::stoi(argv[++i]) != 0 ? 2 : 0;
         else if (a == "--fsr-quality" && i + 1 < argc)
             fsr_quality = std::clamp(std::stoi(argv[++i]), 0, 5);
         else if (a == "--aa-mode" && i + 1 < argc)
@@ -2086,7 +1996,6 @@ int main(int argc, char **argv) {
                 runtime.register_hook("mh_world_draw_end", &on_world_draw_end);
             }
             runtime.register_hook("mh_swamp_effect13_update", &on_swamp_effect13_update);
-            runtime.register_hook("mh_swamp_effect19_update", &on_swamp_effect19_update);
             runtime.register_hook("mh_stage_flash_draw", &on_stage_fog_draw);
         }
         runtime.register_hook("mh_draw_wait", &on_draw_wait); // sleeps through the game's wait for its drawing
@@ -2250,11 +2159,7 @@ int main(int argc, char **argv) {
             frontend.set_controls_file(controls_file);
             frontend.set_friends_files(friends_file, friend_actions_file);
             if (!texture_pack.empty()) frontend.set_texture_pack(texture_pack, product_code, pack_mipmaps, anisotropy);
-            frontend.set_shadow_textures({std::begin(kShadowAirTextures), std::end(kShadowAirTextures)},
-                                         {std::begin(kShadowSolidTextures), std::end(kShadowSolidTextures)},
-                                         {}); // caves go by the zones below
             frontend.set_shadow_cave_zones({std::begin(kShadowCaveZones), std::end(kShadowCaveZones)});
-            frontend.set_shadow_haze_textures({std::begin(kShadowHazeTextures), std::end(kShadowHazeTextures)});
             frontend.set_shadow_zone_suns(shadow_zone_suns());
             frontend.set_shadow_zones({std::begin(kShadowZoneNames), std::end(kShadowZoneNames)}, shadow_zone_textures());
             frontend.set_shadow_zone_biomes(shadow_zone_biomes());

@@ -504,13 +504,6 @@ void Frontend::set_texture_pack(const std::string &folder, const std::string &ga
     impl_->live.texture_pack_anisotropy = std::clamp(anisotropy, 1, 16);
 }
 
-void Frontend::set_shadow_textures(std::vector<std::uint64_t> air, std::vector<std::uint64_t> solid, std::vector<std::uint64_t> cave) {
-    impl_->live.shadow_air_textures = std::move(air);
-    impl_->live.shadow_solid_textures = std::move(solid);
-    impl_->live.shadow_cave_textures = std::move(cave);
-}
-
-void Frontend::set_shadow_haze_textures(std::vector<std::uint64_t> textures) { impl_->live.shadow_haze_textures = std::move(textures); }
 void Frontend::set_shadow_zone_suns(std::vector<std::pair<std::string, std::array<float, 3>>> suns) { impl_->live.shadow_zone_suns = std::move(suns); }
 void Frontend::set_shadow_cave_zones(std::vector<std::string> zones) { impl_->live.shadow_cave_zones = std::move(zones); }
 
@@ -594,7 +587,6 @@ void Frontend::set_semantic_frame(const SemanticSceneFrame &frame) {
     impl_->live.semantic_frame = frame;
 }
 
-void Frontend::set_song_spot(overlay::SongSpot spot) { impl_->song_spot = spot; }
 
 void Frontend::offer_songs(bool on, overlay::SongSpot spot) {
     impl_->song_spot = spot;

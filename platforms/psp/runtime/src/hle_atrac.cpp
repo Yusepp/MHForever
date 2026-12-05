@@ -182,7 +182,6 @@ public:
         return 0;
     }
 
-    int samples_per_frame() const { return samples_per_frame_; }
     int end_sample() const { return end_sample_; }
     int loop_start() const { return loop_start_; }
     int loop_end() const { return loop_end_; }

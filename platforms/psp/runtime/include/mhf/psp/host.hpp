@@ -73,9 +73,8 @@ std::size_t mix_audio(Runtime &rt, std::int16_t *out, std::size_t frames);
 
 // Hardware rendering: the factory runs once on the GE thread (where the backend then lives) before the first display
 // list. Returning nullptr keeps the software renderer. While a backend is active it also presents the displayed
-// framebuffer (sceDisplaySetFrameBuf). Returns whether a backend is currently active.
+// framebuffer (sceDisplaySetFrameBuf).
 void set_gpu_backend_factory(Runtime &rt, std::function<std::unique_ptr<gpu::Backend>()> factory);
-[[nodiscard]] bool gpu_backend_active(Runtime &rt);
 // Stops display-list processing and destroys the backend (before its window goes away).
 void stop_gpu_backend(Runtime &rt);
 // Wakes the drawing thread if it is asleep waiting for work: call it after changing something the backend looks at when

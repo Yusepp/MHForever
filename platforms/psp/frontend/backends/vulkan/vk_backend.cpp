@@ -94,8 +94,8 @@ bool VkBackend::init() {
             }
         }
         native_retain_scene_ = true;
-        if (!native_frames_[0].init(ctx_)) {
-            native_frames_[0].destroy(ctx_);
+        if (!native_frame_.init(ctx_)) {
+            native_frame_.destroy(ctx_);
             std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
         } else if (active_lighting().ready()) {
             native_lighting_ = std::make_unique<vk::LightingPipeline>();
@@ -104,14 +104,14 @@ bool VkBackend::init() {
                 native_lighting_.reset();
                 std::fprintf(stderr, "[vk] native lighting allocation failed, using shared lighting history\n");
             } else {
-                const char *every = std::getenv("MHF_NATIVE_SSGI_EVERY_FRAME");
-                native_lighting_->set_ssgi_alternate(!(every && every[0] == '1'));
+                native_lighting_->set_ssgi_alternate(true);
             }
         }
-        if (native_frames_[0].cmd) {
+        if (native_frame_.cmd) {
             if (sun_shadows_.ready() && !native_shadows_.sun.init(ctx_, descriptors_.layout(), descriptors_))
                 native_shadows_.sun.shutdown(ctx_, descriptors_);
-            if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout()))
+            // One native command slice: its previous frame has retired before the next records, so one static BLAS.
+            if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout(), 1))
                 native_shadows_.rt.shutdown(ctx_, descriptors_);
         }
     }
@@ -126,17 +126,15 @@ bool VkBackend::init() {
                      swapchain_.extent.width, swapchain_.extent.height, swapchain_.images.size(),
                      swapchain_.timing.enabled ? "present_timing" : "unavailable",
                      static_cast<unsigned long long>(swapchain_.timing.refresh_ns));
-        if (native_frames_[0].cmd)
+        if (native_frame_.cmd)
             std::fprintf(stderr, "[vk][native-shadow-config] sun_isolated=%d rt_isolated=%d\n",
                          native_shadows_.sun.ready(), native_shadows_.rt.ready());
     }
-    if (native_frames_[0].cmd) {
+    if (native_frame_.cmd) {
         native_lock_trace_ = trace_enabled("lock");
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
-        if (const char *v = std::getenv("MHF_NATIVE_GUEST_LIGHTING")) native_guest_lighting_ = v[0] == '1';
         if (const char *v = std::getenv("MHF_NATIVE_OBJECT_BLEND")) native_object_blend_ = v[0] != '0';
-        if (const char *v = std::getenv("MHF_NATIVE_DISPLAY_SAMPLING")) native_display_sampling_ = v[0] == '1';
         native_pass_timing_ = trace_enabled("passes");
         native_lighting_timing_ = trace_enabled("lighting");
         native_pass_timing_ |= native_lighting_timing_;
@@ -166,14 +164,6 @@ bool VkBackend::init() {
         } catch (const std::system_error &) {
             std::fprintf(stderr, "[vk] presentation worker failed to start, using inline presentation\n");
         }
-        if (const char *ahead = std::getenv("MHF_NATIVE_COMMAND_AHEAD"); ahead && ahead[0] == '1') {
-            if (!native_frames_[1].init(ctx_)) {
-                native_frames_[1].destroy(ctx_);
-                std::fprintf(stderr, "[vk] second native command slice unavailable, using one slice\n");
-            }
-        }
-        if (pace_trace_)
-            std::fprintf(stderr, "[vk][native-command-config] slices=%d\n", native_frames_[1].cmd ? 2 : 1);
         try {
             native_render_worker_ = std::jthread([this](std::stop_token stop) { native_render_worker_main(stop); });
         } catch (const std::system_error &) {
@@ -280,7 +270,7 @@ void VkBackend::shutdown() {
 
     collect_retired(UINT64_MAX);
 
-    for (auto &frame : native_frames_) frame.destroy(ctx_);
+    native_frame_.destroy(ctx_);
     for (auto &frame : frames_) frame.destroy(ctx_);
 
     pipelines_.shutdown(ctx_);
@@ -396,9 +386,7 @@ void VkBackend::ensure_recording(std::source_location from) {
     }
     collect_retired(ctx_.query_timeline(ctx_.graphics_timeline));
 
-    if (!std::exchange(f.prepared, false)) {
-        f.begin(ctx_);
-    }
+    f.begin(ctx_);
     f.recording = true;
     if (guest_gpu_queries_ && !recording_native_) {
         const auto slot = static_cast<std::uint32_t>(frame_slot_ & 1);
@@ -1097,8 +1085,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                 };
                 if (in(frames_[0].params)) return &f == &frames_[0] ? "guest0-current" : "guest0";
                 if (in(frames_[1].params)) return &f == &frames_[1] ? "guest1-current" : "guest1";
-                if (in(native_frames_[0].params)) return &f == &native_frames_[0] ? "native0-current" : "native0";
-                if (in(native_frames_[1].params)) return &f == &native_frames_[1] ? "native1-current" : "native1";
+                if (in(native_frame_.params)) return &f == &native_frame_ ? "native-current" : "native";
                 return "unknown";
             }();
             std::fprintf(stderr, "[vk][stale-ring] water params %llx outside the recording ring (scene=%llu native=%d "
@@ -1766,40 +1753,6 @@ void VkBackend::draw_batch() {
     batch_skin_min_[0] = batch_skin_min_[1] = batch_skin_min_[2] = 1e20f;
     batch_skin_max_[0] = batch_skin_max_[1] = batch_skin_max_[2] = -1e20f;
     batch_skin_cnt_ = 0u;
-    if (wtrace_.active_frame && !clear && !setup_.through && is_shown_target(setup_.target) && !batch_.empty()) {
-        const bool bl = (R(kAlphaBlendEnable) & 1u) != 0;
-        const bool zt = (R(kZTestEnable) & 1u) != 0;
-        const bool zw = (R(kZWriteDisable) & 1u) == 0;
-        const bool at = (R(kAlphaTestEnable) & 1u) != 0;
-        const std::uint32_t bm = R(kBlendMode);
-        const std::uint32_t tf = R(kTexFunc);
-        const float dy = wtrace_.wcnt > 0u ? (wtrace_.wmax[1] - wtrace_.wmin[1]) : -1.0f;
-        const float dxz = wtrace_.wcnt > 0u
-                              ? std::max(wtrace_.wmax[0] - wtrace_.wmin[0], wtrace_.wmax[2] - wtrace_.wmin[2])
-                              : 0.0f;
-        const bool is_flat = (wtrace_.wcnt >= 6u && dy >= 0.0f && dy < 45.0f && dxz > 240.0f);
-        const bool is_water_mat = (setup_.material_id == static_cast<std::uint8_t>(MaterialClass::Water) ||
-                                   setup_.material_id == static_cast<std::uint8_t>(MaterialClass::ShallowWater));
-        if (bl || is_water_mat || is_flat) {
-            std::fprintf(stderr,
-                         "[vk][wtrace] f=%llu area=%u z=%d(%s) b=%u v=%zu data=0x%08x clut=0x%08x %.0fx%.0f mat=%u "
-                         "bl=%u(s=%u,d=%u,op=%u) zt=%u zw=%u at=%u tf=%u.%u soft=%u "
-                         "wy=[%.0f..%.0f](dy=%.1f) xz=%.0f va=[%u..%u] uv=[%.3f..%.3f,%.3f..%.3f]\n",
-                         static_cast<unsigned long long>(frame_number_), wtrace_.game_area, lighting_.active_zone(),
-                         lighting_.active_zone_name(), wtrace_.batch_idx, batch_.size(),
-                         setup_.tex_data_hash, setup_.tex_clut_hash, setup_.tex_width, setup_.tex_height,
-                         static_cast<unsigned>(setup_.material_id), bl ? 1u : 0u,
-                         bm & 0xFu, (bm >> 4u) & 0xFu, (bm >> 8u) & 0xFu,
-                         zt ? 1u : 0u, zw ? 1u : 0u, at ? 1u : 0u, tf & 7u, (tf >> 8u) & 1u,
-                         is_soft_particle ? 1u : 0u,
-                         wtrace_.wcnt ? wtrace_.wmin[1] : 0.0f, wtrace_.wcnt ? wtrace_.wmax[1] : 0.0f, dy, dxz,
-                         wtrace_.amin, wtrace_.amax,
-                         wtrace_.wcnt ? wtrace_.umin : 0.0f, wtrace_.wcnt ? wtrace_.umax : 0.0f,
-                         wtrace_.wcnt ? wtrace_.vmin : 0.0f, wtrace_.wcnt ? wtrace_.vmax : 0.0f);
-        }
-        ++wtrace_.batch_idx;
-    }
-    wtrace_.reset_batch();
     batch_.clear();
 }
 
@@ -1993,23 +1946,6 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
         if (setup_is_rt_caster_ && v.has_world) {
             auto &dst = setup_.is_skinned ? cur_rt_dyn_verts_ : cur_rt_static_verts_;
             if (dst.size() < 150000u) dst.push_back({v.world[0], v.world[1], v.world[2]});
-        }
-        if (wtrace_.active_frame && !setup_.through && is_shown_target(setup_.target)) {
-            if (v.has_world) {
-                if (v.world[0] < wtrace_.wmin[0]) wtrace_.wmin[0] = v.world[0];
-                if (v.world[1] < wtrace_.wmin[1]) wtrace_.wmin[1] = v.world[1];
-                if (v.world[2] < wtrace_.wmin[2]) wtrace_.wmin[2] = v.world[2];
-                if (v.world[0] > wtrace_.wmax[0]) wtrace_.wmax[0] = v.world[0];
-                if (v.world[1] > wtrace_.wmax[1]) wtrace_.wmax[1] = v.world[1];
-                if (v.world[2] > wtrace_.wmax[2]) wtrace_.wmax[2] = v.world[2];
-                if (g.u < wtrace_.umin) wtrace_.umin = g.u;
-                if (g.u > wtrace_.umax) wtrace_.umax = g.u;
-                if (g.v < wtrace_.vmin) wtrace_.vmin = g.v;
-                if (g.v > wtrace_.vmax) wtrace_.vmax = g.v;
-                ++wtrace_.wcnt;
-            }
-            if (g.color[3] < wtrace_.amin) wtrace_.amin = g.color[3];
-            if (g.color[3] > wtrace_.amax) wtrace_.amax = g.color[3];
         }
         batch_.push_back(g);
     };
@@ -3227,13 +3163,12 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
             submitted_image_->submitted_at.time_since_epoch()).count();
         std::fprintf(stderr,
                      "[vk][queue-submit] seq=%llu signal=%llu tick=%llu source=%llu next_source=%llu "
-                     "kind=%s phase=%.5f host_us=%lld native_cmd=%d render_worker=%d queue_wait_us=%lld native_slot=%d\n",
+                     "kind=%s phase=%.5f host_us=%lld native_cmd=%d render_worker=%d queue_wait_us=%lld\n",
                      static_cast<unsigned long long>(submitted_image_->sequence), static_cast<unsigned long long>(sig),
                      static_cast<unsigned long long>(submitted_image_->tick), static_cast<unsigned long long>(source.scene),
                      static_cast<unsigned long long>(source.next_scene), sample_kind_name(source.kind),
                      static_cast<double>(phase.value_or(-1.0f)), static_cast<long long>(host_us), recording_native_,
-                     recording_on_native_worker_, static_cast<long long>(queue_wait.count()),
-                     recording_native_ ? static_cast<int>(native_frame_slot_) : -1);
+                     recording_on_native_worker_, static_cast<long long>(queue_wait.count()));
     }
     return true;
 }
@@ -3518,13 +3453,8 @@ void VkBackend::apply_live_fps() {
 
 bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
     auto needed = guest_slot_signal();
-    // With two native command slots only the slot about to be reused must have retired.
-    if (optional || recording_native_)
-        needed = std::max(needed, native_frames_[1].cmd ? native_frames_[native_frame_slot_].timeline_value
-                                                        : native_frame_signal());
-    // Frame generation keeps two real frames in flight: the next records while the GPU runs the previous one and its
-    // generated frames, each on its own native slot.
-    if (optional && !(frame_gen_active() && native_frames_[1].cmd)) needed = std::max(needed, optional_submission_);
+    if (optional || recording_native_) needed = std::max(needed, native_frame_signal());
+    if (optional) needed = std::max(needed, optional_submission_);
     if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
     if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
@@ -3806,17 +3736,6 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     if (!active_lighting().ready()) return;
     if (rt.color.image == VK_NULL_HANDLE || rt.depth.image == VK_NULL_HANDLE ||
         rt.color.bindless_slot == 0 || rt.depth.bindless_slot == 0) return;
-
-    if (prof_.enabled && want_vk_effect(LiveSettings::kVkEffectFroxelFog) && frame_number_ % 60u == 0u) {
-        std::fprintf(stderr,
-                     "[vk][fog-view] frame=%llu target=%s depth=%u view=%d "
-                     "translation=(%.3f,%.3f,%.3f) proj=(%.5f,%.5f,%.5f,%.5f) vz=(%.2f,%.2f)\n",
-                     static_cast<unsigned long long>(frame_number_), &rt == &interp_rt_ ? "generated" : "native",
-                     rt.depth.bindless_slot, static_cast<int>(view_mat != nullptr),
-                     view_mat ? (*view_mat)[12] : 0.0f, view_mat ? (*view_mat)[13] : 0.0f,
-                     view_mat ? (*view_mat)[14] : 0.0f, in.proj[0], in.proj[5], in.proj[10], in.proj[14],
-                     in.vz_scale, in.vz_center);
-    }
 
     const std::uint32_t mask = live_->vulkan_effects_mask.load(std::memory_order_relaxed);
     constexpr std::uint32_t kNonFxaaLightingMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
@@ -4309,14 +4228,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     float exact_terrain_vz_scale = 32767.5f;
     float exact_terrain_vz_center = 32767.5f;
     std::uint32_t exact_terrain_vcount = 0u;
-    std::size_t exact_terrain_draw = 0u;
     const bool collect_rt_dyn = rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
     interp_dyn_xforms_.clear();
     const auto &rt_flags = blend_older_.draw_rt_flags;
-    const bool trace_fog_draws = prof_.enabled && frame_number_ % 60u == 0u &&
-                                 want_vk_effect(LiveSettings::kVkEffectFroxelFog);
-    std::size_t largest_scene_draw = 0u;
-    std::uint32_t largest_scene_count = 0u;
 
     for (std::size_t i = 0; i < ndraws; ++i) {
         const PreparedDraw &pd = prepared_draws_[i];
@@ -4387,10 +4301,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         if (!older.skinned && older.perspective && pd.has_inv_world_old &&
             std::fabs(vp[0]) >= 100.0f && std::fabs(vp[1]) >= 50.0f) {
             const std::uint32_t vc = blend_older_.draw_raw_count[i];
-            if (trace_fog_draws && vc > largest_scene_count) {
-                largest_scene_draw = i;
-                largest_scene_count = vc;
-            }
             // A native camera delta can add translation to a skybox or an
             // already camera-relative draw. Test its original view instead.
             const float tx = older.view[12];
@@ -4404,7 +4314,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 exact_terrain_vz_scale = vp[2];
                 exact_terrain_vz_center = vp[5];
                 exact_terrain_vcount = vc;
-                exact_terrain_draw = i;
             }
         }
     }
@@ -4413,8 +4322,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                                  : std::chrono::steady_clock::duration{};
     if (frame_trace_) {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(placement_elapsed);
-        std::fprintf(stderr, "[vk][native-placement] scene=%llu slot=%u finalize_us=%lld\n",
-                     static_cast<unsigned long long>(blend_older_.scene), native_frame_slot_,
+        std::fprintf(stderr, "[vk][native-placement] scene=%llu finalize_us=%lld\n",
+                     static_cast<unsigned long long>(blend_older_.scene),
                      static_cast<long long>(us.count()));
     }
 
@@ -4444,28 +4353,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // `place_v2.comp` transform loop above so RT world-position reconstruction matches `interp_rt_.depth`
     // identically on every single subframe (0.00 / 0.25 / 0.50 / 0.75) — zero 30 Hz shadow oscillation!
     const interpolation::Matrix interp_view = has_exact_terrain_view ? exact_terrain_view : native.sampled_view;
-    if (prof_.enabled && want_vk_effect(LiveSettings::kVkEffectFroxelFog) && frame_number_ % 60u == 0u) {
-        std::fprintf(stderr,
-                     "[vk][fog-view-source] frame=%llu phase=%.3f source=%s terrain_draw=%zu vertices=%u cam_motion=%d\n",
-                     static_cast<unsigned long long>(frame_number_), static_cast<double>(phase),
-                     has_exact_terrain_view ? "terrain" : "sampled_camera",
-                     exact_terrain_draw, exact_terrain_vcount, 1);
-    }
-    if (trace_fog_draws && largest_scene_count != 0u) {
-        const auto log_draw = [&](std::size_t index, const char *role) {
-            const auto &draw = blend_older_.summaries[index];
-            std::fprintf(stderr,
-                         "[vk][fog-draw] frame=%llu phase=%.3f role=%s draw=%zu vertex=%08x "
-                         "world_t=(%.3f,%.3f,%.3f) view_t=(%.3f,%.3f,%.3f) world_y=(%.3f,%.3f,%.3f)\n",
-                         static_cast<unsigned long long>(frame_number_), static_cast<double>(phase), role,
-                         index, draw.vertex_address, draw.world[12], draw.world[13], draw.world[14],
-                         draw.view[12], draw.view[13], draw.view[14], draw.world[4], draw.world[5], draw.world[6]);
-        };
-        log_draw(largest_scene_draw, "largest");
-        if (has_exact_terrain_view && exact_terrain_draw != largest_scene_draw) {
-            log_draw(exact_terrain_draw, "selected");
-        }
-    }
     vk::LightingFrameInput interp_light_in = blend_older_.light_in;
     if (interp_light_in.fog_camera.valid) {
         interp_light_in.fog_camera.world_to_eye =
@@ -5407,35 +5294,6 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     cur_rt_static_batch_start_ = 0u;
     has_cur_view_mat_ = false;
     if (!vote_before_native) lighting_.end_frame_zone_vote();
-    {
-        static const bool s_wtrace = [] {
-            const char *v = std::getenv("MHF_VK_TRACE_WATER");
-            return v != nullptr && v[0] == '1';
-        }();
-        if (s_wtrace) {
-            const int z = lighting_.active_zone();
-            unsigned area = 0;
-            {
-                std::lock_guard<std::mutex> lock(live_->semantic_mutex);
-                if (live_->scene_camera.valid) area = live_->scene_camera.ground_area;
-            }
-            if (z != wtrace_.last_zone || area != wtrace_.game_area) {
-                wtrace_.last_zone = z;
-                wtrace_.game_area = area;
-                wtrace_.stable_frames = 0;
-                wtrace_.frames_left = 0;
-            } else if (z >= 0 || area != 0u) {
-                ++wtrace_.stable_frames;
-                if (wtrace_.stable_frames == 45 || (area != 0u && wtrace_.stable_frames == 240)) {
-                    wtrace_.frames_left = 2; // 2 consecutive frames to observe UV scrolling!
-                }
-            }
-            wtrace_.active_frame = wtrace_.frames_left > 0;
-            if (wtrace_.frames_left > 0) --wtrace_.frames_left;
-            wtrace_.batch_idx = 0;
-            wtrace_.reset_batch();
-        }
-    }
     reset_main_raster_state();
     cur_light_in_ = vk::LightingFrameInput{};
     frame_tex_cache_.clear();
@@ -5482,8 +5340,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             std::nth_element(v.begin(), nth, v.end());
             return static_cast<std::uint32_t>(*nth);
         };
-        // Spread (p95 distance from the median) of display minus prediction and display minus content time.
-        const auto predict_spread = abs_p95(pace_predict_err_us_);
+        // Spread (p95 distance from the median) of display minus content time.
         const auto content_spread = abs_p95(pace_content_us_);
         const char *fallback = nullptr;
         unsigned fallback_count = 0;
@@ -5500,7 +5357,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu "
                      "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
-                     "predict_spread_us=%u content_spread_us=%u display_latency_us=%lld "
+                     "content_spread_us=%u display_latency_us=%lld "
                      "wait_shared=%u wait_native=%u wait_other=%u guest_gpu_ms=%.1f "
                      "pair_eligible=%u pair_matched=%u pair_vertex=%u pair_late=%u\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
@@ -5520,13 +5377,12 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_raw_bytes_, pace_flat_bytes_, pace_area_,
                      gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
-                     predict_spread, content_spread, static_cast<long long>(native_display_latency_ns_ / 1000),
+                     content_spread, static_cast<long long>(native_display_latency_ns_ / 1000),
                      pace_wait_shared_, pace_wait_native_, pace_wait_other_, guest_gpu_ms_,
                      pace_pair_eligible_, pace_pair_matched_, pace_pair_vertex_, pace_pair_late_);
         pace_pair_eligible_ = pace_pair_matched_ = pace_pair_vertex_ = pace_pair_late_ = 0;
         guest_gpu_ms_ = 0.0;
         pace_wait_shared_ = pace_wait_native_ = pace_wait_other_ = 0;
-        pace_predict_err_us_.clear();
         pace_content_us_.clear();
         pace_unlit_guest_ = 0;
         std::fflush(stderr);

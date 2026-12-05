@@ -272,12 +272,6 @@ public:
     void fill_water_frame_params(struct WaterFrameParams &out, const LightingFrameInput &in,
                                  const float *view_mat, float vp_w, float vp_h, float elapsed_sec,
                                  std::uint32_t bg_color_slot, std::uint32_t bg_depth_slot) const noexcept;
-    [[nodiscard]] const char *active_zone_name() const noexcept {
-        if (live_ && active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < live_->shadow_zone_names.size()) {
-            return live_->shadow_zone_names[static_cast<std::size_t>(active_zone_)].c_str();
-        }
-        return "unknown";
-    }
     void resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept;
     void resolve_active_weather(const LightingFrameInput &in, WeatherKind &out_kind,
                                 float &out_intensity, float &out_flash) const noexcept;
@@ -494,8 +488,6 @@ private:
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;
     bool active_is_cave_ = false;
     bool active_weather_is_rain_ = false;
-    std::uint64_t last_froxel_log_ = UINT64_MAX;
-    std::uint64_t last_weather_log_ = UINT64_MAX;
     struct ActiveCombatHit {
         SceneCombatHit hit{};
         float birth_sec = -100.0f;

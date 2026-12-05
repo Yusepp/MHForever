@@ -131,7 +131,6 @@ bool Runtime::activate_overlay(std::int32_t overlay_id) {
     for (auto &region : overlay_regions_) {
         if (it->second->code_start >= region.start && it->second->code_start < region.end) {
             region.active = it->second;
-            ++overlay_activations_;
             clear_call_cache();
             return true;
         }

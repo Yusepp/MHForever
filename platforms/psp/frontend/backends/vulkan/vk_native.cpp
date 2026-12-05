@@ -492,14 +492,8 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     const auto delay = native_queue_delay_[0].count() && native_queue_delay_[1].count()
                            ? std::min(slower - native_queue_delay_[first], std::chrono::microseconds(8000))
                            : std::chrono::microseconds::zero();
-    // Sample for the refresh this frame is predicted to reach, shifted back by the learned latency so the
-    // average phase is unchanged; samples then advance with the display instead of with render starts.
-    const auto predicted_ns = predict_native_display(now);
-    const auto sample_base = predicted_ns
-        ? std::chrono::steady_clock::time_point{std::chrono::nanoseconds(predicted_ns - native_display_latency_ns_)}
-        : now - delay;
-    const auto sample_time = std::clamp(sample_base, window.start, window.end);
-    native_frame_timing_ = {0, steady_ns(now), predicted_ns, steady_ns(sample_time)};
+    const auto sample_time = std::clamp(now - delay, window.start, window.end);
+    native_frame_timing_ = {0, steady_ns(now), steady_ns(sample_time)};
     const float phase = std::chrono::duration<float>(sample_time - window.start).count() /
                         std::chrono::duration<float>(window.end - window.start).count();
     const bool at_endpoint = window.endpoint_only || window.stationary || phase >= 1.0f;
@@ -520,9 +514,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         for (std::size_t i = 0; i < sample.sampled_projection.size(); ++i)
             sample.sampled_projection[i] = std::lerp(window.previous.projection[i], window.current.projection[i], phase);
     }
-    auto &native_frame = native_frames_[native_frame_slot_];
-    const auto previous_use = native_frame.timeline_value;
-    if (native_frame.cmd != VK_NULL_HANDLE) {
+    if (native_frame_.cmd != VK_NULL_HANDLE) {
         submit_recorded_without_present();
         if (graphics_failed_) return;
         recording_native_ = true;
@@ -531,7 +523,6 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     if (recording_native_) {
         submit_recorded_without_present();
         recording_native_ = false;
-        if (native_frames_[1].cmd && native_frame.timeline_value != previous_use) native_frame_slot_ ^= 1u;
     }
     if (rendered) {
         if (native_actor_motion_trace_) trace_native_object_motion(sample);
@@ -822,9 +813,6 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
         if (handoff) native_ge_handoff_done_.notify_one();
         const bool ge_priority = !handoff && ge_waiting_for_render_.load(std::memory_order_relaxed);
         const bool has_scene = native_worker_has_scene();
-        if (native_frames_[1].cmd && has_scene && !ge_priority && !handoff && !graphics_failed_ &&
-            live_->window_pixels.load(std::memory_order_relaxed) != 0u)
-            prepare_native_commands();
         if (native_stage_ahead_ && has_scene && !ge_priority && !handoff && native_scene_pending_ &&
             native_raw_scene_ != blend_newer_.scene && !graphics_failed_ &&
             live_->window_pixels.load(std::memory_order_relaxed) != 0u &&
@@ -905,35 +893,6 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
     lock.unlock();
     native_ge_handoff_done_.notify_one();
     trace_wait();
-}
-
-void VkBackend::prepare_native_commands() {
-    auto &frame = native_frames_[native_frame_slot_];
-    if (frame.prepared || frame.recording) return;
-    const auto previous_signal = native_frame_signal();
-    std::uint64_t completed = 0;
-    if (previous_signal == 0u ||
-        vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS ||
-        completed >= previous_signal || completed < frame.timeline_value) return;
-
-    // Begin an empty buffer in the idle pool. Shared effects and swapchain
-    // resources still enter the command stream only after normal admission.
-    const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const auto result = frame.begin(ctx_);
-    if (result != VK_SUCCESS) {
-        fail_graphics("native command preparation", result);
-        return;
-    }
-    frame.prepared = true;
-    if (frame_trace_) {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
-        std::fprintf(stderr, "[vk][native-command-ahead] slot=%u slot_signal=%llu previous_signal=%llu "
-                             "completed=%llu prepare_us=%lld placement_signal=%llu\n",
-                     native_frame_slot_, static_cast<unsigned long long>(frame.timeline_value),
-                     static_cast<unsigned long long>(previous_signal), static_cast<unsigned long long>(completed),
-                     static_cast<long long>(elapsed.count()),
-                     static_cast<unsigned long long>(placement_output_until_[native_frame_slot_]));
-    }
 }
 
 bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {

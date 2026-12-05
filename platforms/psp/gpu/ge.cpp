@@ -337,12 +337,6 @@ Layout layout_for(std::uint32_t vt) {
 }
 } // namespace
 
-std::uint32_t Ge::vertex_size() const {
-    const std::uint32_t vt = regs_[kVertexType];
-    const unsigned morphs = ((vt >> 18u) & 7u) + 1u;
-    return layout_for<VertexLayout>(vt).size * morphs;
-}
-
 Ge::DecodedVertex Ge::decode_vertex(std::uint32_t address, const VertexLayout &l) const {
     const std::uint32_t vt = regs_[kVertexType];
     const bool through = (vt & (1u << 23u)) != 0;

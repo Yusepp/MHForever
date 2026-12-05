@@ -163,8 +163,8 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
         add_data(h, MC::WaterSparkle);
     }
 
-    // Known haze / mist / weather-sheet textures from MHFU shadow_textures.hpp (clean-room hashes).
-    // Tagged as non-surface HazeIgnore / WeatherSheet so they never receive diffuse SSAO darkening
+    // Known haze / mist textures from MHFU shadow_textures.hpp (clean-room hashes).
+    // Tagged as non-surface HazeIgnore so they never receive diffuse SSAO darkening
     // and never overwrite the underlying physical surface MaterialClass in the R8_UINT MRT.
     for (std::uint64_t h : kShadowHazeTextures) {
         const auto data_h = static_cast<std::uint32_t>(h & 0xFFFFFFFFull);
@@ -174,9 +174,7 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     for (std::uint64_t h : kShadowAirTextures) {
         const auto data_h = static_cast<std::uint32_t>(h & 0xFFFFFFFFull);
         const auto clut_h = static_cast<std::uint32_t>(h >> 32u);
-        // Snowy Mountains blizzard camera sheet (0x3510dbf03d994cf9) -> WeatherSheet; others -> HazeIgnore.
-        const MC cls = (h == 0x3510dbf03d994cf9ull) ? MC::WeatherSheet : MC::HazeIgnore;
-        add(data_h, clut_h, -1, cls);
+        add(data_h, clut_h, -1, MC::HazeIgnore);
     }
 
     // MHFU Jungle & Swamp rain streak/drop overlay textures (blended) -> WeatherSheet so 3D rain replaces them cleanly.

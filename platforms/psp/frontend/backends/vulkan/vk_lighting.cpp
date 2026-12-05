@@ -1988,21 +1988,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             std::memcpy(slots[kPassComposite].ground_fog_info, ground_info, sizeof(ground_info));
             std::memcpy(slots[kPassComposite].ground_hf_info, hf_info, sizeof(hf_info));
             slots[kPassComposite].mist_motion[0] = std::clamp(elapsed_sec - froxel_.fluid_step_sec(), 0.0f, 0.1f);
-            static const bool s_log_fog = [] {
-                const char *v = std::getenv("MHF_VK_PROFILE");
-                return v != nullptr && v[0] == '1';
-            }();
-            if (s_log_fog && (in.frame_index != last_froxel_log_) && ((in.frame_index % 60u) == 0u)) {
-                last_froxel_log_ = in.frame_index;
-                std::fprintf(stderr,
-                             "[vk][fog] zone=%d biome=%u mist=%u live_fog=%.2f vstr=%.2f weather=%.2f actors=%u hf=%u cam=(%.0f,%.0f,%.0f) floor_y=%.1f\n",
-                             active_zone_, static_cast<unsigned>(active_biome_), active_mist.enabled ? 1u : 0u,
-                             in.has_psp_fog ? in.psp_fog_intensity : -1.0f,
-                             base.env_time[2], in.fog_camera.ground_mist_weather,
-                             use_host_actors ? wake_count : in.fog_actor_count,
-                             hf_info[3] > 1.0f ? 1u : 0u,
-                             base.inv_view[12], base.inv_view[13], base.inv_view[14], ground_info[1]);
-            }
         }
     }
 
@@ -2246,22 +2231,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
     const bool run_weather_pass = (active_weather != WeatherKind::None) && (weather_intensity > 0.01f) &&
                                   (fog_view != nullptr) && (weather_pipe_ != VK_NULL_HANDLE);
-    {
-        static const bool s_log_w = [] {
-            const char *v = std::getenv("MHF_VK_PROFILE");
-            return v != nullptr && v[0] == '1';
-        }();
-        if (s_log_w && (in.frame_index != last_weather_log_) && ((in.frame_index % 60u) == 0u)) {
-            last_weather_log_ = in.frame_index;
-            std::fprintf(stderr,
-                         "[vk][weather] mask_on=%u biome=%u cave=%u emode=%u kind=%u int=%.2f fog_view=%u run=%u fires=%u\n",
-                         (mask & LiveSettings::kVkEffectWeather) ? 1u : 0u,
-                         static_cast<unsigned>(active_biome_), active_is_cave_ ? 1u : 0u,
-                         in.fog_camera.stage_effect_mode, static_cast<unsigned>(active_weather),
-                         weather_intensity, fog_view != nullptr ? 1u : 0u, run_weather_pass ? 1u : 0u,
-                         in.fire_volume_count);
-        }
-    }
     // Ingest new semantic combat hit events once per 30 Hz game frame (animates at full 120 Hz over 0.45s!).
     const bool want_combat_vfx = (mask & LiveSettings::kVkEffectCombatVfx) != 0u;
     if (in.fog_camera.ground_area != combat_hit_area_) {
@@ -2271,24 +2240,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const std::uint32_t n_hits = std::min<std::uint32_t>(
         in.fog_camera.combat_hit_count, static_cast<std::uint32_t>(SceneCamera::kMaxCombatHits));
     if (n_hits > 0u) {
-        static const bool s_log_cvfx = [] {
-            const char *v = std::getenv("MHF_VK_PROFILE");
-            return v != nullptr && v[0] == '1';
-        }();
         for (std::uint32_t i = 0u; i < n_hits; ++i) {
             const auto &h = in.fog_camera.combat_hits[i];
             if (h.seq == 0u || h.seq <= combat_hit_last_seq_) continue;
             combat_hit_last_seq_ = h.seq;
             combat_hits_[combat_hit_cursor_] = ActiveCombatHit{h, elapsed_sec};
             combat_hit_cursor_ = (combat_hit_cursor_ + 1u) % combat_hits_.size();
-            if (s_log_cvfx) {
-                std::fprintf(stderr,
-                             "[vk][combat-vfx] hit seq=%u mask_on=%u kind=%u heavy=%u str=%.2f pos=(%.0f,%.0f,%.0f) dir=(%.2f,%.2f,%.2f) fog_view=%u pipe=%u\n",
-                             h.seq, want_combat_vfx ? 1u : 0u, static_cast<unsigned>(h.kind),
-                             h.heavy_crit ? 1u : 0u, h.strength, h.x, h.y, h.z,
-                             h.dir_x, h.dir_y, h.dir_z,
-                             fog_view != nullptr ? 1u : 0u, combat_vfx_pipe_ != VK_NULL_HANDLE ? 1u : 0u);
-            }
         }
     }
     CombatVfxParams cvp{};

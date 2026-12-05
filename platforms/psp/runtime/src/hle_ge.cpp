@@ -462,8 +462,6 @@ void tag_gpu_draw_commands(Runtime &rt, std::uint64_t source, std::uint32_t enqu
     if (state.draw_tags.size() < 256u) state.draw_tags.push_back({begin, end, tag});
 }
 
-bool gpu_backend_active(Runtime &rt) { return ge(rt).backend_active.load(); }
-
 void stop_gpu_backend(Runtime &rt) { hle::ge_shutdown(rt); }
 
 void wake_gpu_backend(Runtime &rt) {
