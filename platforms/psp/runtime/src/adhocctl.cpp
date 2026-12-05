@@ -1,13 +1,10 @@
 #include "adhocctl.hpp"
 
 #include <algorithm>
-#include <cctype>
 
 namespace mhf::psp::adhoc {
 
 namespace {
-
-constexpr const char *kBase32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"; // Crockford
 
 HallPrefix prefix_of(const GroupName &name) {
     HallPrefix prefix{};
@@ -16,19 +13,6 @@ HallPrefix prefix_of(const GroupName &name) {
 }
 
 } // namespace
-
-std::string normalize_room_code(std::string_view text) {
-    std::string code;
-    for (const char raw : text) {
-        if (raw == '-' || raw == ' ') continue;
-        char c = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
-        if (c == 'O') c = '0';
-        if (c == 'I' || c == 'L') c = '1';
-        if (std::string_view(kBase32).find(c) == std::string_view::npos) return {};
-        code.push_back(c);
-    }
-    return code.size() == 8 ? code : std::string();
-}
 
 GroupName private_name(const std::string &code, const GroupName &game_name) {
     // FNV-1a, as for the virtual MAC (hle_net.cpp): the name only has to differ between rooms and halls, and 25 bits
@@ -43,7 +27,7 @@ GroupName private_name(const std::string &code, const GroupName &game_name) {
     for (std::size_t i = 0; i < 6; ++i) mix(game_name[i]);
     GroupName name{};
     name[0] = 'F';
-    for (std::size_t i = 1; i < 6; ++i) name[i] = kBase32[(h >> (5u * (i - 1u))) & 31u];
+    for (std::size_t i = 1; i < 6; ++i) name[i] = mhf::net::kRoomCodeAlphabet[(h >> (5u * (i - 1u))) & 31u];
     name[6] = game_name[6];
     name[7] = game_name[7];
     return name;

@@ -11,6 +11,5 @@ Json &own_settings(Json &data, const std::string &disc_id);
 bool upgrade_settings(Json &data);
 
 bool valid_server(const std::string &text);
-std::string room_code(const std::string &text);
 
 } // namespace mhf::launcher

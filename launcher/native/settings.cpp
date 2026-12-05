@@ -5,6 +5,7 @@
 #include "fuc_config.hpp"
 #include "host/keymap.hpp"
 #include "host/padmap.hpp"
+#include "net/room_code.hpp"
 #include "overlay/song_panel.hpp"
 
 #include <algorithm>
@@ -254,22 +255,6 @@ bool valid_server(const std::string &text) {
     return value >= 1 && value <= 65535;
 }
 
-// A room code as the game takes it: 8 characters of Crockford base32, "K7QF-29XM" -> "K7QF29XM" (O reads as 0, I and L
-// as 1). Empty when the text is not one. The same rule as the game's (platforms/psp/runtime/src/adhocctl.cpp).
-std::string room_code(const std::string &text) {
-    static const std::string alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    std::string code;
-    for (const char raw : text) {
-        if (raw == '-' || raw == ' ') continue;
-        char c = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
-        if (c == 'O') c = '0';
-        if (c == 'I' || c == 'L') c = '1';
-        if (alphabet.find(c) == std::string::npos) return {};
-        code.push_back(c);
-    }
-    return code.size() == 8 ? code : std::string();
-}
-
 void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     Json &launcher_settings = data_["settings"];
     // The copy's settings start as what the launcher.json "settings" hold, so nobody loses what they had set.
@@ -343,7 +328,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     if (partial["checkUpdates"].is_bool()) launcher_settings["checkUpdates"] = partial["checkUpdates"];
     if (partial["adhocServer"].is_string() && valid_server(partial["adhocServer"].as_string())) launcher_settings["adhocServer"] = partial["adhocServer"];
     if (partial["adhocRoom"].is_string()) { // "" or a valid code; anything else is ignored
-        const std::string text = partial["adhocRoom"].as_string(), code = room_code(text);
+        const std::string text = partial["adhocRoom"].as_string(), code = net::normalize_room_code(text);
         if (text.empty() || !code.empty()) launcher_settings["adhocRoom"] = code;
     }
     if (partial["friendRelays"].is_array()) { // wss:// addresses only, at most 8; a list with any other is ignored

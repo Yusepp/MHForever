@@ -8,6 +8,7 @@
 #include "host/keymap.hpp"
 #include "host/padmap.hpp"
 #include "host/sdl_host.hpp"
+#include "net/room_code.hpp"
 #include "overlay/menu.hpp"
 #include "mhf/psp/dialog.hpp"
 #include "mhf/psp/host.hpp"
@@ -1047,7 +1048,7 @@ constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the si
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
 
 // The on-screen keyboard for a friend's room code (with a controller): these characters, then Delete and Join.
-constexpr std::string_view kCodeAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"; // Crockford base32, as room codes
+constexpr std::string_view kCodeAlphabet = mhf::net::kRoomCodeAlphabet;
 constexpr int kCodeDelete = static_cast<int>(kCodeAlphabet.size()), kCodeJoin = kCodeDelete + 1;
 
 overlay::MenuItem menu_item(overlay::MenuItem::Kind kind, int id, std::string label, int value = 0) {

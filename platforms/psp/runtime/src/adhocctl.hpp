@@ -4,6 +4,8 @@
 // network: it keeps the state, the peers of the group and the groups found by a scan, and turns what the ad hoc server
 // says (AdhocLink) into the events the game's handlers expect. docs/08-multiplayer.md section 1.2.
 
+#include "net/room_code.hpp"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -70,8 +72,7 @@ inline constexpr std::uint32_t kTooManyHandlers = 0x80410B12u;
 // with the same code meet, on any public server. A game name of 8 bytes keeps its last two (the hall number) and gets
 // the first six from the code and its own first six: "F" and five base32 characters.
 using HallPrefix = std::array<char, 6>;
-// "k7qf-29xm" -> "K7QF29XM" (Crockford base32: O reads as 0, I and L as 1); "" when it is not 8 such characters.
-std::string normalize_room_code(std::string_view text);
+using mhf::net::normalize_room_code;
 // The name the server sees for `game_name` in room `code` (a normalized code).
 GroupName private_name(const std::string &code, const GroupName &game_name);
 

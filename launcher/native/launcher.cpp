@@ -6,6 +6,7 @@
 #include "host/keymap.hpp"
 #include "host/padmap.hpp"
 #include "install/data_dir.hpp"
+#include "net/room_code.hpp"
 #include "install/installer.hpp"
 #include "settings.hpp"
 #include "vulkan_effects.hpp"
@@ -973,7 +974,7 @@ void Launcher::write_game_friends(const Json &entries) {
         const std::string server = e["server"].as_string(), room = e["room"].as_string();
         if ((kind != "friend" && kind != "invite") || !public_key(key)) continue;
         if (state != "offline" && state != "launcher" && state != "playing") continue;
-        if (!valid_server(server) || (!room.empty() && room_code(room) != room)) continue;
+        if (!valid_server(server) || (!room.empty() && net::normalize_room_code(room) != room)) continue;
         out += kind + "\t" + key + "\t" + state + "\t" + server + "\t" + room + "\t" + printable(e["name"].as_string(), 48) + "\n";
         ++lines;
     }
