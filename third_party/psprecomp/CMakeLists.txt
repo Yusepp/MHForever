@@ -3,7 +3,6 @@
 
 add_library(psprecomp_core STATIC
     src/decoder.cpp
-    src/deflate.cpp
     src/elf32.cpp
     src/guest_memory.cpp
     src/nid_registry.cpp

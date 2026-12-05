@@ -10,6 +10,8 @@ Not vendored: upstream's `profiles/` (game-specific, includes generated game cod
 Local changes:
 - `CMakeLists.txt` rewritten to build as a subproject of MH-Forever (no profile support, no MSVC tuning options).
   The `dump_function` tool target is renamed `psp_dump_function`.
+- `src/deflate.cpp` and `include/psprecomp/deflate.hpp` (the raw DEFLATE decoder for guest memory) removed with their
+  test (2026-12-05): MHForever never calls them.
 
 Plan (`docs/04-recompiler.md`): this code becomes the starting point of `platforms/psp/tools`. Once we start modifying it
 substantially (overlay support, MH-Forever runtime ABI), it will move there with its MIT notice preserved.

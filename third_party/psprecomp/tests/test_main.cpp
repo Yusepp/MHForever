@@ -2,7 +2,6 @@
 #include "psprecomp/codegen_policy.hpp"
 #include "psprecomp/elf32.hpp"
 #include "psprecomp/guest_memory.hpp"
-#include "psprecomp/deflate.hpp"
 #include "psprecomp/nid_registry.hpp"
 #include "psprecomp/program_analysis.hpp"
 #include "psprecomp/runtime.hpp"
@@ -1677,51 +1676,6 @@ int main() {
         std::array<std::uint8_t, 6> mirror_copy{};
         segmented_memory.copy_out(0x045FFFFDu, mirror_copy);
         require(mirror_copy == mirror_payload, "PSP EDRAM mirrored bulk-copy wrap failed");
-
-        {
-            psprecomp::GuestMemory deflate_memory;
-            constexpr std::uint32_t compressed_address = 0x08804000u;
-            constexpr std::uint32_t output_address = 0x08808000u;
-            const std::array<std::uint8_t, 120> compressed{
-                0x73u, 0x4Fu, 0xCDu, 0x4Bu, 0x2Du, 0xCAu, 0x4Cu, 0x56u, 0x08u, 0x08u,
-                0x0Eu, 0x08u, 0x4Au, 0x4Du, 0xCEu, 0xCFu, 0x2Du, 0x50u, 0x70u, 0x71u,
-                0x75u, 0xF3u, 0x71u, 0x0Cu, 0x71u, 0x55u, 0x48u, 0x4Bu, 0x2Cu, 0x2Eu,
-                0x51u, 0x28u, 0x48u, 0x2Cu, 0xC9u, 0xD0u, 0x53u, 0x70u, 0x1Fu, 0x55u,
-                0x34u, 0xAAu, 0x68u, 0x54u, 0xD1u, 0xA8u, 0xA2u, 0x51u, 0x45u, 0x83u,
-                0x55u, 0x11u, 0x03u, 0x23u, 0x13u, 0x33u, 0x0Bu, 0x2Bu, 0x1Bu, 0x3Bu,
-                0x07u, 0x27u, 0x17u, 0x37u, 0x0Fu, 0x2Fu, 0x1Fu, 0xBFu, 0x80u, 0xA0u,
-                0x90u, 0xB0u, 0x88u, 0xA8u, 0x98u, 0xB8u, 0x84u, 0xA4u, 0x94u, 0xB4u,
-                0x8Cu, 0xACu, 0x9Cu, 0xBCu, 0x82u, 0xA2u, 0x92u, 0xB2u, 0x8Au, 0xAAu,
-                0x9Au, 0xBAu, 0x86u, 0xA6u, 0x96u, 0xB6u, 0x8Eu, 0xAEu, 0x9Eu, 0xBEu,
-                0x81u, 0xA1u, 0x91u, 0xB1u, 0x89u, 0xA9u, 0x99u, 0xB9u, 0x85u, 0xA5u,
-                0x95u, 0xB5u, 0x8Du, 0xADu, 0x9Du, 0xFDu, 0x50u, 0xD7u, 0x0Fu, 0x00u};
-            deflate_memory.copy_in(compressed_address, compressed);
-            deflate_memory.store32(compressed_address + static_cast<std::uint32_t>(compressed.size()),
-                                   0xA5B6C7D8u);
-            std::vector<std::uint8_t> expected;
-            const std::string phrase = "Generic PSPRecomp DEFLATE fast path. ";
-            for (std::uint32_t repeat = 0u; repeat < 40u; ++repeat)
-                expected.insert(expected.end(), phrase.begin(), phrase.end());
-            for (std::uint32_t repeat = 0u; repeat < 4u; ++repeat)
-                for (std::uint32_t byte = 0u; byte < 64u; ++byte)
-                    expected.push_back(static_cast<std::uint8_t>(byte));
-            const auto result = psprecomp::inflate_raw_deflate(
-                deflate_memory, output_address, static_cast<std::uint32_t>(expected.size()), compressed_address);
-            require(result.status == psprecomp::RawDeflateStatus::Ok,
-                    "raw DEFLATE fixture was rejected");
-            require(result.output_size == expected.size() && result.input_consumed == compressed.size(),
-                    "raw DEFLATE result lengths were incorrect");
-            std::vector<std::uint8_t> actual(expected.size());
-            deflate_memory.copy_out(output_address, actual);
-            require(actual == expected, "raw DEFLATE output bytes were incorrect");
-            require(deflate_memory.load32(compressed_address + static_cast<std::uint32_t>(compressed.size())) ==
-                        0xA5B6C7D8u,
-                    "raw DEFLATE consumed bytes beyond BFINAL");
-            const auto overflow = psprecomp::inflate_raw_deflate(
-                deflate_memory, output_address, 32u, compressed_address);
-            require(overflow.status == psprecomp::RawDeflateStatus::OutputOverflow,
-                    "raw DEFLATE did not report output overflow");
-        }
 
         psprecomp::GuestMemory lz_memory;
         constexpr std::uint32_t lz_base = 0x08808000u;
