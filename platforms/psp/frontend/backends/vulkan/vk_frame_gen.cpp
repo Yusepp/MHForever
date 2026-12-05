@@ -358,8 +358,12 @@ std::uint32_t VkBackend::fg_plan_bundle(std::array<float, 4> &phases) {
     }
     // Content older than A can no longer be shown: start again from A.
     fg_auto_content_ns_ = std::max(fg_auto_content_ns_, ta - refresh);
-    // Latency: with more than kFgAutoQueue frames still waiting, skip one refresh of content so the queue shrinks.
-    if (fg_queue_.size() > kFgAutoQueue) fg_auto_content_ns_ += refresh;
+    // Latency: the queue normally holds what covers the display until the next real frame. Only a queue past that
+    // (more than a real interval plus kFgAutoQueue refreshes) skips one refresh of content so it shrinks; counting
+    // frames alone would skip on nearly every bundle when real frames are slow, and motion would jump.
+    if (static_cast<std::int64_t>(fg_queue_.size()) * refresh >
+        fg_real_period_.count() + static_cast<std::int64_t>(kFgAutoQueue) * refresh)
+        fg_auto_content_ns_ += refresh;
     const double span = static_cast<double>(tb - ta);
     std::uint32_t count = 0, generated = 0;
     // Within a quarter refresh of B, B is shown.
