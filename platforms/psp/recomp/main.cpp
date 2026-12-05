@@ -5,12 +5,13 @@
 
 #include "analysis.hpp"
 #include "emitter.hpp"
-#include "mini_toml.hpp"
 
 #include "psprecomp/common.hpp"
 #include "psprecomp/elf32.hpp"
 #include "psprecomp/guest_memory.hpp"
 #include "psprecomp/nid_registry.hpp"
+
+#include <toml.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <set>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -60,19 +62,20 @@ std::string identifier_for(const std::string &prefix, const std::string &file_na
 // Reads the manifest written by mhfu_extract_overlays and the overlay files next to it. Layout of each file:
 // 64-byte "MWo3" header, then .text (text_size bytes), then .data (data_size bytes), loaded verbatim at load_address.
 std::vector<OverlayModule> load_overlays(const fs::path &manifest, const std::string &prefix) {
-    const auto doc = toml::parse_file(manifest);
+    const auto doc = toml::parse_file(manifest.string());
     std::vector<OverlayModule> result;
-    const auto it = doc.table_arrays.find("overlay");
-    if (it == doc.table_arrays.end()) {
+    const auto *overlays = doc["overlay"].as_array();
+    if (overlays == nullptr) {
         return result;
     }
-    for (const auto &entry : it->second) {
+    for (std::size_t i = 0; i < overlays->size(); ++i) {
+        const toml::node_view entry{overlays->get(i)};
         OverlayModule o;
-        o.file_name = toml::get(entry, "name").value_or("");
+        o.file_name = entry["name"].value_or(std::string{});
         o.identifier = identifier_for(prefix, o.file_name);
-        o.load_address = static_cast<std::uint32_t>(toml::to_integer(toml::get(entry, "load_address").value_or("0")));
-        const auto text = static_cast<std::uint32_t>(toml::to_integer(toml::get(entry, "text_size").value_or("0")));
-        const auto data = static_cast<std::uint32_t>(toml::to_integer(toml::get(entry, "data_size").value_or("0")));
+        o.load_address = entry["load_address"].value_or(std::uint32_t{});
+        const auto text = entry["text_size"].value_or(std::uint32_t{});
+        const auto data = entry["data_size"].value_or(std::uint32_t{});
         std::ifstream in(manifest.parent_path() / o.file_name, std::ios::binary);
         if (!in) {
             throw std::runtime_error("cannot open overlay " + o.file_name);
@@ -231,16 +234,15 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "error: --hook needs --symbols\n");
                 return 2;
             }
-            const auto symbols = toml::parse_file(symbols_path);
-            const auto functions = symbols.tables.find("functions");
+            const auto symbols = toml::parse_file(symbols_path.string());
             for (const auto &hook : hook_names) {
-                const auto value = functions != symbols.tables.end() ? toml::get(functions->second, hook) : std::nullopt;
-                if (!value) {
+                const auto address = symbols["functions"][hook].value<std::uint32_t>();
+                if (!address) {
                     std::fprintf(stderr, "error: symbol %s not found in %s\n", hook.c_str(),
                                  symbols_path.string().c_str());
                     return 1;
                 }
-                input.hooks[static_cast<std::uint32_t>(toml::to_integer(*value))] = hook;
+                input.hooks[*address] = hook;
             }
         }
         // Data entries by canonical name, read now so that a broken region map fails before the long emission.
@@ -412,6 +414,9 @@ int main(int argc, char **argv) {
             }
         }
         return 0;
+    } catch (const toml::parse_error &e) {
+        std::cerr << "error: " << e << '\n'; // with the file, line and column
+        return 1;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

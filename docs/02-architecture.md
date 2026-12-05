@@ -112,7 +112,7 @@ Alternatively (model B), steps 1–3 move to the player's machine (requires a bu
 | Window/input/audio | SDL3 | Controllers, Steam Input, Deck |
 | Rendering | OpenGL 3.3 (implemented); Vulkan 1.2+ possible later | Same code on Windows, Linux and Deck; backend interface keeps Vulkan open |
 | Debug UI | Dear ImGui (MIT), planned | Not used yet; ACX recomp uses the same |
-| Config | TOML, read by a small in-house parser (`mini_toml.hpp`) | N64Recomp uses TOML |
+| Config | TOML, read with toml++ (`third_party/tomlplusplus`) | N64Recomp uses TOML |
 | Network | libjuice (MPL-2.0, ICE) or GameNetworkingSockets (BSD-3), planned | Phase 5, see `08-multiplayer.md` |
 | MIPS decoding | PSPRecomp decoder (MIT): covers all but 55 words of FU's main `.text` | Measured, `04-recompiler.md` §1 |
 | Tests | In-house `tests/support/check.hpp` + ctest | Dependency-free |

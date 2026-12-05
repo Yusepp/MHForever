@@ -15,7 +15,7 @@ add_library(mhf_psp_recomp STATIC
     recomp/instruction_emitter.cpp
 )
 target_include_directories(mhf_psp_recomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/recomp)
-target_link_libraries(mhf_psp_recomp PUBLIC psprecomp_core)
+target_link_libraries(mhf_psp_recomp PUBLIC psprecomp_core mhf_tomlplusplus)
 mhf_target_warnings(mhf_psp_recomp)
 
 add_executable(mhf_recomp recomp/main.cpp)

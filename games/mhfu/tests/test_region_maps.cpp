@@ -6,9 +6,10 @@
 // game program switches on, each one readable.
 
 #include "emitter.hpp"
-#include "mini_toml.hpp"
 
 #include "check.hpp"
+
+#include <toml.hpp>
 
 #include <filesystem>
 #include <initializer_list>
@@ -65,15 +66,11 @@ void check_release(const std::string &disc_id, const std::vector<std::string> &o
     }
 
     const fs::path map_path = fs::path(MHF_MHFU_REGIONS_DIR) / disc_id / "symbols.toml";
-    const auto map = mhf::psp::recomp::toml::parse_file(map_path);
-    const auto functions = map.tables.find("functions");
-    MHF_CHECK(functions != map.tables.end());
-    if (functions != map.tables.end()) {
-        for (const char *hooked :
-             {"mh_overlay_prepare", "mh_supply_box_update", "mh_smithy_create_list_update",
-              "mh_smithy_improve_list_update", "mh_smithy_panel_draw", "mh_smithy_model_update", "mh_draw_wait"}) {
-            MHF_CHECK(mhf::psp::recomp::toml::get(functions->second, hooked).has_value());
-        }
+    const auto map = toml::parse_file(map_path.string());
+    for (const char *hooked :
+         {"mh_overlay_prepare", "mh_supply_box_update", "mh_smithy_create_list_update",
+          "mh_smithy_improve_list_update", "mh_smithy_panel_draw", "mh_smithy_model_update", "mh_draw_wait"}) {
+        MHF_CHECK(map["functions"][hooked].value<std::uint32_t>().has_value());
     }
     // --smithy-browse and --smithy-layout: their nine patches, all in the village overlay, the two Info functions and
     // the layout tables. --analog-camera: its four call patches, in the camera's d-pad code in the executable (not

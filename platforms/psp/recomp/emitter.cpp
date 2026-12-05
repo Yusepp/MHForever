@@ -1,10 +1,11 @@
 #include "emitter.hpp"
 
 #include "instruction_emitter.hpp"
-#include "mini_toml.hpp"
 
 #include "psprecomp/common.hpp"
 #include "psprecomp/decoder.hpp"
+
+#include <toml.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -491,21 +492,30 @@ void emit_registry(const std::string &registry_name, const std::vector<std::stri
     write_if_changed(out_dir / (registry_name + "_programs.cpp"), src.str());
 }
 
+namespace {
+// A number in a patch or guard string: 0x hex or decimal.
+std::uint64_t parse_number(const std::string &word) { return std::stoull(word, nullptr, word.starts_with("0x") ? 16 : 10); }
+} // namespace
+
 RegionData region_data_entries(const std::filesystem::path &symbols) {
     namespace fs = std::filesystem;
     RegionData entries;
     for (const auto &region : fs::directory_iterator(fs::absolute(symbols).parent_path().parent_path())) {
         const auto sibling = region.path() / "symbols.toml";
         if (!fs::is_regular_file(sibling)) continue;
-        const auto doc = toml::parse_file(sibling);
-        if (const auto data = doc.tables.find("data"); data != doc.tables.end()) {
-            for (const auto &[key, value] : data->second) entries.try_emplace(key);
+        const auto doc = toml::parse_file(sibling.string());
+        if (const auto *data = doc["data"].as_table()) {
+            for (const auto &[key, value] : *data) entries.try_emplace(std::string(key.str()));
         }
     }
-    const auto doc = toml::parse_file(symbols);
-    if (const auto data = doc.tables.find("data"); data != doc.tables.end()) {
-        for (const auto &[key, value] : data->second) {
-            entries[key] = static_cast<std::uint32_t>(toml::to_integer(value));
+    const auto doc = toml::parse_file(symbols.string());
+    if (const auto *data = doc["data"].as_table()) {
+        for (const auto &[key, value] : *data) {
+            const auto address = value.value<std::uint32_t>();
+            if (!address) {
+                throw std::invalid_argument(symbols.string() + ": data " + std::string(key.str()) + " is not an address");
+            }
+            entries[std::string(key.str())] = address;
         }
     }
     return entries;
@@ -535,11 +545,12 @@ std::filesystem::path emit_region_data(const std::string &program_name, const Re
 
 std::vector<RegionPatch> region_patches(const std::filesystem::path &symbols) {
     std::vector<RegionPatch> result;
-    const auto doc = toml::parse_file(symbols);
-    const auto table = doc.tables.find("patches");
-    if (table == doc.tables.end()) return result;
-    for (const auto &[name, value] : table->second) {
-        std::istringstream words(value);
+    const auto doc = toml::parse_file(symbols.string());
+    const auto *table = doc["patches"].as_table();
+    if (table == nullptr) return result;
+    for (const auto &[key, value] : *table) {
+        const std::string name(key.str());
+        std::istringstream words(value.value_or(std::string{}));
         std::string module, address, kind, immediate, extra;
         words >> module >> address >> kind >> immediate >> extra;
         const auto fail = [&](const std::string &why) {
@@ -548,10 +559,10 @@ std::vector<RegionPatch> region_patches(const std::filesystem::path &symbols) {
         if (module.empty() || address.rfind("0x", 0) != 0) fail("expected \"<module> 0x<address> <kind>\"");
         RegionPatch p;
         p.module = module;
-        p.address = static_cast<std::uint32_t>(toml::to_integer(address));
+        p.address = static_cast<std::uint32_t>(parse_number(address));
         p.patch.name = name;
         if (kind == "immediate" && !immediate.empty() && extra.empty()) {
-            const auto v = toml::to_integer(immediate);
+            const auto v = parse_number(immediate);
             if (v > 0xFFFFu) fail("the immediate does not fit in 16 bits");
             p.patch.kind = InstructionPatch::Kind::Immediate;
             p.patch.immediate = static_cast<std::uint16_t>(v);
@@ -571,18 +582,19 @@ std::vector<RegionPatch> region_patches(const std::filesystem::path &symbols) {
 
 std::vector<RegionGuard> region_guards(const std::filesystem::path &symbols) {
     std::vector<RegionGuard> result;
-    const auto doc = toml::parse_file(symbols);
-    const auto table = doc.tables.find("guards");
-    if (table == doc.tables.end()) return result;
-    for (const auto &[name, value] : table->second) {
-        std::istringstream words(value);
+    const auto doc = toml::parse_file(symbols.string());
+    const auto *table = doc["guards"].as_table();
+    if (table == nullptr) return result;
+    for (const auto &[key, value] : *table) {
+        const std::string name(key.str());
+        std::istringstream words(value.value_or(std::string{}));
         RegionGuard g;
         words >> g.module;
         for (std::string address; words >> address;) {
             if (address.rfind("0x", 0) != 0) {
                 throw std::invalid_argument(symbols.string() + ": guard " + name + ": " + address + " is not 0x<address>");
             }
-            g.addresses.push_back(static_cast<std::uint32_t>(toml::to_integer(address)));
+            g.addresses.push_back(static_cast<std::uint32_t>(parse_number(address)));
         }
         if (g.module.empty() || g.module.rfind("0x", 0) == 0 || g.addresses.empty()) {
             throw std::invalid_argument(symbols.string() + ": guard " + name + ": expected \"<module> 0x<address> ...\"");
