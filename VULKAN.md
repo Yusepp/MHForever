@@ -3,6 +3,10 @@
 > **Status:** Experimental design & implementation plan on branch `feat/vulkan_backedn` (branched from `dev` at `93088e8`).
 > **Goal:** Add a **modern Vulkan 1.3+ backend** alongside the existing OpenGL 3.3 and CPU software backends — not as a 1:1 OpenGL port, but engineered around Vulkan-native paradigms (dynamic rendering, bindless textures, Buffer Device Address, VMA, async transfers, GPU compute interpolation, and decoupled presentation) for lower CPU overhead, lower VRAM usage, zero shader hitching, and steady 120–180 FPS.
 
+
+> **Historical design document.** The backend shipped differently in places: frame interpolation is now the native
+> render clock plus image-based frame generation, and the upscalers are DLSS and FSR4. The current design is in
+> [FRAMEGEN.md](FRAMEGEN.md).
 ---
 
 ## 1. Audit of the Current OpenGL 3.3 Backend

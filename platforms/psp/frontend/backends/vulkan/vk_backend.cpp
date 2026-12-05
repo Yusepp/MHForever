@@ -69,7 +69,7 @@ bool VkBackend::init() {
     if (const char *stall_env = std::getenv("MHF_TEST_GPU_STALL_MS")) {
         test_gpu_stall_ms_ = std::clamp(std::atoi(stall_env), 0, 2000);
     }
-    // Native render clock: on unless MHF_NATIVE_RENDER=0. Frame Gen Off selects it at runtime.
+    // Native render clock: on unless MHF_NATIVE_RENDER=0. Frame generation works on its real frames.
     if (const char *v = std::getenv("MHF_NATIVE_RENDER")) native_camera_probe_ = v[0] != '0';
     if (init_fg != -2) set_frame_gen_mode(init_fg);
     pacer_.set_fps_limit(target_fps_);

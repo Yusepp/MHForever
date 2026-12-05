@@ -102,7 +102,7 @@ using mhf::psp::Context;
 using mhf::psp::Runtime;
 namespace region = mhf::psp::generated::mhfu_region_data;
 
-// The native render clock samples camera and hunter poses; MHF_NATIVE_RENDER=0 turns it off.
+// The native render clock draws between game ticks at the GPU's own rate; MHF_NATIVE_RENDER=0 turns it off.
 bool native_render_enabled() {
     static const bool enabled = [] {
         const char *value = std::getenv("MHF_NATIVE_RENDER");

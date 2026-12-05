@@ -85,13 +85,13 @@ bool VkBackend::init_frame_gen() {
     if (vkAllocateDescriptorSets(ctx_.device, &dsai, fg_sets_.data()) != VK_SUCCESS) return false;
     const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2u, 0};
     if (vkCreateQueryPool(ctx_.device, &qpci, nullptr, &fg_queries_) != VK_SUCCESS) fg_queries_ = VK_NULL_HANDLE;
-    for (auto &pc : fg_present_cmds_) {
+    for (auto &present : fg_present_cmds_) {
         const VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                            VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx_.families.graphics};
-        if (vkCreateCommandPool(ctx_.device, &cpci, nullptr, &pc.pool) != VK_SUCCESS) return false;
-        const VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pc.pool,
+        if (vkCreateCommandPool(ctx_.device, &cpci, nullptr, &present.pool) != VK_SUCCESS) return false;
+        const VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, present.pool,
                                                VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (vkAllocateCommandBuffers(ctx_.device, &cbai, &pc.cmd) != VK_SUCCESS) return false;
+        if (vkAllocateCommandBuffers(ctx_.device, &cbai, &present.cmd) != VK_SUCCESS) return false;
     }
     return true;
 }
