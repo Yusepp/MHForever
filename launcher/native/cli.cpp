@@ -3,6 +3,7 @@
 #include "launcher.hpp"
 #include "platform.hpp"
 #include "updater.hpp"
+#include "vulkan_effects.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <string_view>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -26,9 +28,13 @@ constexpr const char *kBoolSettings[] = {"fullscreen", "smoothTextures", "packMi
                                          "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout", "analogCamera", "mouseCamera",
                                          "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
                                          "skipQuestClearTimer", "itemPouchLoadouts", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
-                                         "projectedShadows", "wholeMapShadows", "enhancedLighting",
-                                         "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi", "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
-                                         "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx", "widescreen"};
+                                         "projectedShadows", "wholeMapShadows", "enhancedLighting", "widescreen"};
+
+// A switch `--set` takes: those above and each Vulkan effect (vulkan_effects.hpp).
+bool is_bool_setting(std::string_view name) {
+    return std::ranges::find(kBoolSettings, name) != std::end(kBoolSettings) ||
+           std::ranges::find(psp::kVulkanEffectSettings, name, &psp::VulkanEffectSetting::key) != std::end(psp::kVulkanEffectSettings);
+}
 constexpr const char *kNumberSettings[] = {"scale", "fps", "hudSize", "musicVolume", "sfxVolume",
                                            "analogCameraTurnSpeed", "analogCameraTiltSpeed", "mouseCameraSpeed", "anisotropy",
                                            "shadowQuality", "shadowDarkness", "upscaler", "fsrQuality"};
@@ -173,9 +179,11 @@ void print_copies(Launcher &launcher) {
     for (const char *name : kNumberSettings) {
         if (s[name].is_number()) std::printf("  %-18s %d\n", name, static_cast<int>(s[name].as_number()));
     }
-    for (const char *name : kBoolSettings) {
+    const auto print_bool = [&](const char *name) {
         if (s[name].is_bool()) std::printf("  %-18s %s\n", name, s[name].as_bool() ? "true" : "false");
-    }
+    };
+    for (const char *name : kBoolSettings) print_bool(name);
+    for (const auto &effect : psp::kVulkanEffectSettings) print_bool(effect.key);
     if (s["graphicsBackend"].is_string()) {
         std::printf("  %-18s %s\n", "graphicsBackend", s["graphicsBackend"].as_string().c_str());
     }
@@ -206,7 +214,7 @@ int set(const std::vector<std::string> &args) {
             return 2;
         }
         const std::string name = a.substr(0, eq), value = a.substr(eq + 1);
-        if (std::ranges::find(kBoolSettings, name) != std::end(kBoolSettings)) {
+        if (is_bool_setting(name)) {
             if (value == "true" || value == "on" || value == "yes" || value == "1") partial[name] = true;
             else if (value == "false" || value == "off" || value == "no" || value == "0") partial[name] = false;
             else {
