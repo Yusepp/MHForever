@@ -211,7 +211,7 @@ bool Context::init(SDL_Window *win) {
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
         vkGetPhysicalDeviceFeatures2(pd, &f2);
 
-        if (!f13.dynamicRendering || !f13.synchronization2) continue;
+        if (!f13.dynamicRendering || !f13.synchronization2 || !f13.shaderDemoteToHelperInvocation) continue;
         if (!f12.timelineSemaphore || !f12.bufferDeviceAddress || !f12.scalarBlockLayout ||
             !f12.descriptorIndexing || !f12.descriptorBindingPartiallyBound ||
             !f12.descriptorBindingSampledImageUpdateAfterBind ||
@@ -269,7 +269,7 @@ bool Context::init(SDL_Window *win) {
     }
 
     if (physical_device == VK_NULL_HANDLE) {
-        std::fprintf(stderr, "[vk] no GPU meets Vulkan 1.3 requirements (dynamicRendering, sync2, BDA, bindless)\n");
+        std::fprintf(stderr, "[vk] no GPU meets Vulkan 1.3 requirements (dynamicRendering, sync2, shader demote, BDA, bindless)\n");
         shutdown();
         return false;
     }
@@ -420,6 +420,7 @@ bool Context::init(SDL_Window *win) {
         }
     }
 
+    f13.shaderDemoteToHelperInvocation = VK_TRUE; // offline fragment shaders use demote for discard
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
 
