@@ -45,6 +45,8 @@ if(MHF_WITH_SDL)
     add_library(mhf_psp_backend_vulkan STATIC
         frontend/backends/vulkan/vk_backend.cpp
         frontend/backends/vulkan/vk_native.cpp
+        frontend/backends/vulkan/vk_present.cpp
+        frontend/backends/vulkan/vk_scene.cpp
         frontend/backends/vulkan/vk_frame_gen.cpp
         frontend/backends/vulkan/vk_context.cpp
         frontend/backends/vulkan/vk_swapchain.cpp

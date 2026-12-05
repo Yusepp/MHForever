@@ -1,0 +1,1672 @@
+// Drawing a 3D scene sample: post-processing, upscaling and the native render clock's scene render.
+
+#include "vk_backend_impl.hpp"
+
+namespace mhf::psp::vkimpl {
+
+bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
+    auto needed = guest_slot_signal();
+    if (optional || recording_native_) needed = std::max(needed, native_frame_signal());
+    if (optional) needed = std::max(needed, optional_submission_);
+    if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
+    if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
+    std::uint64_t completed = 0u;
+    if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS) return false;
+    const bool ready = completed >= needed;
+    // Which submission a not-ready native frame waits on: shared slots (guest or effects) or its own frames.
+    if (pace_trace_ && optional && !ready) {
+        if (completed < guest_slot_signal()) ++pace_wait_shared_;
+        else if (completed < native_frame_signal()) ++pace_wait_native_;
+        else ++pace_wait_other_;
+    }
+    const auto scene = native_scene_pending_ ? blend_newer_.scene : (native_camera_window_ ? blend_older_.scene : 0u);
+    if (native_admission_trace_ && optional && scene &&
+        (admission_trace_scene_ != scene || admission_trace_signal_ != needed ||
+         admission_trace_ready_ != ready)) {
+        admission_trace_scene_ = scene;
+        admission_trace_signal_ = needed;
+        admission_trace_ready_ = ready;
+        std::fprintf(stderr, "[vk][native-admission] event=gpu_observe scene=%llu host_us=%lld required=%llu "
+                             "completed=%llu guest_signal=%llu native_signal=%llu ready=%d pending=%d seq=%llu\n",
+                     static_cast<unsigned long long>(admission_trace_scene_),
+                     render_trace_us(std::chrono::steady_clock::now()), static_cast<unsigned long long>(needed),
+                     static_cast<unsigned long long>(completed), static_cast<unsigned long long>(guest_slot_signal()),
+                     static_cast<unsigned long long>(native_frame_signal()), ready, native_scene_pending_.has_value(),
+                     static_cast<unsigned long long>(submit_sequence_));
+    }
+    return ready;
+}
+
+bool VkBackend::raw_slot_ready(int slot) const {
+    if (slot < 0 || slot >= 3) return false;
+    const SnapRawBuf &b = raw_ring_[slot];
+    if (b.last_gpu_timeline == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
+    std::uint64_t completed = 0u;
+    if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS) return false;
+    return completed >= b.last_gpu_timeline;
+}
+
+int VkBackend::pick_ready_raw_slot(int exclude_a, int exclude_b) const {
+    for (int offset = 0; offset < 3; ++offset) {
+        const int s = (raw_next_slot_ + offset) % 3;
+        if (s == exclude_a || s == exclude_b) continue;
+        if (raw_slot_ready(s)) return s;
+    }
+    return -1;
+}
+
+bool VkBackend::prepare_snap_raw(SnapRawBuf &dst, std::size_t rbytes, bool non_blocking) {
+    if (rbytes == 0) return false;
+    if (dst.last_gpu_timeline != 0) {
+        if (non_blocking) {
+            std::uint64_t completed = 0u;
+            if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS ||
+                completed < dst.last_gpu_timeline) {
+                return false;
+            }
+        } else {
+            ctx_.wait_timeline(ctx_.graphics_timeline, dst.last_gpu_timeline);
+        }
+    }
+    if (dst.cap < rbytes || dst.buf == VK_NULL_HANDLE) {
+        // The slot's last GPU use has completed, including when replacing its buffer.
+        if (dst.buf != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(ctx_.allocator, dst.buf, dst.alloc);
+            dst = SnapRawBuf{};
+        }
+        dst.cap = std::max(rbytes, std::size_t{4u << 20});
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, dst.cap,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                               VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+        VmaAllocationCreateInfo vaci{};
+        vaci.usage = VMA_MEMORY_USAGE_AUTO;
+        vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VmaAllocationInfo rinfo{};
+        if (vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &dst.buf, &dst.alloc, &rinfo) != VK_SUCCESS) {
+            dst = SnapRawBuf{};
+            return false;
+        }
+        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, dst.buf};
+        dst.addr = vkGetBufferDeviceAddress(ctx_.device, &bdai);
+        dst.mapped = rinfo.pMappedData;
+    }
+    return dst.mapped && dst.addr != 0;
+}
+
+bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts, bool non_blocking) {
+    const std::size_t rbytes = verts.size() * sizeof(vk::RawGpuVertex);
+    if (!prepare_snap_raw(dst, rbytes, non_blocking)) return false;
+    std::memcpy(dst.mapped, verts.data(), rbytes);
+    if (pace_trace_) pace_raw_bytes_ += rbytes;
+    return true;
+}
+
+void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
+    auto &images = scratch();
+    if (rt.depth.image == VK_NULL_HANDLE) return;
+    ensure_recording();
+    end_render_pass();
+    if (images.soft_depth_copy.image == VK_NULL_HANDLE ||
+        images.soft_depth_copy.width != rt.depth.width || images.soft_depth_copy.height != rt.depth.height) {
+        retire_image(images.soft_depth_copy);
+        if (!images.soft_depth_copy.create(ctx_, &descriptors_, rt.depth.width, rt.depth.height, VK_FORMAT_D32_SFLOAT,
+                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                     VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            return;
+        }
+    }
+    transition_resource(rt.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    transition_resource(images.soft_depth_copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageCopy cp{};
+    cp.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    cp.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    cp.extent = {rt.depth.width, rt.depth.height, 1};
+    vkCmdCopyImage(recording_cmd(), rt.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   images.soft_depth_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    transition_resource(images.soft_depth_copy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_resource(rt.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+}
+
+bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
+    auto &images = scratch();
+    if (rt.depth.image == VK_NULL_HANDLE) return false;
+    VkImageResource &src_col = (use_hdr && images.hdr_color.image != VK_NULL_HANDLE) ? images.hdr_color : rt.color;
+    if (src_col.image == VK_NULL_HANDLE) return false;
+    ensure_recording();
+    end_render_pass();
+
+    const VkFormat col_fmt = (use_hdr && images.hdr_color.image != VK_NULL_HANDLE) ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                                                              : VK_FORMAT_R8G8B8A8_UNORM;
+    // Half-res reflection snapshot & replay (4x lower fillrate/bandwidth, visually identical under water waves!).
+    const std::uint32_t rw = std::max(1u, src_col.width / 2u);
+    const std::uint32_t rh = std::max(1u, src_col.height / 2u);
+    if (images.water_bg_color.image == VK_NULL_HANDLE || images.water_bg_color.width != rw ||
+        images.water_bg_color.height != rh || images.water_bg_color.format != col_fmt) {
+        retire_image(images.water_bg_color);
+        if (!images.water_bg_color.create(ctx_, &descriptors_, rw, rh, col_fmt,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                    VK_IMAGE_ASPECT_COLOR_BIT)) {
+            return false;
+        }
+    }
+    if (images.water_bg_depth.image == VK_NULL_HANDLE || images.water_bg_depth.width != rw ||
+        images.water_bg_depth.height != rh) {
+        retire_image(images.water_bg_depth);
+        if (!images.water_bg_depth.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                    VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            return false;
+        }
+    }
+
+    transition_resource(src_col, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    transition_resource(rt.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    VkImageBlit bl_c{};
+    bl_c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl_c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl_c.srcOffsets[1] = {static_cast<std::int32_t>(src_col.width), static_cast<std::int32_t>(src_col.height), 1};
+    bl_c.dstOffsets[1] = {static_cast<std::int32_t>(rw), static_cast<std::int32_t>(rh), 1};
+    vkCmdBlitImage(recording_cmd(), src_col.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   images.water_bg_color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl_c, VK_FILTER_LINEAR);
+
+    VkImageBlit bl_d{};
+    bl_d.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    bl_d.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    bl_d.srcOffsets[1] = {static_cast<std::int32_t>(rt.depth.width), static_cast<std::int32_t>(rt.depth.height), 1};
+    bl_d.dstOffsets[1] = {static_cast<std::int32_t>(rw), static_cast<std::int32_t>(rh), 1};
+    vkCmdBlitImage(recording_cmd(), rt.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   images.water_bg_depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl_d, VK_FILTER_NEAREST);
+
+    transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_resource(src_col, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    transition_resource(rt.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    return images.water_bg_color.bindless_slot != 0u && images.water_bg_depth.bindless_slot != 0u;
+}
+
+std::uint32_t VkBackend::build_view_lights(
+    const interpolation::Matrix &view_mat, const std::vector<SemanticPointLight> &vfx_lights,
+    std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> &out_lights,
+    const SemanticSceneFrame *scene_lights) const {
+    if (!want_vk_effect(LiveSettings::kVkEffectDynamicLights)) return 0u;
+    std::uint32_t count = 0u;
+    auto push_world_light = [&](const SemanticPointLight &src) {
+        if (count >= vk::LightingFrameInput::kMaxViewLights || src.intensity <= 0.01f || src.radius <= 1.0f) return;
+        const float wx = src.world_pos[0], wy = src.world_pos[1], wz = src.world_pos[2];
+        const float vx = view_mat[0] * wx + view_mat[4] * wy + view_mat[8] * wz + view_mat[12];
+        const float vy = view_mat[1] * wx + view_mat[5] * wy + view_mat[9] * wz + view_mat[13];
+        const float vz = view_mat[2] * wx + view_mat[6] * wy + view_mat[10] * wz + view_mat[14];
+        // Cull lights well behind the camera or far beyond visible range.
+        if (vz > src.radius || vz < -2500.0f) return;
+        vk::ViewPointLight &dst = out_lights[count++];
+        // Negate Y to match lighting_composite.comp's +Y-down screen-aligned view space.
+        dst.pos_radius[0] = vx;
+        dst.pos_radius[1] = -vy;
+        dst.pos_radius[2] = vz;
+        dst.pos_radius[3] = src.radius;
+        dst.color_intensity[0] = std::pow(std::clamp(src.color[0], 0.0f, 1.0f), 2.2f);
+        dst.color_intensity[1] = std::pow(std::clamp(src.color[1], 0.0f, 1.0f), 2.2f);
+        dst.color_intensity[2] = std::pow(std::clamp(src.color[2], 0.0f, 1.0f), 2.2f);
+        dst.color_intensity[3] = src.intensity;
+    };
+    for (const auto &l : vfx_lights) push_world_light(l);
+    SemanticSceneFrame current_lights{};
+    if (!scene_lights) {
+        std::lock_guard<std::mutex> lock(live_->semantic_mutex);
+        current_lights = live_->semantic_frame;
+        scene_lights = &current_lights;
+    }
+    const auto count_lights = std::min<std::size_t>(scene_lights->light_count, scene_lights->lights.size());
+    for (std::size_t i = 0; i < count_lights; ++i) push_world_light(scene_lights->lights[i]);
+    return count;
+}
+
+void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, const vk::LightingFrameInput &light_in,
+                                       const std::vector<vk::ShadowVertex> &verts,
+                                       const std::vector<vk::ShadowBatch> &batches,
+                                       const NativeRenderSample *native) {
+    auto &sun_shadows = active_sun_shadows();
+    if (!sun_shadows.ready() || !want_vk_effect(LiveSettings::kVkEffectSunShadows) || active_lighting().active_is_cave() ||
+        verts.empty() || batches.empty()) {
+        sun_shadows.invalidate();
+        return;
+    }
+    const auto trace_start = native && native_admission_trace_ ? std::chrono::steady_clock::now()
+                                                               : std::chrono::steady_clock::time_point{};
+    ensure_recording();
+    end_render_pass();
+    FrameSlice &f = recording_frame();
+    const std::size_t vbytes = verts.size() * sizeof(vk::ShadowVertex);
+    auto vsl = f.vertices.allocate(vbytes, 16);
+    if (!vsl.ptr) {
+        sun_shadows.invalidate();
+        return;
+    }
+    std::memcpy(vsl.ptr, verts.data(), vbytes);
+    if (native) blend_native_shadow_casters(verts, reinterpret_cast<vk::ShadowVertex *>(vsl.ptr), *native);
+    const std::size_t nb = std::min<std::size_t>(batches.size(), 4096u); // ~400 KB of params at most; the village passes 512
+    auto psl = f.params.allocate(nb * sizeof(vk::ShadowDrawParams), 16);
+    if (!psl.ptr) {
+        sun_shadows.invalidate();
+        return;
+    }
+    float sun_dir[3]{};
+    active_lighting().resolve_sun_dir_world(light_in, sun_dir);
+    sun_shadows.render(recording_cmd(), descriptors_.set(), view_mat.data(), sun_dir, verts, batches,
+                       f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb);
+    if (native && native_admission_trace_)
+        std::fprintf(stderr, "[vk][native-shadow-record] scene=%llu batches=%zu bytes=%zu record_us=%lld\n",
+                     static_cast<unsigned long long>(blend_older_.scene), nb, vbytes,
+                     render_trace_us(std::chrono::steady_clock::now()) - render_trace_us(trace_start));
+}
+
+void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr,
+                              const vk::ViewPointLight *view_lights, std::uint32_t view_light_count,
+                              const interpolation::Matrix *view_mat, bool force_skip_aa,
+                              vk::LightingGpuTiming lighting_timing) {
+    auto &sun_shadows = active_sun_shadows();
+    auto &rt_shadows = active_rt_shadows();
+    auto &images = scratch();
+    if (!active_lighting().ready()) return;
+    if (rt.color.image == VK_NULL_HANDLE || rt.depth.image == VK_NULL_HANDLE ||
+        rt.color.bindless_slot == 0 || rt.depth.bindless_slot == 0) return;
+
+    const std::uint32_t mask = live_->vulkan_effects_mask.load(std::memory_order_relaxed);
+    constexpr std::uint32_t kNonFxaaLightingMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
+    const bool want_lighting = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
+                               !active_lighting().active_is_ice_cave() &&
+                               ((mask & kNonFxaaLightingMask) != 0u);
+    // The AA pass is fused into the lighting pass, or runs alone when lighting is off for this frame.
+    const int aa_mode = force_skip_aa ? LiveSettings::kAaOff : effective_aa_mode();
+    const vk::AaPass aa = aa_mode == LiveSettings::kAaSmaa ? vk::AaPass::Smaa
+                          : aa_mode == LiveSettings::kAaFxaa ? vk::AaPass::Fxaa
+                                                             : vk::AaPass::None;
+    if (!want_lighting && aa == vk::AaPass::None) return;
+
+    ScopedTimer prof_scope(prof_.enabled, prof_.light_ns);
+
+    const std::uint32_t w = (rt.width > 480u && rt.color.width == rt.width * static_cast<std::uint32_t>(scale_))
+                                ? (480u * static_cast<std::uint32_t>(scale_))
+                                : rt.color.width;
+    const std::uint32_t h = (rt.height > 272u && rt.color.height == rt.height * static_cast<std::uint32_t>(scale_))
+                                ? (272u * static_cast<std::uint32_t>(scale_))
+                                : rt.color.height;
+    if (w < 64u || h < 64u) return;
+
+    ensure_recording();
+    end_render_pass();
+
+    FrameSlice &f = recording_frame();
+    if (want_lighting) {
+        auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams) * vk::LightingPipeline::kParamSlotsPerDispatch, 16);
+        if (!pslice.ptr) return;
+
+        std::uint32_t hdr_slot = 0u;
+        VkImageView mat_view = VK_NULL_HANDLE;
+        if (use_hdr && images.hdr_color.image != VK_NULL_HANDLE && images.hdr_color.bindless_slot != 0) {
+            transition_resource(images.hdr_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            hdr_slot = images.hdr_color.bindless_slot;
+            if (images.mat_id.image != VK_NULL_HANDLE && images.mat_id.view != VK_NULL_HANDLE) {
+                transition_resource(images.mat_id, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                mat_view = images.mat_id.view;
+            }
+        } else {
+            transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
+        transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+        VkDeviceAddress lights_bda = 0;
+        std::uint32_t light_cnt = 0;
+        if (view_lights && view_light_count > 0u) {
+            const std::uint32_t clamped = std::min<std::uint32_t>(
+                view_light_count, static_cast<std::uint32_t>(vk::LightingFrameInput::kMaxViewLights));
+            auto lslice = f.params.allocate(clamped * sizeof(vk::ViewPointLight), 16);
+            if (lslice.ptr) {
+                std::memcpy(lslice.ptr, view_lights, clamped * sizeof(vk::ViewPointLight));
+                lights_bda = lslice.address;
+                light_cnt = clamped;
+            }
+        }
+
+        vk::LightingFrameInput fin = in;
+        fin.frame_index = recording_native_ && native_lighting_ ? blend_older_.scene : frame_number_;
+        fin.render_seq = active_render_seq_;
+        float shadow_from_view[16]{};
+        std::uint32_t shadow_slot = 0u;
+        std::uint32_t rt_slot = 0u;
+        if (view_mat != nullptr) {
+            if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
+                auto rtslice = f.params.allocate(sizeof(vk::RtShadowParams), 16);
+                if (rtslice.ptr) {
+                    float sun_dir[3]{};
+                    active_lighting().resolve_sun_dir_world(fin, sun_dir);
+                    if (rt_shadows.trace(recording_cmd(), ctx_, descriptors_, descriptors_.set(), active_rt_slot(), w, h,
+                                          rt.depth.bindless_slot, view_mat->data(), fin, sun_dir,
+                                          active_lighting().active_is_cave(), want_vk_effect(LiveSettings::kVkEffectFroxelFog),
+                                          lights_bda, light_cnt, rtslice.ptr, rtslice.address)) {
+                        rt_slot = rt_shadows.shadow_slot();
+                    }
+                }
+            }
+            if (rt_slot == 0u && !active_lighting().active_is_cave() && sun_shadows.valid()) {
+                sun_shadows.compute_shadow_from_view(view_mat->data(), shadow_from_view);
+                shadow_slot = sun_shadows.map_slot();
+            }
+        }
+        if (recording_native_ && pace_trace_ && blend_older_.scene % 30u == 0u) {
+            std::fprintf(stderr, "[vk][native-shadow] scene=%llu rt=%d sun=%d rt_isolated=%d sun_isolated=%d\n",
+                         static_cast<unsigned long long>(blend_older_.scene), rt_slot != 0u, shadow_slot != 0u,
+                         &rt_shadows == &native_shadows_.rt, &sun_shadows == &native_shadows_.sun);
+        }
+        if (native_lighting_timing_) {
+            float sun_dir[3]{};
+            active_lighting().resolve_sun_dir_world(fin, sun_dir);
+            std::fprintf(stderr,
+                         "[vk][lighting-sun-source] scene=%llu native=%d zone=%d light0=%d "
+                         "direction=(%.4f,%.4f,%.4f) sun=%d rt=%d\n",
+                         static_cast<unsigned long long>(fin.frame_index), recording_native_,
+                         active_lighting().active_zone(), fin.has_light0, sun_dir[0], sun_dir[1], sun_dir[2],
+                         shadow_slot != 0u, rt_slot != 0u);
+        }
+        const float elapsed_sec = active_native_sample_ ? active_visual_time_sec_
+                                                     : (static_cast<float>(frame_number_) * (1.0f / 30.0f));
+        const bool had_water = main_has_water_;
+        main_has_water_ = false;
+        const std::uint32_t soft_dslot = (images.soft_depth_copy.image != VK_NULL_HANDLE && images.soft_depth_copy.bindless_slot != 0)
+                                             ? images.soft_depth_copy.bindless_slot
+                                             : 0u;
+        if (active_lighting().dispatch(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.view, rt.color.bindless_slot,
+                               rt.depth.bindless_slot, w, h, fin, pslice.ptr, pslice.address, aa,
+                               hdr_slot, 0u, lights_bda, light_cnt, shadow_slot,
+                               shadow_slot != 0u ? shadow_from_view : nullptr, rt_slot,
+                               view_mat != nullptr ? view_mat->data() : nullptr, elapsed_sec,
+                               mat_view, soft_dslot, had_water, lighting_timing)) {
+            rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+    } else if (aa != vk::AaPass::None) {
+        auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams), 16);
+        if (!pslice.ptr) return;
+
+        transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        if (active_lighting().dispatch_aa_only(recording_cmd(), ctx_, descriptors_, aa, rt.color.image, rt.color.view,
+                                               w, h, pslice.ptr, pslice.address, lighting_timing)) {
+            rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+    }
+}
+
+void VkBackend::fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_t render_w, std::uint32_t render_h,
+                                       float jx, float jy) const {
+    // Unprojected with this native frame's projection and projected into the previous frame with that one's, so a
+    // zoom is motion too.
+    const auto scale = [](float v, float fallback) { return std::fabs(v) > 1e-5f ? v : fallback; };
+    const auto &pr = native_proj_, &pp = native_prev_proj_;
+    mvp.proj_info[0] = 1.0f / scale(pr[0], 1.35f);
+    mvp.proj_info[1] = 1.0f / scale(pr[5], 2.40f);
+    mvp.proj_info[2] = pr[10];
+    mvp.proj_info[3] = pr[14];
+    mvp.vz_and_size[0] = last_light_in_.vz_scale;
+    mvp.vz_and_size[1] = last_light_in_.vz_center;
+    mvp.vz_and_size[2] = static_cast<float>(render_w);
+    mvp.vz_and_size[3] = static_cast<float>(render_h);
+    mvp.jitter_proj[0] = jx * 2.0f / static_cast<float>(render_w);
+    mvp.jitter_proj[1] = jy * 2.0f / static_cast<float>(render_h);
+    mvp.jitter_proj[2] = scale(pp[0], 1.35f);
+    mvp.jitter_proj[3] = scale(pp[5], 2.40f);
+}
+
+bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
+                                     std::uint32_t disp_w, std::uint32_t disp_h, float jx, float jy,
+                                     bool reset_history) {
+    if (!upscaler_.ensure_context(ctx_, render_w, render_h, disp_w, disp_h)) return false;
+
+    if (fsr_out_color_.image == VK_NULL_HANDLE || fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
+        retire_image(fsr_out_color_);
+        retire_image(fsr_out_depth_);
+        if (!fsr_out_color_.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_STORAGE_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT) ||
+            !fsr_out_depth_.create(ctx_, nullptr, disp_w, disp_h, VK_FORMAT_D32_SFLOAT,
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            return false;
+        }
+    }
+
+    FrameSlice &f = recording_frame();
+    transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    auto mv_slice = f.params.allocate(sizeof(vk::MotionVectorParams), 16);
+    if (!mv_slice.ptr) return false;
+
+    const auto &pr = native_proj_;
+    const float p11 = std::fabs(pr[5]) > 1e-5f ? pr[5] : 2.40f;
+    vk::MotionVectorParams mvp{};
+    fill_motion_projection(mvp, render_w, render_h, jx, jy);
+    mvp.slots[0] = rt.depth.bindless_slot;
+    mvp.slots[1] = render_w;
+    mvp.slots[2] = render_h;
+
+    // Reprojected with the camera change since the previous native frame; none resets the history.
+    bool valid_mv = false;
+    {
+        reset_history = reset_history || !native_prev_from_curr_;
+        if (!reset_history) {
+            const auto &prev_from_curr = *native_prev_from_curr_;
+            mvp.row0[0] = prev_from_curr[0]; mvp.row0[1] = prev_from_curr[4]; mvp.row0[2] = prev_from_curr[8];  mvp.row0[3] = prev_from_curr[12];
+            mvp.row1[0] = prev_from_curr[1]; mvp.row1[1] = prev_from_curr[5]; mvp.row1[2] = prev_from_curr[9];  mvp.row1[3] = prev_from_curr[13];
+            mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
+            valid_mv = true;
+            auto &obj_motion = scratch().obj_motion;
+            if (fsr_obj_motion_slot_ != 0u && obj_motion.bindless_slot == fsr_obj_motion_slot_) {
+                transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                mvp.obj_slots[0] = fsr_obj_motion_slot_;
+            }
+        }
+    }
+    mvp.slots[3] = valid_mv ? 1u : 0u;
+
+    if (!upscaler_.dispatch_motion_vectors(recording_cmd(), ctx_, descriptors_.set(), mvp, mv_slice.ptr, mv_slice.address)) {
+        return false;
+    }
+
+    transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    const float fov_y = 2.0f * std::atan(1.0f / std::max(std::fabs(p11), 0.1f));
+    const float a_p = pr[10];
+    const float b_p = pr[14];
+    float z_near = 1.0f, z_far = 10000.0f;
+    if (std::fabs(a_p - 1.0f) > 1e-4f && std::fabs(a_p + 1.0f) > 1e-4f && std::fabs(b_p) > 1e-4f) {
+        const float n_cand = std::fabs(b_p / (a_p - 1.0f));
+        const float f_cand = std::fabs(b_p / (a_p + 1.0f));
+        if (n_cand > 0.01f && f_cand > n_cand + 1.0f && f_cand < 1e7f) {
+            z_near = n_cand;
+            z_far = f_cand;
+        }
+    }
+    // Native frames arrive at a variable rate: give FSR the measured interval.
+    float sub_ms = (pacer_.fps_limit() > 0) ? (1000.0f / static_cast<float>(pacer_.fps_limit())) : 8.333f;
+    const auto now = std::chrono::steady_clock::now();
+    if (!reset_history && native_fsr_last_ != std::chrono::steady_clock::time_point{})
+        sub_ms = std::clamp(std::chrono::duration<float, std::milli>(now - native_fsr_last_).count(), 1.0f, 50.0f);
+    native_fsr_last_ = now;
+
+    vk::UpscalerDispatchInput uin{};
+    uin.cmd = recording_cmd();
+    uin.color = rt.color.image;
+    uin.color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    uin.depth = rt.depth.image;
+    uin.depth_format = VK_FORMAT_D32_SFLOAT;
+    uin.motion_vectors = upscaler_.mv_image();
+    uin.motion_format = VK_FORMAT_R16G16_SFLOAT;
+    uin.reactive = upscaler_.reactive_image(); // 0 everywhere unless the native pass wrote object motion
+    uin.output = fsr_out_color_.image;
+    uin.output_format = VK_FORMAT_R8G8B8A8_UNORM;
+    uin.render_w = render_w;
+    uin.render_h = render_h;
+    uin.display_w = disp_w;
+    uin.display_h = disp_h;
+    uin.jitter_x = jx;
+    uin.jitter_y = jy;
+    uin.mv_scale_x = static_cast<float>(render_w);
+    uin.mv_scale_y = static_cast<float>(render_h);
+    uin.frame_time_ms = sub_ms;
+    uin.camera_near = z_near;
+    uin.camera_far = z_far;
+    uin.camera_fov_y_rad = fov_y;
+    uin.sharpness = upscaler_.sharpness();
+    uin.enable_sharpening = upscaler_.sharpness() > 0.01f;
+    uin.reset = reset_history;
+
+    if (!upscaler_.dispatch(uin)) return false;
+    fsr_out_color_.layout = VK_IMAGE_LAYOUT_GENERAL;
+    return true;
+}
+
+bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
+    auto &sun_shadows = active_sun_shadows();
+    auto &rt_shadows = active_rt_shadows();
+    const bool isolated_sun = &sun_shadows == &native_shadows_.sun;
+    const bool isolated_rt = &rt_shadows == &native_shadows_.rt;
+    auto &images = scratch();
+    const auto now = std::chrono::steady_clock::now();
+    const int placement_slot = effect_slot_ & 1;
+    if (test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
+        (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_)) {
+        ++pace_stall_skips_;
+        return false;
+    }
+    if (graphics_failed_ || now < present_retry_ || (submitted_image_ && !fg_render_ahead()) || fg_backlogged() ||
+        !gpu_frame_slot_ready(true, placement_slot)) {
+        return false;
+    }
+    struct OptionalSubmission {
+        std::uint64_t &last;
+        const std::uint64_t &current;
+        ~OptionalSubmission() { last = current; }
+    } submission{optional_submission_, ctx_.graphics_timeline_value};
+    if (prof_.enabled) ++prof_.interp_calls;
+    ScopedTimer prof_scope(prof_.enabled, prof_.interp_ns);
+    auto *old_raw = recording_on_native_worker_ ? &native_raw_
+                  : raw_old_slot_ >= 0 ? &raw_ring_[raw_old_slot_] : nullptr;
+    if (blend_older_.raw_verts.empty() || !old_raw || old_raw->buf == VK_NULL_HANDLE) {
+        // No retained scene to draw: show the latest rendered frame again.
+        if (last_shown_slot_ != 0)
+            return show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
+                                     {SampleKind::Repeat, last_shown_scene_}, true, 1.0f);
+        return false;
+    }
+    SnapRawBuf &cur_old_buf = *old_raw;
+    SnapRawBuf *cur_new_buf_ptr = nullptr;
+    // Native objects are drawn back from the newest scene toward their previous-scene partners by this weight.
+    // Paired even at the newest endpoint (weight 0), so the frame still knows where its objects were before.
+    const bool native_paired = recording_on_native_worker_ && native_pair_scene_ != 0u &&
+                               native_pair_scene_ == native_raw_prev_scene_ && native_raw_prev_.buf != VK_NULL_HANDLE;
+    const float native_back = native_paired ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
+    if (native_paired) cur_new_buf_ptr = &native_raw_prev_;
+    native_back_ = native_back;
+    const FrameClocks clocks = pacer_.clocks_at(now, false, phase);
+    struct AnimPhaseScope {
+        float &dst_phase;
+        float &dst_vtime;
+        std::uint64_t &dst_rseq;
+        bool &dst_native;
+        float previous_phase, previous_time;
+        std::uint64_t previous_sequence;
+        bool previous_native;
+        AnimPhaseScope(float &dp, float &dt, std::uint64_t &dr, bool &dn, const FrameClocks &clock,
+                       const NativeRenderSample &native)
+            : dst_phase(dp), dst_vtime(dt), dst_rseq(dr), dst_native(dn),
+              previous_phase(dp), previous_time(dt), previous_sequence(dr), previous_native(dn) {
+            dst_phase = clock.phase;
+            dst_vtime = static_cast<float>(native.visual_time_sec);
+            dst_rseq = clock.render_seq_id;
+            dst_native = true;
+        }
+        ~AnimPhaseScope() {
+            dst_phase = previous_phase;
+            dst_vtime = previous_time;
+            dst_rseq = previous_sequence;
+            dst_native = previous_native;
+        }
+    } anim_phase_scope(active_anim_phase_, active_visual_time_sec_, active_render_seq_, active_native_sample_,
+                       clocks, native);
+
+    ensure_recording();
+    end_render_pass();
+
+    const bool time_gpu = recording_on_native_worker_ && native_gpu_queries_;
+    const bool time_passes = time_gpu && native_pass_timing_;
+    const auto mark_pass = [&](NativeGpuTimestamp mark) {
+        if (time_passes)
+            vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, mark);
+    };
+    if (time_gpu) {
+        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, 0, native_gpu_query_count());
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_, kGpuFrameBegin);
+    }
+
+    if (upscaler_.library_loaded()) {
+        const auto want_mode = static_cast<vk::UpscalerMode>(
+            LiveSettings::normalize_upscaler(live_->upscaler_mode.load(std::memory_order_relaxed)));
+        const auto want_qual =
+            static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5));
+        if (want_mode != upscaler_.mode() || want_qual != upscaler_.quality()) {
+            upscaler_.set_mode(want_mode);
+            upscaler_.set_quality(want_qual);
+            fsr_need_reset_ = true;
+        }
+    }
+
+    native_prev_from_curr_.reset();
+    {
+        interpolation::Matrix inverse_view;
+        if (native_history_valid_ && interpolation::affine_inverse(native.sampled_view, inverse_view)) {
+            const auto prev_from_curr = interpolation::multiply(native_history_view_, inverse_view);
+            const interpolation::CutThresholds cut{};
+            const auto angle = interpolation::rotation_angle_degrees(native_history_view_, native.sampled_view);
+            const auto distance = std::hypot(prev_from_curr[12], prev_from_curr[13], prev_from_curr[14]);
+            if (angle <= cut.max_camera_angle_degrees && distance <= cut.max_camera_distance)
+                native_prev_from_curr_ = prev_from_curr;
+        }
+        // A zoom changes the projection between native frames: the camera draws use the sampled one.
+        std::array<float, 16> frame_proj{};
+        if (native.current_projection) frame_proj = native.sampled_projection;
+        else std::copy_n(blend_older_.light_in.proj, 16, frame_proj.begin());
+        native_prev_proj_ = native_history_valid_ ? native_proj_ : frame_proj;
+        native_proj_ = frame_proj;
+        native_history_view_ = native.sampled_view;
+        native_history_valid_ = true;
+    }
+
+    const bool use_fsr = upscaler_.active() &&
+                         swapchain_.extent.width >= 480u && swapchain_.extent.height >= 272u;
+    std::uint32_t disp_w = 0, disp_h = 0;
+    std::uint32_t fsr_render_w = 0, fsr_render_h = 0;
+    std::uint32_t pw = blend_older_.width * static_cast<std::uint32_t>(scale_);
+    std::uint32_t ph = blend_older_.height * static_cast<std::uint32_t>(scale_);
+    if (use_fsr) {
+        const float sw = static_cast<float>(swapchain_.extent.width);
+        const float sh = static_cast<float>(swapchain_.extent.height);
+        const float psp_aspect = 480.0f / 272.0f;
+        if (sw / sh > psp_aspect) {
+            disp_h = swapchain_.extent.height;
+            disp_w = std::min(swapchain_.extent.width,
+                              (static_cast<std::uint32_t>(std::lround(sh * psp_aspect)) + 1u) & ~1u);
+        } else {
+            disp_w = swapchain_.extent.width;
+            disp_h = std::min(swapchain_.extent.height,
+                              (static_cast<std::uint32_t>(std::lround(sw / psp_aspect)) + 1u) & ~1u);
+        }
+        auto [rw, rh] = upscaler_.render_resolution(disp_w, disp_h);
+        fsr_render_w = rw;
+        fsr_render_h = rh;
+        pw = fsr_render_w;
+        ph = fsr_render_h;
+    }
+
+    if (interp_rt_.color.image == VK_NULL_HANDLE || interp_rt_.color.width != pw || interp_rt_.color.height != ph) {
+        retire_image(interp_rt_.color);
+        retire_image(interp_rt_.depth);
+        interp_rt_.width = blend_older_.width;
+        interp_rt_.height = blend_older_.height;
+        interp_rt_.stride = blend_older_.width;
+        interp_rt_.color.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT);
+        interp_rt_.depth.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_D32_SFLOAT,
+                                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+    interp_rt_.address = blend_older_.shown_addr;
+
+    // Object motion (frame generation, FSR): how much further back toward the previous scene the last native
+    // frame drew the paired objects. Frames of one scene differ by their phases; the next scene adds one whole step.
+    // A frame drawn unpaired showed its scene's newest endpoint, phase 1.
+    const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();
+    float obj_motion_dphase = 0.0f;
+    if (want_obj_motion && native_paired) {
+        const std::uint64_t scenes = blend_older_.scene - native_motion_scene_;
+        if (scenes <= 1u)
+            obj_motion_dphase = std::clamp(phase + static_cast<float>(scenes) - native_motion_phase_, 0.0f, 1.0f);
+    }
+    native_motion_scene_ = blend_older_.scene;
+    native_motion_phase_ = native_paired ? phase : 1.0f;
+
+    float fsr_jx = 0.0f, fsr_jy = 0.0f;
+    if (use_fsr) {
+        upscaler_.jitter_offset(fsr_jitter_idx_++, fsr_render_w, disp_w, fsr_jx, fsr_jy);
+        const float vp_w = static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f;
+        const float vp_h = static_cast<float>(fsr_render_h) * static_cast<float>(blend_older_.height) / 272.0f;
+        active_jitter_ndc_[0] = fsr_jx * 2.0f / vp_w;
+        active_jitter_ndc_[1] = fsr_jy * 2.0f / vp_h;
+        active_lod_bias_ = vk::VkUpscaler::mip_lod_bias(fsr_render_w, disp_w);
+    } else {
+        active_jitter_ndc_[0] = 0.0f;
+        active_jitter_ndc_[1] = 0.0f;
+        active_lod_bias_ = 0.0f;
+    }
+
+    // 1. Build per-draw interpolated DrawTransform array from precomputed per-frame invariants.
+    FrameSlice &f = recording_frame();
+    const std::size_t ndraws = blend_older_.summaries.size();
+    const bool time_draw_cpu = native_draw_cpu_trace_ && recording_on_native_worker_;
+    const bool time_placement = time_draw_cpu || frame_trace_;
+    const auto placement_start = time_placement ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
+    const auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
+    if (!tslice.ptr) {
+        if (prof_.enabled) ++prof_.repeated_transform_frames;
+        submit_recorded_without_present();
+        return false;
+    }
+    auto *transforms = reinterpret_cast<vk::DrawTransform *>(tslice.ptr);
+    const interpolation::Matrix &cam_rt = native.camera_delta;
+    bool has_cached_cam_view = false;
+    interpolation::Matrix cached_cam_view{};
+    interpolation::Matrix cached_cam_product{};
+    float cached_cam_mv[12]{};
+    const auto cache_camera_view = [&](const interpolation::Matrix &view) {
+        if (has_cached_cam_view && std::memcmp(cached_cam_view.data(), view.data(), sizeof(cached_cam_view)) == 0)
+            return;
+        cached_cam_view = view;
+        cached_cam_product = interpolation::multiply(cam_rt, view);
+        pack_3x4(cached_cam_product, cached_cam_mv);
+        has_cached_cam_view = true;
+    };
+    const auto copy_camera_view = [&](vk::DrawTransform &tr) {
+        std::copy_n(cached_cam_mv, 12, tr.mv_old);
+        std::copy_n(cached_cam_mv, 12, tr.mv_new);
+    };
+    float identity_3x4[12];
+    pack_3x4(interpolation::identity(), identity_3x4);
+
+    // Capture the EXACT interpolated world->view matrix & projection that `place_v2.comp` actually uses
+    // to rasterize the terrain into `interp_rt_.depth` (eliminates any phase=0 vs phase>0 camera desync!).
+    bool has_exact_terrain_view = false;
+    interpolation::Matrix exact_terrain_view{interpolation::identity()};
+    float exact_terrain_proj[16]{};
+    float exact_terrain_vz_scale = 32767.5f;
+    float exact_terrain_vz_center = 32767.5f;
+    std::uint32_t exact_terrain_vcount = 0u;
+    const bool collect_rt_dyn = rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
+    interp_dyn_xforms_.clear();
+    const auto &rt_flags = blend_older_.draw_rt_flags;
+
+    for (std::size_t i = 0; i < ndraws; ++i) {
+        const PreparedDraw &pd = prepared_draws_[i];
+        if (!pd.active) continue; // zero vertices in raw_verts -> never read by place_v2.comp!
+
+        const auto &older = blend_older_.summaries[i];
+        vk::DrawTransform &tr = transforms[i];
+        std::copy_n(identity_3x4, 12, tr.mv_prev);
+        interpolation::Matrix used_world_to_eye = older.view;
+        interpolation::Matrix used_world_to_eye_new = older.view;
+        bool used_has_new = false;
+        const bool use_camera = older.eligible;
+        if (use_camera) {
+            cache_camera_view(older.view);
+            used_world_to_eye = cached_cam_product;
+        }
+        const bool blend_object = use_camera && native_paired && pd.has_partner;
+        tr.pair_info[2] = 0u;
+        if (blend_object && pd.has_vertex_pair) {
+            used_world_to_eye_new = interpolation::multiply(cam_rt, pd.prev_view);
+            used_has_new = true;
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye_new, tr.mv_new);
+            tr.pair_info[2] = 1u;
+        } else if (blend_object && (pd.has_rigid || pd.has_inv_world_old)) {
+            const auto object = pd.has_rigid
+                ? interpolation::multiply(interpolation::rigid_at(pd.rm, native_back), older.view)
+                : interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, native_back),
+                                          pd.inv_world_old);
+            used_world_to_eye = interpolation::multiply(cam_rt, object);
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye, tr.mv_new);
+            interpolation::Matrix eye_to_world{};
+            if (obj_motion_dphase > 0.0f && interpolation::affine_inverse(used_world_to_eye, eye_to_world)) {
+                // The same object one frame earlier, under the current camera.
+                const float back_prev = native_back + obj_motion_dphase;
+                const auto object_prev = pd.has_rigid
+                    ? interpolation::multiply(interpolation::rigid_at(pd.rm, back_prev), older.view)
+                    : interpolation::multiply(
+                          interpolation::blend_affine(pd.eye_old, pd.eye_new, std::min(back_prev, 1.0f)),
+                          pd.inv_world_old);
+                pack_3x4(interpolation::multiply(interpolation::multiply(cam_rt, object_prev), eye_to_world),
+                         tr.mv_prev);
+            }
+        } else if (use_camera) {
+            copy_camera_view(tr);
+        } else {
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye, tr.mv_new);
+        }
+        const bool zoomed = use_camera && native.current_projection &&
+            std::equal(older.projection.begin(), older.projection.end(), native.current_projection->begin(),
+                       [](float a, float b) { return std::fabs(a - b) <= 0.0001f * std::max(1.0f, std::fabs(b)); });
+        std::copy_n(zoomed ? native.sampled_projection.data() : older.projection.data(), 16, tr.proj);
+        tr.pair_info[0] = pd.old_start;
+        tr.pair_info[1] = pd.new_start;
+        tr.pair_info[3] = pd.max_deform_bits;
+
+
+        // Cache dynamic RT draw transforms in CPU RAM (NEVER read back from write-combined GPU `transforms`!).
+        if (collect_rt_dyn && i < rt_flags.size() && (rt_flags[i] & 3u) == 3u) {
+            interp_dyn_xforms_.push_back({static_cast<std::uint32_t>(i), used_world_to_eye, used_world_to_eye_new, used_has_new});
+        }
+
+        const auto &vp = blend_older_.viewports[i];
+        set_placement_viewport(tr, vp);
+        // Pick the largest static perspective terrain draw's exact world->eye matrix (skips skybox / small props!).
+        if (!older.skinned && older.perspective && pd.has_inv_world_old &&
+            std::fabs(vp[0]) >= 100.0f && std::fabs(vp[1]) >= 50.0f) {
+            const std::uint32_t vc = blend_older_.draw_raw_count[i];
+            // A native camera delta can add translation to a skybox or an
+            // already camera-relative draw. Test its original view instead.
+            const float tx = older.view[12];
+            const float ty = older.view[13];
+            const float tz = older.view[14];
+            const bool has_cam_pos = (tx * tx + ty * ty + tz * tz) > 1.0f;
+            if (has_cam_pos && (!has_exact_terrain_view || vc > exact_terrain_vcount)) {
+                has_exact_terrain_view = true;
+                exact_terrain_view = used_world_to_eye;
+                std::copy_n(tr.proj, 16, exact_terrain_proj); // tr.proj holds the sampled zoom projection when there is one
+                exact_terrain_vz_scale = vp[2];
+                exact_terrain_vz_center = vp[5];
+                exact_terrain_vcount = vc;
+            }
+        }
+    }
+
+    const auto placement_elapsed = time_placement ? std::chrono::steady_clock::now() - placement_start
+                                                 : std::chrono::steady_clock::duration{};
+    if (frame_trace_) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(placement_elapsed);
+        std::fprintf(stderr, "[vk][native-placement] scene=%llu finalize_us=%lld\n",
+                     static_cast<unsigned long long>(blend_older_.scene),
+                     static_cast<long long>(us.count()));
+    }
+
+    // 2. GPU Compute: dual-stream per-vertex interpolation + Sutherland-Hodgman near-plane clipping!
+    const std::uint32_t raw_count = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
+    const VkDeviceAddress new_addr = cur_new_buf_ptr ? cur_new_buf_ptr->addr : 0;
+    if (time_gpu && time_passes)
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
+    interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.addr, new_addr, tslice.address, raw_count,
+                                    native_back, want_obj_motion,
+                                    obj_motion_dphase);
+    if (time_gpu && time_passes)
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
+    f.placement_output = placement_slot;
+    cur_old_buf.last_gpu_timeline = ctx_.graphics_timeline_value + 1u;
+    if (cur_new_buf_ptr) cur_new_buf_ptr->last_gpu_timeline = ctx_.graphics_timeline_value + 1u;
+
+    // 3. Render interpolated 3D + 2D batches into interp_rt_ via Dynamic Rendering.
+    const int aa = effective_aa_mode();
+    const bool want_hdr = want_enhanced_3d_hdr();
+    bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph);
+
+    // Update Partitioned RT BVH (static BLAS cached once per zone; dynamic character BLAS smoothly interpolated
+    // every subframe at 120/180 Hz so hunter/monster shadows glide with zero 30 Hz vibration!), OR render the
+    // 2048x2048 Sun Shadow Map once per 30 Hz game frame (phase <= 0).
+    // IMPORTANT: Use the EXACT interpolated terrain `world->eye` matrix & projection captured from the
+    // `place_v2.comp` transform loop above so RT world-position reconstruction matches `interp_rt_.depth`
+    // identically on every single subframe (0.00 / 0.25 / 0.50 / 0.75) — zero 30 Hz shadow oscillation!
+    const interpolation::Matrix interp_view = has_exact_terrain_view ? exact_terrain_view : native.sampled_view;
+    vk::LightingFrameInput interp_light_in = blend_older_.light_in;
+    if (interp_light_in.fog_camera.valid) {
+        interp_light_in.fog_camera.world_to_eye =
+            interpolation::multiply(cam_rt, interp_light_in.fog_camera.world_to_eye);
+    }
+    if (has_exact_terrain_view) {
+        std::copy_n(exact_terrain_proj, 16, interp_light_in.proj);
+        interp_light_in.vz_scale = exact_terrain_vz_scale;
+        interp_light_in.vz_center = exact_terrain_vz_center;
+    }
+    const float *m = interp_view.data();
+    interp_light_in.view_rot[0] = m[0]; interp_light_in.view_rot[1] = m[4]; interp_light_in.view_rot[2] = m[8];
+    interp_light_in.view_rot[3] = m[1]; interp_light_in.view_rot[4] = m[5]; interp_light_in.view_rot[5] = m[9];
+    interp_light_in.view_rot[6] = m[2]; interp_light_in.view_rot[7] = m[6]; interp_light_in.view_rot[8] = m[10];
+    interp_light_in.has_view_rot = true;
+    mark_pass(kGpuShadowBegin);
+    if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
+        // Build per-draw interpolated Dynamic BLAS from CPU-cached `interp_dyn_xforms_` (ZERO WC GPU reads!)
+        // in exact lockstep with `place_v2.comp` — includes both skinned characters AND small rigid weapons/props
+        // whether moving or standing still (no shadow pop when stopping!).
+        interp_rt_dyn_verts_.clear();
+        interpolation::Matrix inv_interp_view{interpolation::identity()};
+        const bool have_inv_view = interpolation::affine_inverse(interp_view, inv_interp_view);
+        auto xform_pt = [](const interpolation::Matrix &m, const float p[3]) noexcept -> vk::RtVertex {
+            return {
+                m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12],
+                m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13],
+                m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+            };
+        };
+        const auto &raw_old = blend_older_.raw_verts;
+        // Native frames blend per-vertex pairs back toward the previous scene, as place_v2 does.
+        const bool native_pairs = native_prior_ready();
+        const auto &raw_new = native_pairs ? native_pair_prior_raw_ : blend_newer_.raw_verts;
+        const float pair_w = native_back_;
+        const float inv_p = 1.0f - pair_w;
+        for (const DynRtXform &dx : interp_dyn_xforms_) {
+            const std::size_t i = dx.draw_idx;
+            const PreparedDraw &pd = prepared_draws_[i];
+            const auto &older = blend_older_.summaries[i];
+            const std::uint32_t vcnt = (blend_older_.draw_raw_count[i] / 3u) * 3u;
+            if (vcnt < 3u || static_cast<std::size_t>(pd.old_start) + vcnt > raw_old.size()) continue;
+            // For non-skinned non-identity meshes, keep small rigid props/weapons (< 220 cm extent) ALWAYS
+            // in dyn_blas_ (even when standing still!) and skip large static houses/trees already in zone cache.
+            if (!older.skinned) {
+                float minx = raw_old[pd.old_start].world_pos[0], maxx = minx;
+                float miny = raw_old[pd.old_start].world_pos[1], maxy = miny;
+                float minz = raw_old[pd.old_start].world_pos[2], maxz = minz;
+                const std::uint32_t step = std::max<std::uint32_t>(1u, vcnt / 16u);
+                for (std::uint32_t k = step; k < vcnt; k += step) {
+                    const float *wp = raw_old[pd.old_start + k].world_pos;
+                    if (wp[0] < minx) minx = wp[0]; else if (wp[0] > maxx) maxx = wp[0];
+                    if (wp[1] < miny) miny = wp[1]; else if (wp[1] > maxy) maxy = wp[1];
+                    if (wp[2] < minz) minz = wp[2]; else if (wp[2] > maxz) maxz = wp[2];
+                }
+                if (std::max({maxx - minx, maxy - miny, maxz - minz}) >= 220.0f) continue;
+            }
+            if (interp_rt_dyn_verts_.size() + vcnt > 150000u) break;
+
+            const interpolation::Matrix m_old =
+                have_inv_view ? interpolation::multiply(inv_interp_view, dx.mv_old)
+                              : interpolation::identity();
+            const bool use_pair = native_pairs && dx.has_new &&
+                                  static_cast<std::size_t>(pd.new_start) + vcnt <= raw_new.size();
+            const interpolation::Matrix m_new =
+                (use_pair && have_inv_view) ? interpolation::multiply(inv_interp_view, dx.mv_new)
+                                            : interpolation::identity();
+            const std::size_t dst_off = interp_rt_dyn_verts_.size();
+            interp_rt_dyn_verts_.resize(dst_off + vcnt);
+            vk::RtVertex *dst = interp_rt_dyn_verts_.data() + dst_off;
+            if (use_pair) {
+                for (std::uint32_t k = 0u; k < vcnt; ++k) {
+                    const vk::RtVertex p0 = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
+                    const vk::RtVertex p1 = xform_pt(m_new, raw_new[pd.new_start + k].world_pos);
+                    const float ddx = p1.x - p0.x, ddy = p1.y - p0.y, ddz = p1.z - p0.z;
+                    if (ddx * ddx + ddy * ddy + ddz * ddz < 600.0f * 600.0f) {
+                        dst[k] = {p0.x * inv_p + p1.x * pair_w,
+                                  p0.y * inv_p + p1.y * pair_w,
+                                  p0.z * inv_p + p1.z * pair_w};
+                    } else {
+                        dst[k] = p0;
+                    }
+                }
+            } else {
+                for (std::uint32_t k = 0u; k < vcnt; ++k)
+                    dst[k] = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
+            }
+        }
+        const std::vector<vk::RtVertex> &dyn_ref =
+            !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
+        const bool check_static = isolated_rt ? native_shadows_.rt_scene != blend_older_.scene : phase <= 0.0f;
+        rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
+                              blend_older_.rt_static_batches, dyn_ref, interp_view.data(), check_static);
+        if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
+        sun_shadows.invalidate();
+        if (isolated_sun) native_shadows_.sun_scene = 0u;
+    } else {
+        // The sun shadow map follows every native view.
+        rt_shadows.invalidate();
+        render_sun_shadow_pass(interp_view, interp_light_in, blend_older_.shadow_verts, blend_older_.shadow_batches,
+                               &native);
+        if (isolated_sun) native_shadows_.sun_scene = blend_older_.scene;
+    }
+
+    const auto cpu_time = [&] {
+        return time_draw_cpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    };
+    struct {
+        std::uint64_t state_ns{}, emit_ns{}, water_ns{}, reflection_ns{}, soft_depth_ns{}, lighting_ns{};
+        unsigned draws{}, through_draws{}, reflection_draws{};
+    } draw_cpu;
+    const auto setup_begin = cpu_time();
+    mark_pass(kGpuSceneBegin);
+    if (!pass_hdr) {
+        transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    }
+    transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+    const bool obj_motion = want_obj_motion && pass_hdr && ensure_obj_motion_target(pw, ph);
+    fsr_obj_motion_slot_ = obj_motion ? images.obj_motion.bindless_slot : 0u;
+    std::array<VkRenderingAttachmentInfo, 3> color_atts{};
+    color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_atts[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+
+    color_atts[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color_atts[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_atts[1].clearValue.color.uint32[0] = 0u;
+
+    color_atts[2] = color_atts[1];
+    color_atts[2].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+    VkRenderingAttachmentInfo depth_att{};
+    depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth_att.clearValue.depthStencil = {1.0f, 0u};
+
+    if (pass_hdr) {
+        transition_resource(images.hdr_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        transition_resource(images.mat_id, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        color_atts[0].imageView = images.hdr_color.view;
+        color_atts[1].imageView = images.mat_id.view;
+        depth_att.imageView = interp_rt_.depth.view;
+        if (obj_motion) {
+            transition_resource(images.obj_motion, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            color_atts[2].imageView = images.obj_motion.view;
+        }
+    } else {
+        color_atts[0].imageView = interp_rt_.color.view;
+        depth_att.imageView = interp_rt_.depth.view;
+    }
+
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {pw, ph}}, 1, 0,
+                       pass_hdr ? (obj_motion ? 3u : 2u) : 1u, color_atts.data(), &depth_att, nullptr};
+    struct ObjMotionPass {
+        bool &flag;
+        ~ObjMotionPass() { flag = false; }
+    } obj_motion_scope{obj_motion_pass_};
+    obj_motion_pass_ = obj_motion;
+    sync_rendering_attachments(recording_cmd());
+    vkCmdBeginRendering(recording_cmd(), &ri);
+
+    // Upload 2D/flat vertices once for this subframe.
+    VkDeviceSize flat_base_off = 0;
+    bool flat_uploaded = false;
+    if (!blend_older_.flat_verts.empty()) {
+        const std::size_t fb = blend_older_.flat_verts.size() * sizeof(GpuVertex);
+        auto vsl = f.vertices.allocate(fb, 16);
+        if (vsl.ptr) {
+            std::memcpy(vsl.ptr, blend_older_.flat_verts.data(), fb);
+            if (pace_trace_) pace_flat_bytes_ += fb;
+            flat_base_off = vsl.offset;
+            flat_uploaded = true;
+        }
+    }
+
+    VkDescriptorSet set0 = descriptors_.set();
+    vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+    // Frame generation keeps each real native frame's picture before the HUD, its depth and motion.
+    const bool fg_frame = frame_gen_active();
+    bool interp_upscaled = false;
+    const auto fg_capture_pre_hud = [&] {
+        if (!fg_frame || fg_pre_captured_) return;
+        const std::uint32_t vis_w = std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
+        const std::uint32_t vis_h = std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
+        if (interp_upscaled)
+            fg_capture_pre(fsr_out_color_, interp_rt_.depth, disp_w, disp_h, fsr_render_w, fsr_render_h, fsr_jx, fsr_jy);
+        else
+            fg_capture_pre(interp_rt_.color, interp_rt_.depth, vis_w, vis_h, vis_w, vis_h, 0.0f, 0.0f);
+    };
+    VkViewport vp_full = use_fsr
+        ? VkViewport{0.0f, 0.0f,
+                     static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f,
+                     static_cast<float>(fsr_render_h) * static_cast<float>(blend_older_.height) / 272.0f,
+                     0.0f, 1.0f}
+        : VkViewport{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph), 0.0f, 1.0f};
+    vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
+    PassStateCache interp_state{};
+    VkBuffer last_vb = VK_NULL_HANDLE;
+    VkDeviceSize last_vb_off = UINT64_MAX;
+    bool interp_saw_3d = false;
+    bool interp_lit = false;
+    bool interp_depth_snapped = false;
+    bool interp_water_snapped = false;
+    vk::RingRef interp_water_params{};
+    const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
+                                   !active_lighting().active_is_snowy_peak();
+
+    std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> interp_vlights{};
+    std::uint32_t interp_vl_count = 0u;
+    interp_vl_count = build_view_lights(interp_view, blend_older_.vfx_lights, interp_vlights,
+                                       &blend_older_.scene_lights);
+
+    const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft,
+                                         VkDeviceAddress water_params_addr, bool reflection_replay,
+                                         VkDeviceAddress mirror_addr = 0u) {
+        VkDeviceAddress params_addr = 0;
+        const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through;
+        const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : 0.0f;
+        const float jy_ndc = apply_fsr_jitter ? active_jitter_ndc_[1] : 0.0f;
+        const float lod_b = apply_fsr_jitter ? active_lod_bias_ : 0.0f;
+        {
+            ScopedTimer timer(time_draw_cpu && !reflection_replay, draw_cpu.state_ns);
+            if (!bind_ge_draw_state(recording_cmd(), rb.setup, blend_older_.width, blend_older_.height, soft,
+                                    pass_hdr, jx_ndc, jy_ndc, lod_b,
+                                    params_addr, interp_state, water_params_addr, reflection_replay)) {
+                return;
+            }
+        }
+
+        ScopedTimer timer(time_draw_cpu && !reflection_replay, draw_cpu.emit_ns);
+        std::uint32_t draw_vcount = rb.v_count;
+        std::uint32_t first_vertex = 0;
+        if (rb.use_gpu_raw) {
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) return;
+            recording_frame().placement_output = placement_slot;
+            VkBuffer gpu_vb = interpolator_.out_vertex_buffer(placement_slot);
+            if (last_vb != gpu_vb || last_vb_off != 0) {
+                const VkDeviceSize zero = 0;
+                vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &gpu_vb, &zero);
+                last_vb = gpu_vb;
+                last_vb_off = 0;
+            }
+            // place_v2.comp emits 2 clipped triangles (6 verts) per input triangle (3 verts).
+            first_vertex = rb.v_offset * 2u;
+            draw_vcount = rb.v_count * 2u;
+        } else {
+            if (!flat_uploaded) return;
+            if (last_vb != f.vertices.buffer || last_vb_off != flat_base_off) {
+                vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &f.vertices.buffer, &flat_base_off);
+                last_vb = f.vertices.buffer;
+                last_vb_off = flat_base_off;
+            }
+            first_vertex = rb.v_offset;
+        }
+        vk::DrawPush push{params_addr, 0u};
+        if (mirror_addr != 0u) {
+            push.motion_on = 2u;
+            push.motion_addr = mirror_addr;
+        } else if (rb.use_gpu_raw && obj_motion_pass_ && !reflection_replay) {
+            push.motion_on = 1u;
+            push.motion_addr = interpolator_.out_motion_address(placement_slot);
+        }
+        vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(push), &push);
+        vkCmdDraw(recording_cmd(), draw_vcount, 1, first_vertex, 0);
+        if (time_draw_cpu) {
+            if (reflection_replay) {
+                ++draw_cpu.reflection_draws;
+            } else {
+                ++draw_cpu.draws;
+                draw_cpu.through_draws += rb.setup.through;
+            }
+        }
+        if (reflection_replay && prof_.enabled) {
+            ++prof_.reflection_replay_batches;
+            if (rb.setup.is_skinned) ++prof_.reflection_replay_skinned;
+        }
+    };
+
+    // Seed the reflection source at the original water boundary, then add later
+    // depth-writing geometry using the same interpolated vertices as the main scene.
+    const auto replay_reflection_scene = [&](auto first) {
+        ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
+        const std::uint32_t rw = images.water_bg_color.width;
+        const std::uint32_t rh = images.water_bg_color.height;
+        if (pass_hdr) {
+            if (images.water_replay_mat.image == VK_NULL_HANDLE ||
+                images.water_replay_mat.width != rw || images.water_replay_mat.height != rh) {
+                retire_image(images.water_replay_mat);
+                if (!images.water_replay_mat.create(ctx_, nullptr, rw, rh, VK_FORMAT_R8_UINT,
+                                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return;
+            }
+            if (images.water_replay_mat.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                vk::Context::cmd_transition_image(recording_cmd(), images.water_replay_mat.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            }
+            transition_resource(images.water_replay_mat, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        }
+        const auto depth_stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        const auto depth_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, depth_stages, depth_access);
+
+        auto reflection_colors = color_atts;
+        for (auto &att : reflection_colors) att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        reflection_colors[0].imageView = images.water_bg_color.view;
+        // The GE HDR pipeline requires its material attachment. Replay masks its writes.
+        if (pass_hdr) {
+            reflection_colors[1].imageView = images.water_replay_mat.view;
+            reflection_colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            reflection_colors[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
+        auto reflection_depth = depth_att;
+        reflection_depth.imageView = images.water_bg_depth.view;
+        reflection_depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        auto reflection_pass = ri;
+        reflection_pass.colorAttachmentCount = pass_hdr ? 2u : 1u; // replay pipelines carry no object motion
+        reflection_pass.renderArea = {{0, 0}, {rw, rh}};
+        reflection_pass.pColorAttachments = reflection_colors.data();
+        reflection_pass.pDepthAttachment = &reflection_depth;
+        vkCmdBeginRendering(recording_cmd(), &reflection_pass);
+        VkViewport vp_refl{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
+        vkCmdSetViewport(recording_cmd(), 0, 1, &vp_refl);
+        interp_state.reset();
+
+        for (auto it = first; it != blend_older_.batches.end(); ++it) {
+            const auto &later = *it;
+            if (later.v_count == 0 || later.setup.target != blend_older_.shown_addr) continue;
+            if (later.setup.through && !later.setup.self_sampled) break;
+            if (later.setup.through || later.setup.self_sampled) continue;
+            const auto R = [&](std::uint32_t reg) { return key_reg(later.setup.key, reg); };
+            if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) continue;
+            const auto material = static_cast<MaterialClass>(later.setup.material_id);
+            if (material == MaterialClass::Water || material == MaterialClass::ShallowWater ||
+                material == MaterialClass::CutoutPuddle ||
+                material == MaterialClass::WaterSparkle || material == MaterialClass::HazeIgnore ||
+                material == MaterialClass::WeatherSheet || material == MaterialClass::Fire) continue;
+            draw_recorded_batch(later, false, false, 0, true);
+        }
+        vkCmdEndRendering(recording_cmd());
+        transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        transition_resource(images.water_bg_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    };
+
+    // Planar water mirror: the opaque 3D draws again, mirrored in the water plane, into a target as large as the
+    // water snapshot. The water samples it where the screen-space trace cannot see, e.g. treetops off the top of the
+    // screen when the camera looks down. The plane is the median height of the scene's open water.
+    bool planar_ready = false;
+    VkDeviceAddress planar_mirror_addr = 0;
+    const auto render_planar_reflection = [&] {
+        ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
+        // The plane's height comes from the placed water triangles on the GPU (water_plane.comp): what the screen
+        // shows, whatever space each draw's vertices were captured in.
+        planar_ranges_.clear();
+        for (const auto &rb : blend_older_.batches) {
+            if (!rb.use_gpu_raw || rb.v_count == 0 || rb.setup.through || rb.setup.target != blend_older_.shown_addr)
+                continue;
+            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (cls != MaterialClass::Water && cls != MaterialClass::ShallowWater) continue;
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) continue;
+            planar_ranges_.push_back(rb.v_offset * 2u);
+            planar_ranges_.push_back(rb.v_count * 2u);
+        }
+        if (planar_ranges_.empty()) return;
+        const float *v = interp_view.data();
+        const float ux = v[4], uy = -v[5], uz = v[6]; // world up in the +Y-down view space of ge_draw_water.frag
+        const float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
+        if (ul < 1e-4f) return;
+        const float *pr = interp_light_in.proj;
+        vk::MirrorParams mirror{};
+        mirror.proj[0] = 1.0f / std::max(std::fabs(pr[0]), 1e-4f);
+        mirror.proj[1] = 1.0f / std::max(std::fabs(pr[5]), 1e-4f);
+        mirror.proj[2] = pr[10];
+        mirror.proj[3] = pr[14];
+        mirror.depth[0] = std::fabs(interp_light_in.vz_scale);
+        mirror.depth[1] = interp_light_in.vz_center;
+        mirror.plane[0] = ux / ul;
+        mirror.plane[1] = uy / ul;
+        mirror.plane[2] = uz / ul;
+        auto msl = recording_frame().params.allocate(sizeof(mirror), 16);
+        auto rsl = recording_frame().params.allocate(planar_ranges_.size() * sizeof(std::uint32_t), 16);
+        if (!msl.ptr || !rsl.ptr) return;
+        std::memcpy(msl.ptr, &mirror, sizeof(mirror));
+        std::memcpy(rsl.ptr, planar_ranges_.data(), planar_ranges_.size() * sizeof(std::uint32_t));
+        if (!interpolator_.dispatch_water_plane(recording_cmd(), placement_slot, rsl.address,
+                                                static_cast<std::uint32_t>(planar_ranges_.size() / 2u), msl.address,
+                                                static_cast<float>(blend_older_.width),
+                                                static_cast<float>(blend_older_.height)))
+            return;
+        planar_mirror_addr = msl.address;
+
+        const auto &bg = images.water_bg_color;
+        const std::uint32_t rw = bg.width, rh = bg.height;
+        if (images.water_planar_color.image == VK_NULL_HANDLE || images.water_planar_color.width != rw ||
+            images.water_planar_color.height != rh || images.water_planar_color.format != bg.format) {
+            retire_image(images.water_planar_color);
+            if (!images.water_planar_color.create(ctx_, &descriptors_, rw, rh, bg.format,
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                                  VK_IMAGE_ASPECT_COLOR_BIT)) return;
+        }
+        if (images.water_planar_depth.image == VK_NULL_HANDLE || images.water_planar_depth.width != rw ||
+            images.water_planar_depth.height != rh) {
+            retire_image(images.water_planar_depth);
+            if (!images.water_planar_depth.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
+                                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                                  VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+        }
+        if (pass_hdr) {
+            if (images.water_replay_mat.image == VK_NULL_HANDLE) return;
+            // The reflection replay wrote it just before: order the two passes' writes.
+            vk::Context::cmd_transition_image(recording_cmd(), images.water_replay_mat.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        }
+        transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        transition_resource(images.water_planar_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        auto mirror_colors = color_atts;
+        mirror_colors[0].imageView = images.water_planar_color.view;
+        mirror_colors[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mirror_colors[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mirror_colors[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        if (pass_hdr) {
+            mirror_colors[1].imageView = images.water_replay_mat.view;
+            mirror_colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            mirror_colors[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
+        auto mirror_depth = depth_att;
+        mirror_depth.imageView = images.water_planar_depth.view;
+        mirror_depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mirror_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mirror_depth.clearValue.depthStencil = {1.0f, 0u};
+        auto mirror_pass = ri;
+        mirror_pass.colorAttachmentCount = pass_hdr ? 2u : 1u; // replay pipelines carry no object motion
+        mirror_pass.renderArea = {{0, 0}, {rw, rh}};
+        mirror_pass.pColorAttachments = mirror_colors.data();
+        mirror_pass.pDepthAttachment = &mirror_depth;
+        vkCmdBeginRendering(recording_cmd(), &mirror_pass);
+        VkViewport vp_mirror{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
+        vkCmdSetViewport(recording_cmd(), 0, 1, &vp_mirror);
+        interp_state.reset();
+        for (const auto &rb : blend_older_.batches) {
+            if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr || rb.setup.through ||
+                rb.setup.self_sampled || rb.setup.soft_billboard || rb.setup.is_additive_vfx) continue;
+            const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
+            // As the reflection replay: no sky dome or other untested layers. Where the mirror is empty the water
+            // keeps its own sky fallback, which weighs the sky physically instead of as a mirror hit.
+            if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) continue;
+            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater ||
+                cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
+                cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
+                continue;
+            draw_recorded_batch(rb, false, false, 0, true, msl.address);
+        }
+        vkCmdEndRendering(recording_cmd());
+        transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        transition_resource(images.water_planar_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        planar_ready = true;
+    };
+
+    const auto finish_scene_lighting = [&] {
+        ScopedTimer timer(time_draw_cpu, draw_cpu.lighting_ns);
+        mark_pass(kGpuPostBegin);
+        const vk::LightingGpuTiming timing{
+            time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE, kGpuTimestampCount};
+        apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
+                      &interp_view, /*force_skip_aa=*/use_fsr, timing);
+        mark_pass(kGpuPostEnd);
+    };
+    bool timed_water = false;
+    const auto loop_begin = cpu_time();
+    for (auto it = blend_older_.batches.begin(); it != blend_older_.batches.end(); ++it) {
+        const auto &rb = *it;
+        if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr) continue;
+        const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
+        const bool clear = (R(kClearMode) & 1u) != 0;
+
+        const auto mat_cls = static_cast<MaterialClass>(rb.setup.material_id);
+        const bool is_untex_rain_streak = !clear && active_lighting().active_weather_is_rain() &&
+                                          !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&
+                                          (((R(kBlendMode) >> 8u) & 0xFu) == 0u) &&
+                                          (R(kZWriteDisable) & 1u) && rb.setup.through && rb.v_count >= 24u;
+        if (!clear && (mat_cls == MaterialClass::WeatherSheet || is_untex_rain_streak) &&
+            want_vk_effect(LiveSettings::kVkEffectWeather)) {
+            continue;
+        }
+        if (!clear && !rb.setup.through && mat_cls == MaterialClass::Fire && rb.setup.is_additive_vfx &&
+            want_vk_effect(LiveSettings::kVkEffectPbrMaterials)) {
+            continue;
+        }
+        const std::uint32_t bm_raw = R(kBlendMode);
+        const bool is_add_blend = is_water_overlay_blend(R(kAlphaBlendEnable), bm_raw, R(kBlendFixedB));
+        const bool is_water_surf = !clear && !rb.setup.through &&
+                                   (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater ||
+                                    mat_cls == MaterialClass::CutoutPuddle);
+        const bool is_water_sparkle = !clear && !rb.setup.through &&
+                                      mat_cls == MaterialClass::WaterSparkle && is_add_blend;
+
+        // Snapshot opaque 3D depth once before depth-tested non-depth-writing camera-facing billboards (Soft Particles!).
+        const bool is_soft_particle = !clear && !rb.setup.through && !is_water_surf && !is_water_sparkle &&
+                                      rb.setup.soft_billboard &&
+                                      want_vk_effect(LiveSettings::kVkEffectSoftParticles);
+        if (is_soft_particle && !interp_depth_snapped) {
+            ScopedTimer timer(time_draw_cpu, draw_cpu.soft_depth_ns);
+            vkCmdEndRendering(recording_cmd());
+            mark_pass(kGpuSoftDepthBegin);
+            snapshot_soft_depth(interp_rt_);
+            mark_pass(kGpuSoftDepthEnd);
+            interp_depth_snapped = true;
+            color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            color_atts[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            sync_rendering_attachments(recording_cmd());
+            vkCmdBeginRendering(recording_cmd(), &ri);
+            vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+            vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
+            interp_state.reset();
+            last_vb = VK_NULL_HANDLE;
+        }
+
+        VkDeviceAddress water_params_addr = 0u;
+        if (is_water_surf && want_modern_water && !interp_lit) {
+            ScopedTimer timer(time_draw_cpu, draw_cpu.water_ns);
+            if (!interp_water_snapped) {
+                vkCmdEndRendering(recording_cmd());
+                if (!timed_water) mark_pass(kGpuWaterBegin);
+                interp_water_snapped = snapshot_water_bg(interp_rt_, pass_hdr);
+                if (interp_water_snapped) replay_reflection_scene(it + 1);
+                if (interp_water_snapped) render_planar_reflection();
+                if (!timed_water) mark_pass(kGpuWaterEnd);
+                timed_water = true;
+                color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                color_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                color_atts[2].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                sync_rendering_attachments(recording_cmd());
+                vkCmdBeginRendering(recording_cmd(), &ri);
+                vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+                vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
+                interp_state.reset();
+                last_vb = VK_NULL_HANDLE;
+            }
+            if (interp_water_snapped) {
+                auto &params = recording_frame().params;
+                water_params_addr = interp_water_params.in(params);
+                if (water_params_addr == 0u) {
+                    auto wslice = params.allocate(sizeof(vk::WaterFrameParams), 16);
+                    if (wslice.ptr) {
+                        vk::WaterFrameParams wp{};
+                        const float vp_w = use_fsr
+                            ? static_cast<float>(fsr_render_w)
+                            : static_cast<float>(std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_));
+                        const float vp_h = use_fsr
+                            ? static_cast<float>(fsr_render_h)
+                            : static_cast<float>(std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
+                        const float elapsed_sec = active_visual_time_sec_;
+                        active_lighting().fill_water_frame_params(wp, interp_light_in,
+                                                          interp_view.data(),
+                                                          vp_w, vp_h, elapsed_sec,
+                                                          images.water_bg_color.bindless_slot, images.water_bg_depth.bindless_slot);
+                        if (planar_ready) {
+                            wp.planar[0] = images.water_planar_color.bindless_slot;
+                            wp.planar[1] = images.water_planar_depth.bindless_slot;
+                            wp.planar[2] = 1u;
+                            wp.planar_mirror = planar_mirror_addr;
+                        }
+                        std::memcpy(wslice.ptr, &wp, sizeof(wp));
+                        interp_water_params = {&params, params.generation, wslice.address};
+                        water_params_addr = wslice.address;
+                    }
+                }
+            }
+        }
+
+        // Run enhanced lighting & AA strictly after 3D draws and before 2D HUD draws on 120/180 Hz subframes too!
+        if (!clear) {
+            if (!rb.setup.through) {
+                interp_saw_3d = true;
+            } else if (interp_saw_3d && !interp_lit && !rb.setup.self_sampled) {
+                const bool need_boundary = pass_hdr || use_fsr ||
+                                           (active_lighting().ready() &&
+                                            (live_->enhanced_lighting.load(std::memory_order_relaxed) ||
+                                             aa != LiveSettings::kAaOff));
+                if (need_boundary) {
+                    vkCmdEndRendering(recording_cmd());
+                    finish_scene_lighting();
+                    interp_lit = true;
+                    // The killcam snapshot comes from the first lit native frame of each scene.
+                    if (killcam_native_scene_ != blend_older_.scene) {
+                        capture_clean_3d_snapshot(interp_rt_);
+                        // The game copies its own shown framebuffer for the killcam; match that address.
+                        killcam_native_scene_ = blend_older_.scene;
+                        if (killcam_clean_valid_) killcam_clean_target_ = blend_older_.shown_addr;
+                        killcam_clean_native_ = killcam_clean_valid_;
+                    }
+                    // The 2D HUD draws into the single RGBA8 target.
+                    pass_hdr = false;
+                    obj_motion_pass_ = false;
+                    ri.colorAttachmentCount = 1u;
+                    if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
+                                                        fsr_jx, fsr_jy, fsr_need_reset_)) {
+                        interp_upscaled = true;
+                        fsr_need_reset_ = false;
+                        active_jitter_ndc_[0] = 0.0f;
+                        active_jitter_ndc_[1] = 0.0f;
+                        active_lod_bias_ = 0.0f;
+                        transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        transition_resource(fsr_out_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        color_atts[0].imageView = fsr_out_color_.view;
+                        color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        depth_att.imageView = fsr_out_depth_.view;
+                        depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        depth_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                        ri.renderArea = {{0, 0}, {disp_w, disp_h}};
+                        vp_full = {0.0f, 0.0f,
+                                   static_cast<float>(disp_w) * static_cast<float>(blend_older_.width) / 480.0f,
+                                   static_cast<float>(disp_h) * static_cast<float>(blend_older_.height) / 272.0f,
+                                   0.0f, 1.0f};
+                    } else {
+                        color_atts[0].imageView = interp_rt_.color.view;
+                        depth_att.imageView = interp_rt_.depth.view;
+                        transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                        depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    }
+                    if (fg_frame) {
+                        fg_capture_pre_hud();
+                        // Back to drawing the HUD into the same targets.
+                        auto &hud_color = interp_upscaled ? fsr_out_color_ : interp_rt_.color;
+                        transition_resource(hud_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        if (!interp_upscaled)
+                            transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                    }
+                    sync_rendering_attachments(recording_cmd());
+                    vkCmdBeginRendering(recording_cmd(), &ri);
+                    vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+                    vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
+                    interp_state.reset();
+                    last_vb = VK_NULL_HANDLE;
+                }
+            }
+        }
+
+        draw_recorded_batch(rb, clear, is_soft_particle, water_params_addr, false);
+    }
+
+    vkCmdEndRendering(recording_cmd());
+    mark_pass(kGpuSceneEnd);
+    const auto loop_end = cpu_time();
+    const auto lighting_in_loop_ns = draw_cpu.lighting_ns;
+    active_jitter_ndc_[0] = 0.0f;
+    active_jitter_ndc_[1] = 0.0f;
+    active_lod_bias_ = 0.0f;
+    if (interp_saw_3d && !interp_lit) {
+        finish_scene_lighting();
+        if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
+                                            fsr_jx, fsr_jy, fsr_need_reset_)) {
+            interp_upscaled = true;
+            fsr_need_reset_ = false;
+        }
+    }
+    if (time_gpu)
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, kGpuFrameEnd);
+    const PresentSource source{SampleKind::NativeCamera, blend_older_.scene, 0u};
+    const auto present_scene = [&](std::uint32_t slot, float uv_x, float uv_y) {
+        const auto seq = submit_sequence_;
+        const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, true, phase);
+        if (time_draw_cpu && submit_sequence_ != seq) {
+            using Us = std::chrono::duration<double, std::micro>;
+            std::fprintf(stderr,
+                         "[vk][native-placement-cpu] seq=%llu scene=%llu total_us=%.2f draws=%zu\n",
+                         static_cast<unsigned long long>(submit_sequence_),
+                         static_cast<unsigned long long>(blend_older_.scene),
+                         Us(placement_elapsed).count(), ndraws);
+            std::fprintf(stderr,
+                         "[vk][native-draw-cpu] seq=%llu scene=%llu setup_us=%.2f loop_us=%.2f "
+                         "state_us=%.2f emit_us=%.2f water_us=%.2f reflection_us=%.2f soft_depth_us=%.2f "
+                         "lighting_in_loop_us=%.2f lighting_tail_us=%.2f draws=%u through_draws=%u reflection_draws=%u\n",
+                         static_cast<unsigned long long>(submit_sequence_),
+                         static_cast<unsigned long long>(blend_older_.scene),
+                         Us(loop_begin - setup_begin).count(), Us(loop_end - loop_begin).count(),
+                         draw_cpu.state_ns / 1000.0, draw_cpu.emit_ns / 1000.0,
+                         draw_cpu.water_ns / 1000.0, draw_cpu.reflection_ns / 1000.0, draw_cpu.soft_depth_ns / 1000.0,
+                         lighting_in_loop_ns / 1000.0, (draw_cpu.lighting_ns - lighting_in_loop_ns) / 1000.0,
+                         draw_cpu.draws, draw_cpu.through_draws, draw_cpu.reflection_draws);
+        }
+        return presented;
+    };
+    if (fg_frame) {
+        // No HUD drawn: the picture before the HUD is the final one.
+        fg_capture_pre_hud();
+        if (fg_pre_captured_) {
+            fg_capture_final(interp_upscaled ? fsr_out_color_ : interp_rt_.color);
+            return fg_present_bundle(blend_older_.scene);
+        }
+    }
+    if (interp_upscaled) {
+        transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        maybe_save_vk_snapshot(fsr_out_color_, disp_w, disp_h);
+        return present_scene(fsr_out_color_.bindless_slot, 1.0f, 1.0f);
+    }
+    transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    const float uv_x = std::min(1.0f, 480.0f / static_cast<float>(blend_older_.width));
+    const float uv_y = std::min(1.0f, 272.0f / static_cast<float>(blend_older_.height));
+    maybe_save_vk_snapshot(interp_rt_.color,
+                           std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_),
+                           std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
+    return present_scene(interp_rt_.color.bindless_slot, uv_x, uv_y);
+}
+
+} // namespace mhf::psp::vkimpl

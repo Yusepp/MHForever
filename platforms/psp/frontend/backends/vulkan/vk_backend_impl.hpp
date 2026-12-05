@@ -1292,6 +1292,23 @@ inline void pack_3x4(const interpolation::Matrix &m, float out[12]) {
     out[8] = m[2]; out[9] = m[6]; out[10] = m[10]; out[11] = m[14];
 }
 
+// Separate dynamic rendering instances need an explicit dependency even
+// when their attachment layouts stay the same.
+inline void sync_rendering_attachments(VkCommandBuffer cmd) {
+    constexpr auto stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    constexpr auto writes = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    constexpr auto reads = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    const VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+                                   stages, writes, stages, reads | writes};
+    const VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr,
+                                      VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dependency);
+}
+
 inline void set_placement_viewport(vk::DrawTransform &tr, const std::array<float, 8> &vp) {
     tr.vp_scale[0] = vp[0];
     tr.vp_scale[1] = vp[1];
