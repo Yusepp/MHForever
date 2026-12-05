@@ -1302,6 +1302,14 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     }
     fg.value = fg_index;
     fg.detail = "Adds generated frames between real native frames. Auto fills every screen refresh, whatever the real frame rate; x2..x4 show that many frames per real frame, also beyond the refresh rate.";
+    // Frames beyond the refresh never reach the screen (5% of slack for measurement noise).
+    if (const int real = impl.live.native_fps.load(std::memory_order_relaxed),
+        hz = impl.live.display_hz.load(std::memory_order_relaxed);
+        impl.frame_gen >= 2 && real > 0 && hz > 0 && real * impl.frame_gen > hz + hz / 20) {
+        fg.detail += " Now: " + std::to_string(real) + " real fps x" + std::to_string(impl.frame_gen) + " = " +
+                     std::to_string(real * impl.frame_gen) + " fps on a " + std::to_string(hz) +
+                     " Hz screen, so frames past " + std::to_string(hz) + " fps are never shown. Auto fits the screen.";
+    }
     overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate limit");
     int fps_index = 0;
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {
@@ -2076,6 +2084,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.frame_gen_known = true;
             impl.live.frame_gen.store(impl.frame_gen, std::memory_order_relaxed);
             save_controls(impl);
+            refresh_menu(impl); // the detail tells whether the new mode fits the screen
             break;
         case kFps:
             impl.target_fps = kFpsChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kFpsChoices)) - 1)];

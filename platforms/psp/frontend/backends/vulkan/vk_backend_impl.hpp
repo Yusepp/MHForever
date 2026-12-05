@@ -413,6 +413,7 @@ private:
         return queued > fg_render_cost_ + kFgRenderMargin;
     }
     static constexpr std::chrono::microseconds kFgRenderMargin{1000}; // wake-up and timing noise
+    static constexpr std::chrono::microseconds kFgGridSlack{1000}; // late presents within this keep the grid
     static constexpr std::size_t kFgAutoQueue = 2; // Auto: frames that may wait for the display when a bundle is added
     [[nodiscard]] bool fg_display_paced() const noexcept {
         return native_fg_ == 1 && swapchain_.present_mode == VK_PRESENT_MODE_FIFO_KHR;
@@ -658,6 +659,7 @@ private:
         NativeFrameTiming native_timing{};   // render start and content time (native frames)
         std::chrono::nanoseconds fg_spacing{-1}; // frame generation: time after the previous present (< 0: none)
         std::int64_t fg_render_start_ns = 0;      // frame generation, a bundle's first image: its real frame's start
+        std::chrono::steady_clock::time_point fg_due{}; // xN: the present worker shows it at this time (fg_timed)
     };
     std::optional<SubmittedImage> submitted_image_;
     std::deque<SubmittedImage> fg_queue_; // frame generation: rendered images waiting for their present time
@@ -667,6 +669,9 @@ private:
         std::uint32_t image;
         std::uint64_t id;
         vk::Swapchain::Timing timing;
+        // Frame generation xN: presented at not_before, once the GPU reached ready_timeline (0: at once).
+        std::chrono::steady_clock::time_point not_before{};
+        std::uint64_t ready_timeline = 0;
     };
     // A completed VK_EXT_present_timing report: when an earlier present reached the display.
     struct ScanoutReport {
@@ -681,8 +686,10 @@ private:
         std::chrono::microseconds queue_wait;
         std::array<ScanoutReport, 8> scanouts{};
         std::uint32_t scanout_count = 0;
+        std::chrono::steady_clock::time_point ready_at{}; // timed jobs: the GPU was done (or the job began)
     };
     PresentCompletion queue_present(const PresentJob &job);
+    std::chrono::steady_clock::time_point wait_present_time(const PresentJob &job);
     void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
     // Display feedback from present-timing reports (real display stages only): render start -> display latency and
     // the refresh interval, for frame generation and the pace summary.
@@ -897,8 +904,7 @@ private:
     float active_lod_bias_ = 0.0f;
     // Object motion: the previous native frame's scene and phase, and the attachment this frame's FSR reads.
     std::uint64_t native_motion_scene_ = 0;
-    float native_motion_phase_ = 0.0f;
-    bool native_motion_paired_ = false;
+    float native_motion_phase_ = 1.0f;
     std::uint32_t fsr_obj_motion_slot_ = 0;
     bool fsr_need_reset_ = true;
     // Native frames reproject FSR history with the camera change since the previous native frame,
@@ -972,6 +978,8 @@ private:
     std::chrono::steady_clock::time_point fg_last_real_{};   // when the newest real frame was captured
     std::chrono::nanoseconds fg_real_period_{};              // smoothed interval between real frames
     std::chrono::steady_clock::time_point fg_present_at_{};  // the previous frame generation present on its grid
+    std::int64_t native_rate_last_ns_ = 0, native_rate_period_ns_ = 0; // real native frame interval (menu)
+    std::chrono::nanoseconds fg_spacing_trim_{};              // xN: correction of the even spacing (fg_trim_spacing)
     std::int64_t fg_last_sample_ns_ = 0;   // content time of the newest real frame
     std::chrono::nanoseconds fg_render_cost_{8'000'000}; // smoothed real frame start -> its bundle done on the GPU
     std::int64_t fg_auto_content_ns_ = 0;  // Auto: content time of the last frame queued
@@ -1013,6 +1021,12 @@ private:
     [[nodiscard]] std::int64_t fg_refresh_ns() const noexcept;
     bool fg_present_bundle(std::uint64_t scene);
     bool fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing);
+    void fg_trim_spacing(std::chrono::steady_clock::time_point ready, std::chrono::steady_clock::time_point due,
+                         std::chrono::nanoseconds spacing);
+    // xN frames are timed by the present worker, so a busy render lock (GE flip, staging) cannot delay them.
+    [[nodiscard]] bool fg_timed(const SubmittedImage &image) const noexcept {
+        return native_fg_ >= 2 && image.fg_spacing.count() >= 0 && present_worker_.joinable();
+    }
     void reset_frame_gen() noexcept;
     void set_frame_gen_mode(int mode);
     [[nodiscard]] bool frame_gen_active() const noexcept { return native_fg_ >= 1 && fg_sets_[0] != VK_NULL_HANDLE; }

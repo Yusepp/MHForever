@@ -44,6 +44,9 @@ struct LiveSettings {
     std::atomic<int> scale{0};
     std::atomic<int> fps{-1};
     std::atomic<int> frame_gen{-2};
+    // Published by the Vulkan backend for the frame generation menu: real native frames per second, screen refresh.
+    std::atomic<int> native_fps{0};
+    std::atomic<int> display_hz{0};
     // Frame generation as stored by older builds: -1 (Auto) is Off, x5 and x6 become x4.
     static constexpr int normalize_frame_gen(int mode) noexcept { return mode <= 0 ? 0 : mode >= 4 ? 4 : mode; }
     // Texture pack (frontend/texture_pack.hpp): drawn or not while the game runs; and, set before the backend is made,

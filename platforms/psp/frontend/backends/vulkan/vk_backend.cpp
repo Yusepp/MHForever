@@ -3229,10 +3229,26 @@ void VkBackend::present_worker_main(std::stop_token stop) {
         const auto job = *present_job_;
         present_job_.reset();
         lock.unlock();
-        const auto completion = queue_present(job);
+        const auto ready_at = job.not_before.time_since_epoch().count() != 0 ? wait_present_time(job)
+                                                                            : std::chrono::steady_clock::time_point{};
+        auto completion = queue_present(job);
+        completion.ready_at = ready_at;
         lock.lock();
         present_completion_ = completion;
     }
+}
+
+std::chrono::steady_clock::time_point VkBackend::wait_present_time(const PresentJob &job) {
+    // The GPU first (bounded, so a lost device cannot hold the worker), then the slot.
+    auto ready = std::chrono::steady_clock::now();
+    if (ctx_.query_timeline(ctx_.graphics_timeline) < job.ready_timeline) {
+        const VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &ctx_.graphics_timeline,
+                                       &job.ready_timeline};
+        (void)vkWaitSemaphores(ctx_.device, &wait, 100'000'000ull);
+        ready = std::chrono::steady_clock::now();
+    }
+    std::this_thread::sleep_until(job.not_before);
+    return ready;
 }
 
 bool VkBackend::may_queue_native_present_early() const noexcept {
@@ -3259,7 +3275,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         }
         if (complete >= pending.timeline) {
             pending.ready = true;
-            if (pending.fg_render_start_ns) {
+            if (pending.fg_render_start_ns && !fg_timed(pending)) {
                 const auto cost = std::chrono::nanoseconds(steady_ns(now) - pending.fg_render_start_ns);
                 if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
                     fg_render_cost_ = (fg_render_cost_ * 7 + cost) / 8;
@@ -3282,10 +3298,18 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         completion = *present_completion_;
         present_completion_.reset();
     } else {
-        if (!pending.ready && !may_queue_native_present_early()) return;
+        const bool timed = fg_timed(pending);
+        if (!pending.ready && !may_queue_native_present_early() && !timed) return;
         // Frame generation spaces its own frames; the FPS limit already paced their real frame.
         if (pending.fg_spacing.count() < 0 && now < pacer_.present_deadline(now)) return;
-        if (pending.fg_spacing.count() >= 0 && !fg_take_present_slot(now, pending.fg_spacing)) return;
+        if (timed) {
+            // Its slot on the grid; handed over late, it restarts the grid.
+            pending.fg_due = fg_present_at_ + pending.fg_spacing;
+            if (now > pending.fg_due + kFgGridSlack) pending.fg_due = now;
+            fg_present_at_ = pending.fg_due;
+        } else if (pending.fg_spacing.count() >= 0 && !fg_take_present_slot(now, pending.fg_spacing)) {
+            return;
+        }
         if (fg_display_paced()) {
             // FIFO shows each image for one refresh; only the backlog is held back here.
             const auto wait = wait_present_backlog();
@@ -3294,13 +3318,14 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         }
 
         // The per-image binary semaphore waits for the already-submitted render on the GPU.
-        pending.early_present = !pending.ready;
+        pending.early_present = !pending.ready && !timed;
         if (pace_trace_) {
             pending.present_job_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 now - pending.submitted_at).count();
         }
         const PresentJob job{swapchain_.handle, swapchain_.render_finished[pending.image], pending.image, present_id,
-                             swapchain_.timing};
+                             swapchain_.timing, timed ? pending.fg_due : std::chrono::steady_clock::time_point{},
+                             timed ? pending.timeline : 0u};
         if (present_worker_.joinable()) {
             // Keep the submitted image pending so acquisition and recreation cannot overtake the worker.
             pending.queued_to_worker = true;
@@ -3315,8 +3340,22 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         completion = queue_present(job);
     }
 
-    const auto image = pending;
+    auto image = pending;
     submitted_image_.reset();
+    if (image.fg_due.time_since_epoch().count() != 0) {
+        // A timed frame generation present: the GPU's lateness trims the spacing, and a present well past its slot
+        // (the GPU was late) restarts the grid from where it went out.
+        if (image.fg_render_start_ns) {
+            fg_trim_spacing(completion.ready_at, image.fg_due, image.fg_spacing);
+            const auto cost = std::chrono::nanoseconds(steady_ns(completion.ready_at) - image.fg_render_start_ns);
+            if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
+                fg_render_cost_ = (fg_render_cost_ * 7 + cost) / 8;
+        }
+        if (completion.returned_at > image.fg_due + kFgGridSlack) fg_present_at_ = completion.returned_at;
+        if (pace_trace_)
+            image.gpu_ready_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                completion.ready_at.time_since_epoch()).count();
+    }
     const auto pres = completion.result;
     if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
     if (pres == VK_ERROR_OUT_OF_DATE_KHR) return;
@@ -4035,11 +4074,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     SnapRawBuf &cur_old_buf = *old_raw;
     SnapRawBuf *cur_new_buf_ptr = nullptr;
     // Native objects are drawn back from the newest scene toward their previous-scene partners by this weight.
-    const float native_back = recording_on_native_worker_ && native_pair_scene_ != 0u &&
-                                      native_pair_scene_ == native_raw_prev_scene_ &&
-                                      native_raw_prev_.buf != VK_NULL_HANDLE
-                                  ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
-    if (native_back > 0.0f) cur_new_buf_ptr = &native_raw_prev_;
+    // Paired even at the newest endpoint (weight 0), so the frame still knows where its objects were before.
+    const bool native_paired = recording_on_native_worker_ && native_pair_scene_ != 0u &&
+                               native_pair_scene_ == native_raw_prev_scene_ && native_raw_prev_.buf != VK_NULL_HANDLE;
+    const float native_back = native_paired ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
+    if (native_paired) cur_new_buf_ptr = &native_raw_prev_;
     native_back_ = native_back;
     const FrameClocks clocks = pacer_.clocks_at(now, false, phase);
     struct AnimPhaseScope {
@@ -4159,18 +4198,18 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     }
     interp_rt_.address = blend_older_.shown_addr;
 
-    // FSR object motion: how much further back toward the previous scene the last native frame drew the paired
-    // objects. Frames of one scene differ by their phases; the next scene adds one whole step.
+    // Object motion (frame generation, FSR, DLSS): how much further back toward the previous scene the last native
+    // frame drew the paired objects. Frames of one scene differ by their phases; the next scene adds one whole step.
+    // A frame drawn unpaired showed its scene's newest endpoint, phase 1.
     const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();
     float obj_motion_dphase = 0.0f;
-    if (want_obj_motion && native_back > 0.0f && native_motion_paired_) {
+    if (want_obj_motion && native_paired) {
         const std::uint64_t scenes = blend_older_.scene - native_motion_scene_;
         if (scenes <= 1u)
             obj_motion_dphase = std::clamp(phase + static_cast<float>(scenes) - native_motion_phase_, 0.0f, 1.0f);
     }
     native_motion_scene_ = blend_older_.scene;
-    native_motion_phase_ = phase;
-    native_motion_paired_ = native_back > 0.0f;
+    native_motion_phase_ = native_paired ? phase : 1.0f;
 
     float fsr_jx = 0.0f, fsr_jy = 0.0f;
     if (use_fsr) {
@@ -4247,7 +4286,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             cache_camera_view(older.view);
             used_world_to_eye = cached_cam_product;
         }
-        const bool blend_object = use_camera && native_back > 0.0f && pd.has_partner;
+        const bool blend_object = use_camera && native_paired && pd.has_partner;
         tr.pair_info[2] = 0u;
         if (blend_object && pd.has_vertex_pair) {
             used_world_to_eye_new = interpolation::multiply(cam_rt, pd.prev_view);

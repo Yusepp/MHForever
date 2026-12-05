@@ -382,11 +382,23 @@ std::uint32_t VkBackend::fg_plan_bundle(std::array<float, 4> &phases) {
     return count;
 }
 
+void VkBackend::fg_trim_spacing(std::chrono::steady_clock::time_point ready, std::chrono::steady_clock::time_point due,
+                                std::chrono::nanoseconds spacing) {
+    // A bundle's first frame ready after its slot: the display waited, so the frames are spaced too tightly; ready
+    // before it: it waited and added latency, so too loosely. A quarter of the error per bundle, at most a tenth of
+    // the spacing either way.
+    if (native_fg_ < 2 || spacing <= std::chrono::nanoseconds::zero() || fg_real_period_.count() == 0) return;
+    const auto error = std::clamp(std::chrono::duration_cast<std::chrono::nanoseconds>(ready - due), -spacing, spacing);
+    const auto bound = fg_real_period_ / (10 * native_fg_);
+    fg_spacing_trim_ = std::clamp(fg_spacing_trim_ + error / (4 * native_fg_), -bound, bound);
+}
+
 bool VkBackend::fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing) {
-    // Spaced on an absolute grid from the previous present; a late present restarts the grid instead of catching up.
+    // Spaced on an absolute grid from the previous present; a late present restarts the grid instead of catching up
+    // (catching up shows the next frame early: an uneven pair). Wake-up delays below kFgGridSlack stay on the grid.
     const auto due = fg_present_at_ + spacing;
     if (now < due) return false;
-    fg_present_at_ = now > due + spacing / 2 ? now : due;
+    fg_present_at_ = now > due + std::min<std::chrono::nanoseconds>(spacing / 2, kFgGridSlack) ? now : due;
     return true;
 }
 
@@ -545,9 +557,10 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     const bool behind = waiting > 2u * count;
     if (behind)
         for (auto &queued : fg_queue_) queued.fg_spacing = std::chrono::nanoseconds::zero();
-    // xN: the measured real interval split evenly, 10% short so a bundle is out before the next one is ready even when
-    // real frames jitter (a late bundle restarts the grid). Auto: one refresh each; under FIFO the display spaces them.
-    auto spacing = native_fg_ >= 2 ? fg_real_period_ * 9 / (10 * static_cast<std::int64_t>(count))
+    // xN: the measured real interval split evenly, trimmed by how early or late the bundles before this one were ready
+    // for their slot (fg_trim_spacing), so the display neither waits for real frames nor falls behind them (a late
+    // bundle restarts the grid). Auto: one refresh each; under FIFO the display spaces them.
+    auto spacing = native_fg_ >= 2 ? fg_real_period_ / static_cast<std::int64_t>(count) + fg_spacing_trim_
                  : fg_display_paced() ? std::chrono::nanoseconds::zero()
                                       : std::chrono::nanoseconds(fg_refresh_ns());
     const auto submitted = std::chrono::steady_clock::now();
@@ -581,6 +594,7 @@ void VkBackend::reset_frame_gen() noexcept {
     fg_cur_valid_ = fg_pair_valid_ = fg_pre_captured_ = false;
     fg_last_real_ = {};
     fg_last_sample_ns_ = fg_auto_content_ns_ = 0;
+    fg_spacing_trim_ = {};
 }
 
 } // namespace mhf::psp::vkimpl
