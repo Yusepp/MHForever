@@ -285,12 +285,16 @@ float Painter::text(float x, float baseline, const std::string &str, float size,
 
 std::string Painter::fit(const std::string &str, float size, float max_width) const {
     if (measure(str, size) <= max_width) return str;
-    std::string out = str;
-    while (!out.empty() && measure(out + "\xE2\x80\xA6", size) > max_width) {
-        out.pop_back();
-        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
+    const float pixel_size = size * scale_;
+    const float ellipsis = advance(0x2026, pixel_size);
+    float width = 0.0f;
+    std::size_t end = 0;
+    for (std::size_t next = 0; next < str.size();) {
+        width += advance(next_codepoint(str, next), pixel_size);
+        if ((width + ellipsis) / scale_ > max_width) break;
+        end = next;
     }
-    return out + "\xE2\x80\xA6";
+    return str.substr(0, end) + "…";
 }
 
 std::vector<std::string> Painter::wrap(const std::string &str, float size, float max_width) const {

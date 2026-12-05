@@ -580,6 +580,10 @@ int main() {
         painter.text(4, 28, "???", 20.0f, kWhite);
         painter.end();
         MHF_CHECK(a != b && std::any_of(a.begin(), a.end(), [](std::uint32_t p) { return p != 0; }));
+        const std::string first = kana.substr(0, 3), ellipsis = "…";
+        MHF_CHECK(painter.fit(kana, 20, width) == kana);
+        MHF_CHECK(painter.fit(kana, 20, painter.measure(first + "?" + ellipsis, 20)) == first + ellipsis);
+        MHF_CHECK(painter.fit(kana, 20, 0) == ellipsis);
         std::string line;
         for (int i = 0; i < 10; ++i) line += kana;
         const auto lines = painter.wrap(line, 20.0f, 200.0f);
