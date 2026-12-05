@@ -1,5 +1,6 @@
 #include "json.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 
@@ -84,6 +85,7 @@ struct Parser {
         while (i < s.size()) {
             const char c = s[i++];
             if (c == '"') return out;
+            if (static_cast<unsigned char>(c) < 0x20) return std::nullopt; // control characters must be escaped
             if (c != '\\') {
                 out.push_back(c);
                 continue;
@@ -102,11 +104,15 @@ struct Parser {
             case 'u': {
                 auto cp = hex4();
                 if (!cp) return std::nullopt;
-                if (*cp >= 0xD800 && *cp < 0xDC00 && lit("\\u")) {
-                    auto lo = hex4();
-                    if (!lo || *lo < 0xDC00 || *lo >= 0xE000) return std::nullopt;
-                    *cp = 0x10000 + ((*cp - 0xD800) << 10) + (*lo - 0xDC00);
+                if (*cp >= 0xD800 && *cp < 0xDC00 && s.substr(i, 2) == "\\u") {
+                    const std::size_t pair = i;
+                    i += 2;
+                    const auto lo = hex4();
+                    if (lo && *lo >= 0xDC00 && *lo < 0xE000) *cp = 0x10000 + ((*cp - 0xD800) << 10) + (*lo - 0xDC00);
+                    else i = pair; // not a low surrogate: read as an escape of its own
                 }
+                // A surrogate without its pair (JavaScript strings may hold one) cannot be UTF-8: U+FFFD instead.
+                if (*cp >= 0xD800 && *cp < 0xE000) *cp = 0xFFFD;
                 append_utf8(out, *cp);
                 break;
             }
@@ -114,6 +120,28 @@ struct Parser {
             }
         }
         return std::nullopt;
+    }
+    // JSON's grammar: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
+    std::optional<double> number() {
+        const std::size_t start = i;
+        const auto digits = [&] {
+            const std::size_t from = i;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            return i > from;
+        };
+        if (i < s.size() && s[i] == '-') ++i;
+        if (i < s.size() && s[i] == '0') ++i;
+        else if (!digits()) return std::nullopt;
+        if (i < s.size() && s[i] == '.' && (++i, !digits())) return std::nullopt;
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+            ++i;
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+            if (!digits()) return std::nullopt;
+        }
+        double d = 0;
+        const auto [end, error] = std::from_chars(s.data() + start, s.data() + i, d);
+        if (error != std::errc{} || end != s.data() + i || !std::isfinite(d)) return std::nullopt;
+        return d;
     }
     std::optional<Json> value() {
         if (++depth > 64) return std::nullopt;
@@ -174,18 +202,9 @@ struct Parser {
         } else if (lit("null")) {
             result = Json(nullptr);
         } else {
-            const std::size_t start = i;
-            if (i < s.size() && (s[i] == '-' || s[i] == '+')) ++i;
-            while (i < s.size() && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.' || s[i] == 'e' || s[i] == 'E' ||
-                                    s[i] == '-' || s[i] == '+')) {
-                ++i;
-            }
-            if (i == start) return std::nullopt;
-            const std::string num(s.substr(start, i - start));
-            char *end = nullptr;
-            const double d = std::strtod(num.c_str(), &end);
-            if (end == num.c_str() || !std::isfinite(d)) return std::nullopt;
-            result = Json(d);
+            const auto d = number();
+            if (!d) return std::nullopt;
+            result = Json(*d);
         }
         --depth;
         return result;

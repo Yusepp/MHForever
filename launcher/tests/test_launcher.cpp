@@ -72,6 +72,11 @@ int main(int argc, char **argv) {
     CHECK(!Json::parse("{\"a\":}").has_value());
     CHECK(!Json::parse("[1,2").has_value());
     CHECK(!Json::parse(std::string(200, '[')).has_value()); // depth limit
+    for (const char *bad : {"1-2", "01", "1.", ".5", "+1", "1e", "\"a\x01" "b\""}) CHECK(!Json::parse(bad).has_value());
+    CHECK(Json::parse("-1.5e2")->as_number() == -150.0);
+    CHECK(Json::parse(R"("\ud83d\ude00")")->as_string() == "\xF0\x9F\x98\x80");
+    CHECK(Json::parse(R"("a\ud800b")")->as_string() == "a\xEF\xBF\xBD" "b"); // a lone surrogate becomes U+FFFD
+    CHECK(Json::parse(R"("\ud800\n")")->as_string() == "\xEF\xBF\xBD\n");
 
     // PARAM.SFO parsing of a synthetic table.
     {
