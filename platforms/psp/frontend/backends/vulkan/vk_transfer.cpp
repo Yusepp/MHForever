@@ -411,7 +411,7 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
             ++protected_count;
             continue;
         }
-        // Never evict textures still active in the current/previous frame (including frame-gen snapshots).
+        // Never evict textures still active in the current/previous frame (including retained scenes).
         if (recent) continue;
         order.emplace_back(img.last_used, id);
     }

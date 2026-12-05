@@ -746,11 +746,11 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               <div className="slabel">
                 <b>Frame generation</b>
                 <span>
-                  {(s.frameGen ?? 0) < 0
-                    ? 'Auto adds 3D samples between the original game frames as capacity allows.'
-                    : (s.frameGen ?? 0) === 0
-                    ? 'Off renders real frames up to the frame-rate limit where the native render clock supports the scene, and about 30 FPS elsewhere.'
-                    : `×${s.frameGen} — generates ${(s.frameGen ?? 2) - 1} additional interpolated 3D frame${(s.frameGen ?? 2) > 2 ? 's' : ''} per 30 Hz game tick (up to ${(s.frameGen ?? 2) * 30} fps).`}
+                  {(s.frameGen ?? 0) === 0
+                    ? 'Off shows only real frames, rendered up to the frame-rate limit.'
+                    : s.frameGen === 1
+                      ? 'Auto fills every screen refresh with an evenly timed frame, whatever the real frame rate. Needs the native render clock.'
+                      : `×${s.frameGen} — shows ${(s.frameGen ?? 2) - 1} generated frame${(s.frameGen ?? 2) > 2 ? 's' : ''} after each real frame, also beyond the refresh rate. Needs the native render clock.`}
                 </span>
               </div>
               <Segmented
@@ -758,14 +758,14 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 value={s.frameGen ?? 0}
                 options={frameGenModes.map((m) => ({
                   value: m,
-                  label: m === 0 ? 'Off' : m < 0 ? 'Auto' : `×${m}`,
+                  label: m === 0 ? 'Off' : m === 1 ? 'Auto' : `×${m}`,
                 }))}
                 onSelect={(frameGen) => onChange({ frameGen })}
               />
             </div>
-            {(s.frameGen ?? 0) === 0 && <ToggleRow label="Native render clock"
+            <ToggleRow label="Native render clock"
               help="Renders real 3D frames above 30 FPS between the game's ticks. Turn off to get the original 30 FPS."
-              on={s.nativeRender ?? true} onToggle={() => onChange({ nativeRender: !(s.nativeRender ?? true) })} />}
+              on={s.nativeRender ?? true} onToggle={() => onChange({ nativeRender: !(s.nativeRender ?? true) })} />
             <div className="srow">
               <div className="slabel">
                 <b>Frame rate limit</b>

@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -211,6 +212,7 @@ struct FrameSlice {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore image_available = VK_NULL_HANDLE;
+    std::array<VkSemaphore, 3> fg_image_available{}; // frame generation: the generated images acquired beside it
     std::uint64_t timeline_value = 0;
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
@@ -231,6 +233,8 @@ struct FrameSlice {
         if (vkAllocateCommandBuffers(ctx.device, &alloc, &cmd) != VK_SUCCESS) return false;
         const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
         if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return false;
+        for (auto &sem : fg_image_available)
+            if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &sem) != VK_SUCCESS) return false;
         return vertices.create(ctx, kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) &&
                params.create(ctx, kParamsRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
                staging.create(ctx, kStagingRingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
@@ -256,6 +260,8 @@ struct FrameSlice {
         params.destroy(ctx);
         staging.destroy(ctx);
         if (image_available) vkDestroySemaphore(ctx.device, image_available, nullptr);
+        for (auto sem : fg_image_available)
+            if (sem) vkDestroySemaphore(ctx.device, sem, nullptr);
         if (pool) vkDestroyCommandPool(ctx.device, pool, nullptr);
         *this = {};
     }
@@ -374,6 +380,9 @@ private:
     bool show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
                            PresentSource source, bool non_blocking, std::optional<float> phase);
     bool submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source, std::optional<float> phase);
+    // Draws a texture (and the overlay) into an acquired swapchain image and leaves it ready to present.
+    void record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_slot, float uv_max_x, float uv_max_y,
+                               bool linear_filter);
     void present_ready_image(std::chrono::steady_clock::time_point now);
     [[nodiscard]] bool may_queue_native_present_early() const noexcept;
     void present_worker_main(std::stop_token stop);
@@ -383,19 +392,49 @@ private:
     [[nodiscard]] bool native_worker_has_scene() const noexcept;
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     display_wakeup(const char **wait_reason = nullptr) const;
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+    display_wakeup_for(const char **wait_reason, bool render_ahead) const;
+    // Frame generation: real native frames render without waiting for the generated frames' presents, but never more
+    // than one bundle ahead (Auto: at most a few refreshes queued, so real frames stay free of the display's cadence).
+    // Under a frame-rate limit the GPU has time to spare, so the next one also starts just in time (as Reflex and
+    // Anti-Lag do): once the frames still queued cover no more than its measured render time, so it is done as the
+    // queue runs dry and shows the newest input.
+    [[nodiscard]] bool fg_backlogged() const noexcept {
+        if (!frame_gen_active()) return false;
+        // Auto emits frames at the content rate, so the queue holds steady by itself (the planner drops content past
+        // kFgAutoQueue); its bound is only a safety net. A tight one would hold each real frame until whole refreshes
+        // drained and so lock real frames to a fraction of the refresh.
+        if (fg_queue_.size() >= (native_fg_ == 1 ? 6u : static_cast<std::size_t>(native_fg_))) return true;
+        if (pacer_.fps_limit() <= 0) return false;
+        // The FPS limit paces real frames (as a game's limiter does under DLSS/FSR frame generation); shown frames
+        // follow the frame-gen spacing, so xN shows N times the limit and Auto still fills every refresh.
+        if (steady_ns(std::chrono::steady_clock::now()) < fg_real_due_ns_) return true;
+        std::chrono::nanoseconds queued{};
+        for (const auto &image : fg_queue_)
+            queued += image.fg_spacing.count() > 0 ? image.fg_spacing : std::chrono::nanoseconds(fg_refresh_ns());
+        return queued > fg_render_cost_ + kFgRenderMargin;
+    }
+    static constexpr std::chrono::microseconds kFgRenderMargin{1000}; // wake-up and timing noise
+    static constexpr std::size_t kFgAutoQueue = 2; // Auto: frames that may wait for the display when a bundle is added
+    [[nodiscard]] bool fg_display_paced() const noexcept {
+        return native_fg_ == 1 && swapchain_.present_mode == VK_PRESENT_MODE_FIFO_KHR;
+    }
+    VkResult wait_present_backlog();
+    [[nodiscard]] bool fg_render_ahead() const noexcept { return frame_gen_active() && !fg_backlogged(); }
+
     void service_display(bool native_only = false);
     [[nodiscard]] std::pair<int, int> window_size() const noexcept {
         const auto pixels = live_->window_pixels.load(std::memory_order_relaxed);
         return {static_cast<int>(pixels >> 32u), static_cast<int>(pixels & 0xFFFFFFFFu)};
     }
-    bool submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal);
+    bool submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal, const VkSubmitInfo2 *before = nullptr,
+                         std::uint64_t before_signal = 0);
     void fail_graphics(const char *operation, VkResult result);
     void present_ordinary(std::uint32_t slot, float uv_x, float uv_y, bool linear, PresentSource source);
     void apply_live_scale();
     void apply_live_fps();
     struct InterpSnapshot;
     struct PreparedDraw;
-    void prepare_interp_draws(const InterpSnapshot &older_scene);
     static void prepare_native_draws(const InterpSnapshot &scene, std::vector<PreparedDraw> &draws,
                                      bool trace = false);
     struct NativeRenderSample {
@@ -408,7 +447,7 @@ private:
         const std::array<float, 16> *current_projection = nullptr;
         std::array<float, 16> sampled_projection{};
     };
-    bool render_scene_sample(float phase, bool non_blocking, NativeRenderSample *native = nullptr);
+    bool render_scene_sample(float phase, NativeRenderSample &native);
     void publish_native_scene(std::uint64_t guest_flip, std::chrono::steady_clock::time_point now);
     bool activate_native_scene();
     void discard_native_scene() noexcept;
@@ -422,7 +461,6 @@ private:
         return native_back_ > 0.0f && native_pair_scene_ != 0u && native_pair_prior_scene_ == native_pair_scene_;
     }
     void render_native_camera(std::chrono::steady_clock::time_point now);
-    [[nodiscard]] bool captures_scene() const { return pacer_.decoupled() || native_camera_capture_; }
     [[nodiscard]] bool gpu_frame_slot_ready(bool optional = false, int placement_slot = -1) const;
     [[nodiscard]] std::uint64_t guest_slot_signal() const noexcept {
         return frames_[frame_slot_].timeline_value;
@@ -441,8 +479,9 @@ private:
                        const interpolation::Matrix *view_mat = nullptr, bool force_skip_aa = false,
                        vk::LightingGpuTiming lighting_timing = {});
     bool run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
-                              std::uint32_t disp_w, std::uint32_t disp_h, float scene_phase,
-                              float jx, float jy, bool reset_history);
+                              std::uint32_t disp_w, std::uint32_t disp_h, float jx, float jy, bool reset_history);
+    void fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_t render_w, std::uint32_t render_h, float jx,
+                                float jy) const;
     void render_sun_shadow_pass(const interpolation::Matrix &view_mat, const vk::LightingFrameInput &light_in,
                                 const std::vector<vk::ShadowVertex> &verts,
                                 const std::vector<vk::ShadowBatch> &batches,
@@ -500,9 +539,6 @@ private:
                                           VkDeviceAddress &out_params_addr, PassStateCache &cache,
                                           VkDeviceAddress water_params_addr = 0, bool reflection_replay = false);
     void reset_interp_state() noexcept {
-        interp_active_ = false;
-        interp_can_blend_ = false;
-        have_newer_snap_ = false;
         pending_present_.reset();
         pacer_.reset();
         cur_snap_.clear();
@@ -510,7 +546,6 @@ private:
         blend_newer_.clear();
         cur_raw_batch_start_ = 0;
         raw_old_slot_ = -1;
-        raw_new_slot_ = -1;
         discard_native_scene();
     }
     void read_back();
@@ -625,8 +660,11 @@ private:
         bool ready = false;
         bool queued_to_worker = false;
         NativeFrameTiming native_timing{};   // render start, predicted display and content time (native frames)
+        std::chrono::nanoseconds fg_spacing{-1}; // frame generation: time after the previous present (< 0: none)
+        std::int64_t fg_render_start_ns = 0;      // frame generation, a bundle's first image: its real frame's start
     };
     std::optional<SubmittedImage> submitted_image_;
+    std::deque<SubmittedImage> fg_queue_; // frame generation: rendered images waiting for their present time
     struct PresentJob {
         VkSwapchainKHR swapchain;
         VkSemaphore render_finished;
@@ -809,14 +847,12 @@ private:
     std::uint64_t pace_sim_ticks_ = 0;
     std::uint64_t pace_presents_ = 0;
     std::uint64_t pace_stall_skips_ = 0;
-    std::uint64_t pace_multi_tick_count_ = 0;
     std::uint64_t pace_tagged_draws_ = 0;
     std::uint64_t submit_sequence_ = 0;
     std::array<unsigned, static_cast<std::size_t>(SampleKind::Count)> pace_samples_{};
-    unsigned pace_acquire_retries_{}, pace_present_retries_{}, pace_unblendable_{};
-    unsigned pace_interp_rendered_{};
+    unsigned pace_acquire_retries_{}, pace_present_retries_{};
     std::size_t pace_raw_bytes_{}, pace_flat_bytes_{};
-    std::uint64_t last_shown_scene_{}, last_interp_scene_{};
+    std::uint64_t last_shown_scene_{};
     struct NativeCameraWindow {
         RenderCameraInput previous, current;
         interpolation::Matrix inverse_current;
@@ -834,8 +870,7 @@ private:
     };
     // Pairs the scene's draws with the active (previous) scene's; returns the paired scene or 0.
     std::uint64_t pair_native_draws(const InterpSnapshot &scene, const NativeCameraWindow &window);
-    // In native mode blend_newer_ is the one pending scene. Frame generation owns
-    // that storage in its mode. blend_older_ stays paired with the active camera.
+    // blend_newer_ is the one pending scene; blend_older_ stays paired with the active camera.
     std::optional<NativeScenePublication> native_scene_pending_;
     std::optional<NativeCameraWindow> native_camera_window_;
     vk::BindlessDescriptors::TextureSlots submitted_native_textures_{};
@@ -879,7 +914,6 @@ private:
     std::uint32_t fsr_jitter_idx_ = 0;
     float active_jitter_ndc_[2]{0.0f, 0.0f};
     float active_lod_bias_ = 0.0f;
-    float fsr_prev_phase_ = 0.0f;
     // Object motion: the previous native frame's scene and phase, and the attachment this frame's FSR reads.
     std::uint64_t native_motion_scene_ = 0;
     float native_motion_phase_ = 0.0f;
@@ -889,8 +923,9 @@ private:
     // Native frames reproject FSR history with the camera change since the previous native frame,
     // not with the guest-tick camera motion. Empty reprojection on a native frame resets history.
     interpolation::Matrix native_history_view_{};
+    // The projection the camera draws of this native frame and of the one before it used.
+    std::array<float, 16> native_proj_{}, native_prev_proj_{};
     bool native_history_valid_ = false;
-    bool native_reprojecting_ = false;
     std::optional<interpolation::Matrix> native_prev_from_curr_;
     std::chrono::steady_clock::time_point native_fsr_last_{};
     std::vector<vk::ShadowVertex> cur_shadow_verts_;
@@ -925,6 +960,82 @@ private:
     std::array<FrameSlice, 2> native_frames_{};
     unsigned native_frame_slot_ = 0;
     bool recording_native_ = false;
+
+    // Frame generation on the native render clock (vk_frame_gen.cpp). native_fg_ is 0 (off), 1 (Auto: one frame per
+    // refresh) or the frames shown per real frame (2..4); the history keeps the last two real frames.
+    struct FrameGenHistory {
+        VkImageResource pre;   // display size, before the HUD
+        VkImageResource final; // display size, as shown
+        VkImageResource linz;  // render size, linear eye depth
+        VkImageResource mv;    // render size, uv motion to the real frame before
+        VkImageResource lo;    // half render size, the nearest of each 2x2 pixels: motion xy, linear depth z
+    };
+    int native_fg_ = 0;
+    std::array<FrameGenHistory, 2> fg_hist_{};
+    std::array<VkImageResource, 3> fg_fill_{}; // one motion field per generated frame
+    // Splat keys per generated frame and field texel: nearest depth (high 32 bits) and its motion (half2, low 32 bits).
+    struct FrameGenKeys {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation alloc = VK_NULL_HANDLE;
+        VkDeviceAddress address = 0;
+        VkDeviceSize bytes = 0;
+        std::uint64_t retire_at = 0; // retired buffers: the timeline value after which it is unused
+    };
+    FrameGenKeys fg_keys_{};
+    std::vector<FrameGenKeys> fg_retired_keys_;
+    std::array<VkImageResource, 3> fg_out_{};
+    std::uint32_t fg_disp_w_ = 0, fg_disp_h_ = 0, fg_render_w_ = 0, fg_render_h_ = 0;
+    std::uint32_t fg_cur_ = 0;
+    bool fg_cur_valid_ = false;     // fg_hist_[fg_cur_] holds a whole real frame
+    bool fg_pair_valid_ = false;    // ... and the other slot the real frame just before it
+    bool fg_pre_captured_ = false;  // this native frame's pre-HUD picture is captured
+    std::chrono::steady_clock::time_point fg_last_real_{};   // when the newest real frame was captured
+    std::chrono::nanoseconds fg_real_period_{};              // smoothed interval between real frames
+    std::chrono::steady_clock::time_point fg_present_at_{};  // the previous frame generation present on its grid
+    std::int64_t fg_last_sample_ns_ = 0;   // content time of the newest real frame
+    std::chrono::nanoseconds fg_render_cost_{8'000'000}; // smoothed real frame start -> its bundle done on the GPU
+    std::int64_t fg_auto_content_ns_ = 0;  // Auto: content time of the last frame queued
+    // The blits of a bundle into its swapchain images, apart from the native slot: they wait for those images, and the
+    // slot must not (under FIFO an acquired image can stay on screen for a while).
+    struct FrameGenPresentCmd {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        std::uint64_t timeline = 0; // signalled once its blits are done
+    };
+    std::array<FrameGenPresentCmd, 4> fg_present_cmds_{};
+    std::uint32_t fg_present_next_ = 0;
+    std::int64_t fg_real_due_ns_ = 0; // FPS limit: the next real frame starts no earlier (a grid, rebased when late)
+    std::uint32_t fg_outs_ = 0;            // generated frames of the bundle being built, at these phases
+    std::array<float, 4> fg_phases_{};
+    VkDescriptorSetLayout fg_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout fg_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipeline fg_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorPool fg_pool_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> fg_sets_{};
+    VkDescriptorSet fg_set_ = VK_NULL_HANDLE; // the one of fg_sets_ naming the current images
+    std::uint32_t fg_set_index_ = 0;
+    VkQueryPool fg_queries_ = VK_NULL_HANDLE; // begin/end of the generation per native slot (pace trace)
+    std::array<bool, 2> fg_query_written_{};
+    double fg_gpu_us_sum_ = 0.0;
+    std::uint32_t fg_gpu_samples_ = 0;
+    bool init_frame_gen();
+    void destroy_frame_gen();
+    void fg_images(const std::function<void(VkImageResource &, bool shown)> &fn);
+    bool ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp_h, std::uint32_t render_w,
+                                 std::uint32_t render_h);
+    void fg_storage_layout();
+    void fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint32_t src_slot, VkDeviceAddress params);
+    bool fg_capture_pre(VkImageResource &color, VkImageResource &depth, std::uint32_t disp_w, std::uint32_t disp_h,
+                        std::uint32_t render_w, std::uint32_t render_h, float jx, float jy);
+    void fg_capture_final(VkImageResource &color);
+    void fg_generate(const float *phases, std::uint32_t outs);
+    std::uint32_t fg_plan_bundle(std::array<float, 4> &phases);
+    [[nodiscard]] std::int64_t fg_refresh_ns() const noexcept;
+    bool fg_present_bundle(std::uint64_t scene);
+    bool fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing);
+    void reset_frame_gen() noexcept;
+    void set_frame_gen_mode(int mode);
+    [[nodiscard]] bool frame_gen_active() const noexcept { return native_fg_ >= 1 && fg_sets_[0] != VK_NULL_HANDLE; }
     std::uint64_t frame_number_ = 1;
     float active_anim_phase_ = 0.0f;
     bool swapchain_dirty_ = false;
@@ -1090,17 +1201,16 @@ private:
     std::vector<GpuVertex> batch_;
     std::vector<std::uint32_t> decode_buf_;
 
-    // Phase 5: GPU compute frame interpolation state (60/120/180 FPS).
+    // Retained scenes: the one being captured, the active one and the pending one.
     InterpSnapshot cur_snap_;
     InterpSnapshot blend_older_;
     InterpSnapshot blend_newer_;
-    bool have_newer_snap_ = false;
     std::uint32_t cur_raw_batch_start_ = 0;
     bool cur_draw_eligible_ = false;
     std::uint32_t cur_draw_index_ = 0;
 
-    // 3-slot ring so each 30 Hz frame uploads raw_verts ONCE (older simply reuses the previous frame's slot),
-    // and never overwrites a buffer still referenced by an in-flight subframe's place_v2.comp.
+    // 3-slot ring so each 30 Hz scene uploads raw_verts once, and never overwrites a buffer still referenced by an
+    // in-flight frame's place_v2.comp.
     SnapRawBuf raw_ring_[3];
     SnapRawBuf native_raw_;
     SnapRawBuf native_raw_staging_;
@@ -1126,7 +1236,6 @@ private:
     std::chrono::steady_clock::time_point native_pair_launched_{}, native_pair_deferred_{};
     std::future<std::uint64_t> native_pair_job_; // last: waits for the job before the members it reads go
     int raw_old_slot_ = -1;
-    int raw_new_slot_ = -1;
     int raw_next_slot_ = 0;
 
     struct PreparedDraw {
@@ -1144,7 +1253,6 @@ private:
         interpolation::Matrix eye_old{};
         interpolation::Matrix eye_new{};
         interpolation::Matrix inv_world_old{};
-        interpolation::Matrix inv_world_new{};
         interpolation::RigidMotion rm{};
         // Native pairs run backwards: eye_old is the current draw, eye_new its previous-scene partner and prev_view
         // the partner's view, both carried into the current camera's eye space.
@@ -1153,17 +1261,8 @@ private:
     };
     std::vector<PreparedDraw> prepared_draws_;
     std::vector<PreparedDraw> pending_native_draws_;
-    std::unordered_map<std::uint64_t, std::uint32_t> interp_key_counts_;
 
     RenderTarget interp_rt_;
-    bool interp_active_ = false;
-    bool interp_can_blend_ = false;
-    interpolation::Matching last_matching_{};
-    interpolation::RigidMotion last_cam_motion_{};
-    interpolation::RigidMotion prev_cam_motion_{};
-    bool has_prev_cam_ = false;
-    std::chrono::steady_clock::time_point flip_time_{};
-    std::chrono::steady_clock::duration flip_period_{std::chrono::microseconds(33333)};
 
     // Optional per-stage profiler enabled via MHF_VK_PROFILE=1 (zero overhead when off).
     struct ScopedTimer {

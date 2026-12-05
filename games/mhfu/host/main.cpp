@@ -1825,7 +1825,7 @@ int main(int argc, char **argv) {
     bool fullscreen = false;
     bool smooth_textures = false;
     int target_fps = 30; // --fps N: 0 = Uncapped/VRR, or 30..360 fps host presentation cap
-    int frame_gen = -2;  // --frame-gen M: -1 = Auto (unlocked 3D interp), 0 = Off, 2..6 = x2..x6 (-2 = derive from --fps)
+    int frame_gen = -2;  // --frame-gen M: 0 = Off, 2..4 = x2..x4 (-2 = the saved setting)
     int hud_size = 100; // --hud-size N: the quest HUD's size in percent (enhancement)
     bool widescreen = false; // --widescreen: the 3D fills a window wider than the PSP's screen (enhancement)
     // The projected shadows (enhancement): --projected-shadows turns them on, --no-whole-map-shadows leaves only the hunter and
@@ -1882,7 +1882,7 @@ int main(int argc, char **argv) {
         }
         else if (a == "--frame-gen" && i + 1 < argc) {
             const int v = std::stoi(argv[++i]);
-            frame_gen = (v < 0) ? -1 : (v <= 1 ? 0 : std::clamp(v, 2, 6));
+            frame_gen = v <= 0 ? 0 : std::min(v, 4); // 1 = Auto
         }
         else if (a == "--hud-size" && i + 1 < argc) hud_size = std::clamp(std::stoi(argv[++i]), 50, 100); // enhancement
         else if (a == "--widescreen") widescreen = true; // enhancement, off by default
@@ -1987,7 +1987,7 @@ int main(int argc, char **argv) {
         const std::string_view profile = baseline;
         if (profile == "off" || profile == "auto" || profile == "75" || profile == "native-75") {
             target_fps = (profile == "75" || profile == "native-75") ? 75 : 0;
-            frame_gen = (profile == "off" || profile == "native-75") ? 0 : -1;
+            frame_gen = 0;
             std::fprintf(stderr, "[mhfu][pace-baseline] target=%d frame_gen=%d\n", target_fps, frame_gen);
         }
     }

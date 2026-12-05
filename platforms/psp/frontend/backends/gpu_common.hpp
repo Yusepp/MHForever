@@ -40,10 +40,12 @@ struct LiveSettings {
     std::atomic<bool> smooth_textures{false};
     // Requests for the drawing thread, taken at the start of the next picture:
     // scale (0 = none, 1..10), fps (-1 = none, 0 = Uncapped/VRR, 30..360 = FPS cap),
-    // and frame_gen (-2 = none, -1 = Auto unlocked, 0 = Off, 2..6 = x2..x6 multiplier).
+    // and frame_gen (-2 = none, 0 = Off, 1 = Auto: one frame per refresh, 2..4 = x2..x4 frames per real frame).
     std::atomic<int> scale{0};
     std::atomic<int> fps{-1};
     std::atomic<int> frame_gen{-2};
+    // Frame generation as stored by older builds: -1 (Auto) is Off, x5 and x6 become x4.
+    static constexpr int normalize_frame_gen(int mode) noexcept { return mode <= 0 ? 0 : mode >= 4 ? 4 : mode; }
     // Texture pack (frontend/texture_pack.hpp): drawn or not while the game runs; and, set before the backend is made,
     // the pack's folder (empty: none, or MHF_TEXTURE_PACK) and the release it is drawn for ("ULES01213").
     std::atomic<bool> texture_pack{true};

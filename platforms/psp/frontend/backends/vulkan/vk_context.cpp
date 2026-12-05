@@ -506,6 +506,7 @@ bool Context::init(SDL_Window *win) {
     f12.vulkanMemoryModel = avail_f12.vulkanMemoryModel;
     f12.vulkanMemoryModelDeviceScope = avail_f12.vulkanMemoryModelDeviceScope;
     f12.samplerFilterMinmax = avail_f12.samplerFilterMinmax;
+    f12.shaderBufferInt64Atomics = avail_f12.shaderBufferInt64Atomics;
 
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     f11.storageBuffer16BitAccess = avail_f11.storageBuffer16BitAccess;
@@ -519,6 +520,7 @@ bool Context::init(SDL_Window *win) {
     f2.features.independentBlend = avail_f2.features.independentBlend;
     f2.features.shaderStorageImageExtendedFormats = avail_f2.features.shaderStorageImageExtendedFormats;
     f2.features.shaderInt16 = avail_f2.features.shaderInt16;
+    f2.features.shaderInt64 = avail_f2.features.shaderInt64;
     f2.features.shaderStorageImageWriteWithoutFormat = avail_f2.features.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderStorageImageReadWithoutFormat = avail_f2.features.shaderStorageImageReadWithoutFormat;
 
@@ -528,6 +530,7 @@ bool Context::init(SDL_Window *win) {
                           f2.features.shaderStorageImageWriteWithoutFormat == VK_TRUE);
 
     caps.depth_clamp = avail_f2.features.depthClamp == VK_TRUE;
+    caps.int64_buffer_atomics = f2.features.shaderInt64 == VK_TRUE && f12.shaderBufferInt64Atomics == VK_TRUE;
 
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};

@@ -166,6 +166,7 @@ void VkBackend::discard_native_scene() noexcept {
     native_scene_pending_.reset();
     native_camera_window_.reset();
     native_test_deadline_ = {};
+    reset_frame_gen();
 }
 
 void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::steady_clock::time_point now) {
@@ -342,7 +343,6 @@ bool VkBackend::activate_native_scene() {
         return false;
     }
     raw_old_slot_ = slot;
-    raw_new_slot_ = -1;
     if (slot >= 0) raw_next_slot_ = (slot + 1) % 3;
     std::uint64_t paired_scene = 0u;
     if (native_pair_job_.valid()) {
@@ -527,7 +527,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         if (graphics_failed_) return;
         recording_native_ = true;
     }
-    const bool rendered = render_scene_sample(phase, true, &sample);
+    const bool rendered = render_scene_sample(phase, sample);
     if (recording_native_) {
         submit_recorded_without_present();
         recording_native_ = false;
@@ -729,6 +729,7 @@ bool VkBackend::try_yield_vertex_decode() {
     const auto [width, height] = window_size();
     if (width <= 0 || height <= 0 || static_cast<std::uint32_t>(width) != swapchain_.extent.width ||
         static_cast<std::uint32_t>(height) != swapchain_.extent.height) return false;
+    if (fg_backlogged()) return false;
     if (submitted_image_) {
         if (!submitted_image_->queued_to_worker) return false;
         std::lock_guard lock(present_worker_mutex_);
@@ -864,7 +865,7 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
         }
         if (stop.stop_requested() || (!handoff && ge_waiting_for_render_.load(std::memory_order_relaxed))) continue;
         // A ready raw buffer can be staged while the present worker owns the previous image.
-        const bool may_stage = !submitted_image_ ||
+        const bool may_stage = !submitted_image_ || fg_render_ahead() ||
                                (may_queue_native_present_early() && submitted_image_->queued_to_worker);
         if (!native_stage_ahead_ && !handoff && native_scene_pending_ && may_stage && gpu_frame_slot_ready(true)) {
             const bool will_stage = native_raw_scene_ != blend_newer_.scene;

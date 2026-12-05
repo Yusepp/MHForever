@@ -14,6 +14,7 @@ struct Swapchain {
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D extent{0, 0};
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    bool prefer_fifo = false; // frame generation Auto: every image shown for one refresh, none replaced
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
     std::vector<VkSemaphore> render_finished; // per swapchain image for safe vkQueuePresentKHR

@@ -33,8 +33,10 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     vkGetPhysicalDeviceSurfacePresentModesKHR(ctx.physical_device, ctx.surface, &mode_count, modes.data());
 
     // Low-latency tear-free pacing: FIFO_LATEST_READY -> MAILBOX -> IMMEDIATE -> FIFO.
+    // FIFO is always supported.
     present_mode = VK_PRESENT_MODE_FIFO_KHR;
     std::vector<VkPresentModeKHR> preferred;
+    if (prefer_fifo) modes.clear();
 #ifdef VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
     if (ctx.caps.present_fifo_latest_ready) {
         preferred.push_back(VK_PRESENT_MODE_FIFO_LATEST_READY_EXT);
@@ -61,7 +63,9 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
         return false;
     }
 
-    std::uint32_t img_count = std::max(caps.minImageCount + 1u, 3u);
+    // Seven more than usual: frame generation x4 keeps two bundles of four images in flight (one presenting, one on
+    // the GPU).
+    std::uint32_t img_count = std::max(caps.minImageCount + 1u, 3u) + 7u;
     if (caps.maxImageCount > 0 && img_count > caps.maxImageCount) img_count = caps.maxImageCount;
 
     // Ask the surface whether it can report when images reach the display.

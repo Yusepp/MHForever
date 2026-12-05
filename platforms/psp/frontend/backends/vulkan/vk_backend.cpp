@@ -41,6 +41,7 @@ bool VkBackend::init() {
     upscaler_.set_quality(
         static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5)));
     const bool fsr_loaded = upscaler_.init(ctx_, descriptors_.layout());
+    if (!init_frame_gen()) std::fprintf(stderr, "[vk][frame-gen] pipeline unavailable\n");
     live_->fsr_plugin_loaded.store(fsr_loaded, std::memory_order_relaxed);
     live_->upscalers_available.store(upscaler_.available_mask(), std::memory_order_relaxed);
     if (!fsr_loaded) {
@@ -56,12 +57,6 @@ bool VkBackend::init() {
 
     batch_.reserve(65536);
     const int init_fg = live_->frame_gen.exchange(-2, std::memory_order_relaxed);
-    if (init_fg != -2) {
-        pacer_.set_frame_gen(init_fg);
-        pacer_.set_fps_limit(target_fps_);
-    } else {
-        pacer_.set_target_fps(target_fps_);
-    }
     if (const char *stall_env = std::getenv("MHF_TEST_RENDER_STALL_MS")) {
         test_render_stall_ms_ = std::clamp(std::atoi(stall_env), 0, 2000);
     }
@@ -70,6 +65,8 @@ bool VkBackend::init() {
     }
     // Native render clock: on unless MHF_NATIVE_RENDER=0. Frame Gen Off selects it at runtime.
     if (const char *v = std::getenv("MHF_NATIVE_RENDER")) native_camera_probe_ = v[0] != '0';
+    if (init_fg != -2) set_frame_gen_mode(init_fg);
+    pacer_.set_fps_limit(target_fps_);
     if (native_camera_probe_) {
         native_actor_motion_trace_ = trace_enabled("motion");
         if (const char *v = std::getenv("MHF_TEST_NATIVE_FPS")) {
@@ -194,14 +191,10 @@ bool VkBackend::init() {
         }
     }
     pace_window_start_ = std::chrono::steady_clock::now();
-    const char *fg_label = pacer_.frame_gen() < 0 ? "Auto" : (pacer_.frame_gen() == 0 ? "Off" : "Fixed");
-    if (pacer_.fps_limit() == 0) {
-        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s(%d), fps-limit=Uncapped\n",
-                     480 * scale_, 272 * scale_, fg_label, pacer_.frame_gen());
-    } else {
-        std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s(%d), fps-limit=%d\n",
-                     480 * scale_, 272 * scale_, fg_label, pacer_.frame_gen(), pacer_.fps_limit());
-    }
+    static constexpr const char *kFrameGenNames[] = {"off", "auto", "x2", "x3", "x4"};
+    std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s, fps-limit=%d%s\n", 480 * scale_,
+                 272 * scale_, kFrameGenNames[std::clamp(native_fg_, 0, 4)], pacer_.fps_limit(),
+                 pacer_.fps_limit() == 0 ? " (uncapped)" : "");
     return true;
 }
 
@@ -250,6 +243,7 @@ void VkBackend::shutdown() {
         vram_rb_alloc_ = VK_NULL_HANDLE;
         vram_rb_mapped_ = nullptr;
     }
+    destroy_frame_gen();
     interp_rt_.color.destroy_immediate(ctx_, &descriptors_);
     interp_rt_.depth.destroy_immediate(ctx_, &descriptors_);
     fsr_out_color_.destroy_immediate(ctx_, &descriptors_);
@@ -295,10 +289,7 @@ void VkBackend::retire_image(VkImageResource &res) {
         lighting_.invalidate_scene_view(res.view);
         if (native_lighting_) native_lighting_->invalidate_scene_view(res.view);
     }
-    // Frame-gen snapshots (blend_older_ / blend_newer_) hold bindless texture slots across up to
-    // Keep retired images alive across in-flight decoupled renders safely.
-    const std::uint64_t margin = pacer_.decoupled() ? 24u : 7u;
-    const std::uint64_t retire_at = ctx_.graphics_timeline_value + margin;
+    const std::uint64_t retire_at = ctx_.graphics_timeline_value + 7u;
     if (res.bindless_slot != 0) {
         if (res.bindless_slot == last_shown_slot_) last_shown_slot_ = 0;
         if (res.bindless_slot == blur_src_slot_) blur_src_slot_ = 0;
@@ -1051,7 +1042,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     vk::DrawParams dp{};
     std::copy_n(setup.uv_xform, 4, dp.uv_xform);
     unpack_rgb(R(kTexEnvColor), dp.env_and_flags);
-    dp.env_and_flags[3] = (active_native_sample_ || pacer_.decoupled())
+    dp.env_and_flags[3] = active_native_sample_
                               ? std::fmod(active_visual_time_sec_, 1000.0f)
                               : (static_cast<float>(frame_number_ % 30000u) + active_anim_phase_) * (1.0f / 30.0f);
     unpack_rgb(R(kFogColor), dp.fog_and_zmin);
@@ -1357,24 +1348,21 @@ void VkBackend::draw_batch() {
     const auto R = [&](std::uint32_t reg) { return key_reg(setup_.key, reg); };
     const bool clear = (R(kClearMode) & 1u) != 0;
 
-    const bool main_rt_skipped = pacer_.decoupled() && interp_can_blend_;
-
     if (!clear && is_shown_target(setup_.target)) {
         if (!setup_.through) {
             frame_had_3d_ = true;
         } else if (frame_had_3d_ && !setup_.self_sampled) {
             // Native rendering presents this scene with its own lighting, so the guest copy skips it. Its
             // framebuffer readers (killcam copies, VRAM readbacks) use the lit native snapshot instead.
-            if (!lit_3d_this_frame_ && !main_rt_skipped && native_presents_guest_scenes()) {
+            if (!lit_3d_this_frame_ && native_presents_guest_scenes()) {
                 lit_3d_this_frame_ = true;
                 guest_unlit_ = true;
             }
-            // Skip redundant 5th post-3D pass on main_rt when frame-gen is actively presenting interp_rt_!
-            if (!lit_3d_this_frame_ && !main_rt_skipped) {
+            if (!lit_3d_this_frame_) {
                 const bool had_hdr = main_hdr_started_;
                 end_render_pass();
                 std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
-                if (has_cur_view_mat_ && !pacer_.decoupled()) {
+                if (has_cur_view_mat_) {
                     if (rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
                         ensure_recording();
                         end_render_pass();
@@ -1394,7 +1382,7 @@ void VkBackend::draw_batch() {
             }
             main_3d_finished_ = true;
             // An unlit guest frame must not replace the killcam snapshot; native rendering writes it.
-            if (!main_rt_skipped && !captured_clean_3d_ && !guest_unlit_) {
+            if (!captured_clean_3d_ && !guest_unlit_) {
                 capture_clean_3d_snapshot(rt);
             }
         }
@@ -1428,7 +1416,7 @@ void VkBackend::draw_batch() {
     const bool is_soft_particle = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                   !is_water_surf && !is_water_sparkle && setup_.soft_billboard &&
                                   want_vk_effect(LiveSettings::kVkEffectSoftParticles);
-    if (!main_rt_skipped && is_soft_particle && !main_depth_snapped_) {
+    if (is_soft_particle && !main_depth_snapped_) {
         snapshot_soft_depth(rt);
         main_depth_snapped_ = true;
     }
@@ -1440,12 +1428,12 @@ void VkBackend::draw_batch() {
         main_hdr_started_ = false;
     }
 
-    const bool separate_3d_color = !main_rt_skipped && is_shown_target(setup_.target) &&
+    const bool separate_3d_color = is_shown_target(setup_.target) &&
                                    setup_.target != main_backdrop_target_ &&
                                    !main_3d_finished_ && (!setup_.through || clear);
     const bool use_main_hdr = separate_3d_color && want_enhanced_3d_hdr();
     VkDeviceAddress water_params_addr = 0u;
-    if (is_water_surf && want_modern_water && !main_rt_skipped && !main_3d_finished_) {
+    if (is_water_surf && want_modern_water && !main_3d_finished_) {
         if (!main_water_snapped_) {
             main_water_snapped_ = snapshot_water_bg(rt, use_main_hdr);
         }
@@ -1460,8 +1448,7 @@ void VkBackend::draw_batch() {
                     vk::WaterFrameParams wp{};
                     const float vp_w = static_cast<float>(std::min(480u, rt.width) * static_cast<std::uint32_t>(scale_));
                     const float vp_h = static_cast<float>(std::min(272u, rt.height) * static_cast<std::uint32_t>(scale_));
-                    const float elapsed_sec = pacer_.decoupled() ? active_visual_time_sec_
-                                                     : (static_cast<float>(frame_number_) * (1.0f / 30.0f));
+                    const float elapsed_sec = static_cast<float>(frame_number_) * (1.0f / 30.0f);
                     const vk::LightingFrameInput &lin = has_cur_view_mat_ ? cur_light_in_ : last_light_in_;
                     active_lighting().fill_water_frame_params(wp, lin, has_cur_view_mat_ ? cur_view_mat_.data() : nullptr,
                                                       vp_w, vp_h, elapsed_sec,
@@ -1473,26 +1460,22 @@ void VkBackend::draw_batch() {
             }
         }
     }
-    // When 120+ Hz frame-gen is actively presenting interp_rt_, skip rasterizing the discarded 5th pass
-    // (clear, 3D, AND HUD) into main_rt so the CPU display list overlaps 100% in parallel with the GPU!
-    // Also skip flat 2D crossed PSP flame quads when replaced by true 3D volumetric raymarched fire.
+    // Flat 2D crossed PSP flame quads are skipped when replaced by true 3D volumetric raymarched fire.
     const bool replace_2d_fire = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                  mat_cls == MaterialClass::Fire && setup_.is_additive_vfx &&
                                  want_vk_effect(LiveSettings::kVkEffectPbrMaterials);
-    const bool skip_main_3d_draw =
-        (main_rt_skipped && is_shown_target(setup_.target) && !setup_.self_sampled) || replace_2d_fire;
-    if (!skip_main_3d_draw) {
+    if (!replace_2d_fire) {
         if (stall_trace_until_.time_since_epoch().count() != 0 && stall_trace_target_ == UINT32_MAX &&
             !recording_frame().recording && std::chrono::steady_clock::now() < stall_trace_until_ && !gpu_frame_slot_ready()) {
             stall_trace_target_ = setup_.target;
             std::fprintf(stderr,
                          "[vk][stall-draw] signal=%llu frame=%llu list_segment=%08x command=%08x "
                          "target=%06x size=%ux%u shown=%d through=%d clear=%d self_sampled=%d "
-                         "interp_ready=%d skip_shown=%d vertices=%zu\n",
+                         "vertices=%zu\n",
                          static_cast<unsigned long long>(guest_slot_signal()),
                          static_cast<unsigned long long>(frame_number_), stall_batch_list_, stall_batch_command_,
                          setup_.target, rt.width, rt.height, is_shown_target(setup_.target), setup_.through,
-                         clear, setup_.self_sampled, interp_can_blend_, main_rt_skipped, batch_.size());
+                         clear, setup_.self_sampled, batch_.size());
         }
         begin_target_pass(rt, use_main_hdr);
     } else {
@@ -1550,7 +1533,7 @@ void VkBackend::draw_batch() {
         }
     }
 
-    if (!skip_main_3d_draw) {
+    if (!replace_2d_fire) {
         FrameSlice &f = recording_frame();
         const std::size_t vbytes = batch_.size() * sizeof(GpuVertex);
         auto vslice = f.vertices.allocate(vbytes, 16);
@@ -1579,7 +1562,7 @@ void VkBackend::draw_batch() {
         rt.content_scene = frame_number_ + 1u;
     }
 
-    if (captures_scene()) {
+    if (native_camera_capture_) {
         if (setup_.self_sampled || (native_camera_capture_ && setup_.is_killcam)) cur_snap_.unblendable = true;
         RecordedBatch rb{};
         rb.setup = setup_;
@@ -1820,7 +1803,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     if (prof_.enabled) ++prof_.draws;
     ScopedTimer prof_scope(prof_.enabled, prof_.draw_start_ns);
     cur_layer_ = draw.layer;
-    const auto sum = (!draw.through && !draw.clear) || captures_scene() ? interpolation::summarize(draw)
+    const auto sum = (!draw.through && !draw.clear) || native_camera_capture_ ? interpolation::summarize(draw)
                                                                           : interpolation::DrawSummary{};
     if (!draw.through && !draw.clear && sum.perspective &&
         std::fabs(draw.viewport[0]) >= 100.0f && std::fabs(draw.viewport[1]) >= 50.0f) {
@@ -1861,7 +1844,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
             }
         }
     }
-    if (!captures_scene()) return;
+    if (!native_camera_capture_) return;
 
     const bool next_eligible = !draw.through && !draw.clear && sum.perspective;
     // Only flush batch_ on eligibility transitions (keeps full draw-call batching across identical-state draws!),
@@ -1882,7 +1865,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
 }
 
 void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
-    if (!captures_scene() || !cur_draw_eligible_ || cur_snap_.summaries.empty()) return;
+    if (!native_camera_capture_ || !cur_draw_eligible_ || cur_snap_.summaries.empty()) return;
     apply_state(ge);
     if (setup_is_rt_caster_ && !cur_snap_.draw_rt_flags.empty()) {
         cur_snap_.draw_rt_flags.back() |=
@@ -2076,7 +2059,7 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
     frame_tex_cache_.clear();
     have_state_ = false;
     last_state_gen_ = 0;
-    if (captures_scene()) cur_snap_.unblendable = true;
+    if (native_camera_capture_) cur_snap_.unblendable = true;
     const std::uint32_t src_vram = src & 0x1FFFFFFFu;
     const std::uint32_t dst_vram = dst & 0x1FFFFFFFu;
     const bool src_in_vram = src_vram >= 0x04000000u && src_vram < 0x04800000u;
@@ -2781,13 +2764,19 @@ void VkBackend::fail_graphics(const char *operation, VkResult result) {
     live_->gpu_failed.store(true, std::memory_order_release);
 }
 
-bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal) {
-    const auto result = vkQueueSubmit2(ctx_.graphics_queue, 1, &info, VK_NULL_HANDLE);
+bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal, const VkSubmitInfo2 *before,
+                                std::uint64_t before_signal) {
+    // before: a batch submitted ahead of info in the same call, signalling before_signal. The recorded work is done
+    // at that value; info only presents it (frame generation blits), so the slots wait for that one.
+    const std::array<VkSubmitInfo2, 2> both{before ? *before : info, info};
+    const auto result = vkQueueSubmit2(ctx_.graphics_queue, before ? 2u : 1u, before ? both.data() : &info,
+                                       VK_NULL_HANDLE);
     if (result != VK_SUCCESS) {
         fail_graphics("graphics submit", result);
         return false;
     }
     ctx_.graphics_timeline_value = signal;
+    if (before) signal = before_signal;
     if (recording_native_ || active_native_sample_) {
         submitted_native_textures_ = blend_older_.texture_slots;
         native_texture_timeline_ = signal;
@@ -2957,11 +2946,27 @@ const char *VkBackend::sample_kind_name(SampleKind kind) {
     return names[static_cast<std::size_t>(kind)];
 }
 
+VkResult VkBackend::wait_present_backlog() {
+    // Done when at most two presents are queued beyond the one on screen; never blocks.
+#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+    if (!swapchain_dirty_ && swapchain_.handle != VK_NULL_HANDLE &&
+        (swapchain_.timing.id2 ? swapchain_.timing.wait2 : ctx_.caps.present_wait && vkWaitForPresentKHR) &&
+        swapchain_.next_present_id > 2u) {
+        const VkPresentWait2InfoKHR wait2{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr,
+                                          swapchain_.next_present_id - 2u, 0u};
+        return swapchain_.timing.id2
+                   ? vkWaitForPresent2KHR(ctx_.device, swapchain_.handle, &wait2)
+                   : vkWaitForPresentKHR(ctx_.device, swapchain_.handle, swapchain_.next_present_id - 2u, 0u);
+    }
+#endif
+    return VK_SUCCESS;
+}
+
 bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
                                   PresentSource source, bool non_blocking, std::optional<float> phase) {
     if (pace_trace_ && guest_unlit_ && source.kind == SampleKind::Guest) ++pace_unlit_guest_;
     const auto now = std::chrono::steady_clock::now();
-    if (graphics_failed_ || now < present_retry_ || submitted_image_ ||
+    if (graphics_failed_ || now < present_retry_ || submitted_image_ || !fg_queue_.empty() ||
         (non_blocking && !gpu_frame_slot_ready())) {
         submit_recorded_without_present();
         return false;
@@ -2975,29 +2980,18 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
         return false;
     }
 
-#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
     // Check backpressure before submitting and leave the GE worker free on timeout.
-    if (!swapchain_dirty_ && swapchain_.handle != VK_NULL_HANDLE &&
-        (swapchain_.timing.id2 ? swapchain_.timing.wait2 : ctx_.caps.present_wait && vkWaitForPresentKHR) &&
-        swapchain_.next_present_id > 2u) {
-        const VkPresentWait2InfoKHR wait2{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr,
-                                          swapchain_.next_present_id - 2u, 0u};
-        const auto wait = swapchain_.timing.id2
-                              ? vkWaitForPresent2KHR(ctx_.device, swapchain_.handle, &wait2)
-                              : vkWaitForPresentKHR(ctx_.device, swapchain_.handle, swapchain_.next_present_id - 2u, 0u);
-        if (wait == VK_TIMEOUT) {
-            if (pace_trace_) ++pace_present_retries_;
-            present_retry_ = now + std::chrono::milliseconds(1);
-            submit_recorded_without_present();
-            return false;
-        }
-        if (wait == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
-        else if (wait != VK_SUCCESS && wait != VK_SUBOPTIMAL_KHR) {
-            fail_graphics("present readiness", wait);
-            return false;
-        }
+    if (const auto wait = wait_present_backlog(); wait == VK_TIMEOUT) {
+        if (pace_trace_) ++pace_present_retries_;
+        present_retry_ = now + std::chrono::milliseconds(1);
+        submit_recorded_without_present();
+        return false;
+    } else if (wait == VK_ERROR_OUT_OF_DATE_KHR) {
+        swapchain_dirty_ = true;
+    } else if (wait != VK_SUCCESS && wait != VK_SUBOPTIMAL_KHR) {
+        fail_graphics("present readiness", wait);
+        return false;
     }
-#endif
 
     if (swapchain_.handle == VK_NULL_HANDLE || swapchain_dirty_ ||
         static_cast<std::uint32_t>(pw) != swapchain_.extent.width ||
@@ -3059,6 +3053,12 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
         return false;
     }
 
+    record_swapchain_blit(img_idx, tex_slot, uv_max_x, uv_max_y, linear_filter);
+    return submit_swapchain_image(img_idx, source, phase);
+}
+
+void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_slot, float uv_max_x, float uv_max_y,
+                                      bool linear_filter) {
     VkCommandBuffer cmd = recording_cmd();
     VkImage swap_img = swapchain_.images[img_idx];
     vk::Context::cmd_transition_image(cmd, swap_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3141,8 +3141,6 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
                                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                                       VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
-
-    return submit_swapchain_image(img_idx, source, phase);
 }
 
 bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source, std::optional<float> phase) {
@@ -3302,6 +3300,10 @@ bool VkBackend::may_queue_native_present_early() const noexcept {
 }
 
 void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
+    if (!submitted_image_ && !fg_queue_.empty()) {
+        submitted_image_ = fg_queue_.front();
+        fg_queue_.pop_front();
+    }
     if (graphics_failed_ || !submitted_image_) return;
     auto &pending = *submitted_image_;
     std::uint64_t present_id = 0u;
@@ -3316,6 +3318,11 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         }
         if (complete >= pending.timeline) {
             pending.ready = true;
+            if (pending.fg_render_start_ns) {
+                const auto cost = std::chrono::nanoseconds(steady_ns(now) - pending.fg_render_start_ns);
+                if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
+                    fg_render_cost_ = (fg_render_cost_ * 7 + cost) / 8;
+            }
             if (pace_trace_) {
                 pending.gpu_ready_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     now.time_since_epoch()).count();
@@ -3335,7 +3342,15 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         present_completion_.reset();
     } else {
         if (!pending.ready && !may_queue_native_present_early()) return;
-        if (now < pacer_.present_deadline(now)) return;
+        // Frame generation spaces its own frames; the FPS limit already paced their real frame.
+        if (pending.fg_spacing.count() < 0 && now < pacer_.present_deadline(now)) return;
+        if (pending.fg_spacing.count() >= 0 && !fg_take_present_slot(now, pending.fg_spacing)) return;
+        if (fg_display_paced()) {
+            // FIFO shows each image for one refresh; only the backlog is held back here.
+            const auto wait = wait_present_backlog();
+            if (wait == VK_TIMEOUT) return;
+            if (wait == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
+        }
 
         // The per-image binary semaphore waits for the already-submitted render on the GPU.
         pending.early_present = !pending.ready;
@@ -3478,10 +3493,8 @@ void VkBackend::apply_live_fps() {
     bool changed = false;
     const int fg_req = live_->frame_gen.exchange(-2, std::memory_order_relaxed);
     if (fg_req != -2) {
-        if (fg_req == 0) {
-                submit_recorded_without_present();
-        }
-        pacer_.set_frame_gen(fg_req);
+        if (fg_req == 0) submit_recorded_without_present();
+        set_frame_gen_mode(fg_req);
         changed = true;
     }
     const int fps_req = live_->fps.exchange(-1, std::memory_order_relaxed);
@@ -3492,9 +3505,7 @@ void VkBackend::apply_live_fps() {
     }
     if (changed) {
         discard_native_scene();
-        if (!pacer_.decoupled()) {
-            reset_interp_state();
-        }
+        reset_interp_state();
         if (native_lighting_) native_lighting_->reset_display_history();
     }
 }
@@ -3505,7 +3516,9 @@ bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
     if (optional || recording_native_)
         needed = std::max(needed, native_frames_[1].cmd ? native_frames_[native_frame_slot_].timeline_value
                                                         : native_frame_signal());
-    if (optional) needed = std::max(needed, optional_submission_);
+    // Frame generation keeps two real frames in flight: the next records while the GPU runs the previous one and its
+    // generated frames, each on its own native slot.
+    if (optional && !(frame_gen_active() && native_frames_[1].cmd)) needed = std::max(needed, optional_submission_);
     if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
     if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
@@ -3900,7 +3913,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                          active_lighting().active_zone(), fin.has_light0, sun_dir[0], sun_dir[1], sun_dir[2],
                          shadow_slot != 0u, rt_slot != 0u);
         }
-        const float elapsed_sec = (active_native_sample_ || pacer_.decoupled()) ? active_visual_time_sec_
+        const float elapsed_sec = active_native_sample_ ? active_visual_time_sec_
                                                      : (static_cast<float>(frame_number_) * (1.0f / 30.0f));
         const bool had_water = main_has_water_;
         main_has_water_ = false;
@@ -3928,234 +3941,154 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     }
 }
 
-    bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
-                                         std::uint32_t disp_w, std::uint32_t disp_h, float scene_phase,
-                                         float jx, float jy, bool reset_history) {
-        if (!upscaler_.ensure_context(ctx_, recording_cmd(), render_w, render_h, disp_w, disp_h)) return false;
-
-        if (fsr_out_color_.image == VK_NULL_HANDLE || fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
-            retire_image(fsr_out_color_);
-            retire_image(fsr_out_depth_);
-            if (!fsr_out_color_.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
-                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                           VK_IMAGE_USAGE_STORAGE_BIT,
-                                       VK_IMAGE_ASPECT_COLOR_BIT) ||
-                !fsr_out_depth_.create(ctx_, nullptr, disp_w, disp_h, VK_FORMAT_D32_SFLOAT,
-                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)) {
-                return false;
-            }
-        }
-
-        FrameSlice &f = recording_frame();
-        transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-        auto mv_slice = f.params.allocate(sizeof(vk::MotionVectorParams), 16);
-        if (!mv_slice.ptr) return false;
-
-        const auto &pr = last_light_in_.proj;
-        const float p00 = std::fabs(pr[0]) > 1e-5f ? pr[0] : 1.35f;
-        const float p11 = std::fabs(pr[5]) > 1e-5f ? pr[5] : 2.40f;
-        vk::MotionVectorParams mvp{};
-        mvp.proj_info[0] = 1.0f / p00;
-        mvp.proj_info[1] = 1.0f / p11;
-        mvp.proj_info[2] = pr[10];
-        mvp.proj_info[3] = pr[14];
-        mvp.vz_and_size[0] = last_light_in_.vz_scale;
-        mvp.vz_and_size[1] = last_light_in_.vz_center;
-        mvp.vz_and_size[2] = static_cast<float>(render_w);
-        mvp.vz_and_size[3] = static_cast<float>(render_h);
-        mvp.jitter_proj[0] = jx * 2.0f / static_cast<float>(render_w);
-        mvp.jitter_proj[1] = jy * 2.0f / static_cast<float>(render_h);
-        mvp.jitter_proj[2] = p00;
-        mvp.jitter_proj[3] = p11;
-        mvp.slots[0] = rt.depth.bindless_slot;
-        mvp.slots[1] = render_w;
-        mvp.slots[2] = render_h;
-
-        bool valid_mv = false;
-        if (native_reprojecting_) {
-            reset_history = reset_history || !native_prev_from_curr_;
-            if (!reset_history) {
-                const auto &prev_from_curr = *native_prev_from_curr_;
-                mvp.row0[0] = prev_from_curr[0]; mvp.row0[1] = prev_from_curr[4]; mvp.row0[2] = prev_from_curr[8];  mvp.row0[3] = prev_from_curr[12];
-                mvp.row1[0] = prev_from_curr[1]; mvp.row1[1] = prev_from_curr[5]; mvp.row1[2] = prev_from_curr[9];  mvp.row1[3] = prev_from_curr[13];
-                mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
-                valid_mv = true;
-                auto &obj_motion = scratch().obj_motion;
-                if (fsr_obj_motion_slot_ != 0u && obj_motion.bindless_slot == fsr_obj_motion_slot_) {
-                    transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                    mvp.obj_slots[0] = fsr_obj_motion_slot_;
-                }
-            }
-        } else if (!reset_history) {
-            const float dt_phase = (scene_phase > 0.0f)
-                                       ? (fsr_prev_phase_ - scene_phase)
-                                       : -(1.0f - fsr_prev_phase_);
-            const interpolation::RigidMotion &cm =
-                (scene_phase <= 0.0f && has_prev_cam_ && prev_cam_motion_.valid) ? prev_cam_motion_ : last_cam_motion_;
-            if (cm.valid) {
-                const interpolation::Matrix prev_from_curr = interpolation::rigid_at(cm, dt_phase);
-                mvp.row0[0] = prev_from_curr[0]; mvp.row0[1] = prev_from_curr[4]; mvp.row0[2] = prev_from_curr[8];  mvp.row0[3] = prev_from_curr[12];
-                mvp.row1[0] = prev_from_curr[1]; mvp.row1[1] = prev_from_curr[5]; mvp.row1[2] = prev_from_curr[9];  mvp.row1[3] = prev_from_curr[13];
-                mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
-                valid_mv = true;
-            }
-        }
-        mvp.slots[3] = valid_mv ? 1u : 0u;
-
-        if (!upscaler_.dispatch_motion_vectors(recording_cmd(), ctx_, descriptors_.set(), mvp, mv_slice.ptr, mv_slice.address)) {
-            return false;
-        }
-
-        transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_GENERAL,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-
-        const float fov_y = 2.0f * std::atan(1.0f / std::max(std::fabs(p11), 0.1f));
-        const float a_p = pr[10];
-        const float b_p = pr[14];
-        float z_near = 1.0f, z_far = 10000.0f;
-        if (std::fabs(a_p - 1.0f) > 1e-4f && std::fabs(a_p + 1.0f) > 1e-4f && std::fabs(b_p) > 1e-4f) {
-            const float n_cand = std::fabs(b_p / (a_p - 1.0f));
-            const float f_cand = std::fabs(b_p / (a_p + 1.0f));
-            if (n_cand > 0.01f && f_cand > n_cand + 1.0f && f_cand < 1e7f) {
-                z_near = n_cand;
-                z_far = f_cand;
-            }
-        }
-        float sub_ms = (pacer_.fps_limit() > 0) ? (1000.0f / static_cast<float>(pacer_.fps_limit())) : 8.333f;
-        if (native_reprojecting_) {
-            // Native frames arrive at a variable rate: give FSR the measured interval.
-            const auto now = std::chrono::steady_clock::now();
-            if (!reset_history && native_fsr_last_ != std::chrono::steady_clock::time_point{})
-                sub_ms = std::clamp(std::chrono::duration<float, std::milli>(now - native_fsr_last_).count(), 1.0f, 50.0f);
-            native_fsr_last_ = now;
-        }
-
-        vk::UpscalerDispatchInput uin{};
-        uin.cmd = recording_cmd();
-        uin.color = rt.color.image;
-        uin.color_format = VK_FORMAT_R8G8B8A8_UNORM;
-        uin.depth = rt.depth.image;
-        uin.depth_format = VK_FORMAT_D32_SFLOAT;
-        uin.motion_vectors = upscaler_.mv_image();
-        uin.motion_format = VK_FORMAT_R16G16_SFLOAT;
-        uin.reactive = upscaler_.reactive_image(); // 0 everywhere unless the native pass wrote object motion
-        uin.output = fsr_out_color_.image;
-        uin.output_format = VK_FORMAT_R8G8B8A8_UNORM;
-        uin.render_w = render_w;
-        uin.render_h = render_h;
-        uin.display_w = disp_w;
-        uin.display_h = disp_h;
-        uin.jitter_x = jx;
-        uin.jitter_y = jy;
-        uin.mv_scale_x = static_cast<float>(render_w);
-        uin.mv_scale_y = static_cast<float>(render_h);
-        uin.frame_time_ms = sub_ms;
-        uin.camera_near = z_near;
-        uin.camera_far = z_far;
-        uin.camera_fov_y_rad = fov_y;
-        uin.sharpness = upscaler_.sharpness();
-        uin.enable_sharpening = upscaler_.sharpness() > 0.01f;
-        uin.reset = reset_history;
-
-        if (!upscaler_.dispatch(uin)) return false;
-        fsr_out_color_.layout = VK_IMAGE_LAYOUT_GENERAL;
-        return true;
-    }
-
-void VkBackend::prepare_interp_draws(const InterpSnapshot &older_scene) {
-    const std::size_t ndraws = older_scene.summaries.size();
-    prepared_draws_.resize(ndraws);
-    const bool new_buf_ok = raw_new_slot_ >= 0 && raw_ring_[raw_new_slot_].buf != VK_NULL_HANDLE &&
-                            raw_ring_[raw_new_slot_].cap >= blend_newer_.raw_verts.size() * sizeof(vk::RawGpuVertex);
-
-    // Count skinned draw occurrences per key_hash (low 16 bits = older frame, high 16 bits = newer frame)
-    // so unique skinned entities (boss monsters, hunter, weapons) get a generous deformation limit for
-    // fast animations while instanced herds keep a tighter guard against cross-instance stretching.
-    interp_key_counts_.clear();
-    if (new_buf_ok) {
-        for (const auto &s : older_scene.summaries) {
-            if (s.skinned) interp_key_counts_[s.key_hash] += 1u;
-        }
-        for (const auto &s : blend_newer_.summaries) {
-            if (s.skinned) interp_key_counts_[s.key_hash] += 0x10000u;
-        }
-    }
-    constexpr float kMaxDeformUnique = 600.0f;
-    std::uint32_t unique_deform_bits = 0;
-    std::uint32_t shared_deform_bits = 0;
-    std::memcpy(&unique_deform_bits, &kMaxDeformUnique, sizeof(float));
-    std::memcpy(&shared_deform_bits, &kMaxDeformShared, sizeof(float));
-
-    for (std::size_t i = 0; i < ndraws; ++i) {
-        PreparedDraw &pd = prepared_draws_[i];
-        const std::uint32_t old_cnt = (i < older_scene.draw_raw_count.size()) ? older_scene.draw_raw_count[i] : 0u;
-        if (old_cnt == 0u) {
-            pd.active = false;
-            continue;
-        }
-        pd.active = true;
-        const auto &older = older_scene.summaries[i];
-        pd.eye_old = interpolation::multiply(older.view, older.world);
-        pd.has_inv_world_old = interpolation::affine_inverse(older.world, pd.inv_world_old);
-        pd.old_start = (i < older_scene.draw_raw_start.size()) ? older_scene.draw_raw_start[i] : 0u;
-        pd.new_start = 0u;
-        pd.max_deform_bits = shared_deform_bits;
-        pd.has_rigid = false;
-        pd.follow_cam = false;
-        pd.has_vertex_pair = false;
-        pd.proj_differs = false;
-
-        const std::int32_t partner = (i < last_matching_.newer_of.size())
-            ? last_matching_.newer_of[i] : interpolation::Matching::kNoPartner;
-        pd.has_partner = (partner >= 0 && static_cast<std::size_t>(partner) < blend_newer_.summaries.size());
-        if (pd.has_partner) {
-            const std::size_t pi = static_cast<std::size_t>(partner);
-            pd.partner = pi;
-            const auto &newer = blend_newer_.summaries[pi];
-            pd.eye_new = interpolation::multiply(newer.view, newer.world);
-            pd.has_rigid = interpolation::rigid_between(pd.eye_old, pd.eye_new, pd.rm);
-            pd.proj_differs = (older.projection != newer.projection);
-            if (older.skinned && new_buf_ok) {
-                const std::uint32_t new_cnt = (pi < blend_newer_.draw_raw_count.size()) ? blend_newer_.draw_raw_count[pi] : 0u;
-                const std::uint32_t cand_new_start = (pi < blend_newer_.draw_raw_start.size()) ? blend_newer_.draw_raw_start[pi] : 0u;
-                if (old_cnt == new_cnt &&
-                    static_cast<std::size_t>(cand_new_start) + new_cnt <= blend_newer_.raw_verts.size() &&
-                    interpolation::affine_inverse(newer.world, pd.inv_world_new)) {
-                    pd.new_start = cand_new_start;
-                    pd.has_vertex_pair = true;
-                    const auto kc = interp_key_counts_.find(older.key_hash);
-                    pd.max_deform_bits = (kc != interp_key_counts_.end() && kc->second == 0x00010001u)
-                                             ? unique_deform_bits
-                                             : shared_deform_bits;
-                }
-            }
-        } else if (older.eligible && last_cam_motion_.valid) {
-            pd.follow_cam = true;
-        }
-    }
+void VkBackend::fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_t render_w, std::uint32_t render_h,
+                                       float jx, float jy) const {
+    // Unprojected with this native frame's projection and projected into the previous frame with that one's, so a
+    // zoom is motion too.
+    const auto scale = [](float v, float fallback) { return std::fabs(v) > 1e-5f ? v : fallback; };
+    const auto &pr = native_proj_, &pp = native_prev_proj_;
+    mvp.proj_info[0] = 1.0f / scale(pr[0], 1.35f);
+    mvp.proj_info[1] = 1.0f / scale(pr[5], 2.40f);
+    mvp.proj_info[2] = pr[10];
+    mvp.proj_info[3] = pr[14];
+    mvp.vz_and_size[0] = last_light_in_.vz_scale;
+    mvp.vz_and_size[1] = last_light_in_.vz_center;
+    mvp.vz_and_size[2] = static_cast<float>(render_w);
+    mvp.vz_and_size[3] = static_cast<float>(render_h);
+    mvp.jitter_proj[0] = jx * 2.0f / static_cast<float>(render_w);
+    mvp.jitter_proj[1] = jy * 2.0f / static_cast<float>(render_h);
+    mvp.jitter_proj[2] = scale(pp[0], 1.35f);
+    mvp.jitter_proj[3] = scale(pp[5], 2.40f);
 }
 
-bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRenderSample *native) {
+bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
+                                     std::uint32_t disp_w, std::uint32_t disp_h, float jx, float jy,
+                                     bool reset_history) {
+    if (!upscaler_.ensure_context(ctx_, recording_cmd(), render_w, render_h, disp_w, disp_h)) return false;
+
+    if (fsr_out_color_.image == VK_NULL_HANDLE || fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
+        retire_image(fsr_out_color_);
+        retire_image(fsr_out_depth_);
+        if (!fsr_out_color_.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_STORAGE_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT) ||
+            !fsr_out_depth_.create(ctx_, nullptr, disp_w, disp_h, VK_FORMAT_D32_SFLOAT,
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            return false;
+        }
+    }
+
+    FrameSlice &f = recording_frame();
+    transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    auto mv_slice = f.params.allocate(sizeof(vk::MotionVectorParams), 16);
+    if (!mv_slice.ptr) return false;
+
+    const auto &pr = native_proj_;
+    const float p11 = std::fabs(pr[5]) > 1e-5f ? pr[5] : 2.40f;
+    vk::MotionVectorParams mvp{};
+    fill_motion_projection(mvp, render_w, render_h, jx, jy);
+    mvp.slots[0] = rt.depth.bindless_slot;
+    mvp.slots[1] = render_w;
+    mvp.slots[2] = render_h;
+
+    // Reprojected with the camera change since the previous native frame; none resets the history.
+    bool valid_mv = false;
+    {
+        reset_history = reset_history || !native_prev_from_curr_;
+        if (!reset_history) {
+            const auto &prev_from_curr = *native_prev_from_curr_;
+            mvp.row0[0] = prev_from_curr[0]; mvp.row0[1] = prev_from_curr[4]; mvp.row0[2] = prev_from_curr[8];  mvp.row0[3] = prev_from_curr[12];
+            mvp.row1[0] = prev_from_curr[1]; mvp.row1[1] = prev_from_curr[5]; mvp.row1[2] = prev_from_curr[9];  mvp.row1[3] = prev_from_curr[13];
+            mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
+            valid_mv = true;
+            auto &obj_motion = scratch().obj_motion;
+            if (fsr_obj_motion_slot_ != 0u && obj_motion.bindless_slot == fsr_obj_motion_slot_) {
+                transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                mvp.obj_slots[0] = fsr_obj_motion_slot_;
+            }
+        }
+    }
+    mvp.slots[3] = valid_mv ? 1u : 0u;
+
+    if (!upscaler_.dispatch_motion_vectors(recording_cmd(), ctx_, descriptors_.set(), mvp, mv_slice.ptr, mv_slice.address)) {
+        return false;
+    }
+
+    transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    const float fov_y = 2.0f * std::atan(1.0f / std::max(std::fabs(p11), 0.1f));
+    const float a_p = pr[10];
+    const float b_p = pr[14];
+    float z_near = 1.0f, z_far = 10000.0f;
+    if (std::fabs(a_p - 1.0f) > 1e-4f && std::fabs(a_p + 1.0f) > 1e-4f && std::fabs(b_p) > 1e-4f) {
+        const float n_cand = std::fabs(b_p / (a_p - 1.0f));
+        const float f_cand = std::fabs(b_p / (a_p + 1.0f));
+        if (n_cand > 0.01f && f_cand > n_cand + 1.0f && f_cand < 1e7f) {
+            z_near = n_cand;
+            z_far = f_cand;
+        }
+    }
+    // Native frames arrive at a variable rate: give FSR the measured interval.
+    float sub_ms = (pacer_.fps_limit() > 0) ? (1000.0f / static_cast<float>(pacer_.fps_limit())) : 8.333f;
+    const auto now = std::chrono::steady_clock::now();
+    if (!reset_history && native_fsr_last_ != std::chrono::steady_clock::time_point{})
+        sub_ms = std::clamp(std::chrono::duration<float, std::milli>(now - native_fsr_last_).count(), 1.0f, 50.0f);
+    native_fsr_last_ = now;
+
+    vk::UpscalerDispatchInput uin{};
+    uin.cmd = recording_cmd();
+    uin.color = rt.color.image;
+    uin.color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    uin.depth = rt.depth.image;
+    uin.depth_format = VK_FORMAT_D32_SFLOAT;
+    uin.motion_vectors = upscaler_.mv_image();
+    uin.motion_format = VK_FORMAT_R16G16_SFLOAT;
+    uin.reactive = upscaler_.reactive_image(); // 0 everywhere unless the native pass wrote object motion
+    uin.output = fsr_out_color_.image;
+    uin.output_format = VK_FORMAT_R8G8B8A8_UNORM;
+    uin.render_w = render_w;
+    uin.render_h = render_h;
+    uin.display_w = disp_w;
+    uin.display_h = disp_h;
+    uin.jitter_x = jx;
+    uin.jitter_y = jy;
+    uin.mv_scale_x = static_cast<float>(render_w);
+    uin.mv_scale_y = static_cast<float>(render_h);
+    uin.frame_time_ms = sub_ms;
+    uin.camera_near = z_near;
+    uin.camera_far = z_far;
+    uin.camera_fov_y_rad = fov_y;
+    uin.sharpness = upscaler_.sharpness();
+    uin.enable_sharpening = upscaler_.sharpness() > 0.01f;
+    uin.reset = reset_history;
+
+    if (!upscaler_.dispatch(uin)) return false;
+    fsr_out_color_.layout = VK_IMAGE_LAYOUT_GENERAL;
+    return true;
+}
+
+bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     auto &sun_shadows = active_sun_shadows();
     auto &rt_shadows = active_rt_shadows();
     const bool isolated_sun = &sun_shadows == &native_shadows_.sun;
     const bool isolated_rt = &rt_shadows == &native_shadows_.rt;
     auto &images = scratch();
     const auto now = std::chrono::steady_clock::now();
-    const auto *camera_delta = native ? &native->camera_delta : nullptr;
     const int placement_slot = effect_slot_ & 1;
     if (test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
         (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_)) {
         ++pace_stall_skips_;
         return false;
     }
-    if (graphics_failed_ || now < present_retry_ || submitted_image_ ||
-        (non_blocking && !gpu_frame_slot_ready(true, placement_slot))) {
+    if (graphics_failed_ || now < present_retry_ || (submitted_image_ && !fg_render_ahead()) || fg_backlogged() ||
+        !gpu_frame_slot_ready(true, placement_slot)) {
         return false;
     }
     struct OptionalSubmission {
@@ -4165,28 +4098,24 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     } submission{optional_submission_, ctx_.graphics_timeline_value};
     if (prof_.enabled) ++prof_.interp_calls;
     ScopedTimer prof_scope(prof_.enabled, prof_.interp_ns);
-    auto *old_raw = camera_delta && recording_on_native_worker_ ? &native_raw_
+    auto *old_raw = recording_on_native_worker_ ? &native_raw_
                   : raw_old_slot_ >= 0 ? &raw_ring_[raw_old_slot_] : nullptr;
-    if ((!interp_can_blend_ && !camera_delta) || blend_older_.raw_verts.empty() ||
-        !old_raw || old_raw->buf == VK_NULL_HANDLE) {
-        // Cut / 2D / movie screen: present latest rendered frame at target cadence so pacing stays smooth.
-        if (last_shown_slot_ != 0) {
-            const bool presented = show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1],
-                                                     last_shown_linear_, {SampleKind::Repeat, last_shown_scene_},
-                                                     non_blocking, 1.0f);
-            return presented;
-        }
+    if (blend_older_.raw_verts.empty() || !old_raw || old_raw->buf == VK_NULL_HANDLE) {
+        // No retained scene to draw: show the latest rendered frame again.
+        if (last_shown_slot_ != 0)
+            return show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
+                                     {SampleKind::Repeat, last_shown_scene_}, true, 1.0f);
         return false;
     }
     SnapRawBuf &cur_old_buf = *old_raw;
-    SnapRawBuf *cur_new_buf_ptr = (raw_new_slot_ >= 0) ? &raw_ring_[raw_new_slot_] : nullptr;
+    SnapRawBuf *cur_new_buf_ptr = nullptr;
     // Native objects are drawn back from the newest scene toward their previous-scene partners by this weight.
-    const float native_back = camera_delta && recording_on_native_worker_ && native_pair_scene_ != 0u &&
+    const float native_back = recording_on_native_worker_ && native_pair_scene_ != 0u &&
                                       native_pair_scene_ == native_raw_prev_scene_ &&
                                       native_raw_prev_.buf != VK_NULL_HANDLE
                                   ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
     if (native_back > 0.0f) cur_new_buf_ptr = &native_raw_prev_;
-    if (camera_delta) native_back_ = native_back;
+    native_back_ = native_back;
     const FrameClocks clocks = pacer_.clocks_at(now, false, phase);
     struct AnimPhaseScope {
         float &dst_phase;
@@ -4197,13 +4126,13 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         std::uint64_t previous_sequence;
         bool previous_native;
         AnimPhaseScope(float &dp, float &dt, std::uint64_t &dr, bool &dn, const FrameClocks &clock,
-                       const NativeRenderSample *native)
+                       const NativeRenderSample &native)
             : dst_phase(dp), dst_vtime(dt), dst_rseq(dr), dst_native(dn),
               previous_phase(dp), previous_time(dt), previous_sequence(dr), previous_native(dn) {
             dst_phase = clock.phase;
-            dst_vtime = static_cast<float>(native ? native->visual_time_sec : clock.visual_time_sec);
+            dst_vtime = static_cast<float>(native.visual_time_sec);
             dst_rseq = clock.render_seq_id;
-            dst_native = native != nullptr;
+            dst_native = true;
         }
         ~AnimPhaseScope() {
             dst_phase = previous_phase;
@@ -4217,7 +4146,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     ensure_recording();
     end_render_pass();
 
-    const bool time_gpu = camera_delta && recording_on_native_worker_ && native_gpu_queries_;
+    const bool time_gpu = recording_on_native_worker_ && native_gpu_queries_;
     const bool time_passes = time_gpu && native_pass_timing_;
     const auto mark_pass = [&](NativeGpuTimestamp mark) {
         if (time_passes)
@@ -4240,22 +4169,25 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         }
     }
 
-    native_reprojecting_ = native != nullptr;
     native_prev_from_curr_.reset();
-    if (native) {
+    {
         interpolation::Matrix inverse_view;
-        if (native_history_valid_ && interpolation::affine_inverse(native->sampled_view, inverse_view)) {
+        if (native_history_valid_ && interpolation::affine_inverse(native.sampled_view, inverse_view)) {
             const auto prev_from_curr = interpolation::multiply(native_history_view_, inverse_view);
             const interpolation::CutThresholds cut{};
-            const auto angle = interpolation::rotation_angle_degrees(native_history_view_, native->sampled_view);
+            const auto angle = interpolation::rotation_angle_degrees(native_history_view_, native.sampled_view);
             const auto distance = std::hypot(prev_from_curr[12], prev_from_curr[13], prev_from_curr[14]);
             if (angle <= cut.max_camera_angle_degrees && distance <= cut.max_camera_distance)
                 native_prev_from_curr_ = prev_from_curr;
         }
-        native_history_view_ = native->sampled_view;
+        // A zoom changes the projection between native frames: the camera draws use the sampled one.
+        std::array<float, 16> frame_proj{};
+        if (native.current_projection) frame_proj = native.sampled_projection;
+        else std::copy_n(blend_older_.light_in.proj, 16, frame_proj.begin());
+        native_prev_proj_ = native_history_valid_ ? native_proj_ : frame_proj;
+        native_proj_ = frame_proj;
+        native_history_view_ = native.sampled_view;
         native_history_valid_ = true;
-    } else {
-        native_history_valid_ = false;
     }
 
     const bool use_fsr = upscaler_.active() &&
@@ -4304,7 +4236,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
 
     // FSR object motion: how much further back toward the previous scene the last native frame drew the paired
     // objects. Frames of one scene differ by their phases; the next scene adds one whole step.
-    const bool want_obj_motion = native && use_fsr && native_prev_from_curr_.has_value();
+    const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();
     float obj_motion_dphase = 0.0f;
     if (want_obj_motion && native_back > 0.0f && native_motion_paired_) {
         const std::uint64_t scenes = blend_older_.scene - native_motion_scene_;
@@ -4313,7 +4245,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     }
     native_motion_scene_ = blend_older_.scene;
     native_motion_phase_ = phase;
-    native_motion_paired_ = native && native_back > 0.0f;
+    native_motion_paired_ = native_back > 0.0f;
 
     float fsr_jx = 0.0f, fsr_jy = 0.0f;
     if (use_fsr) {
@@ -4329,47 +4261,21 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         active_lod_bias_ = 0.0f;
     }
 
-    // Velocity-matched cubic Hermite phase smoothing (zero extra frame latency):
-    // Applied uniformly to the entire scene (characters + terrain) so skinned models never desync from the ground.
-    float scene_phase = camera_delta ? 0.0f : phase;
-    if (!camera_delta && has_prev_cam_ && last_cam_motion_.valid && prev_cam_motion_.valid && phase > 0.0f && phase < 1.0f) {
-        const float a_curr = last_cam_motion_.angle;
-        const float a_prev = prev_cam_motion_.angle;
-        if (a_curr > 0.01f && a_prev > 0.01f) {
-            const float ratio = std::clamp(a_prev / a_curr, 0.7f, 1.3f);
-            const float m0 = 0.5f * (ratio + 1.0f);
-            const float t = phase;
-            const float t2 = t * t;
-            const float t3 = t2 * t;
-            scene_phase = std::clamp((t3 - 2.0f * t2 + t) * m0 + (-2.0f * t3 + 3.0f * t2) + (t3 - t2), 0.0f, 1.0f);
-        }
-    }
-
     // 1. Build per-draw interpolated DrawTransform array from precomputed per-frame invariants.
     FrameSlice &f = recording_frame();
     const std::size_t ndraws = blend_older_.summaries.size();
-    const bool time_draw_cpu = native_draw_cpu_trace_ && native && recording_on_native_worker_;
-    const bool time_placement = time_draw_cpu || (native && frame_trace_);
+    const bool time_draw_cpu = native_draw_cpu_trace_ && recording_on_native_worker_;
+    const bool time_placement = time_draw_cpu || frame_trace_;
     const auto placement_start = time_placement ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
     const auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
     if (!tslice.ptr) {
         if (prof_.enabled) ++prof_.repeated_transform_frames;
-        if (camera_delta) {
-            submit_recorded_without_present();
-            return false;
-        }
-        const bool presented = show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1],
-                                                 last_shown_linear_, {SampleKind::Repeat, last_shown_scene_},
-                                                 non_blocking, 1.0f);
-        return presented;
+        submit_recorded_without_present();
+        return false;
     }
     auto *transforms = reinterpret_cast<vk::DrawTransform *>(tslice.ptr);
-    const bool zero_phase = (scene_phase <= 0.0f);
-    const bool has_cam_rt = camera_delta || (!zero_phase && last_cam_motion_.valid);
-    const interpolation::Matrix cam_rt =
-        camera_delta ? *camera_delta
-                     : (has_cam_rt ? interpolation::rigid_at(last_cam_motion_, scene_phase) : interpolation::identity());
+    const interpolation::Matrix &cam_rt = native.camera_delta;
     bool has_cached_cam_view = false;
     interpolation::Matrix cached_cam_view{};
     interpolation::Matrix cached_cam_product{};
@@ -4416,108 +4322,53 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         interpolation::Matrix used_world_to_eye = older.view;
         interpolation::Matrix used_world_to_eye_new = older.view;
         bool used_has_new = false;
-        if (zero_phase) {
-            const bool use_camera = camera_delta && older.eligible;
-            if (use_camera) {
-                cache_camera_view(older.view);
-                used_world_to_eye = cached_cam_product;
-            }
-            const bool blend_object = use_camera && native_back > 0.0f && pd.has_partner;
-            tr.pair_info[2] = 0u;
-            if (blend_object && pd.has_vertex_pair) {
-                used_world_to_eye_new = interpolation::multiply(cam_rt, pd.prev_view);
-                used_has_new = true;
-                pack_3x4(used_world_to_eye, tr.mv_old);
-                pack_3x4(used_world_to_eye_new, tr.mv_new);
-                tr.pair_info[2] = 1u;
-            } else if (blend_object && (pd.has_rigid || pd.has_inv_world_old)) {
-                const auto object = pd.has_rigid
-                    ? interpolation::multiply(interpolation::rigid_at(pd.rm, native_back), older.view)
-                    : interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, native_back),
-                                              pd.inv_world_old);
-                used_world_to_eye = interpolation::multiply(cam_rt, object);
-                pack_3x4(used_world_to_eye, tr.mv_old);
-                pack_3x4(used_world_to_eye, tr.mv_new);
-                interpolation::Matrix eye_to_world{};
-                if (obj_motion_dphase > 0.0f && interpolation::affine_inverse(used_world_to_eye, eye_to_world)) {
-                    // The same object one frame earlier, under the current camera.
-                    const float back_prev = native_back + obj_motion_dphase;
-                    const auto object_prev = pd.has_rigid
-                        ? interpolation::multiply(interpolation::rigid_at(pd.rm, back_prev), older.view)
-                        : interpolation::multiply(
-                              interpolation::blend_affine(pd.eye_old, pd.eye_new, std::min(back_prev, 1.0f)),
-                              pd.inv_world_old);
-                    pack_3x4(interpolation::multiply(interpolation::multiply(cam_rt, object_prev), eye_to_world),
-                             tr.mv_prev);
-                }
-            } else if (use_camera) {
-                copy_camera_view(tr);
-            } else {
-                pack_3x4(used_world_to_eye, tr.mv_old);
-                pack_3x4(used_world_to_eye, tr.mv_new);
-            }
-            const bool zoomed = use_camera && native && native->current_projection &&
-                std::equal(older.projection.begin(), older.projection.end(), native->current_projection->begin(),
-                           [](float a, float b) { return std::fabs(a - b) <= 0.0001f * std::max(1.0f, std::fabs(b)); });
-            std::copy_n(zoomed ? native->sampled_projection.data() : older.projection.data(), 16, tr.proj);
-            tr.pair_info[0] = pd.old_start;
-            tr.pair_info[1] = pd.new_start;
-            tr.pair_info[3] = pd.max_deform_bits;
-        } else {
-            if (pd.has_partner && pd.has_rigid) {
-                // Algebraically: (R(t) * view * world) * inv(world) == R(t) * view (avoids a 4x4 multiply).
-                const interpolation::Matrix r_t = interpolation::rigid_at(pd.rm, scene_phase);
-                used_world_to_eye =
-                    pd.has_inv_world_old ? interpolation::multiply(r_t, older.view) : older.view;
-                pack_3x4(used_world_to_eye, tr.mv_old);
-                if (pd.has_vertex_pair) {
-                    const interpolation::Matrix eye_blend = interpolation::multiply(r_t, pd.eye_old);
-                    used_world_to_eye_new = interpolation::multiply(eye_blend, pd.inv_world_new);
-                    used_has_new = true;
-                    pack_3x4(used_world_to_eye_new, tr.mv_new);
-                } else {
-                    pack_3x4(used_world_to_eye, tr.mv_new);
-                }
-            } else if (!pd.has_partner && pd.follow_cam && has_cam_rt && pd.has_inv_world_old) {
-                cache_camera_view(older.view);
-                used_world_to_eye = cached_cam_product;
-                copy_camera_view(tr);
-            } else {
-                interpolation::Matrix eye_blend = pd.eye_old;
-                if (pd.has_partner) {
-                    if (last_cam_motion_.valid) {
-                        eye_blend = interpolation::blend_eye(pd.eye_old, pd.eye_new, last_cam_motion_, scene_phase);
-                    } else {
-                        eye_blend = interpolation::blend_affine(pd.eye_old, pd.eye_new, scene_phase);
-                    }
-                } else if (pd.follow_cam) {
-                    eye_blend = interpolation::multiply(cam_rt, pd.eye_old);
-                }
-
-                used_world_to_eye =
-                    pd.has_inv_world_old ? interpolation::multiply(eye_blend, pd.inv_world_old) : older.view;
-                pack_3x4(used_world_to_eye, tr.mv_old);
-
-                if (pd.has_vertex_pair) {
-                    used_world_to_eye_new = interpolation::multiply(eye_blend, pd.inv_world_new);
-                    used_has_new = true;
-                    pack_3x4(used_world_to_eye_new, tr.mv_new);
-                } else {
-                    pack_3x4(used_world_to_eye, tr.mv_new);
-                }
-            }
-
-            if (pd.proj_differs) {
-                const auto proj_blend = interpolation::blend_linear(older.projection, blend_newer_.summaries[pd.partner].projection, scene_phase);
-                std::copy_n(proj_blend.data(), 16, tr.proj);
-            } else {
-                std::copy_n(older.projection.data(), 16, tr.proj);
-            }
-            tr.pair_info[0] = pd.old_start;
-            tr.pair_info[1] = pd.new_start;
-            tr.pair_info[2] = pd.has_vertex_pair ? 1u : 0u;
-            tr.pair_info[3] = pd.max_deform_bits;
+        const bool use_camera = older.eligible;
+        if (use_camera) {
+            cache_camera_view(older.view);
+            used_world_to_eye = cached_cam_product;
         }
+        const bool blend_object = use_camera && native_back > 0.0f && pd.has_partner;
+        tr.pair_info[2] = 0u;
+        if (blend_object && pd.has_vertex_pair) {
+            used_world_to_eye_new = interpolation::multiply(cam_rt, pd.prev_view);
+            used_has_new = true;
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye_new, tr.mv_new);
+            tr.pair_info[2] = 1u;
+        } else if (blend_object && (pd.has_rigid || pd.has_inv_world_old)) {
+            const auto object = pd.has_rigid
+                ? interpolation::multiply(interpolation::rigid_at(pd.rm, native_back), older.view)
+                : interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, native_back),
+                                          pd.inv_world_old);
+            used_world_to_eye = interpolation::multiply(cam_rt, object);
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye, tr.mv_new);
+            interpolation::Matrix eye_to_world{};
+            if (obj_motion_dphase > 0.0f && interpolation::affine_inverse(used_world_to_eye, eye_to_world)) {
+                // The same object one frame earlier, under the current camera.
+                const float back_prev = native_back + obj_motion_dphase;
+                const auto object_prev = pd.has_rigid
+                    ? interpolation::multiply(interpolation::rigid_at(pd.rm, back_prev), older.view)
+                    : interpolation::multiply(
+                          interpolation::blend_affine(pd.eye_old, pd.eye_new, std::min(back_prev, 1.0f)),
+                          pd.inv_world_old);
+                pack_3x4(interpolation::multiply(interpolation::multiply(cam_rt, object_prev), eye_to_world),
+                         tr.mv_prev);
+            }
+        } else if (use_camera) {
+            copy_camera_view(tr);
+        } else {
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye, tr.mv_new);
+        }
+        const bool zoomed = use_camera && native.current_projection &&
+            std::equal(older.projection.begin(), older.projection.end(), native.current_projection->begin(),
+                       [](float a, float b) { return std::fabs(a - b) <= 0.0001f * std::max(1.0f, std::fabs(b)); });
+        std::copy_n(zoomed ? native.sampled_projection.data() : older.projection.data(), 16, tr.proj);
+        tr.pair_info[0] = pd.old_start;
+        tr.pair_info[1] = pd.new_start;
+        tr.pair_info[3] = pd.max_deform_bits;
+
 
         // Cache dynamic RT draw transforms in CPU RAM (NEVER read back from write-combined GPU `transforms`!).
         if (collect_rt_dyn && i < rt_flags.size() && (rt_flags[i] & 3u) == 3u) {
@@ -4536,10 +4387,9 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
             }
             // A native camera delta can add translation to a skybox or an
             // already camera-relative draw. Test its original view instead.
-            const auto &camera_basis = native ? older.view : used_world_to_eye;
-            const float tx = camera_basis[12];
-            const float ty = camera_basis[13];
-            const float tz = camera_basis[14];
+            const float tx = older.view[12];
+            const float ty = older.view[13];
+            const float tz = older.view[14];
             const bool has_cam_pos = (tx * tx + ty * ty + tz * tz) > 1.0f;
             if (has_cam_pos && (!has_exact_terrain_view || vc > exact_terrain_vcount)) {
                 has_exact_terrain_view = true;
@@ -4555,7 +4405,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
 
     const auto placement_elapsed = time_placement ? std::chrono::steady_clock::now() - placement_start
                                                  : std::chrono::steady_clock::duration{};
-    if (native && frame_trace_) {
+    if (frame_trace_) {
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(placement_elapsed);
         std::fprintf(stderr, "[vk][native-placement] scene=%llu slot=%u finalize_us=%lld\n",
                      static_cast<unsigned long long>(blend_older_.scene), native_frame_slot_,
@@ -4568,7 +4418,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
     interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.addr, new_addr, tslice.address, raw_count,
-                                    native_back > 0.0f ? native_back : scene_phase, want_obj_motion,
+                                    native_back, want_obj_motion,
                                     obj_motion_dphase);
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
@@ -4587,20 +4437,13 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     // IMPORTANT: Use the EXACT interpolated terrain `world->eye` matrix & projection captured from the
     // `place_v2.comp` transform loop above so RT world-position reconstruction matches `interp_rt_.depth`
     // identically on every single subframe (0.00 / 0.25 / 0.50 / 0.75) — zero 30 Hz shadow oscillation!
-    const bool have_interp_view = has_exact_terrain_view || native || blend_older_.has_view_mat;
-    const interpolation::Matrix interp_view =
-        has_exact_terrain_view
-            ? exact_terrain_view
-            : native ? native->sampled_view
-            : ((blend_older_.has_view_mat && has_cam_rt) ? interpolation::multiply(cam_rt, blend_older_.view_mat)
-                                                         : blend_older_.view_mat);
+    const interpolation::Matrix interp_view = has_exact_terrain_view ? exact_terrain_view : native.sampled_view;
     if (prof_.enabled && want_vk_effect(LiveSettings::kVkEffectFroxelFog) && frame_number_ % 60u == 0u) {
         std::fprintf(stderr,
                      "[vk][fog-view-source] frame=%llu phase=%.3f source=%s terrain_draw=%zu vertices=%u cam_motion=%d\n",
                      static_cast<unsigned long long>(frame_number_), static_cast<double>(phase),
-                     has_exact_terrain_view ? "terrain" : native ? "sampled_camera" :
-                     (have_interp_view ? "snapshot" : "missing"),
-                     exact_terrain_draw, exact_terrain_vcount, static_cast<int>(has_cam_rt));
+                     has_exact_terrain_view ? "terrain" : "sampled_camera",
+                     exact_terrain_draw, exact_terrain_vcount, 1);
     }
     if (trace_fog_draws && largest_scene_count != 0u) {
         const auto log_draw = [&](std::size_t index, const char *role) {
@@ -4618,7 +4461,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         }
     }
     vk::LightingFrameInput interp_light_in = blend_older_.light_in;
-    if (interp_light_in.fog_camera.valid && has_cam_rt) {
+    if (interp_light_in.fog_camera.valid) {
         interp_light_in.fog_camera.world_to_eye =
             interpolation::multiply(cam_rt, interp_light_in.fog_camera.world_to_eye);
     }
@@ -4627,102 +4470,98 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         interp_light_in.vz_scale = exact_terrain_vz_scale;
         interp_light_in.vz_center = exact_terrain_vz_center;
     }
-    if (have_interp_view) {
-        const float *m = interp_view.data();
-        interp_light_in.view_rot[0] = m[0]; interp_light_in.view_rot[1] = m[4]; interp_light_in.view_rot[2] = m[8];
-        interp_light_in.view_rot[3] = m[1]; interp_light_in.view_rot[4] = m[5]; interp_light_in.view_rot[5] = m[9];
-        interp_light_in.view_rot[6] = m[2]; interp_light_in.view_rot[7] = m[6]; interp_light_in.view_rot[8] = m[10];
-        interp_light_in.has_view_rot = true;
-    }
+    const float *m = interp_view.data();
+    interp_light_in.view_rot[0] = m[0]; interp_light_in.view_rot[1] = m[4]; interp_light_in.view_rot[2] = m[8];
+    interp_light_in.view_rot[3] = m[1]; interp_light_in.view_rot[4] = m[5]; interp_light_in.view_rot[5] = m[9];
+    interp_light_in.view_rot[6] = m[2]; interp_light_in.view_rot[7] = m[6]; interp_light_in.view_rot[8] = m[10];
+    interp_light_in.has_view_rot = true;
     mark_pass(kGpuShadowBegin);
-    if (have_interp_view) {
-        const bool update_native_sun = native != nullptr; // the sun shadow map follows every native view
-        if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
-            // Build per-draw interpolated Dynamic BLAS from CPU-cached `interp_dyn_xforms_` (ZERO WC GPU reads!)
-            // in exact lockstep with `place_v2.comp` — includes both skinned characters AND small rigid weapons/props
-            // whether moving or standing still (no shadow pop when stopping!).
-            interp_rt_dyn_verts_.clear();
-            interpolation::Matrix inv_interp_view{interpolation::identity()};
-            const bool have_inv_view = interpolation::affine_inverse(interp_view, inv_interp_view);
-            auto xform_pt = [](const interpolation::Matrix &m, const float p[3]) noexcept -> vk::RtVertex {
-                return {
-                    m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12],
-                    m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13],
-                    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-                };
+    if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
+        // Build per-draw interpolated Dynamic BLAS from CPU-cached `interp_dyn_xforms_` (ZERO WC GPU reads!)
+        // in exact lockstep with `place_v2.comp` — includes both skinned characters AND small rigid weapons/props
+        // whether moving or standing still (no shadow pop when stopping!).
+        interp_rt_dyn_verts_.clear();
+        interpolation::Matrix inv_interp_view{interpolation::identity()};
+        const bool have_inv_view = interpolation::affine_inverse(interp_view, inv_interp_view);
+        auto xform_pt = [](const interpolation::Matrix &m, const float p[3]) noexcept -> vk::RtVertex {
+            return {
+                m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12],
+                m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13],
+                m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
             };
-            const auto &raw_old = blend_older_.raw_verts;
-            // Native frames blend per-vertex pairs back toward the previous scene, as place_v2 does.
-            const bool native_pairs = native && native_prior_ready();
-            const auto &raw_new = native_pairs ? native_pair_prior_raw_ : blend_newer_.raw_verts;
-            const float pair_w = native ? native_back_ : scene_phase;
-            const float inv_p = 1.0f - pair_w;
-            for (const DynRtXform &dx : interp_dyn_xforms_) {
-                const std::size_t i = dx.draw_idx;
-                const PreparedDraw &pd = prepared_draws_[i];
-                const auto &older = blend_older_.summaries[i];
-                const std::uint32_t vcnt = (blend_older_.draw_raw_count[i] / 3u) * 3u;
-                if (vcnt < 3u || static_cast<std::size_t>(pd.old_start) + vcnt > raw_old.size()) continue;
-                // For non-skinned non-identity meshes, keep small rigid props/weapons (< 220 cm extent) ALWAYS
-                // in dyn_blas_ (even when standing still!) and skip large static houses/trees already in zone cache.
-                if (!older.skinned) {
-                    float minx = raw_old[pd.old_start].world_pos[0], maxx = minx;
-                    float miny = raw_old[pd.old_start].world_pos[1], maxy = miny;
-                    float minz = raw_old[pd.old_start].world_pos[2], maxz = minz;
-                    const std::uint32_t step = std::max<std::uint32_t>(1u, vcnt / 16u);
-                    for (std::uint32_t k = step; k < vcnt; k += step) {
-                        const float *wp = raw_old[pd.old_start + k].world_pos;
-                        if (wp[0] < minx) minx = wp[0]; else if (wp[0] > maxx) maxx = wp[0];
-                        if (wp[1] < miny) miny = wp[1]; else if (wp[1] > maxy) maxy = wp[1];
-                        if (wp[2] < minz) minz = wp[2]; else if (wp[2] > maxz) maxz = wp[2];
-                    }
-                    if (std::max({maxx - minx, maxy - miny, maxz - minz}) >= 220.0f) continue;
+        };
+        const auto &raw_old = blend_older_.raw_verts;
+        // Native frames blend per-vertex pairs back toward the previous scene, as place_v2 does.
+        const bool native_pairs = native_prior_ready();
+        const auto &raw_new = native_pairs ? native_pair_prior_raw_ : blend_newer_.raw_verts;
+        const float pair_w = native_back_;
+        const float inv_p = 1.0f - pair_w;
+        for (const DynRtXform &dx : interp_dyn_xforms_) {
+            const std::size_t i = dx.draw_idx;
+            const PreparedDraw &pd = prepared_draws_[i];
+            const auto &older = blend_older_.summaries[i];
+            const std::uint32_t vcnt = (blend_older_.draw_raw_count[i] / 3u) * 3u;
+            if (vcnt < 3u || static_cast<std::size_t>(pd.old_start) + vcnt > raw_old.size()) continue;
+            // For non-skinned non-identity meshes, keep small rigid props/weapons (< 220 cm extent) ALWAYS
+            // in dyn_blas_ (even when standing still!) and skip large static houses/trees already in zone cache.
+            if (!older.skinned) {
+                float minx = raw_old[pd.old_start].world_pos[0], maxx = minx;
+                float miny = raw_old[pd.old_start].world_pos[1], maxy = miny;
+                float minz = raw_old[pd.old_start].world_pos[2], maxz = minz;
+                const std::uint32_t step = std::max<std::uint32_t>(1u, vcnt / 16u);
+                for (std::uint32_t k = step; k < vcnt; k += step) {
+                    const float *wp = raw_old[pd.old_start + k].world_pos;
+                    if (wp[0] < minx) minx = wp[0]; else if (wp[0] > maxx) maxx = wp[0];
+                    if (wp[1] < miny) miny = wp[1]; else if (wp[1] > maxy) maxy = wp[1];
+                    if (wp[2] < minz) minz = wp[2]; else if (wp[2] > maxz) maxz = wp[2];
                 }
-                if (interp_rt_dyn_verts_.size() + vcnt > 150000u) break;
-
-                const interpolation::Matrix m_old =
-                    have_inv_view ? interpolation::multiply(inv_interp_view, dx.mv_old)
-                                  : interpolation::identity();
-                const bool use_pair = (native ? native_pairs : !zero_phase) && dx.has_new &&
-                                      static_cast<std::size_t>(pd.new_start) + vcnt <= raw_new.size();
-                const interpolation::Matrix m_new =
-                    (use_pair && have_inv_view) ? interpolation::multiply(inv_interp_view, dx.mv_new)
-                                                : interpolation::identity();
-                const std::size_t dst_off = interp_rt_dyn_verts_.size();
-                interp_rt_dyn_verts_.resize(dst_off + vcnt);
-                vk::RtVertex *dst = interp_rt_dyn_verts_.data() + dst_off;
-                if (use_pair) {
-                    for (std::uint32_t k = 0u; k < vcnt; ++k) {
-                        const vk::RtVertex p0 = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
-                        const vk::RtVertex p1 = xform_pt(m_new, raw_new[pd.new_start + k].world_pos);
-                        const float ddx = p1.x - p0.x, ddy = p1.y - p0.y, ddz = p1.z - p0.z;
-                        if (ddx * ddx + ddy * ddy + ddz * ddz < 600.0f * 600.0f) {
-                            dst[k] = {p0.x * inv_p + p1.x * pair_w,
-                                      p0.y * inv_p + p1.y * pair_w,
-                                      p0.z * inv_p + p1.z * pair_w};
-                        } else {
-                            dst[k] = p0;
-                        }
-                    }
-                } else {
-                    for (std::uint32_t k = 0u; k < vcnt; ++k)
-                        dst[k] = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
-                }
+                if (std::max({maxx - minx, maxy - miny, maxz - minz}) >= 220.0f) continue;
             }
-            const std::vector<vk::RtVertex> &dyn_ref =
-                !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
-            const bool check_static = isolated_rt ? native_shadows_.rt_scene != blend_older_.scene : phase <= 0.0f;
-            rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
-                                  blend_older_.rt_static_batches, dyn_ref, interp_view.data(), check_static);
-            if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
-            sun_shadows.invalidate();
-            if (isolated_sun) native_shadows_.sun_scene = 0u;
-        } else if (phase <= 0.0f || update_native_sun) {
-            rt_shadows.invalidate();
-            render_sun_shadow_pass(interp_view, interp_light_in, blend_older_.shadow_verts, blend_older_.shadow_batches,
-                                   native);
-            if (isolated_sun) native_shadows_.sun_scene = blend_older_.scene;
+            if (interp_rt_dyn_verts_.size() + vcnt > 150000u) break;
+
+            const interpolation::Matrix m_old =
+                have_inv_view ? interpolation::multiply(inv_interp_view, dx.mv_old)
+                              : interpolation::identity();
+            const bool use_pair = native_pairs && dx.has_new &&
+                                  static_cast<std::size_t>(pd.new_start) + vcnt <= raw_new.size();
+            const interpolation::Matrix m_new =
+                (use_pair && have_inv_view) ? interpolation::multiply(inv_interp_view, dx.mv_new)
+                                            : interpolation::identity();
+            const std::size_t dst_off = interp_rt_dyn_verts_.size();
+            interp_rt_dyn_verts_.resize(dst_off + vcnt);
+            vk::RtVertex *dst = interp_rt_dyn_verts_.data() + dst_off;
+            if (use_pair) {
+                for (std::uint32_t k = 0u; k < vcnt; ++k) {
+                    const vk::RtVertex p0 = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
+                    const vk::RtVertex p1 = xform_pt(m_new, raw_new[pd.new_start + k].world_pos);
+                    const float ddx = p1.x - p0.x, ddy = p1.y - p0.y, ddz = p1.z - p0.z;
+                    if (ddx * ddx + ddy * ddy + ddz * ddz < 600.0f * 600.0f) {
+                        dst[k] = {p0.x * inv_p + p1.x * pair_w,
+                                  p0.y * inv_p + p1.y * pair_w,
+                                  p0.z * inv_p + p1.z * pair_w};
+                    } else {
+                        dst[k] = p0;
+                    }
+                }
+            } else {
+                for (std::uint32_t k = 0u; k < vcnt; ++k)
+                    dst[k] = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
+            }
         }
+        const std::vector<vk::RtVertex> &dyn_ref =
+            !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
+        const bool check_static = isolated_rt ? native_shadows_.rt_scene != blend_older_.scene : phase <= 0.0f;
+        rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
+                              blend_older_.rt_static_batches, dyn_ref, interp_view.data(), check_static);
+        if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
+        sun_shadows.invalidate();
+        if (isolated_sun) native_shadows_.sun_scene = 0u;
+    } else {
+        // The sun shadow map follows every native view.
+        rt_shadows.invalidate();
+        render_sun_shadow_pass(interp_view, interp_light_in, blend_older_.shadow_verts, blend_older_.shadow_batches,
+                               &native);
+        if (isolated_sun) native_shadows_.sun_scene = blend_older_.scene;
     }
 
     const auto cpu_time = [&] {
@@ -4815,6 +4654,18 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
 
     VkDescriptorSet set0 = descriptors_.set();
     vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
+    // Frame generation keeps each real native frame's picture before the HUD, its depth and motion.
+    const bool fg_frame = frame_gen_active();
+    bool interp_upscaled = false;
+    const auto fg_capture_pre_hud = [&] {
+        if (!fg_frame || fg_pre_captured_) return;
+        const std::uint32_t vis_w = std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
+        const std::uint32_t vis_h = std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
+        if (interp_upscaled)
+            fg_capture_pre(fsr_out_color_, interp_rt_.depth, disp_w, disp_h, fsr_render_w, fsr_render_h, fsr_jx, fsr_jy);
+        else
+            fg_capture_pre(interp_rt_.color, interp_rt_.depth, vis_w, vis_h, vis_w, vis_h, 0.0f, 0.0f);
+    };
     VkViewport vp_full = use_fsr
         ? VkViewport{0.0f, 0.0f,
                      static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f,
@@ -4827,7 +4678,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     VkDeviceSize last_vb_off = UINT64_MAX;
     bool interp_saw_3d = false;
     bool interp_lit = false;
-    bool interp_upscaled = false;
     bool interp_depth_snapped = false;
     bool interp_water_snapped = false;
     vk::RingRef interp_water_params{};
@@ -4836,10 +4686,8 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
 
     std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> interp_vlights{};
     std::uint32_t interp_vl_count = 0u;
-    if (have_interp_view) {
-        interp_vl_count = build_view_lights(interp_view, blend_older_.vfx_lights, interp_vlights,
-                                           native ? &blend_older_.scene_lights : nullptr);
-    }
+    interp_vl_count = build_view_lights(interp_view, blend_older_.vfx_lights, interp_vlights,
+                                       &blend_older_.scene_lights);
 
     const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft,
                                          VkDeviceAddress water_params_addr, bool reflection_replay,
@@ -4989,7 +4837,6 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     VkDeviceAddress planar_mirror_addr = 0;
     const auto render_planar_reflection = [&] {
         ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
-        if (!have_interp_view) return;
         // The plane's height comes from the placed water triangles on the GPU (water_plane.comp): what the screen
         // shows, whatever space each draw's vertices were captured in.
         planar_ranges_.clear();
@@ -5112,7 +4959,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         const vk::LightingGpuTiming timing{
             time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE, kGpuTimestampCount};
         apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
-                      have_interp_view ? &interp_view : nullptr, /*force_skip_aa=*/use_fsr, timing);
+                      &interp_view, /*force_skip_aa=*/use_fsr, timing);
         mark_pass(kGpuPostEnd);
     };
     bool timed_water = false;
@@ -5204,7 +5051,7 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                             : static_cast<float>(std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
                         const float elapsed_sec = active_visual_time_sec_;
                         active_lighting().fill_water_frame_params(wp, interp_light_in,
-                                                          have_interp_view ? interp_view.data() : nullptr,
+                                                          interp_view.data(),
                                                           vp_w, vp_h, elapsed_sec,
                                                           images.water_bg_color.bindless_slot, images.water_bg_depth.bindless_slot);
                         if (planar_ready) {
@@ -5235,24 +5082,21 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                     finish_scene_lighting();
                     interp_lit = true;
                     // The killcam snapshot comes from the first lit native frame of each scene.
-                    if (phase <= 0.0f || (native && killcam_native_scene_ != blend_older_.scene)) {
+                    if (killcam_native_scene_ != blend_older_.scene) {
                         capture_clean_3d_snapshot(interp_rt_);
-                        if (native) {
-                            // The game copies its own shown framebuffer for the killcam; match that address.
-                            killcam_native_scene_ = blend_older_.scene;
-                            if (killcam_clean_valid_) killcam_clean_target_ = blend_older_.shown_addr;
-                            killcam_clean_native_ = killcam_clean_valid_;
-                        }
+                        // The game copies its own shown framebuffer for the killcam; match that address.
+                        killcam_native_scene_ = blend_older_.scene;
+                        if (killcam_clean_valid_) killcam_clean_target_ = blend_older_.shown_addr;
+                        killcam_clean_native_ = killcam_clean_valid_;
                     }
                     // The 2D HUD draws into the single RGBA8 target.
                     pass_hdr = false;
                     obj_motion_pass_ = false;
                     ri.colorAttachmentCount = 1u;
                     if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
-                                                        scene_phase, fsr_jx, fsr_jy, fsr_need_reset_)) {
+                                                        fsr_jx, fsr_jy, fsr_need_reset_)) {
                         interp_upscaled = true;
                         fsr_need_reset_ = false;
-                        fsr_prev_phase_ = scene_phase;
                         active_jitter_ndc_[0] = 0.0f;
                         active_jitter_ndc_[1] = 0.0f;
                         active_lod_bias_ = 0.0f;
@@ -5287,6 +5131,18 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
                         depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                         depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                     }
+                    if (fg_frame) {
+                        fg_capture_pre_hud();
+                        // Back to drawing the HUD into the same targets.
+                        auto &hud_color = interp_upscaled ? fsr_out_color_ : interp_rt_.color;
+                        transition_resource(hud_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        if (!interp_upscaled)
+                            transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                    }
                     sync_rendering_attachments(recording_cmd());
                     vkCmdBeginRendering(recording_cmd(), &ri);
                     vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
@@ -5310,21 +5166,17 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
     if (interp_saw_3d && !interp_lit) {
         finish_scene_lighting();
         if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
-                                            scene_phase, fsr_jx, fsr_jy, fsr_need_reset_)) {
+                                            fsr_jx, fsr_jy, fsr_need_reset_)) {
             interp_upscaled = true;
             fsr_need_reset_ = false;
-            fsr_prev_phase_ = scene_phase;
         }
     }
     if (time_gpu)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, kGpuFrameEnd);
-    last_interp_scene_ = blend_older_.scene;
-    if (pace_trace_ && !camera_delta) ++pace_interp_rendered_;
-    const PresentSource source{camera_delta ? SampleKind::NativeCamera : SampleKind::Interpolated,
-                               blend_older_.scene, camera_delta ? 0u : blend_newer_.scene};
+    const PresentSource source{SampleKind::NativeCamera, blend_older_.scene, 0u};
     const auto present_scene = [&](std::uint32_t slot, float uv_x, float uv_y) {
         const auto seq = submit_sequence_;
-        const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, non_blocking, phase);
+        const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, true, phase);
         if (time_draw_cpu && submit_sequence_ != seq) {
             using Us = std::chrono::duration<double, std::micro>;
             std::fprintf(stderr,
@@ -5346,6 +5198,14 @@ bool VkBackend::render_scene_sample(float phase, bool non_blocking, NativeRender
         }
         return presented;
     };
+    if (fg_frame) {
+        // No HUD drawn: the picture before the HUD is the final one.
+        fg_capture_pre_hud();
+        if (fg_pre_captured_) {
+            fg_capture_final(interp_upscaled ? fsr_out_color_ : interp_rt_.color);
+            return fg_present_bundle(blend_older_.scene);
+        }
+    }
     if (interp_upscaled) {
         transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -5403,12 +5263,9 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     }
     auto it = is_vram_addr ? targets_.find(off) : targets_.end();
     bool have_gpu_frame = (it != targets_.end() && it->second.color.image != VK_NULL_HANDLE && it->second.last_draw + 4 >= frame_number_);
-    const bool main_rt_was_skipped = pacer_.decoupled() && interp_can_blend_;
-    const bool defer_shown_copy = have_gpu_frame && main_rt_was_skipped && interp_rt_.color.bindless_slot != 0u &&
-                                  !recording_frame().recording && !gpu_frame_slot_ready();
     if (have_gpu_frame) {
         RenderTarget &rt = it->second;
-        if (frame_had_3d_ && !lit_3d_this_frame_ && !main_rt_was_skipped) {
+        if (frame_had_3d_ && !lit_3d_this_frame_) {
             const bool had_hdr = main_hdr_started_;
             end_render_pass();
             std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
@@ -5418,19 +5275,13 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count);
             lit_3d_this_frame_ = true;
         }
-        if (defer_shown_copy) {
-            // This scene is rendered from the GPU interpolation buffers. Harvest completed copies,
-            // but leave the next periodic VRAM copy for a flip with a free command slot.
-            copy_shown_to_vram(nullptr);
-        } else {
-            if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
-            end_render_pass();
-            copy_shown_to_vram(&rt);
-            if (rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                ensure_recording();
-                transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
+        if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
+        end_render_pass();
+        copy_shown_to_vram(&rt);
+        if (rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            ensure_recording();
+            transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
         if (rt.color.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             last_shown_slot_ = rt.color.bindless_slot;
@@ -5469,21 +5320,10 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     }
 
     const auto now = std::chrono::steady_clock::now();
-    if (flip_time_.time_since_epoch().count() != 0) {
-        const auto dt = now - flip_time_;
-        if (dt >= std::chrono::milliseconds(16) && dt <= std::chrono::milliseconds(60)) {
-            // EMA-smoothed flip period eliminates OS wakeup jitter from subframe cadence.
-            const auto prev_us = std::chrono::duration_cast<std::chrono::microseconds>(flip_period_).count();
-            const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(dt).count();
-            const auto ema_us = (prev_us * 85 + dt_us * 15) / 100;
-            flip_period_ = std::chrono::microseconds(std::clamp<long long>(ema_us, 16000, 50000));
-        }
-    }
-    flip_time_ = now;
     const PresentSource shown_source{
         last_shown_scene_ == frame_number_ ? SampleKind::Guest : SampleKind::Repeat, last_shown_scene_};
 
-    if (captures_scene()) {
+    if (native_camera_capture_) {
         cur_snap_.scene = frame_number_;
         cur_snap_.shown_addr = off;
         std::swap(cur_snap_.shadow_verts, cur_shadow_verts_);
@@ -5511,158 +5351,34 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         }
         interpolation::mark_eligible(cur_snap_.summaries, off);
     }
-    const bool vote_before_native = native_lighting_ && native_camera_capture_ && !pacer_.decoupled();
+    const bool vote_before_native = native_lighting_ && native_camera_capture_;
     if (vote_before_native) lighting_.end_frame_zone_vote();
-    if (pacer_.decoupled()) {
-        discard_native_scene();
-        const bool was_blending = interp_can_blend_ && last_cam_motion_.valid;
-        prev_cam_motion_ = last_cam_motion_;
-        has_prev_cam_ = was_blending;
-        interp_can_blend_ = false;
-        if (have_newer_snap_) {
-            // Rotate snapshots in-place via swap + clear to retain multi-MB vector capacities (zero heap churn).
-            std::swap(blend_older_, blend_newer_);
-            std::swap(blend_newer_, cur_snap_);
-            cur_snap_.clear();
-            cur_raw_batch_start_ = 0;
-
-            raw_old_slot_ = raw_new_slot_;
-            raw_new_slot_ = -1;
-            if (!blend_newer_.raw_verts.empty()) {
-                ScopedTimer up_scope(prof_.enabled, prof_.up_raw_ns);
-                const int slot = pick_ready_raw_slot(raw_old_slot_, -1);
-                if (slot >= 0 && upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts, true)) {
-                    raw_new_slot_ = slot;
-                    raw_next_slot_ = (slot + 1) % 3;
-                }
-            }
-
-            if (have_gpu_frame && !blend_older_.unblendable && !blend_newer_.unblendable &&
-                !blend_older_.raw_verts.empty() && interpolator_.ready()) {
-                interpolation::CutThresholds thr{};
-                const auto mt0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                last_matching_ = interpolator_.matcher().match(blend_older_.summaries, blend_newer_.summaries, thr);
-                if (prof_.enabled) {
-                    prof_.match_ns += static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - mt0).count());
-                }
-                if (last_matching_.cut == nullptr) {
-                    last_cam_motion_ = last_matching_.camera_found ? interpolation::rigid_motion(last_matching_.camera)
-                                                                   : interpolation::RigidMotion{};
-                    bool ok_old = (raw_old_slot_ >= 0 && raw_ring_[raw_old_slot_].buf != VK_NULL_HANDLE);
-                    if (!ok_old) {
-                        ScopedTimer up_scope(prof_.enabled, prof_.up_raw_ns);
-                        const int slot = pick_ready_raw_slot(raw_new_slot_, -1);
-                        if (slot >= 0 && upload_snap_raw(raw_ring_[slot], blend_older_.raw_verts, true)) {
-                            raw_old_slot_ = slot;
-                            raw_next_slot_ = (slot + 1) % 3;
-                            ok_old = true;
-                        }
-                    }
-                    if (prof_.enabled) {
-                        prof_.raw_verts += blend_older_.raw_verts.size();
-                        prof_.flat_verts += blend_older_.flat_verts.size();
-                    }
-                    interp_can_blend_ = ok_old;
-                    if (interp_can_blend_) {
-                        prepare_interp_draws(blend_older_);
-                    }
-                } else {
-                    interpolator_.matcher().forget_motion();
-                    has_prev_cam_ = false;
-                    fsr_need_reset_ = true;
-                }
-            } else {
-                interpolator_.matcher().forget_motion();
-                has_prev_cam_ = false;
-            }
-        } else {
-            std::swap(blend_newer_, cur_snap_);
-            cur_snap_.clear();
-            cur_raw_batch_start_ = 0;
-            raw_old_slot_ = -1;
-            raw_new_slot_ = -1;
-            if (!blend_newer_.raw_verts.empty()) {
-                const int slot = raw_next_slot_;
-                raw_next_slot_ = (raw_next_slot_ + 1) % 3;
-                if (upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts)) {
-                    raw_new_slot_ = slot;
-                }
-            }
-            have_newer_snap_ = true;
-        }
-        if (pacer_.presents_in_tick() >= 2u) ++pace_multi_tick_count_;
-        if (pace_trace_ && !interp_can_blend_) ++pace_unblendable_;
-        pacer_.on_sim_tick(now, interp_can_blend_);
-        ++pace_sim_ticks_;
-
-        // Monotonic forward motion: present t = 0.0 now if GPU/swapchain are ready (non-blocking so a
-        // GPU/swapchain stall NEVER slows the 30 Hz gameplay thread!), then tick() synthesizes continuous
-        // alpha in (0.0, 1.0] at the target FPS or uncapped host rate.
-        const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
-                                  (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
-        if (interp_can_blend_) {
-            render_scene_sample(0.0f, true);
-        } else if (stall_active) {
-            ++pace_stall_skips_;
-        } else if (have_gpu_frame && main_rt_was_skipped && interp_rt_.color.bindless_slot != 0u) {
-            // main_rt was skipped during draw_batch() while decoupled pacing was active, so its pixels are stale
-            // from before the last cut (e.g. quest HUD before QUEST CLEAR/RETIRE). Hold the latest fresh
-            // interp_rt_ for this 1 transition frame; the next frame renders main_rt cleanly.
-            const float iuv_x = std::min(1.0f, 480.0f / static_cast<float>(std::max(interp_rt_.width, 1u)));
-            const float iuv_y = std::min(1.0f, 272.0f / static_cast<float>(std::max(interp_rt_.height, 1u)));
-            present_ordinary(interp_rt_.color.bindless_slot, iuv_x, iuv_y, true,
-                             {SampleKind::Repeat, last_interp_scene_});
-        } else {
-            // If lighting on main_rt was skipped assuming frame-gen would present interp_rt_,
-            // run it now before falling back to main_rt on a camera cut (prevents 1-frame unlit flash).
-            if (have_gpu_frame && frame_had_3d_ && !lit_3d_this_frame_ && it != targets_.end()) {
-                const bool had_hdr = main_hdr_started_;
-                end_render_pass();
-                std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
-                const std::uint32_t vl_count = has_cur_view_mat_
-                                                   ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
-                                                   : 0u;
-                apply_post_3d(it->second, cur_light_in_, had_hdr, vlights.data(), vl_count);
-                transition_resource(it->second.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                lit_3d_this_frame_ = true;
-            }
-            if (it != targets_.end()) {
-                maybe_save_vk_snapshot(it->second.color,
-                                       std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                       std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
-            }
-            present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_, shown_source);
-        }
-        interp_active_ = true;
+    pacer_.on_sim_tick(now, false);
+    ++pace_sim_ticks_;
+    if (native_camera_capture_ && have_gpu_frame && frame_had_3d_) {
+        publish_native_scene(guest_flip, now);
     } else {
-        pacer_.on_sim_tick(now, false);
-        ++pace_sim_ticks_;
-        if (native_camera_capture_ && have_gpu_frame && frame_had_3d_) {
-            publish_native_scene(guest_flip, now);
-        } else {
-            discard_native_scene();
-        }
-        if (native_camera_capture_) {
-            cur_snap_.clear();
-            cur_raw_batch_start_ = 0;
-        }
-        const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
-                                  (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
-        if (stall_active) {
-            ++pace_stall_skips_;
-        } else if (native_scene_pending_) {
-            // The consumer activates the scene on its next render opportunity.
-        } else {
-            if (it != targets_.end()) {
-                maybe_save_vk_snapshot(it->second.color,
-                                       std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                       std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
-            }
-            present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_, shown_source);
-        }
+        discard_native_scene();
     }
+    if (native_camera_capture_) {
+        cur_snap_.clear();
+        cur_raw_batch_start_ = 0;
+    }
+    const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
+                              (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
+    if (stall_active) {
+        ++pace_stall_skips_;
+    } else if (native_scene_pending_) {
+        // The consumer activates the scene on its next render opportunity.
+    } else {
+        if (it != targets_.end()) {
+            maybe_save_vk_snapshot(it->second.color,
+                                   std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
+                                   std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
+        }
+        present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_, shown_source);
+    }
+
 
     submit_recorded_without_present();
     last_menu_draw_ = now;
@@ -5718,15 +5434,14 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     cur_light_in_ = vk::LightingFrameInput{};
     frame_tex_cache_.clear();
     if ((frame_number_ % 60u) == 0u) {
-        const std::uint64_t margin = pacer_.decoupled() ? 24u : 7u;
-        if (pack_streamer_.trim_vram(ctx_, descriptors_, ctx_.graphics_timeline_value + margin, frame_number_,
+        if (pack_streamer_.trim_vram(ctx_, descriptors_, ctx_.graphics_timeline_value + 7u, frame_number_,
                                      leased_scene_textures())) {
             pack_cache_.clear();
         }
     }
     apply_live_scale();
     apply_live_fps();
-    native_camera_capture_ = native_camera_probe_ && !pacer_.decoupled() &&
+    native_camera_capture_ = native_camera_probe_ &&
                              (native_retain_scene_ || pacer_.fps_limit() == 0);
 
     if (pace_trace_ && pace_sim_ticks_ >= 30u) {
@@ -5773,9 +5488,9 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             }
         }
         std::fprintf(stderr,
-                     "[vk][pace] guestSceneFPS=%.2f queuedFPS=%.2f guestScenes=%llu presents=%llu multiTicks=%llu "
+                     "[vk][pace] guestSceneFPS=%.2f queuedFPS=%.2f guestScenes=%llu presents=%llu "
                      "stallSkips=%llu taggedDraws=%llu target=%d frame_gen=%d guest_presents=%u native_presents=%u "
-                     "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u interp_rendered=%u unavailable_pairs=%u "
+                     "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u "
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu "
                      "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
@@ -5786,17 +5501,16 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
                      static_cast<unsigned long long>(pace_presents_),
-                     static_cast<unsigned long long>(pace_multi_tick_count_),
                      static_cast<unsigned long long>(pace_stall_skips_),
                      static_cast<unsigned long long>(pace_tagged_draws_),
-                     pacer_.target_fps(), pacer_.frame_gen(),
+                     pacer_.fps_limit(), native_fg_,
                      pace_samples_[static_cast<std::size_t>(SampleKind::Guest)],
                      pace_samples_[static_cast<std::size_t>(SampleKind::Native)],
                      pace_samples_[static_cast<std::size_t>(SampleKind::NativeCamera)],
                      pace_samples_[static_cast<std::size_t>(SampleKind::Interpolated)],
                      pace_samples_[static_cast<std::size_t>(SampleKind::Repeat)],
-                     pace_samples_[static_cast<std::size_t>(SampleKind::Overlay)], pace_interp_rendered_,
-                     pace_unblendable_, pace_acquire_retries_, pace_present_retries_,
+                     pace_samples_[static_cast<std::size_t>(SampleKind::Overlay)],
+                     pace_acquire_retries_, pace_present_retries_,
                      pace_raw_bytes_, pace_flat_bytes_, pace_area_,
                      gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
@@ -5816,10 +5530,9 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         pace_sim_ticks_ = 0;
         pace_presents_ = 0;
         pace_stall_skips_ = 0;
-        pace_multi_tick_count_ = 0;
         pace_tagged_draws_ = 0;
         pace_samples_.fill(0);
-        pace_interp_rendered_ = pace_unblendable_ = pace_acquire_retries_ = pace_present_retries_ = 0;
+        pace_acquire_retries_ = pace_present_retries_ = 0;
         pace_raw_bytes_ = pace_flat_bytes_ = 0;
         pace_window_start_ = pnow;
     }
@@ -5892,6 +5605,19 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::next_wakeup() co
 }
 
 std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup(const char **wait_reason) const {
+    auto wake = display_wakeup_for(wait_reason, false);
+    if (submitted_image_ && fg_render_ahead()) {
+        const char *ahead_reason = nullptr;
+        if (const auto ahead = display_wakeup_for(&ahead_reason, true); ahead && (!wake || *ahead < *wake)) {
+            if (wait_reason) *wait_reason = ahead_reason;
+            wake = ahead;
+        }
+    }
+    return wake;
+}
+
+std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_for(const char **wait_reason,
+                                                                                   bool render_ahead) const {
     const auto reason = [wait_reason](const char *value) {
         if (wait_reason) *wait_reason = value;
     };
@@ -5907,15 +5633,29 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup(c
             return stall_end;
         }
     }
-    if (submitted_image_) {
+    if (!render_ahead && !submitted_image_ && !fg_queue_.empty()) {
+        reason("frame_gen");
+        return now;
+    }
+    if (render_ahead) {
+        // Only the native render can run beside a pending present.
+        if (!native_scene_pending_ && !native_camera_window_) return std::nullopt;
+    } else if (submitted_image_) {
         if (submitted_image_->queued_to_worker) {
             reason("present_return");
             std::lock_guard lock(present_worker_mutex_);
             return present_completion_ ? now : now + std::chrono::microseconds(500);
         }
+        if (submitted_image_->ready && fg_display_paced()) {
+            // Held back by the FIFO backlog: the next refresh frees it.
+            reason("present_deadline");
+            return now + std::chrono::microseconds(300);
+        }
         if (submitted_image_->ready || may_queue_native_present_early()) {
             reason("present_deadline");
-            return pacer_.present_deadline(now);
+            return submitted_image_->fg_spacing.count() >= 0
+                       ? fg_present_at_ + submitted_image_->fg_spacing
+                       : pacer_.present_deadline(now);
         }
         reason("present_gpu");
         return now + std::chrono::microseconds(500);
@@ -5947,10 +5687,6 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup(c
         }
         return now;
     }
-    const bool optional_ready = gpu_frame_slot_ready(true);
-    if (auto due = pacer_.next_wakeup(now, interp_active_, optional_ready)) {
-        return std::max(optional_ready ? *due - render_lead_ : *due, present_retry_);
-    }
     if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
         return std::max({last_menu_draw_ + std::chrono::milliseconds(16), present_retry_, pacer_.present_deadline(now)});
     }
@@ -5967,14 +5703,12 @@ void VkBackend::tick() {
 }
 
 void VkBackend::service_display(bool native_only) {
-    if (live_->window_pixels.load(std::memory_order_relaxed) == 0u) {
-        interp_active_ = false;
-        return;
-    }
+    if (live_->window_pixels.load(std::memory_order_relaxed) == 0u) return;
     const auto now = std::chrono::steady_clock::now();
     present_ready_image(now);
-    if (graphics_failed_ || submitted_image_) return;
+    if (graphics_failed_ || (submitted_image_ && !fg_render_ahead()) || fg_backlogged()) return;
     if (pending_present_) {
+        if (submitted_image_ || !fg_queue_.empty()) return;
         const auto pending = *pending_present_;
         present_ordinary(pending.slot, pending.uv_x, pending.uv_y, pending.linear, pending.source);
         return;
@@ -6002,15 +5736,8 @@ void VkBackend::service_display(bool native_only) {
             return;
         }
     }
-    if (native_scene_pending_) return;
+    if (native_scene_pending_ || submitted_image_ || !fg_queue_.empty()) return;
     if (native_only) return;
-    if (pacer_.should_present(now + render_lead_, interp_active_, gpu_frame_slot_ready(true), false)) {
-        const float phase = pacer_.compute_alpha(now + render_lead_);
-        if (render_scene_sample(phase, true)) {
-            last_menu_draw_ = now;
-        }
-        return;
-    }
     if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
                           {SampleKind::Overlay, last_shown_scene_}, true, std::nullopt);

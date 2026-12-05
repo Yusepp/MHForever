@@ -144,7 +144,7 @@ struct Frontend::Impl {
     int render_scale{4};
     bool smooth_textures{};
     int target_fps{30};
-    int frame_gen{0}; // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
+    int frame_gen{0}; // 0 = Off, 2..4 = x2..x4
     bool frame_gen_known{};
     std::atomic<int> gpu_state{0};
     // System dialogs drawn over the game. Drawing one takes a few tens of milliseconds at 4x, so a worker thread
@@ -483,9 +483,6 @@ bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int ren
     impl_->render_scale = render_scale;
     impl_->smooth_textures = smooth_textures;
     impl_->target_fps = target_fps;
-    if (!impl_->frame_gen_known) {
-        impl_->frame_gen = (target_fps <= 0) ? -1 : (target_fps <= 30 ? 0 : -1);
-    }
     impl_->live.frame_gen.store(impl_->frame_gen, std::memory_order_relaxed);
     impl_->title = title;
     impl_->open = impl_->host.open(o);
@@ -570,7 +567,7 @@ void Frontend::set_upscaler(int mode, int quality) {
 }
 
 void Frontend::set_frame_gen(int mode) {
-    const int norm = (mode < 0) ? -1 : (mode <= 1 ? 0 : std::clamp(mode, 2, 6));
+    const int norm = LiveSettings::normalize_frame_gen(mode);
     impl_->frame_gen = norm;
     impl_->frame_gen_known = true;
     impl_->live.frame_gen.store(norm, std::memory_order_relaxed);
@@ -1050,7 +1047,7 @@ constexpr std::size_t kPadButtons = 12; // the pad actions before the stick
 constexpr std::string_view kStickChoices[] = {"left", "right", ""};
 
 constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
-constexpr int kFrameGenChoices[] = {0, 2, 3, 4, 5, 6, -1}; // Off, x2..x6, Auto (unlocked)
+constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
 constexpr int kFpsChoices[] = {0, 30, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or host FPS cap
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
@@ -1299,13 +1296,11 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     int fg_index = 0;
     for (std::size_t i = 0; i < std::size(kFrameGenChoices); ++i) {
         const int mode = kFrameGenChoices[i];
-        if (mode == 0) fg.options.push_back("Off");
-        else if (mode < 0) fg.options.push_back("Auto");
-        else fg.options.push_back("x" + std::to_string(mode));
+        fg.options.push_back(mode == 0 ? "Off" : mode == 1 ? "Auto" : "x" + std::to_string(mode));
         if (mode == impl.frame_gen) fg_index = static_cast<int>(i);
     }
     fg.value = fg_index;
-    fg.detail = "Adds 3D samples between original game frames. Off renders real frames up to the frame-rate limit where the native render clock supports the scene, and about 30 FPS elsewhere.";
+    fg.detail = "Adds generated frames between real native frames. Auto fills every screen refresh, whatever the real frame rate; x2..x4 show that many frames per real frame, also beyond the refresh rate.";
     overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate limit");
     int fps_index = 0;
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {

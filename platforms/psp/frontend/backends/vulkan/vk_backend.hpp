@@ -2,7 +2,7 @@
 
 // Modern Vulkan 1.3+ drawing backend for the GE (see VULKAN.md).
 //
-// Runs on the GE thread (with a decoupled presentation thread in Phase 5), owns the Vulkan instance/device/swapchain
+// Runs on the GE thread (with the native render worker beside it), owns the Vulkan instance/device/swapchain
 // for the game window, and renders PSP framebuffers into upscaled VkImages using dynamic rendering, bindless textures,
 // Buffer Device Address, and VMA.
 

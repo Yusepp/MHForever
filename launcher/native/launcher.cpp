@@ -163,7 +163,7 @@ Json default_settings() {
     s["shadowQuality"] = 0;        // 0 low, 1 medium, 2 high: the size of the shadow map
     s["shadowDarkness"] = 50;      // 0..100: 50 is each zone as tuned
     s["fps"] = 30; // host frame rate limit: 0 = Uncapped/VRR, or 30..360 fps cap
-    s["frameGen"] = 0; // 3D frame generation: 0 = Off, 2..6 = x2..x6, -1 = Auto (unlocked interpolation)
+    s["frameGen"] = 0; // frame generation: 0 = Off, 1 = Auto (one frame per refresh), 2..4 = x2..x4 frames per real frame
     s["nativeRender"] = true; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
     s["hudSize"] = 100; // the quest HUD's size in percent, 50..100 in steps of 10
     s["widescreen"] = false; // the 3D fills a window wider than the PSP's screen (the in-game menu changes it too)
@@ -881,10 +881,13 @@ void Launcher::load() {
             dst["graphicsBackend"] = "vulkan";
             changed = true;
         }
-        if (stored["fps"].is_number() && !stored["frameGen"].is_number()) {
-            const auto fps = stored["fps"].as_number();
-            dst["frameGen"] = (fps <= 0.0 || fps > 30.0) ? -1 : 0;
-            changed = true;
+        if (stored["frameGen"].is_number()) { // the old fps-derived Auto (-1), x5 and x6 are gone: Off and x4
+            const int v = static_cast<int>(std::round(stored["frameGen"].as_number()));
+            const int norm = v <= 0 ? 0 : std::min(v, 4);
+            if (norm != v) {
+                dst["frameGen"] = norm;
+                changed = true;
+            }
         }
         if (stored["fsrMode"].is_number()) { // the upscaler setting before DLSS: 1 Auto (FSR 4), 2 FSR 4 Lite, 3 FSR 3
             if (!stored["upscaler"].is_number()) {
@@ -1243,9 +1246,9 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         const double v = std::round(partial["fps"].as_number());
         s["fps"] = (v <= 0.0) ? 0.0 : std::clamp(v, 30.0, 360.0);
     }
-    if (partial["frameGen"].is_number()) { // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
+    if (partial["frameGen"].is_number()) { // 0 = Off, 1 = Auto, 2..4 = x2..x4
         const int v = static_cast<int>(std::round(partial["frameGen"].as_number()));
-        s["frameGen"] = (v < 0) ? -1 : (v <= 1 ? 0 : std::clamp(v, 2, 6));
+        s["frameGen"] = v <= 0 ? 0 : std::min(v, 4);
     }
     num("musicVolume", 0, 100);
     num("sfxVolume", 0, 100);

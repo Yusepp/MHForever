@@ -56,6 +56,7 @@ SHADERS = [
     ("kVolFireCompositeVertSpv", "vol_fire_composite.vert"),
     ("kVolFireCompositeFragSpv", "vol_fire_composite.frag"),
     ("kMotionVectorsCompSpv", "motion_vectors.comp"),
+    ("kFrameGenCompSpv", "frame_gen.comp"),
 ]
 
 

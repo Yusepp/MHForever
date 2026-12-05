@@ -85,8 +85,6 @@ public:
     [[nodiscard]] VkDeviceAddress out_motion_address(int slot) const noexcept { return motion_addr_[slot & 1]; }
     [[nodiscard]] std::uint32_t max_in_vertices() const noexcept { return max_in_vertices_; }
 
-    interpolation::Matcher &matcher() noexcept { return matcher_; }
-
 private:
     static constexpr int kOutSlots = 2;
 
@@ -101,7 +99,6 @@ private:
     VmaAllocation motion_alloc_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceAddress motion_addr_[kOutSlots]{0, 0};
     std::uint32_t max_in_vertices_ = 262144u; // 256K input verts -> 512K output verts (~18.8 MB device-local per slot)
-    interpolation::Matcher matcher_;
 };
 
 } // namespace mhf::psp::vk

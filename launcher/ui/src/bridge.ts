@@ -101,7 +101,7 @@ export interface Settings {
   texturePackEnabled?: boolean;
   texturePackSummary?: string;
   aaMode?: number;
-  frameGen?: number; // -1 = Auto (unlocked), 0 = Off, 2..6 = x2..x6
+  frameGen?: number; // 0 = Off, 1 = Auto, 2..4 = x2..x4
   nativeRender?: boolean; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
   projectedShadows?: boolean;
   wholeMapShadows?: boolean;
