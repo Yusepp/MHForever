@@ -1,4 +1,4 @@
-// Internal declaration of the Vulkan backend, shared by vk_backend.cpp and vk_native.cpp.
+// Internal declaration of the Vulkan backend, shared by vk_backend.cpp, vk_native.cpp, vk_scene.cpp and vk_present.cpp.
 #pragma once
 
 #include "vk_backend.hpp"
