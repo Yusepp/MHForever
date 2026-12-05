@@ -62,7 +62,7 @@ def main():
 
     seconds, marks = [], []
     present_us, skin, waits = [], [], collections.Counter()
-    scanouts, refresh_ns, display_stage = [], 0, False
+    scanouts, refresh_ns, display_stage, content_us = [], 0, False, {}
     gpu_us, record_us, vuids = [], [], collections.Counter()
     with open(opts.log, errors='replace') as log:
         for line in log:
@@ -74,8 +74,12 @@ def main():
                 seconds.append(fields(line))
             elif line.startswith('[mark] '):
                 marks.append((fields(line).get('n', '?'), len(seconds)))
-            elif line.startswith('[vk][queue-present]') and 'kind=native' in line:
-                present_us.append(int(fields(line)['host_us']))
+            elif line.startswith('[vk][queue-present]'):
+                f = fields(line)
+                if 'kind=native' in line:
+                    present_us.append(int(f['host_us']))
+                if int(f.get('content_us', '0')) and int(f['present_id']):
+                    content_us[int(f['present_id'])] = int(f['content_us'])
             elif line.startswith('[vk][scanout]'):
                 f = fields(line)
                 scanouts.append((int(f['present_id']), int(f['time_ns'])))
@@ -128,6 +132,16 @@ def main():
             n = sum(held.values()) or 1
             print('screen   ' + '  '.join(f'{k} refresh {100 * v / n:4.1f}%' for k, v in sorted(held.items()) if k <= 4)
                   + f'  (refresh {period:.2f} ms)')
+        # Frame generation: a shown frame's content should advance as much as its time on screen did.
+        shown = dict(scanouts)
+        steps = [(shown[i + 1] - shown[i]) / 1000 - (content_us[i + 1] - content_us[i])
+                 for i in sorted(content_us) if i + 1 in content_us and shown.get(i) and shown.get(i + 1)]
+        steps = [d for d in steps if abs(d) < 200000]
+        if steps:
+            even = sum(abs(d) < 2000 for d in steps)
+            print(f'motion   {100 * even / len(steps):5.1f}% of generated-frame steps even (within 2 ms)  '
+                  f'held {100 * sum(d >= 2000 for d in steps) / len(steps):4.1f}%  '
+                  f'jumped {100 * sum(d <= -2000 for d in steps) / len(steps):4.1f}%')
     elif scanouts:
         print('screen   unavailable: this surface only reports the hand-off to the compositor')
     if gpu_us or record_us:

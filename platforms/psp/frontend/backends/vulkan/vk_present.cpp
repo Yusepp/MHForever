@@ -522,7 +522,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         std::fprintf(stderr,
                      "[vk][queue-present] scene=%llu signal=%llu host_us=%lld seq=%llu tick=%llu source=%llu "
                      "kind=%s ready_observed_us=%lld present_id=%llu present_worker=%d present_call_us=%lld "
-                     "early_present=%d submit_to_job_us=%lld queue_wait_us=%lld\n",
+                     "early_present=%d submit_to_job_us=%lld queue_wait_us=%lld content_us=%lld\n",
                      static_cast<unsigned long long>(image.scene), static_cast<unsigned long long>(image.timeline),
                      static_cast<long long>(host_us), static_cast<unsigned long long>(image.sequence),
                      static_cast<unsigned long long>(image.tick), static_cast<unsigned long long>(image.source.scene),
@@ -530,7 +530,8 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
                      static_cast<unsigned long long>(present_id), image.queued_to_worker,
                      static_cast<long long>(completion.call_time.count()), image.early_present,
                      static_cast<long long>(image.present_job_us),
-                     static_cast<long long>(completion.queue_wait.count()));
+                     static_cast<long long>(completion.queue_wait.count()),
+                     static_cast<long long>(image.content_ns / 1000));
     }
     quest_presents_ += live_->quest_hud.load(std::memory_order_relaxed);
     ++pace_presents_;

@@ -336,7 +336,7 @@ std::int64_t VkBackend::fg_refresh_ns() const noexcept {
     return native_refresh_ns_ > 0 ? native_refresh_ns_ : 16'666'667;
 }
 
-std::uint32_t VkBackend::fg_plan_bundle(std::array<float, 4> &phases) {
+std::uint32_t VkBackend::fg_plan_bundle(std::array<float, kFgBundle> &phases) {
     // The content time each shown frame stands for, between A (the real frame before) and B (this one).
     const std::int64_t ta = fg_last_sample_ns_, tb = native_frame_timing_.sample_ns;
     fg_last_sample_ns_ = tb;
@@ -370,7 +370,7 @@ std::uint32_t VkBackend::fg_plan_bundle(std::array<float, 4> &phases) {
     while (count < phases.size() && fg_auto_content_ns_ + refresh <= tb + refresh / 4) {
         fg_auto_content_ns_ += refresh;
         float t = static_cast<float>(std::clamp(static_cast<double>(fg_auto_content_ns_ - ta) / span, 0.0, 1.0));
-        if (t < 0.999f && generated == fg_out_.size()) t = 1.0f; // out of generated images: B ends the bundle
+        if (generated + 1u == phases.size()) t = 1.0f; // the bundle is full: B ends it
         if (t >= 0.999f) {
             phases[count++] = 1.0f;
             fg_auto_content_ns_ = tb;
@@ -404,11 +404,12 @@ bool VkBackend::fg_take_present_slot(std::chrono::steady_clock::time_point now, 
 
 bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // Show the frames between the last two real frames (and the newest one when its time comes).
-    std::array<float, 4> phases{};
+    std::array<float, kFgBundle> phases{};
     if (const int limit = pacer_.fps_limit(); limit > 0) {
         const std::int64_t period = 1'000'000'000LL / limit;
         fg_real_due_ns_ = std::max(fg_real_due_ns_, native_frame_timing_.start_ns - period) + period;
     }
+    const std::int64_t content_a = fg_last_sample_ns_; // A, for the trace
     std::uint32_t frames = fg_plan_bundle(phases);
     // Auto with real frames faster than the refresh: this one's content time is not shown; its picture still serves
     // as the next pair's A. A queue the display fell far behind on is not added to either.
@@ -433,8 +434,8 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
 
     // Acquire every image first: the number acquired is the number of frames shown.
     FrameSlice &f = recording_frame();
-    std::array<std::uint32_t, 4> images{};
-    std::array<VkSemaphore, 4> acquired{};
+    std::array<std::uint32_t, kFgBundle> images{};
+    std::array<VkSemaphore, kFgBundle> acquired{};
     std::uint32_t count = 0;
     for (; count < frames; ++count) {
         const VkSemaphore sem = count + 1u == frames ? f.image_available : f.fg_image_available[count];
@@ -482,15 +483,24 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query);
         fg_query_written_ = true;
     }
-    if (generated > 0u) fg_generate(phases.data(), generated);
-    for (std::uint32_t k = 0; k < generated; ++k) {
-        transition_resource(fg_out_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    }
+    // Generated frames come in chunks of fg_out_.size(): the first with the real frame, the others after the blits of
+    // the chunk before (into the same images), so a long real interval needs no more images.
     auto &final = fg_hist_[fg_cur_].final;
-    transition_resource(final, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    if (generated > 0u) {
+    const auto chunk = static_cast<std::uint32_t>(fg_out_.size());
+    const auto generate = [&](std::uint32_t first) {
+        const std::uint32_t outs = std::min(chunk, generated - first);
+        fg_generate(phases.data() + first, outs);
+        for (std::uint32_t k = 0; k < outs; ++k)
+            transition_resource(fg_out_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        transition_resource(final, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    };
+    if (generated == 0u) {
+        transition_resource(final, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    } else {
+        generate(0u);
         maybe_save_vk_snapshot(fg_out_[0], fg_disp_w_, fg_disp_h_); // a saved snapshot submits the recording
         ensure_recording();
     }
@@ -510,7 +520,11 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     vkBeginCommandBuffer(blits.cmd, &begin);
     std::swap(slice.cmd, blits.cmd); // record_swapchain_blit records into recording_cmd()
     for (std::uint32_t k = 0; k < count; ++k) {
-        const auto slot = k < generated ? fg_out_[k].bindless_slot : final.bindless_slot;
+        if (k < generated && k > 0u && k % chunk == 0u) {
+            end_render_pass();
+            generate(k);
+        }
+        const auto slot = k < generated ? fg_out_[k % chunk].bindless_slot : final.bindless_slot;
         record_swapchain_blit(images[k], slot, 1.0f, 1.0f, true);
     }
     if (time_gpu)
@@ -523,8 +537,8 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // so the timeline's values are signalled in order.
     const std::uint64_t rendered = ctx_.graphics_timeline_value + 1u;
     const std::uint64_t sig = rendered + 1u;
-    std::array<VkSemaphoreSubmitInfo, 5> waits{};
-    std::array<VkSemaphoreSubmitInfo, 5> signals{};
+    std::array<VkSemaphoreSubmitInfo, kFgBundle + 1u> waits{};
+    std::array<VkSemaphoreSubmitInfo, kFgBundle + 1u> signals{};
     for (std::uint32_t k = 0; k < count; ++k) {
         waits[k] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, acquired[k], 0,
                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
@@ -572,6 +586,8 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         if (real) image.native_timing = std::exchange(native_frame_timing_, {});
         // The first image follows the previous real frame's last one by one spacing as well.
         image.fg_spacing = count == 1u && native_fg_ >= 2 ? std::chrono::nanoseconds::zero() : spacing;
+        const double span = static_cast<double>(fg_last_sample_ns_ - content_a);
+        image.content_ns = real ? fg_last_sample_ns_ : content_a + static_cast<std::int64_t>(phases[k] * span);
         fg_queue_.push_back(image);
     }
     return true;

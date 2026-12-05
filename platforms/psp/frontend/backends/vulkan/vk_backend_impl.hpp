@@ -54,6 +54,8 @@ constexpr std::size_t kStagingRingBytes = 16u * 1024u * 1024u;
 constexpr std::size_t kMaxCachedTextures = 8192u;
 constexpr std::size_t kMaxPackCacheEntries = 32768u;
 constexpr float kMaxDeformShared = 180.0f;
+// Frame generation: frames shown per real frame at most, B included (Auto at real frames up to 6.25 refreshes apart).
+constexpr std::size_t kFgBundle = 7u;
 
 inline VkBlendFactor psp_blend_factor(std::uint32_t f, bool is_src, std::uint32_t fix, bool &uses_constant) noexcept {
     switch (f) {
@@ -216,7 +218,7 @@ struct FrameSlice {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore image_available = VK_NULL_HANDLE;
-    std::array<VkSemaphore, 3> fg_image_available{}; // frame generation: the generated images acquired beside it
+    std::array<VkSemaphore, kFgBundle - 1u> fg_image_available{}; // frame generation: generated images beside it
     std::uint64_t timeline_value = 0;
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
@@ -406,7 +408,8 @@ private:
         // Auto emits frames at the content rate, so the queue holds steady by itself (the planner drops content past
         // kFgAutoQueue); its bound is only a safety net. A tight one would hold each real frame until whole refreshes
         // drained and so lock real frames to a fraction of the refresh.
-        if (fg_queue_.size() >= (native_fg_ == 1 ? 6u : static_cast<std::size_t>(native_fg_))) return true;
+        const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : static_cast<std::size_t>(native_fg_);
+        if (fg_queue_.size() >= bound) return true;
         if (pacer_.fps_limit() <= 0) return false;
         // The FPS limit paces real frames (as a game's limiter does under DLSS/FSR frame generation); shown frames
         // follow the frame-gen spacing, so xN shows N times the limit and Auto still fills every refresh.
@@ -664,6 +667,7 @@ private:
         std::chrono::nanoseconds fg_spacing{-1}; // frame generation: time after the previous present (< 0: none)
         std::int64_t fg_render_start_ns = 0;      // frame generation, a bundle's first image: its real frame's start
         std::chrono::steady_clock::time_point fg_due{}; // xN: the present worker shows it at this time (fg_timed)
+        std::int64_t content_ns = 0;                    // frame generation: the content time it shows (traces)
     };
     std::optional<SubmittedImage> submitted_image_;
     std::deque<SubmittedImage> fg_queue_; // frame generation: rendered images waiting for their present time
@@ -1021,7 +1025,7 @@ private:
                         std::uint32_t render_w, std::uint32_t render_h, float jx, float jy);
     void fg_capture_final(VkImageResource &color);
     void fg_generate(const float *phases, std::uint32_t outs);
-    std::uint32_t fg_plan_bundle(std::array<float, 4> &phases);
+    std::uint32_t fg_plan_bundle(std::array<float, kFgBundle> &phases);
     [[nodiscard]] std::int64_t fg_refresh_ns() const noexcept;
     bool fg_present_bundle(std::uint64_t scene);
     bool fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing);
