@@ -1,30 +1,14 @@
-# The upscalers' plugin folder, <build>/plugins/fsr (plugins/fsr beside the game in a release): AMD's FidelityFX SDK
-# 2.4.0 DLLs (FSR 3.1.6 and FSR 4.1.2; MIT, Kits/FidelityFX/signedbin, downloaded and checked) and, on Linux, the bridge
-# that runs them there (third_party/ffx_vk_linux, MIT). HelixSR's upscalers are never here: the player's PC installs those
-# (scripts/helixsr/install-helixsr.sh). Without the folder the game runs without upscaling.
+# The upscalers' plugin folder, <build>/plugins/fsr (plugins/fsr beside the game in a release): on Linux, the bridge
+# that runs HelixSR's DLSS and FSR4 DLLs there (third_party/ffx_vk_linux, MIT). HelixSR's DLLs are never here: the
+# player's PC installs those (scripts/helixsr/install-helixsr.sh). Without the bridge the game runs without upscaling.
 include_guard(GLOBAL)
-include(${CMAKE_CURRENT_LIST_DIR}/download.cmake)
 
-option(MHF_FSR_PLUGINS "Build the plugins/fsr folder (AMD's FSR DLLs, and the Linux bridge to them)" ON)
+option(MHF_FSR_PLUGINS "Build the plugins/fsr folder (the Linux bridge to HelixSR's upscalers)" ON)
 set(MHF_FSR_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugins/fsr")
 
 function(mhf_fsr_plugins)
-    if(NOT MHF_FSR_PLUGINS OR NOT MHF_WITH_SDL OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-        return()
-    endif()
-    set(sdk https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/v2.4.0/Kits/FidelityFX/signedbin)
-    foreach(entry "amd_fidelityfx_loader_vk.dll|38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9"
-                  "amd_fidelityfx_upscaler_vk.dll|4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7")
-        string(REPLACE "|" ";" entry "${entry}")
-        list(GET entry 0 name)
-        list(GET entry 1 sha256)
-        mhf_download("${sdk}/${name}" "${MHF_FSR_PLUGIN_DIR}/${name}" "${sha256}" problem)
-        if(problem)
-            message(WARNING "mhf: ${problem} - the build has no FSR")
-            return()
-        endif()
-    endforeach()
-    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MHF_SANITIZE) # (a sanitized shared library can't be loaded by the game)
+    if(NOT MHF_FSR_PLUGINS OR NOT MHF_WITH_SDL OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"
+       OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MHF_SANITIZE) # (a sanitized shared library can't be loaded)
         return()
     endif()
 

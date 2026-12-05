@@ -561,7 +561,7 @@ void Frontend::set_vulkan_effects_mask(std::uint32_t mask) {
 }
 
 void Frontend::set_upscaler(int mode, int quality) {
-    impl_->live.upscaler_mode.store(std::clamp(mode, 0, LiveSettings::kUpscalerModes - 1), std::memory_order_relaxed);
+    impl_->live.upscaler_mode.store(LiveSettings::normalize_upscaler(mode), std::memory_order_relaxed);
     impl_->live.fsr_quality.store(std::clamp(quality, 0, 5), std::memory_order_relaxed);
     impl_->vulkan_lighting_known = true;
 }
@@ -1048,6 +1048,15 @@ constexpr std::string_view kStickChoices[] = {"left", "right", ""};
 
 constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
 constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
+
+// The upscaler modes this GPU's vendor is offered (LiveSettings::upscalers_for_vendor), in menu order.
+std::vector<int> offered_upscalers(const Frontend::Impl &impl) {
+    const std::uint32_t mask = impl.live.upscalers_offered.load(std::memory_order_relaxed);
+    std::vector<int> modes;
+    for (int m = 0; m < LiveSettings::kUpscalerModes; ++m)
+        if (mask & (1u << m)) modes.push_back(m);
+    return modes;
+}
 constexpr int kFpsChoices[] = {0, 30, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or host FPS cap
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
@@ -1433,26 +1442,27 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         const bool fsr_loaded = impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed);
         const std::uint32_t upscalers = impl.live.upscalers_available.load(std::memory_order_relaxed);
         const int fsr_mode = std::clamp(impl.live.upscaler_mode.load(std::memory_order_relaxed), 0, LiveSettings::kUpscalerModes - 1);
+        const std::vector<int> offered = offered_upscalers(impl);
+        const auto shown_mode = std::ranges::find(offered, fsr_mode) != offered.end() ? fsr_mode : LiveSettings::kUpscalerFsr4;
+        const int shown_index = static_cast<int>(std::ranges::find(offered, shown_mode) - offered.begin());
         const int fsr_qual = std::clamp(impl.live.fsr_quality.load(std::memory_order_relaxed), 0, 5);
-        overlay::MenuItem fsr_item = menu_item(Kind::Choice, kVkFsrMode, "Upscaling", fsr_loaded ? fsr_mode : 0);
+        overlay::MenuItem fsr_item = menu_item(Kind::Choice, kVkFsrMode, "Upscaling", fsr_loaded ? shown_index : 0);
         if (fsr_loaded) {
-            // (DLSS and FSR4 Lite are HelixSR's, which the launcher installs; the others ship with MHForever)
-            static constexpr const char *kUpscalers[] = {"Off", "DLSS", "FSR4 Lite", "FSR4 Full", "FSR3"};
+            // (both HelixSR's, which the launcher installs)
+            static constexpr const char *kUpscalers[] = {"Off", "DLSS", "FSR4"};
             static constexpr const char *kUpscalerDetails[] = {
                 "Renders at display resolution; pick an upscaler to render the 3D at a lower one.",
-                "HelixSR's DLSS: NVIDIA's DLSS network, on any GPU.",
-                "HelixSR's FSR 4: a lighter FSR 4 network, fast on integrated GPUs.",
-                "AMD FSR 4.1.2: the full FSR 4 network.",
-                "AMD FSR 3.1.6: analytical upscaler for any Vulkan 1.3 GPU."};
-            for (int m = 0; m < LiveSettings::kUpscalerModes; ++m) {
+                "HelixSR's DLSS: NVIDIA's DLSS network.",
+                "HelixSR's FSR 4: a light FSR 4 network, fast on integrated GPUs."};
+            for (const int m : offered) {
                 std::string name = kUpscalers[m];
-                if (!(upscalers & (1u << m))) name += m == 1 || m == 2 ? " (install in launcher)" : " (N/A)";
+                if (!(upscalers & (1u << m))) name += " (install in launcher)";
                 fsr_item.options.push_back(std::move(name));
             }
-            fsr_item.detail = kUpscalerDetails[fsr_mode];
+            fsr_item.detail = kUpscalerDetails[shown_mode];
         } else {
             fsr_item.options = {"Off (no plugin)"};
-            fsr_item.detail = "Place amd_fidelityfx_loader_vk.dll + upscaler_vk.dll (and libffx_vk_linux.so on Linux) in plugins/fsr/.";
+            fsr_item.detail = "Install DLSS or FSR4 from the launcher (Settings > Graphics > Upscaling); needs plugins/fsr/libffx_vk_linux.so.";
         }
         vk_tab.items.push_back(std::move(fsr_item));
         if (fsr_loaded && fsr_mode != 0) {
@@ -1963,15 +1973,19 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             refresh_menu(impl);
             break;
         }
-        case kVkFsrMode:
+        case kVkFsrMode: {
+            // The menu lists only this GPU's upscalers: e.value is a position in that list.
+            const std::vector<int> offered = offered_upscalers(impl);
+            const int mode = offered[std::clamp(e.value, 0, static_cast<int>(offered.size()) - 1)];
             if (impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed) &&
-                (impl.live.upscalers_available.load(std::memory_order_relaxed) & (1u << std::clamp(e.value, 0, 31)))) {
-                impl.live.upscaler_mode.store(std::clamp(e.value, 0, LiveSettings::kUpscalerModes - 1), std::memory_order_relaxed);
+                (impl.live.upscalers_available.load(std::memory_order_relaxed) & (1u << mode))) {
+                impl.live.upscaler_mode.store(mode, std::memory_order_relaxed);
                 impl.vulkan_lighting_known = true;
                 save_controls(impl);
             }
             refresh_menu(impl); // (an upscaler that isn't here: back to the one in use)
             break;
+        }
         case kVkFsrQuality:
             impl.live.fsr_quality.store(std::clamp(e.value, 0, 5), std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;

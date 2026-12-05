@@ -1309,12 +1309,6 @@ void sample_mist_ground(Runtime &rt, const Context &ctx) {
     const float ground = probe_ground(point[0], point[1] + 40.0f, point[2]);
     trace_water_contact(rt, area, point, ground);
     if (!std::isfinite(ground) || std::fabs(ground - point[1]) > 120.0f) return;
-    if (profile) {
-        static unsigned samples = 0;
-        if (++samples % 60u == 0u) {
-            std::fprintf(stderr, "[mhfu][mist-ground] area=%u feet=%.2f collision=%.2f\n", area, point[1], ground);
-        }
-    }
     point[1] = ground;
     g_mist_ground = MistGroundSample{point, area};
 

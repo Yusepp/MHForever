@@ -10,11 +10,9 @@ core program never drift apart; pass --version only to override it.
 The archive contains our programs, the free fonts, the project and third-party licenses and a player README. On Windows
 it also carries FFmpeg's DLLs (--ffmpeg-dlls, the folder CMake copies them to), because the game loads them from its own
 folder and a clean PC has none. On Linux it carries tools/install-helixsr.sh, with which the launcher fetches HelixSR's
-upscalers (DLSS, FSR4 Lite) on the player's PC: HelixSR itself is never in the archive. With --fsr-plugins it carries
-plugins/fsr: AMD's FidelityFX SDK 2.4.0 DLLs (MIT; checked against their pinned SHA-256, so no other DLL of the same
-name, such as HelixSR's, can slip in) and, on Linux, the bridge built from third_party/ffx_vk_linux. It never contains
-game data: the script refuses disc images, executables other than the two programs and those DLLs, and anything it does
-not know.
+upscalers (DLSS, FSR4) on the player's PC: HelixSR itself is never in the archive. With --fsr-plugins it carries
+plugins/fsr: on Linux, the bridge built from third_party/ffx_vk_linux. It never contains game data: the script refuses
+disc images, executables other than the two programs, and anything it does not know.
 
 Windows produces MHForever-<version>-windows-x64.zip; Linux produces MHForever-<version>-linux-x64.tar.gz.
 """
@@ -34,11 +32,6 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HELIXSR_INSTALLER = "tools/install-helixsr.sh"  # where the launcher looks for it (Launcher::helixsr_script)
-# plugins/fsr: AMD's DLLs (FidelityFX SDK 2.4.0, Kits/FidelityFX/signedbin; as cmake/fsr_plugins.cmake pins them).
-FSR_DLLS = {
-    "amd_fidelityfx_loader_vk.dll": "38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9",
-    "amd_fidelityfx_upscaler_vk.dll": "4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7",
-}
 FSR_BRIDGE = "libffx_vk_linux.so"
 # What the bridge may need from the player's system (anything else, such as a shared SPIR-V Tools, few PCs have).
 FSR_BRIDGE_NEEDS = {"libcrypto.so.3", "libdrm.so.2", "libdrm_amdgpu.so.1", "libstdc++.so.6", "libm.so.6", "libgcc_s.so.1",
@@ -142,13 +135,7 @@ def check_inputs(args, launcher_name: str, game_name: str) -> dict[str, pathlib.
 
 def add_fsr_plugins(args, files: dict[str, pathlib.Path]) -> bool:
     folder = args.fsr_plugins
-    for name, sha256 in FSR_DLLS.items():
-        path = folder / name
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
-            print(f"error: {path} is not AMD's FidelityFX SDK 2.4.0 {name}", file=sys.stderr)
-            return False
-        files[f"plugins/fsr/{name}"] = path
-    files["licenses/FidelityFX-SDK-LICENSE.txt"] = ROOT / "third_party/ffx_api/LICENSE.txt"
+    files["licenses/FidelityFX-SDK-LICENSE.txt"] = ROOT / "third_party/ffx_api/LICENSE.txt"  # (its API headers)
     if args.platform == "linux":
         bridge = folder / FSR_BRIDGE
         if not bridge.is_file():
@@ -235,8 +222,8 @@ def main() -> int:
     ap.add_argument("--ffmpeg-dlls", type=pathlib.Path, default=None,
                     help="Windows: the folder holding FFmpeg's DLLs (CMake copies them to <build>/bin)")
     ap.add_argument("--fsr-plugins", type=pathlib.Path, default=None,
-                    help="the plugins/fsr folder the build made (<build>/plugins/fsr): AMD's FSR DLLs and, on Linux, the "
-                         "bridge to them; without it the archive has no upscaling")
+                    help="the plugins/fsr folder the build made (<build>/plugins/fsr): on Linux, the bridge to HelixSR's "
+                         "upscalers; without it the archive has no upscaling")
     ap.add_argument("--platform", choices=sorted(PLATFORMS), default="windows",
                     help="target platform of the programs (default: windows)")
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("."))

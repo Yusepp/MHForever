@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mhf::launcher {
@@ -68,6 +69,11 @@ public:
     void import_game_controls();
     [[nodiscard]] std::filesystem::path controls_file() const { return data_dir_ / "game_controls.txt"; }
     void set_pseudonym(const std::string &name);
+    // The game GPU's vendor ("amd", "nvidia", "intel" or "" unknown): state()["gpuVendor"], for the vendor's options.
+    void set_gpu_vendor(std::string vendor) {
+        std::lock_guard lock(mutex_);
+        gpu_vendor_ = std::move(vendor);
+    }
     // Friends (docs/14-rooms-and-friends.md section 4): the UI keeps the list and replaces it whole; what is not a friend
     // (a 64-digit public key, a name) is dropped. `blocked` holds the keys of players whose requests are ignored.
     void set_friends(const Json &friends, const Json &blocked);
@@ -93,9 +99,6 @@ public:
     // has no such supported copy.
     bool select_game(const std::string &disc_id);
 
-    // Replaces the executable decryption this launcher uses (tests; the default is install::builtin_decryptor()).
-    void set_decryptor(install::Decryptor decryptor) { decryptor_ = std::move(decryptor); }
-
     // Developer builds need the prepared executable. Returns false if `path` does not match.
     bool set_executable(const std::filesystem::path &path);
 
@@ -113,7 +116,7 @@ public:
     Json identity_backup();
     [[nodiscard]] const std::filesystem::path &base_dir() const { return base_; }
     [[nodiscard]] const std::filesystem::path &data_dir() const { return data_dir_; }
-    // HelixSR's upscalers (Settings > Graphics > Upscaling: DLSS, FSR4 Lite), which MHForever doesn't ship: the player's
+    // HelixSR's upscalers (Settings > Graphics > Upscaling: DLSS, FSR4), which MHForever doesn't ship: the player's
     // PC fetches and builds them with install-helixsr.sh into <data>/plugins/helixsr. helixsr_script() is that script
     // (next to the launcher in tools/, or the source tree's scripts/helixsr/), empty when there is none or on Windows.
     [[nodiscard]] std::filesystem::path helixsr_dir() const { return data_dir_ / "plugins" / "helixsr"; }
@@ -196,6 +199,7 @@ private:
     std::filesystem::path base_;
     std::filesystem::path file_;
     std::mutex mutex_;
+    std::string gpu_vendor_;
     Json data_;
     std::string launched_disc_; // the copy plan_launch() last prepared: where the game's own control changes belong
     std::filesystem::path data_dir_;

@@ -33,15 +33,12 @@ namespace mhf::psp::vk {
 
 namespace {
 
+// NGX's calls through libffx_vk_linux.so (ngx_vk_linux.h): NVSDK_NGX_Result (1 success, 0xBAD0xxxx failures)
+using NgxResult = std::uint32_t;
+template <class... Args> using NgxResultFn = NgxResult (*)(Args...);
+
+#if !defined(_WIN32)
 std::filesystem::path executable_dir() {
-#if defined(_WIN32)
-    wchar_t buf[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        return std::filesystem::path(buf).parent_path();
-    }
-    return {};
-#else
     char buf[4096]{};
     const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (len > 0) {
@@ -49,7 +46,6 @@ std::filesystem::path executable_dir() {
         return std::filesystem::path(buf).parent_path();
     }
     return {};
-#endif
 }
 
 std::vector<std::filesystem::path> candidate_fsr_dirs() {
@@ -71,11 +67,6 @@ std::vector<std::filesystem::path> candidate_fsr_dirs() {
     return dirs;
 }
 
-// NGX's calls through libffx_vk_linux.so (ngx_vk_linux.h): NVSDK_NGX_Result (1 success, 0xBAD0xxxx failures)
-using NgxResult = std::uint32_t;
-template <class... Args> using NgxResultFn = NgxResult (*)(Args...);
-
-#if !defined(_WIN32)
 // HelixSR's folder, as scripts/helixsr/install-helixsr.sh makes it: $MHF_DATA_DIR (else the XDG data folder's
 // MHForever) / plugins/helixsr, holding dlss/helixsr.dll and fsr4/amd_fidelityfx_upscaler_vk.dll
 std::vector<std::filesystem::path> candidate_helixsr_dirs() {
@@ -189,8 +180,6 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
     if (const char *m = std::getenv("MHF_FSR"); m && m[0] != '\0') {
         if (str_ieq(m, "0") || str_ieq(m, "off")) mode_ = UpscalerMode::Off;
         else if (str_ieq(m, "dlss")) mode_ = UpscalerMode::Dlss;
-        else if (str_ieq(m, "lite") || str_ieq(m, "fsr4lite")) mode_ = UpscalerMode::Fsr4Lite;
-        else if (str_ieq(m, "fsr3") || str_ieq(m, "3")) mode_ = UpscalerMode::Fsr3;
         else mode_ = UpscalerMode::Fsr4;
     }
     if (const char *q = std::getenv("MHF_FSR_QUALITY"); q && q[0] != '\0') {
@@ -206,34 +195,10 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
         sharpness_ = std::clamp(std::strtof(s, nullptr), 0.0f, 1.0f);
     }
 
-    // Always probe for optional SDK DLLs so FSR can be toggled live in-game from the Esc -> Vulkan menu.
+    // Always probe, so the upscaler can be changed live in-game from the Esc -> Vulkan menu.
+#if !defined(_WIN32)
+    // Native Linux: dynamically load `libffx_vk_linux.so` (MIT bridge), which loads HelixSR's DLLs when first chosen.
     const auto dirs = candidate_fsr_dirs();
-
-#if defined(_WIN32)
-    for (const auto &d : dirs) {
-        for (const wchar_t *dll_name : {L"amd_fidelityfx_loader_vk.dll", L"amd_fidelityfx_upscaler_vk.dll"}) {
-            const auto p = d / dll_name;
-            if (!std::filesystem::is_regular_file(p)) continue;
-            HMODULE mod = LoadLibraryW(p.c_str());
-            if (!mod) continue;
-            fn_create_ = reinterpret_cast<void *>(GetProcAddress(mod, "ffxCreateContext"));
-            fn_destroy_ = reinterpret_cast<void *>(GetProcAddress(mod, "ffxDestroyContext"));
-            fn_configure_ = reinterpret_cast<void *>(GetProcAddress(mod, "ffxConfigure"));
-            fn_query_ = reinterpret_cast<void *>(GetProcAddress(mod, "ffxQuery"));
-            fn_dispatch_ = reinterpret_cast<void *>(GetProcAddress(mod, "ffxDispatch"));
-            if (fn_create_ && fn_destroy_ && fn_query_ && fn_dispatch_) {
-                lib_handle_ = static_cast<void *>(mod);
-                lib_loaded_ = true;
-                amd_loaded_ = true;
-                std::fprintf(stderr, "[vk][fsr] loaded %ls\n", p.c_str());
-                break;
-            }
-            FreeLibrary(mod);
-        }
-        if (lib_loaded_) break;
-    }
-#else
-    // Native Linux: dynamically load `libffx_vk_linux.so` (MIT bridge) and point it at the unmodified SDK DLL dir.
     std::vector<std::filesystem::path> so_candidates;
     if (const char *env_so = std::getenv("MHF_FSR_LINUX_LIB"); env_so && env_so[0] != '\0') {
         so_candidates.emplace_back(env_so);
@@ -255,9 +220,7 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
     for (const auto &so : so_candidates) {
         void *h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) continue;
-        fn_linux_load_ = dlsym(h, "ffxvkLoad");
         fn_linux_error_ = dlsym(h, "ffxvkError");
-        fn_linux_fsr4_model_ = dlsym(h, "ffxvkFsr4Model");
         fn_linux_load_upscaler_ = dlsym(h, "ffxvkLoadUpscaler");
         fn_linux_use_upscaler_ = dlsym(h, "ffxvkUseUpscaler");
         fn_create_ = dlsym(h, "ffxCreateContext");
@@ -269,38 +232,17 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
                 dlsym(h, "ngxvkAllocateParameters"), dlsym(h, "ngxvkDestroyParameters"), dlsym(h, "ngxvkSetI"),
                 dlsym(h, "ngxvkSetUI"), dlsym(h, "ngxvkSetF"), dlsym(h, "ngxvkSetVoidPointer"),
                 dlsym(h, "ngxvkCreateFeature"), dlsym(h, "ngxvkEvaluateFeature"), dlsym(h, "ngxvkReleaseFeature")};
-        if (!(fn_linux_load_ && fn_create_ && fn_destroy_ && fn_query_ && fn_dispatch_)) {
-            dlclose(h);
-            continue;
-        }
-        using PfnLoad = int (*)(const char *);
-        using PfnErr = const char *(*)();
-        auto pfn_load = reinterpret_cast<PfnLoad>(fn_linux_load_);
-        auto pfn_err = reinterpret_cast<PfnErr>(fn_linux_error_);
-        for (const auto &d : dirs) {
-            if (!std::filesystem::is_directory(d)) continue;
-            if (!std::filesystem::is_regular_file(d / "amd_fidelityfx_loader_vk.dll") &&
-                !std::filesystem::is_regular_file(d / "amd_fidelityfx_upscaler_vk.dll")) {
-                continue;
-            }
-            if (pfn_load(d.c_str()) == 0) {
-                amd_loaded_ = true;
-                std::fprintf(stderr, "[vk][fsr] loaded %s with SDK DLLs from %s\n", so.c_str(), d.c_str());
-                break;
-            }
-            std::fprintf(stderr, "[vk][fsr] ffxvkLoad(%s) failed: %s\n", d.c_str(),
-                         pfn_err ? pfn_err() : "unknown error");
-        }
-        // (an older bridge without HelixSR's entry points: AMD's upscalers only)
-        if (!fn_linux_load_upscaler_ || !fn_linux_use_upscaler_) hlx_fsr4_dll_.clear();
+        // (a bridge without HelixSR's entry points: neither upscaler)
+        if (!fn_create_ || !fn_destroy_ || !fn_query_ || !fn_dispatch_ || !fn_linux_load_upscaler_ ||
+            !fn_linux_use_upscaler_)
+            hlx_fsr4_dll_.clear();
         if (!ngx_.load || !ngx_.init || !ngx_.create || !ngx_.evaluate || !ngx_.allocate || !ngx_.set_ptr) dlss_dll_.clear();
-        if (amd_loaded_ || !hlx_fsr4_dll_.empty() || !dlss_dll_.empty()) {
+        if (!hlx_fsr4_dll_.empty() || !dlss_dll_.empty()) {
             lib_handle_ = h;
             lib_loaded_ = true;
-            if (!dlss_dll_.empty() || !hlx_fsr4_dll_.empty())
-                std::fprintf(stderr, "[vk][fsr] HelixSR: DLSS %s, FSR4 Lite %s\n",
-                             dlss_dll_.empty() ? "not installed" : dlss_dll_.c_str(),
-                             hlx_fsr4_dll_.empty() ? "not installed" : hlx_fsr4_dll_.c_str());
+            std::fprintf(stderr, "[vk][fsr] loaded %s; HelixSR: DLSS %s, FSR4 %s\n", so.c_str(),
+                         dlss_dll_.empty() ? "not installed" : dlss_dll_.c_str(),
+                         hlx_fsr4_dll_.empty() ? "not installed" : hlx_fsr4_dll_.c_str());
             break;
         }
         ngx_ = {};
@@ -311,13 +253,8 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
 
     if (!lib_loaded_) {
         if (mode_ != UpscalerMode::Off) {
-            std::fprintf(stderr, "[vk][fsr] upscaling requested but SDK DLLs%s not found; using native renderer\n",
-#if defined(_WIN32)
-                         ""
-#else
-                         " / libffx_vk_linux.so"
-#endif
-            );
+            std::fprintf(stderr, "[vk][fsr] upscaling requested but HelixSR / libffx_vk_linux.so not found; "
+                                 "using native renderer\n");
         }
         mode_ = UpscalerMode::Off;
         return false;
@@ -482,9 +419,7 @@ bool VkUpscaler::available(UpscalerMode m) const noexcept {
     switch (m) {
     case UpscalerMode::Off: return true;
     case UpscalerMode::Dlss: return lib_loaded_ && !dlss_dll_.empty() && !ngx_failed_;
-    case UpscalerMode::Fsr4Lite: return lib_loaded_ && !hlx_fsr4_dll_.empty() && !hlx_fsr4_failed_;
-    case UpscalerMode::Fsr4:
-    case UpscalerMode::Fsr3: return lib_loaded_ && amd_loaded_;
+    case UpscalerMode::Fsr4: return lib_loaded_ && !hlx_fsr4_dll_.empty() && !hlx_fsr4_failed_;
     }
     return false;
 }
@@ -580,9 +515,9 @@ void VkUpscaler::shutdown(const Context &ctx) {
     }
     lib_loaded_ = false;
     fn_create_ = fn_destroy_ = fn_configure_ = fn_query_ = fn_dispatch_ = nullptr;
-    fn_linux_load_ = fn_linux_error_ = fn_linux_fsr4_model_ = fn_linux_load_upscaler_ = fn_linux_use_upscaler_ = nullptr;
+    fn_linux_error_ = fn_linux_load_upscaler_ = fn_linux_use_upscaler_ = nullptr;
     ngx_ = {};
-    amd_loaded_ = hlx_fsr4_loaded_ = false;
+    hlx_fsr4_loaded_ = false;
 }
 
 std::pair<std::uint32_t, std::uint32_t> VkUpscaler::render_resolution(
@@ -624,13 +559,13 @@ bool VkUpscaler::ensure_context(const Context &ctx, VkCommandBuffer cmd, std::ui
                      render_w, render_h, display_w, display_h);
         return true;
     }
-    // HelixSR's FSR 4 (loaded beside AMD's the first time) or AMD's, each FSR 4 at the GPU's own model
-    if (fn_linux_use_upscaler_) {
+    // HelixSR's FSR 4, loaded the first time
+    {
         using PfnInt = int (*)(int);
         using PfnStr = int (*)(const char *);
         using PfnErr = const char *(*)();
         auto pfn_err = reinterpret_cast<PfnErr>(fn_linux_error_);
-        if (mode_ == UpscalerMode::Fsr4Lite && !hlx_fsr4_loaded_) {
+        if (!hlx_fsr4_loaded_) {
             if (reinterpret_cast<PfnStr>(fn_linux_load_upscaler_)(hlx_fsr4_dll_.c_str()) != 0) {
                 std::fprintf(stderr, "[vk][fsr] HelixSR FSR 4 (%s) failed to load: %s\n", hlx_fsr4_dll_.c_str(),
                              pfn_err ? pfn_err() : "unknown error");
@@ -640,12 +575,11 @@ bool VkUpscaler::ensure_context(const Context &ctx, VkCommandBuffer cmd, std::ui
             }
             hlx_fsr4_loaded_ = true;
         }
-        if (reinterpret_cast<PfnInt>(fn_linux_use_upscaler_)(mode_ == UpscalerMode::Fsr4Lite ? 1 : 0) != 0) {
+        if (reinterpret_cast<PfnInt>(fn_linux_use_upscaler_)(1) != 0) {
             create_failed_ = true;
             return false;
         }
     }
-    if (fn_linux_fsr4_model_) reinterpret_cast<int (*)(const char *)>(fn_linux_fsr4_model_)(nullptr);
 #endif
 
     auto pfn_create = reinterpret_cast<PfnFfxCreateContext>(fn_create_);
@@ -656,44 +590,8 @@ bool VkUpscaler::ensure_context(const Context &ctx, VkCommandBuffer cmd, std::ui
     dev_ctx.vkPhysicalDevice = ctx.physical_device;
     dev_ctx.vkDeviceProcAddr = vkGetDeviceProcAddr;
 
-    // AMD's FSR 4 or FSR 3, by the version AMD's DLLs list for it (HelixSR's DLL lists only its own)
-    ffxOverrideVersion ver_override{};
-    bool use_override = false;
-    const char wanted_major = mode_ == UpscalerMode::Fsr3 ? '3' : '4';
-    if ((mode_ == UpscalerMode::Fsr3 || mode_ == UpscalerMode::Fsr4) && pfn_query) {
-        std::uint64_t count = 0;
-        ffxQueryDescGetVersions qv{};
-        qv.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-        qv.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-        qv.device = &dev_ctx;
-        qv.outputCount = &count;
-        if (pfn_query(nullptr, &qv.header) == FFX_API_RETURN_OK && count > 0) {
-            std::vector<std::uint64_t> ids(count);
-            std::vector<const char *> names(count);
-            qv.versionIds = ids.data();
-            qv.versionNames = names.data();
-            if (pfn_query(nullptr, &qv.header) == FFX_API_RETURN_OK) {
-                for (std::uint64_t i = 0; i < count; ++i) {
-                    if (names[i] && names[i][0] == wanted_major && names[i][1] == '.') {
-                        ver_override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
-                        ver_override.versionId = ids[i];
-                        use_override = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (mode_ == UpscalerMode::Fsr4 && !use_override) {
-        std::fprintf(stderr, "[vk][fsr] AMD's DLLs offer no FSR 4 on this GPU\n");
-        create_failed_ = true;
-        return false;
-    }
-
     ffxCreateContextDescUpscaleVersion ver_desc{};
     ver_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
-    ver_desc.header.pNext = use_override ? &ver_override.header : nullptr;
     ver_desc.version = FFX_UPSCALER_VERSION;
 
     ffxCreateBackendVKDesc backend_desc{};

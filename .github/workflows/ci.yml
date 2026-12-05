@@ -90,7 +90,7 @@ jobs:
           version=$(build/linux-clang/core/mhf --version)
           test -f "/tmp/mhf-release/MHForever-${version}-linux-x64.tar.gz"
           tar tzf "/tmp/mhf-release/MHForever-${version}-linux-x64.tar.gz" | tee /tmp/mhf-release/files.txt
-          # The upscalers' plugin folder (AMD's FSR DLLs and the bridge) and the HelixSR installer travel with it.
+          # The upscalers' plugin folder (the bridge) and the HelixSR installer travel with it.
           grep -q "/plugins/fsr/libffx_vk_linux.so$" /tmp/mhf-release/files.txt
           grep -q "/tools/install-helixsr.sh$" /tmp/mhf-release/files.txt
 

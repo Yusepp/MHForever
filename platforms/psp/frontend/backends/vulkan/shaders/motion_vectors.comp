@@ -4,7 +4,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 
-// Full-render-resolution camera-reprojection motion vector generator for AMD FSR 4 / FSR 3.1.
+// Full-render-resolution camera-reprojection motion vector generator for DLSS and FSR 4.
 // Outputs un-jittered 2D UV-space velocity (prev_uv - curr_uv) into VK_FORMAT_R16G16_SFLOAT.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;

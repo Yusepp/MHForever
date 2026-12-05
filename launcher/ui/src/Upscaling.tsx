@@ -1,27 +1,29 @@
 import { useEffect, useState } from 'react';
 import { api, onEvent, type State } from './bridge';
 
-// Settings > Graphics > Upscaling, in this order: Off, DLSS, FSR4 Lite (both HelixSR's, which MHForever doesn't ship:
-// the player's PC fetches them, and builds DLSS), FSR4 Full (AMD's FSR 4.1.2: AMD's DLL decides which GPUs may run it,
-// the game shows it N/A elsewhere) and FSR3 (AMD's FSR 3.1.6, any GPU).
+// Settings > Graphics > Upscaling, in this order: Off, DLSS and FSR4 (both HelixSR's, which MHForever doesn't ship:
+// the player's PC fetches them, and builds DLSS).
 export const upscalers = [
   { value: 0, label: 'Off' },
   { value: 1, label: 'DLSS' },
-  { value: 2, label: 'FSR4 Lite' },
-  { value: 3, label: 'FSR4 Full' },
-  { value: 4, label: 'FSR3' },
+  { value: 2, label: 'FSR4' },
 ] as const;
 
 export const upscalerHelp = [
   'Off — the 3D renders at the display resolution.',
-  'DLSS — NVIDIA\'s DLSS network run by HelixSR on any Vulkan GPU (AMD, Intel, NVIDIA). Best image at low render scales.',
-  'FSR4 Lite — HelixSR\'s FSR 4.1.2 Lite network, for any Vulkan GPU. Lighter than DLSS, sharper than FSR3.',
-  'FSR4 Full — AMD\'s FSR 4.1.2 ML upscaler. Only on the GPUs AMD\'s DLL accepts (Radeon RX 9000 and newer); N/A in the game elsewhere.',
-  'FSR3 — AMD\'s FSR 3.1.6 analytical upscaler and anti-aliasing, for any Vulkan GPU.',
+  'DLSS — NVIDIA\'s DLSS network run by HelixSR. Best image at low render scales.',
+  'FSR4 — HelixSR\'s FSR 4.1.2 Lite network, for any Vulkan GPU. Lighter than DLSS.',
 ];
 
 // HelixSR's upscalers on Windows: not yet (the Linux bridge loads them).
 export const helixsrOnly = (state: State, mode: number) => state.platform === 'windows' && (mode === 1 || mode === 2);
+
+// By GPU vendor: DLSS on NVIDIA only, FSR4 on every GPU. The game applies the same rule and runs a saved mode outside
+// it as FSR4 (a saved 3 or 4, FSR4 Full and FSR3 before, too).
+export const upscalerOffered = (state: State, mode: number) =>
+  !helixsrOnly(state, mode) && (mode === 1 ? state.gpuVendor === 'nvidia' : mode === 0 || mode === 2);
+export const shownUpscaler = (state: State, mode: number) =>
+  upscalerOffered(state, mode) ? mode : helixsrOnly(state, 2) ? 0 : 2;
 
 type Progress = { percent: number; text: string };
 
@@ -35,7 +37,7 @@ onEvent((e) => {
   watchers.forEach((w) => w());
 });
 
-// What DLSS or FSR4 Lite needs and its install (with the licenses accepted first), shown under the Upscaling choice
+// What DLSS or FSR4 needs and its install (with the licenses accepted first), shown under the Upscaling choice
 // while the chosen one is missing or being installed.
 export function HelixSrInstall({ state, mode, onState, say }: {
   state: State;
@@ -57,7 +59,7 @@ export function HelixSrInstall({ state, mode, onState, say }: {
 
   const h = state.helixsr;
   const dlss = mode === 1;
-  const missing = dlss ? !h?.dlss : mode === 2 && !h?.fsr4Lite;
+  const missing = dlss ? !h?.dlss : mode === 2 && !h?.fsr4;
   if (!progress && !missing) return null;
   const run = (what: 'dlss' | 'lite' | 'cancel') => api.mhf_helixsr(what).then((r) => {
     onState(r.state);
@@ -84,7 +86,7 @@ export function HelixSrInstall({ state, mode, onState, say }: {
     return (
       <div className="srow">
         <div className="slabel">
-          <b>{dlss ? 'DLSS' : 'FSR4 Lite'} is not installed</b>
+          <b>{dlss ? 'DLSS' : 'FSR4'} is not installed</b>
           <span className="prose">This copy of MHForever has no HelixSR installer (tools/install-helixsr.sh, Linux only).</span>
         </div>
       </div>
@@ -93,12 +95,12 @@ export function HelixSrInstall({ state, mode, onState, say }: {
   return (
     <div className="srow" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
       <div className="slabel">
-        <b>{dlss ? 'DLSS' : 'FSR4 Lite'} is not installed</b>
+        <b>{dlss ? 'DLSS' : 'FSR4'} is not installed</b>
         <span className="prose">
           {dlss
             ? 'MHForever downloads HelixSR (about 280 MB) and NVIDIA\'s DLSS from NVIDIA, then builds DLSS for your PC: about 25 minutes, '
-              + '3 GB of free memory and 3 GB of disk space while it builds, 100 MB once done. FSR4 Lite comes with it.'
-            : 'MHForever downloads HelixSR (about 280 MB) and keeps its FSR4 Lite (40 MB). A minute or two.'}
+              + '3 GB of free memory and 3 GB of disk space while it builds, 100 MB once done. FSR4 comes with it.'
+            : 'MHForever downloads HelixSR (about 280 MB) and keeps its FSR4 (40 MB). A minute or two.'}
         </span>
         {asking && (
           <>

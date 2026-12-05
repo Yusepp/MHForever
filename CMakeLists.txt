@@ -71,7 +71,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/fonts.cmake)
 if(MHF_WITH_SDL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/vulkan.cmake)
 endif()
-# AMD's FSR DLLs and the Linux bridge to them, in <build>/plugins/fsr (cmake/fsr_plugins.cmake).
+# The Linux bridge to HelixSR's upscalers, in <build>/plugins/fsr (cmake/fsr_plugins.cmake).
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/fsr_plugins.cmake)
 mhf_fsr_plugins()
 add_subdirectory(third_party/aemu_postoffice)

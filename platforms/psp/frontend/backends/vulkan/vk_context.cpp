@@ -423,7 +423,7 @@ bool Context::init(SDL_Window *win) {
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
 
-    // Query full Vulkan 1.1/1.2/1.3 core features so optional FSR 4 / FSR 3.1 compute features
+    // Query full Vulkan 1.1/1.2/1.3 core features so optional FSR 4 compute features
     // (FP16/INT8, DP4a dot product, 8/16-bit storage, subgroup size control, storage image without format)
     // are enabled whenever advertised by the GPU.
     VkPhysicalDeviceVulkan13Features avail_f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};

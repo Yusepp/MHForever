@@ -1,13 +1,9 @@
 #pragma once
 
-// Optional Vulkan upscalers: DLSS, FSR4 Lite, FSR4 Full and FSR3.
-//
-// - FSR4 Full and FSR3: AMD's unmodified FSR SDK 2.4.0 Vulkan DLLs (FSR 4.1.2, FSR 3.1.6), shipped in plugins/fsr/.
-// - DLSS and FSR4 Lite: HelixSR's HLX DLSS (helixsr.dll, NVIDIA's DLSS network on any GPU) and HLX FSR 4
-//   (its Vulkan amd_fidelityfx_upscaler_vk.dll), which scripts/helixsr/install-helixsr.sh builds on the player's PC into
-//   <data>/plugins/helixsr/ (they are not shipped). Linux only for now.
-// Windows loads AMD's DLLs with LoadLibraryW; Linux loads them all through `libffx_vk_linux.so` (MIT bridge, dlopen),
-// which runs the unmodified Windows DLLs.
+// Optional Vulkan upscalers: DLSS and FSR4, HelixSR's HLX DLSS (helixsr.dll, NVIDIA's DLSS network) and HLX FSR 4
+// (its Vulkan amd_fidelityfx_upscaler_vk.dll, AMD's FSR 4.1.2 Lite network), which scripts/helixsr/install-helixsr.sh
+// builds on the player's PC into <data>/plugins/helixsr/ (they are not shipped). Linux only: both load through
+// `libffx_vk_linux.so` (MIT bridge, dlopen, in plugins/fsr/), which runs the unmodified Windows DLLs.
 //
 // When DLLs or bridge are absent, or when the GPU/driver declines context creation, every method
 // degrades gracefully so MHForever falls back cleanly to its native Vulkan renderer + FXAA.
@@ -23,12 +19,10 @@ namespace mhf::psp::vk {
 
 enum class UpscalerMode : std::uint8_t {
     Off = 0,
-    Dlss = 1,     // HelixSR's HLX DLSS (NGX's Vulkan API)
-    Fsr4Lite = 2, // HelixSR's HLX FSR 4 (FSR's API)
-    Fsr4 = 3,     // AMD FSR 4.1.2 (FSR 4 Full)
-    Fsr3 = 4,     // AMD FSR 3.1.6
+    Dlss = 1, // HelixSR's HLX DLSS (NGX's Vulkan API)
+    Fsr4 = 2, // HelixSR's HLX FSR 4 (FSR's API)
 };
-inline constexpr int kUpscalerModeCount = 5;
+inline constexpr int kUpscalerModeCount = 3;
 
 enum class UpscalerQuality : std::uint8_t {
     NativeAA = 0,         // 1.0x
@@ -90,8 +84,8 @@ public:
     VkUpscaler(const VkUpscaler &) = delete;
     VkUpscaler &operator=(const VkUpscaler &) = delete;
 
-    // Probes for the optional FFX runtime / DLLs and creates the motion-vector compute pipeline.
-    // Returns true if the FFX API library was loaded and is ready to create contexts.
+    // Probes for the bridge and HelixSR's DLLs and creates the motion-vector compute pipeline.
+    // Returns true if the bridge was loaded with at least one of them.
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout);
     void shutdown(const Context &ctx);
 
@@ -182,14 +176,11 @@ private:
     void *fn_configure_ = nullptr;
     void *fn_query_ = nullptr;
     void *fn_dispatch_ = nullptr;
-    void *fn_linux_load_ = nullptr;
     void *fn_linux_error_ = nullptr;
-    void *fn_linux_fsr4_model_ = nullptr;
     void *fn_linux_load_upscaler_ = nullptr;
     void *fn_linux_use_upscaler_ = nullptr;
 
-    // Where each kind of DLL is (empty: not here); HelixSR's are loaded when first chosen.
-    bool amd_loaded_ = false;
+    // Where each of HelixSR's DLLs is (empty: not here); loaded when first chosen.
     std::string hlx_fsr4_dll_;
     std::string dlss_dll_;
     bool hlx_fsr4_loaded_ = false;

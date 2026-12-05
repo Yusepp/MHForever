@@ -6,6 +6,9 @@
 #include "launcher.hpp"
 #include "platform.hpp"
 #include "probe.hpp"
+#if defined(MHF_LAUNCHER_GPU_PROBE)
+#include "gpu_probe.hpp"
+#endif
 #include "updater.hpp"
 
 #include "webview/webview.h"
@@ -305,7 +308,7 @@ void on_texture_pack(const char *id, const Json &args) {
 }
 
 // HelixSR's upscalers (Launcher::helixsr_script): 'dlss' fetches the release and builds HLX DLSS on this PC (about 25
-// minutes; FSR4 Lite comes with it), 'lite' installs HLX FSR 4 alone (a download), 'cancel' stops an install. Either
+// minutes; FSR4 comes with it), 'lite' installs HLX FSR 4 alone (a download), 'cancel' stops an install. Either
 // install means the player accepted the licenses the UI showed. Events: helixsrProgress (percent, text) while it runs,
 // then helixsrDone or helixsrFailed (message).
 std::mutex g_helixsr_mutex;
@@ -727,6 +730,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && mhf::launcher::cli::handles(argv[1])) return mhf::launcher::cli::run(std::vector<std::string>(argv, argv + argc));
 #endif
     g_app.launcher = std::make_unique<Launcher>(platform::executable_dir());
+#if defined(MHF_LAUNCHER_GPU_PROBE)
+    g_app.launcher->set_gpu_vendor(mhf::launcher::probe_gpu_vendor());
+#endif
     g_app.view = webview_create(debug ? 1 : 0, nullptr);
     if (g_app.view == nullptr) {
 #if defined(_WIN32)

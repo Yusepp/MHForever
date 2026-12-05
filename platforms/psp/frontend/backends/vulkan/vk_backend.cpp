@@ -35,13 +35,19 @@ bool VkBackend::init() {
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
     rt_shadows_.init(ctx_, descriptors_.layout());
     interpolator_.init(ctx_);
-    // The upscaler (DLSS / FSR4 Lite / FSR4 Full / FSR3) from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
+    // The upscaler (DLSS / FSR4) from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
     upscaler_.set_mode(static_cast<vk::UpscalerMode>(
-        std::clamp(live_->upscaler_mode.load(std::memory_order_relaxed), 0, vk::kUpscalerModeCount - 1)));
+        LiveSettings::normalize_upscaler(live_->upscaler_mode.load(std::memory_order_relaxed))));
     upscaler_.set_quality(
         static_cast<vk::UpscalerQuality>(std::clamp(live_->fsr_quality.load(std::memory_order_relaxed), 0, 5)));
     const bool fsr_loaded = upscaler_.init(ctx_, descriptors_.layout());
     if (!init_frame_gen()) std::fprintf(stderr, "[vk][frame-gen] pipeline unavailable\n");
+    // Upscalers by GPU vendor; a saved one outside them runs as FSR4.
+    live_->upscalers_offered.store(LiveSettings::upscalers_for_vendor(ctx_.caps.vendor_id), std::memory_order_relaxed);
+    if (!(live_->upscalers_offered.load(std::memory_order_relaxed) & (1u << static_cast<int>(upscaler_.mode())))) {
+        live_->upscaler_mode.store(LiveSettings::kUpscalerFsr4, std::memory_order_relaxed);
+        upscaler_.set_mode(vk::UpscalerMode::Fsr4);
+    }
     live_->fsr_plugin_loaded.store(fsr_loaded, std::memory_order_relaxed);
     live_->upscalers_available.store(upscaler_.available_mask(), std::memory_order_relaxed);
     if (!fsr_loaded) {
