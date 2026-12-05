@@ -334,6 +334,14 @@ void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &c
         props.pPresentationTimings = reports.data();
         const auto result = vkGetPastPresentationTimingEXT(ctx_.device, &info, &props);
         if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
+        if (props.timingPropertiesCounter != present_timing_counter_) {
+            // The refresh can arrive after the swapchain is made (Gamescope sends it with the first presents).
+            present_timing_counter_ = props.timingPropertiesCounter;
+            VkSwapchainTimingPropertiesEXT timing{VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT, nullptr, 0, 0};
+            std::uint64_t counter = 0;
+            if (vkGetSwapchainTimingPropertiesEXT(ctx_.device, job.swapchain, &timing, &counter) == VK_SUCCESS)
+                completion.refresh_ns = timing.refreshDuration;
+        }
         for (std::uint32_t i = 0; i < props.presentationTimingCount; ++i) {
             const auto &report = reports[i];
             if (!report.reportComplete || report.presentStageCount == 0u) continue;
@@ -490,6 +498,11 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         auto timing = image.native_timing;
         timing.present_id = present_id;
         native_timing_ring_[native_timing_next_++ % native_timing_ring_.size()] = timing;
+    }
+    if (completion.refresh_ns && *completion.refresh_ns != swapchain_.timing.refresh_ns) {
+        swapchain_.timing.refresh_ns = *completion.refresh_ns;
+        std::fprintf(stderr, "[vk][present-timing] refresh_ns=%llu\n",
+                     static_cast<unsigned long long>(swapchain_.timing.refresh_ns));
     }
     if (completion.scanout_count != 0u) record_scanouts(completion);
     last_present_wall_ = completion.returned_at;

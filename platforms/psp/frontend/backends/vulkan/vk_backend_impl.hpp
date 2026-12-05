@@ -695,10 +695,12 @@ private:
         std::array<ScanoutReport, 8> scanouts{};
         std::uint32_t scanout_count = 0;
         std::chrono::steady_clock::time_point ready_at{}; // timed jobs: the GPU was done (or the job began)
+        std::optional<std::uint64_t> refresh_ns{};        // the swapchain's refresh, when its timing changed
     };
     PresentCompletion queue_present(const PresentJob &job);
     std::chrono::steady_clock::time_point wait_present_time(const PresentJob &job);
     void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
+    std::uint64_t present_timing_counter_ = 0; // present worker: the swapchain timing-properties counter last read
     // Display feedback from present-timing reports (real display stages only): render start -> display latency and
     // the refresh interval, for frame generation and the pace summary.
     NativeFrameTiming native_frame_timing_{};             // the native frame awaiting presentation
