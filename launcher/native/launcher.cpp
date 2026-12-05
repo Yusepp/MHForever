@@ -1033,15 +1033,16 @@ const CatalogEntry *identify(psp::IsoImage &image, const std::string &sfo_disc_i
 
 fs::path Launcher::helixsr_script() const {
 #if defined(_WIN32)
-    return {};
+    const char *name = "install-helixsr.ps1";
 #else
-    for (const fs::path &c : {base_ / "tools" / "install-helixsr.sh", base_ / "scripts" / "helixsr" / "install-helixsr.sh",
-                              base_ / ".." / "scripts" / "helixsr" / "install-helixsr.sh"}) {
+    const char *name = "install-helixsr.sh";
+#endif
+    for (const fs::path &c : {base_ / "tools" / name, base_ / "scripts" / "helixsr" / name,
+                              base_ / ".." / "scripts" / "helixsr" / name}) {
         std::error_code ec;
         if (fs::is_regular_file(c, ec)) return fs::weakly_canonical(c, ec);
     }
     return {};
-#endif
 }
 
 fs::path Launcher::find_executable(const CatalogEntry &entry) {
@@ -1096,7 +1097,7 @@ Json Launcher::state() {
     s["texturePackInstalled"] = shown != nullptr && !pack.empty() && platform::from_utf8(pack) == installed_texture_pack(shown->disc_id);
     s["fdxData"] = shown != nullptr && has_fdx_data(shown->disc_id); // Freedom DX's folder in the shown copy's saves
     {
-        // HelixSR's upscalers: what is installed (install-helixsr.sh's files and its manifest), and whether this launcher
+        // HelixSR's upscalers: what is installed (install-helixsr's files and its manifest), and whether this launcher
         // can install them
         std::error_code ec;
         const fs::path dir = helixsr_dir();

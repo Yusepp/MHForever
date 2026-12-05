@@ -15,15 +15,12 @@ export const upscalerHelp = [
   'FSR4 — HelixSR\'s FSR 4.1.2 Lite network, for any Vulkan GPU. Lighter than DLSS.',
 ];
 
-// HelixSR's upscalers on Windows: not yet (the Linux bridge loads them).
-export const helixsrOnly = (state: State, mode: number) => state.platform === 'windows' && (mode === 1 || mode === 2);
-
 // By GPU vendor: DLSS on NVIDIA only, FSR4 on every GPU. The game applies the same rule and runs a saved mode outside
 // it as FSR4 (a saved 3 or 4, FSR4 Full and FSR3 before, too).
 export const upscalerOffered = (state: State, mode: number) =>
-  !helixsrOnly(state, mode) && (mode === 1 ? state.gpuVendor === 'nvidia' : mode === 0 || mode === 2);
+  mode === 1 ? state.gpuVendor === 'nvidia' : mode === 0 || mode === 2;
 export const shownUpscaler = (state: State, mode: number) =>
-  upscalerOffered(state, mode) ? mode : helixsrOnly(state, 2) ? 0 : 2;
+  upscalerOffered(state, mode) ? mode : 2;
 
 type Progress = { percent: number; text: string };
 
@@ -87,7 +84,7 @@ export function HelixSrInstall({ state, mode, onState, say }: {
       <div className="srow">
         <div className="slabel">
           <b>{dlss ? 'DLSS' : 'FSR4'} is not installed</b>
-          <span className="prose">This copy of MHForever has no HelixSR installer (tools/install-helixsr.sh, Linux only).</span>
+          <span className="prose">This copy of MHForever has no HelixSR installer (tools/install-helixsr).</span>
         </div>
       </div>
     );
@@ -100,6 +97,9 @@ export function HelixSrInstall({ state, mode, onState, say }: {
           {dlss
             ? 'MHForever downloads HelixSR (about 280 MB) and NVIDIA\'s DLSS from NVIDIA, then builds DLSS for your PC: about 25 minutes, '
               + '3 GB of free memory and 3 GB of disk space while it builds, 100 MB once done. FSR4 comes with it.'
+              + (state.platform === 'windows'
+                ? ' On Windows the build also fetches Python and Microsoft\'s shader compiler (about 80 MB, removed afterwards).'
+                : '')
             : 'MHForever downloads HelixSR (about 280 MB) and keeps its FSR4 (40 MB). A minute or two.'}
         </span>
         {asking && (

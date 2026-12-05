@@ -332,11 +332,22 @@ void on_helixsr(const char *id, const Json &args) {
         if (g_helixsr) {
             r["error"] = std::string("HelixSR is being installed already.");
         } else if (script.empty()) {
-            r["error"] = std::string("This MHForever has no HelixSR installer (Linux only).");
+            r["error"] = std::string("This MHForever has no HelixSR installer.");
         } else {
-            std::vector<std::string> a{"bash", platform::to_utf8(script), "--accept-licenses", "--dest", platform::to_utf8(dir)};
+            std::vector<std::string> a{platform::to_utf8(script), "--accept-licenses", "--dest", platform::to_utf8(dir)};
             if (mode == "lite") a.push_back("--fsr4-only");
+#if defined(_WIN32)
+            // (Windows PowerShell, which every Windows 10 and 11 has, from the system folder)
+            wchar_t windir[MAX_PATH]{};
+            const UINT n = GetSystemWindowsDirectoryW(windir, MAX_PATH);
+            const fs::path shell = fs::path(n > 0 && n < MAX_PATH ? windir : L"C:\\Windows") / "System32" /
+                                   "WindowsPowerShell" / "v1.0" / "powershell.exe";
+            a.insert(a.begin(), {"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"});
+            g_helixsr = platform::Process::start(shell, a, dir.parent_path(), log, error, true);
+#else
+            a.insert(a.begin(), "bash");
             g_helixsr = platform::Process::start("/usr/bin/env", a, dir.parent_path(), log, error, true);
+#endif
             g_helixsr_cancelled = false;
             if (!g_helixsr) r["error"] = error;
         }

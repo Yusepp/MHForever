@@ -44,7 +44,8 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
 ## 3. Upscalers
 
 **Off / DLSS / FSR4**, both from HelixSR (installed by the launcher, never shipped): DLSS is offered on NVIDIA GPUs
-only, FSR4 on every GPU. They take the same motion vectors plus a reactive mask for fire, sparks, particles, rain and
+only, FSR4 on every GPU. HelixSR's DLLs are Windows Vulkan DLLs: the Windows game loads them from
+`<data>/plugins/helixsr` itself, the Linux game through the `plugins/fsr` bridge (`third_party/ffx_vk_linux`). They take the same motion vectors plus a reactive mask for fire, sparks, particles, rain and
 water (`motion_vectors.comp`). Antialiasing (Off / FXAA / SMAA) applies when no upscaler is on.
 
 ## Measuring

@@ -9,9 +9,10 @@ core program never drift apart; pass --version only to override it.
 
 The archive contains our programs, the free fonts, the project and third-party licenses and a player README. On Windows
 it also carries FFmpeg's DLLs (--ffmpeg-dlls, the folder CMake copies them to), because the game loads them from its own
-folder and a clean PC has none. On Linux it carries tools/install-helixsr.sh, with which the launcher fetches HelixSR's
-upscalers (DLSS, FSR4) on the player's PC: HelixSR itself is never in the archive. With --fsr-plugins it carries
-plugins/fsr: on Linux, the bridge built from third_party/ffx_vk_linux. It never contains game data: the script refuses
+folder and a clean PC has none. It carries tools/install-helixsr.sh (Linux) or tools/install-helixsr.ps1 (Windows),
+with which the launcher fetches HelixSR's upscalers (DLSS, FSR4) on the player's PC: HelixSR itself is never in the
+archive. With --fsr-plugins it carries plugins/fsr: on Linux, the bridge built from third_party/ffx_vk_linux (Windows
+loads HelixSR's DLLs itself). It never contains game data: the script refuses
 disc images, executables other than the two programs, and anything it does not know.
 
 Windows produces MHForever-<version>-windows-x64.zip; Linux produces MHForever-<version>-linux-x64.tar.gz.
@@ -31,7 +32,8 @@ import time
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-HELIXSR_INSTALLER = "tools/install-helixsr.sh"  # where the launcher looks for it (Launcher::helixsr_script)
+# Where the launcher looks for HelixSR's installer (Launcher::helixsr_script), per platform
+HELIXSR_INSTALLER = {"linux": "tools/install-helixsr.sh", "windows": "tools/install-helixsr.ps1"}
 FSR_BRIDGE = "libffx_vk_linux.so"
 # What the bridge may need from the player's system (anything else, such as a shared SPIR-V Tools, few PCs have).
 FSR_BRIDGE_NEEDS = {"libcrypto.so.3", "libdrm.so.2", "libdrm_amdgpu.so.1", "libstdc++.so.6", "libm.so.6", "libgcc_s.so.1",
@@ -118,8 +120,8 @@ def check_inputs(args, launcher_name: str, game_name: str) -> dict[str, pathlib.
     elif args.ffmpeg_dlls is not None:
         print("error: --ffmpeg-dlls is for the Windows archive; Linux links FFmpeg statically", file=sys.stderr)
         return None
-    if args.platform == "linux":
-        files[HELIXSR_INSTALLER] = ROOT / "scripts/helixsr/install-helixsr.sh"
+    installer = HELIXSR_INSTALLER[args.platform]
+    files[installer] = ROOT / "scripts/helixsr" / pathlib.PurePosixPath(installer).name
     if args.fsr_plugins is not None and not add_fsr_plugins(args, files):
         return None
     files.update(LICENSES)
@@ -276,7 +278,7 @@ def main() -> int:
         write_zip(path, folder, readme, files)
     else:
         path = args.out / f"{folder}-{suffix}.tar.gz"
-        write_tarball(path, folder, readme, files, {launcher_name, HELIXSR_INSTALLER} | programs)
+        write_tarball(path, folder, readme, files, {launcher_name, HELIXSR_INSTALLER["linux"]} | programs)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     (args.out / f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
     print(f"{path} ({path.stat().st_size / 1e6:.1f} MB)\nsha256 {digest}")

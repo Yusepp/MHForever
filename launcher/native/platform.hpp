@@ -32,7 +32,7 @@ void show_error(const std::string &title, const std::string &message);
 class Process {
 public:
     // Starts `program` with `args` in `cwd`; stdout and stderr go to `log_file`. No console window on Windows.
-    // `own_group`: in a process group of its own (POSIX), so stop() reaches what it starts too.
+    // `own_group`: in a process group of its own (POSIX) or a job object (Windows), so stop() reaches what it starts too.
     static std::optional<Process> start(const std::filesystem::path &program, const std::vector<std::string> &args,
                                         const std::filesystem::path &cwd, const std::filesystem::path &log_file,
                                         std::string &error, bool own_group = false);
@@ -46,13 +46,14 @@ public:
     int wait();
     // Exit code if it has already ended.
     std::optional<int> poll();
-    // Asks it to end (SIGTERM, to its group when it has one); Windows ends it.
+    // Asks it to end (SIGTERM, to its group when it has one); Windows ends it (and its job's processes).
     void stop();
 
 private:
     Process() = default;
 #if defined(_WIN32)
     void *handle_{};
+    void *job_{}; // (own_group) ends every process in it when closed
 #else
     int pid_{-1};
     bool group_ = false;

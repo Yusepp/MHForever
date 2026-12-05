@@ -216,7 +216,7 @@ void show_error(const std::string &title, const std::string &message) {
 }
 
 std::optional<Process> Process::start(const fs::path &program, const std::vector<std::string> &args, const fs::path &cwd,
-                                      const fs::path &log_file, std::string &error, bool) {
+                                      const fs::path &log_file, std::string &error, bool own_group) {
     std::wstring cmd = quote(program.wstring());
     for (const auto &a : args) cmd += L" " + quote(widen(a));
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
@@ -230,27 +230,49 @@ std::optional<Process> Process::start(const fs::path &program, const std::vector
         si.hStdOutput = log;
         si.hStdError = log;
     }
+    // (own_group: started suspended, put in a job that ends its processes when stopped or closed, then let run)
+    HANDLE job = own_group ? CreateJobObjectW(nullptr, nullptr) : nullptr;
+    if (job != nullptr) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+    }
     PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, log != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW,
-                                   nullptr, cwd.wstring().c_str(), &si, &pi);
+    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, log != INVALID_HANDLE_VALUE,
+                                   CREATE_NO_WINDOW | (job != nullptr ? CREATE_SUSPENDED : 0), nullptr,
+                                   cwd.wstring().c_str(), &si, &pi);
     if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
     if (!ok) {
         error = "Windows could not start " + to_utf8(program.filename()) + " (error " + std::to_string(GetLastError()) + ").";
+        if (job != nullptr) CloseHandle(job);
         return std::nullopt;
+    }
+    if (job != nullptr) {
+        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+        ResumeThread(pi.hThread);
     }
     CloseHandle(pi.hThread);
     Process p;
     p.handle_ = pi.hProcess;
+    p.job_ = job;
     return p;
 }
 
-Process::Process(Process &&other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
+Process::Process(Process &&other) noexcept : handle_(other.handle_), job_(other.job_) {
+    other.handle_ = nullptr;
+    other.job_ = nullptr;
+}
 Process &Process::operator=(Process &&other) noexcept {
     std::swap(handle_, other.handle_);
+    std::swap(job_, other.job_);
     return *this;
 }
 Process::~Process() {
     if (handle_ != nullptr) CloseHandle(static_cast<HANDLE>(handle_));
+    if (job_ != nullptr) CloseHandle(static_cast<HANDLE>(job_));
 }
 
 int Process::wait() {
@@ -268,7 +290,8 @@ std::optional<int> Process::poll() {
 }
 
 void Process::stop() {
-    if (handle_ != nullptr) TerminateProcess(static_cast<HANDLE>(handle_), 1);
+    if (job_ != nullptr) TerminateJobObject(static_cast<HANDLE>(job_), 1);
+    else if (handle_ != nullptr) TerminateProcess(static_cast<HANDLE>(handle_), 1);
 }
 
 #else // POSIX (Linux, Steam Deck)

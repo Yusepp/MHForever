@@ -5,6 +5,7 @@
 # script downloads its official release, checks it, runs its own setup (which downloads NVIDIA's DLSS 310.7.0 DLL from
 # NVIDIA and builds the DLSS network and its Vulkan kernels on this PC), copies what MHForever loads into the plugin
 # folder and deletes everything else it made. Nothing outside its work folder and the plugin folder is written.
+# The Windows version is install-helixsr.ps1; both take the same arguments and print the same lines.
 #
 # Installed (<dest>, default <MHForever data>/plugins/helixsr):
 #   dlss/helixsr.dll, dlss/helixsr.ini        HLX DLSS (NVIDIA's DLSS network, built here: for this PC only)
@@ -187,10 +188,11 @@ FSR4="$REL/$HLX_FSR4_REL"
 if [ $FSR4_ONLY = 1 ]; then
     DLL="$DEST/dlss/helixsr.dll"; INI="$DEST/dlss/helixsr.ini"
 else
+    # (the setup writes helixsr_setup.json when it has built the network; the release's own helixsr.dll names
+    # hx_vk_pak too, so that alone does not tell a built one)
+    [ -f "$REL/helixsr_setup.json" ] || die "HelixSR's network is not built (no helixsr_setup.json)"
+    grep -q '"vulkan": *true' "$REL/helixsr_setup.json" || die "the network was built without its Vulkan kernels"
     grep -aq 'hx_vk_pak' "$DLL" || die "helixsr.dll carries no Vulkan kernels (the network was not built with --vulkan)"
-    if [ -f "$REL/helixsr_setup.json" ]; then
-        grep -q '"vulkan": *true' "$REL/helixsr_setup.json" || die "the network was built without its Vulkan kernels"
-    fi
 fi
 
 # --- install: a complete new folder, then swapped in ---

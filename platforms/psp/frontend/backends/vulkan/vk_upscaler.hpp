@@ -186,7 +186,8 @@ private:
     bool hlx_fsr4_loaded_ = false;
     bool hlx_fsr4_failed_ = false;
 
-    // DLSS through the bridge's NGX API (ngx_vk_linux.h): entry points, state, the feature and its parameters.
+    // DLSS through NGX's API as the Linux bridge exports it (ngx_vk_linux.h; on Windows the same calls straight into
+    // helixsr.dll): entry points, state, the feature and its parameters.
     struct NgxApi {
         void *load = nullptr, *error = nullptr, *init = nullptr, *shutdown = nullptr, *allocate = nullptr,
              *destroy = nullptr, *set_i = nullptr, *set_ui = nullptr, *set_f = nullptr, *set_ptr = nullptr,

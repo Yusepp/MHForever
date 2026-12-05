@@ -27,6 +27,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 namespace mhf::psp::vk {
@@ -84,6 +86,123 @@ std::vector<std::filesystem::path> candidate_helixsr_dirs() {
     return dirs;
 }
 
+#else
+std::filesystem::path executable_dir() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size()) {
+            buf.resize(len);
+            return std::filesystem::path(buf).parent_path();
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+std::filesystem::path env_path(const wchar_t *name) {
+    const DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
+    if (len <= 1) return {};
+    std::wstring value(len, L'\0');
+    value.resize(GetEnvironmentVariableW(name, value.data(), len));
+    return value;
+}
+
+// The UTF-8 path strings VkUpscaler keeps (dlss_dll_, hlx_fsr4_dll_) and back
+std::string utf8(const std::filesystem::path &p) {
+    const auto u = p.u8string();
+    return {reinterpret_cast<const char *>(u.data()), u.size()};
+}
+std::filesystem::path from_utf8(const char *s) {
+    return std::u8string(reinterpret_cast<const char8_t *>(s));
+}
+
+// HelixSR's folder, as scripts/helixsr/install-helixsr.ps1 makes it: %MHF_DATA_DIR% (else %APPDATA%\MHForever, the
+// launcher's data folder) \plugins\helixsr, holding dlss\helixsr.dll and fsr4\amd_fidelityfx_upscaler_vk.dll
+std::vector<std::filesystem::path> candidate_helixsr_dirs() {
+    std::vector<std::filesystem::path> dirs;
+    if (auto d = env_path(L"MHF_HELIXSR_DIR"); !d.empty()) dirs.push_back(d);
+    if (auto d = env_path(L"MHF_DATA_DIR"); !d.empty()) dirs.push_back(d / "plugins" / "helixsr");
+    if (auto d = env_path(L"APPDATA"); !d.empty()) dirs.push_back(d / "MHForever" / "plugins" / "helixsr");
+    if (const auto exe = executable_dir(); !exe.empty()) dirs.push_back(exe / "plugins" / "helixsr");
+    return dirs;
+}
+
+// HelixSR's DLLs are Windows DLLs: loaded as they are, each with its own folder searched for what it loads, and
+// never unloaded (like the Linux bridge's: NGX and FSR keep threads and Vulkan objects until the process ends).
+HMODULE load_dll(const std::string &path, std::string &error) {
+    const HMODULE m = LoadLibraryExW(from_utf8(path.c_str()).c_str(), nullptr,
+                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!m) error = path + " isn't loadable (error " + std::to_string(GetLastError()) + ")";
+    return m;
+}
+void *export_of(HMODULE m, const char *name) { return reinterpret_cast<void *>(GetProcAddress(m, name)); }
+
+// NGX's Vulkan API from helixsr.dll, behind the calls libffx_vk_linux.so's ngx_vk_linux.h makes (VkUpscaler::ngx_ is
+// the same table on both). The parameter object is the DLL's: its methods are reached through its vtable, in the slots
+// MSVC gives NVSDK_NGX_Parameter's (overloads of a name together, in the reverse of their declared order).
+namespace winngx {
+NgxResult (*init_ext2)(unsigned long long, const wchar_t *, VkInstance, VkPhysicalDevice, VkDevice, PFN_vkGetInstanceProcAddr,
+                       PFN_vkGetDeviceProcAddr, int, const void *) = nullptr;
+NgxResult (*shutdown1)(VkDevice) = nullptr;
+NgxResult (*allocate_parameters)(void **) = nullptr;
+NgxResult (*destroy_parameters)(void *) = nullptr;
+NgxResult (*create_feature1)(VkDevice, VkCommandBuffer, int, void *, void **) = nullptr;
+NgxResult (*evaluate_feature_c)(VkCommandBuffer, const void *, const void *, void *) = nullptr;
+NgxResult (*release_feature)(void *) = nullptr;
+std::string error;
+constexpr NgxResult kNotInitialized = 0xBAD00007u;
+constexpr int kApiVersion = 0x15;                                // NVSDK_NGX_Version_API (NGX 1.5)
+enum Slot { kSetVoidPointer = 0, kSetI = 3, kSetUI = 4, kSetF = 6 }; // NVSDK_NGX_Parameter's vtable
+
+template <class T> void set(void *p, const char *name, T value, Slot slot) {
+    if (!p || !name) return;
+    reinterpret_cast<void (*)(void *, const char *, T)>((*static_cast<void *const *const *>(p))[slot])(p, name, value);
+}
+
+int load(const char *path) {
+    if (init_ext2) return 0;
+    const HMODULE m = load_dll(path, error);
+    if (!m) return 1;
+    auto entry = [&](auto &to, const char *name) { to = reinterpret_cast<std::remove_reference_t<decltype(to)>>(export_of(m, name)); };
+    decltype(init_ext2) init = nullptr;
+    entry(init, "NVSDK_NGX_VULKAN_Init_Ext2");
+    entry(shutdown1, "NVSDK_NGX_VULKAN_Shutdown1");
+    entry(allocate_parameters, "NVSDK_NGX_VULKAN_AllocateParameters");
+    entry(destroy_parameters, "NVSDK_NGX_VULKAN_DestroyParameters");
+    entry(create_feature1, "NVSDK_NGX_VULKAN_CreateFeature1");
+    entry(evaluate_feature_c, "NVSDK_NGX_VULKAN_EvaluateFeature_C");
+    entry(release_feature, "NVSDK_NGX_VULKAN_ReleaseFeature");
+    if (!init || !shutdown1 || !allocate_parameters || !destroy_parameters || !create_feature1 || !evaluate_feature_c ||
+        !release_feature)
+        return error = std::string(path) + " doesn't export NGX's Vulkan API", 3;
+    init_ext2 = init;
+    return 0;
+}
+const char *last_error() { return error.c_str(); }
+NgxResult init(unsigned long long app_id, const char *data_path, VkInstance instance, VkPhysicalDevice physical,
+               VkDevice device, PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+    if (!init_ext2) return kNotInitialized;
+    const std::wstring data = from_utf8(data_path ? data_path : ".").wstring();
+    return init_ext2(app_id, data.c_str(), instance, physical, device, gipa, gdpa, kApiVersion, nullptr);
+}
+NgxResult shutdown(VkDevice device) { return shutdown1 ? shutdown1(device) : kNotInitialized; }
+NgxResult allocate(void **out) { return allocate_parameters ? allocate_parameters(out) : kNotInitialized; }
+NgxResult destroy(void *p) { return destroy_parameters ? destroy_parameters(p) : kNotInitialized; }
+void set_i(void *p, const char *name, int v) { set(p, name, v, kSetI); }
+void set_ui(void *p, const char *name, unsigned v) { set(p, name, v, kSetUI); }
+void set_f(void *p, const char *name, float v) { set(p, name, v, kSetF); }
+void set_ptr(void *p, const char *name, void *v) { set(p, name, v, kSetVoidPointer); }
+NgxResult create(VkDevice device, VkCommandBuffer cmd, int feature, void *p, void **out) {
+    return create_feature1 ? create_feature1(device, cmd, feature, p, out) : kNotInitialized;
+}
+NgxResult evaluate(VkCommandBuffer cmd, void *feature, void *p) {
+    return evaluate_feature_c ? evaluate_feature_c(cmd, feature, p, nullptr) : kNotInitialized;
+}
+NgxResult release(void *feature) { return release_feature ? release_feature(feature) : kNotInitialized; }
+} // namespace winngx
+#endif
+
 // NGX's values (NVIDIA's DLSS SDK, nvsdk_ngx_defs.h), as libffx_vk_linux.so's ngx_vk_linux.h passes them
 bool ngx_failed(NgxResult r) noexcept { return (r & 0xFFF00000u) == 0xBAD00000u; }
 constexpr int kNgxFeatureSuperSampling = 1;
@@ -119,7 +238,6 @@ int ngx_perf_quality(UpscalerQuality q) noexcept {
     }
     return 2;
 }
-#endif
 
 float halton(std::uint32_t index, std::uint32_t base) noexcept {
     float f = 1.0f;
@@ -249,11 +367,29 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
         dlclose(h);
     }
     device_ = ctx.device;
+#else
+    // Windows: HelixSR's DLLs themselves, loaded when first chosen
+    for (const auto &d : candidate_helixsr_dirs()) {
+        std::error_code ec;
+        if (dlss_dll_.empty() && std::filesystem::is_regular_file(d / "dlss" / "helixsr.dll", ec))
+            dlss_dll_ = utf8(d / "dlss" / "helixsr.dll");
+        if (hlx_fsr4_dll_.empty() && std::filesystem::is_regular_file(d / "fsr4" / "amd_fidelityfx_upscaler_vk.dll", ec))
+            hlx_fsr4_dll_ = utf8(d / "fsr4" / "amd_fidelityfx_upscaler_vk.dll");
+    }
+    auto fn = [](auto f) { return reinterpret_cast<void *>(f); };
+    ngx_ = {fn(&winngx::load), fn(&winngx::last_error), fn(&winngx::init), fn(&winngx::shutdown), fn(&winngx::allocate),
+            fn(&winngx::destroy), fn(&winngx::set_i), fn(&winngx::set_ui), fn(&winngx::set_f), fn(&winngx::set_ptr),
+            fn(&winngx::create), fn(&winngx::evaluate), fn(&winngx::release)};
+    lib_loaded_ = !dlss_dll_.empty() || !hlx_fsr4_dll_.empty();
+    if (lib_loaded_)
+        std::fprintf(stderr, "[vk][fsr] HelixSR: DLSS %s, FSR4 %s\n", dlss_dll_.empty() ? "not installed" : dlss_dll_.c_str(),
+                     hlx_fsr4_dll_.empty() ? "not installed" : hlx_fsr4_dll_.c_str());
+    device_ = ctx.device;
 #endif
 
     if (!lib_loaded_) {
         if (mode_ != UpscalerMode::Off) {
-            std::fprintf(stderr, "[vk][fsr] upscaling requested but HelixSR / libffx_vk_linux.so not found; "
+            std::fprintf(stderr, "[vk][fsr] upscaling requested but HelixSR (or libffx_vk_linux.so) not found; "
                                  "using native renderer\n");
         }
         mode_ = UpscalerMode::Off;
@@ -542,7 +678,6 @@ bool VkUpscaler::ensure_context(const Context &ctx, VkCommandBuffer cmd, std::ui
 
     destroy_context(ctx);
 
-#if !defined(_WIN32)
     if (mode_ == UpscalerMode::Dlss) {
         if (!ensure_ngx(ctx) || !create_dlss(cmd, render_w, render_h, display_w, display_h)) {
             create_failed_ = true;
@@ -559,6 +694,7 @@ bool VkUpscaler::ensure_context(const Context &ctx, VkCommandBuffer cmd, std::ui
                      render_w, render_h, display_w, display_h);
         return true;
     }
+#if !defined(_WIN32)
     // HelixSR's FSR 4, loaded the first time
     {
         using PfnInt = int (*)(int);
@@ -579,6 +715,27 @@ bool VkUpscaler::ensure_context(const Context &ctx, VkCommandBuffer cmd, std::ui
             create_failed_ = true;
             return false;
         }
+    }
+#else
+    // HelixSR's FSR 4, loaded the first time: its DLL exports FSR's API itself
+    if (!hlx_fsr4_loaded_) {
+        std::string error;
+        if (const HMODULE m = load_dll(hlx_fsr4_dll_, error)) {
+            fn_create_ = export_of(m, "ffxCreateContext");
+            fn_destroy_ = export_of(m, "ffxDestroyContext");
+            fn_configure_ = export_of(m, "ffxConfigure");
+            fn_query_ = export_of(m, "ffxQuery");
+            fn_dispatch_ = export_of(m, "ffxDispatch");
+            if (!fn_create_ || !fn_destroy_ || !fn_configure_ || !fn_query_ || !fn_dispatch_)
+                error = hlx_fsr4_dll_ + " doesn't export FSR's API";
+        }
+        if (!error.empty()) {
+            std::fprintf(stderr, "[vk][fsr] HelixSR FSR 4 failed to load: %s\n", error.c_str());
+            hlx_fsr4_failed_ = true;
+            create_failed_ = true;
+            return false;
+        }
+        hlx_fsr4_loaded_ = true;
     }
 #endif
 
@@ -639,7 +796,6 @@ bool VkUpscaler::ensure_context(const Context &ctx, VkCommandBuffer cmd, std::ui
     return true;
 }
 
-#if !defined(_WIN32)
 bool VkUpscaler::ensure_ngx(const Context &ctx) {
     if (ngx_ready_) return true;
     if (ngx_failed_ || dlss_dll_.empty()) return false;
@@ -754,11 +910,6 @@ bool VkUpscaler::dispatch_dlss(const UpscalerDispatchInput &in) {
     }
     return true;
 }
-#else
-bool VkUpscaler::ensure_ngx(const Context &) { return false; }
-bool VkUpscaler::create_dlss(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) { return false; }
-bool VkUpscaler::dispatch_dlss(const UpscalerDispatchInput &) { return false; }
-#endif
 
 void VkUpscaler::jitter_offset(std::uint32_t jitter_index, std::uint32_t render_w, std::uint32_t display_w,
                                float &out_x, float &out_y) const noexcept {
