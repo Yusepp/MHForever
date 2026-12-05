@@ -2795,83 +2795,16 @@ void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w
     submit_recorded_without_present();
     ctx_.wait_idle();
 
-    // Minimal zero-dependency stored-PNG encoder (RGB8).
-    auto crc32 = [](const std::uint8_t *data, std::size_t size) -> std::uint32_t {
-        static const auto tbl = [] {
-            std::array<std::uint32_t, 256> t{};
-            for (std::uint32_t i = 0; i < 256; ++i) {
-                std::uint32_t c = i;
-                for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
-                t[i] = c;
-            }
-            return t;
-        }();
-        std::uint32_t c = ~0u;
-        for (std::size_t i = 0; i < size; ++i) c = tbl[(c ^ data[i]) & 0xFFu] ^ (c >> 8u);
-        return ~c;
-    };
-    auto put32be = [](std::vector<std::uint8_t> &o, std::uint32_t v) {
-        o.push_back(static_cast<std::uint8_t>(v >> 24u));
-        o.push_back(static_cast<std::uint8_t>(v >> 16u));
-        o.push_back(static_cast<std::uint8_t>(v >> 8u));
-        o.push_back(static_cast<std::uint8_t>(v));
-    };
-    auto push_chunk = [&](std::vector<std::uint8_t> &png, const char *type, const std::vector<std::uint8_t> &data) {
-        put32be(png, static_cast<std::uint32_t>(data.size()));
-        std::vector<std::uint8_t> body(type, type + 4);
-        body.insert(body.end(), data.begin(), data.end());
-        png.insert(png.end(), body.begin(), body.end());
-        put32be(png, crc32(body.data(), body.size()));
-    };
-
     vmaInvalidateAllocation(ctx_.allocator, stage_alloc, 0, VK_WHOLE_SIZE);
-    const auto *rgba = static_cast<const std::uint8_t *>(stage_info.pMappedData);
-    std::vector<std::uint8_t> raw;
-    raw.reserve(static_cast<std::size_t>(h) * (static_cast<std::size_t>(w) * 3u + 1u));
-    for (std::uint32_t y = 0; y < h; ++y) {
-        raw.push_back(0);
-        const std::uint8_t *row = rgba + static_cast<std::size_t>(y) * w * 4u;
-        for (std::uint32_t x = 0; x < w; ++x) {
-            raw.push_back(row[x * 4u + 0u]);
-            raw.push_back(row[x * 4u + 1u]);
-            raw.push_back(row[x * 4u + 2u]);
-        }
-    }
+    std::vector<std::uint32_t> rgba(static_cast<std::size_t>(w) * h);
+    std::memcpy(rgba.data(), stage_info.pMappedData, rgba.size() * 4u);
     vmaDestroyBuffer(ctx_.allocator, stage_buf, stage_alloc);
-
-    std::vector<std::uint8_t> z{0x78, 0x01};
-    std::uint32_t a = 1, b = 0;
-    for (std::uint8_t byte : raw) {
-        a = (a + byte) % 65521u;
-        b = (b + a) % 65521u;
-    }
-    for (std::size_t pos = 0; pos < raw.size(); pos += 65535u) {
-        const auto n = static_cast<std::uint16_t>(std::min<std::size_t>(65535u, raw.size() - pos));
-        z.push_back(pos + n >= raw.size() ? 1 : 0);
-        z.push_back(static_cast<std::uint8_t>(n));
-        z.push_back(static_cast<std::uint8_t>(n >> 8u));
-        z.push_back(static_cast<std::uint8_t>(~n));
-        z.push_back(static_cast<std::uint8_t>(~n >> 8u));
-        z.insert(z.end(), raw.begin() + static_cast<std::ptrdiff_t>(pos),
-                 raw.begin() + static_cast<std::ptrdiff_t>(pos + n));
-    }
-    put32be(z, (b << 16u) | a);
-
-    std::vector<std::uint8_t> png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    std::vector<std::uint8_t> ihdr;
-    put32be(ihdr, w);
-    put32be(ihdr, h);
-    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
-    push_chunk(png, "IHDR", ihdr);
-    push_chunk(png, "IDAT", z);
-    push_chunk(png, "IEND", {});
+    for (std::uint32_t &px : rgba) px |= 0xFF000000u; // opaque, as the screen shows it
 
     char fname[64];
     std::snprintf(fname, sizeof(fname), "snap_%06llu.png", static_cast<unsigned long long>(req));
     const std::filesystem::path out_path = dir / fname;
-    if (std::FILE *fp = std::fopen(out_path.string().c_str(), "wb")) {
-        std::fwrite(png.data(), 1, png.size(), fp);
-        std::fclose(fp);
+    if (textures::write_png(out_path, w, h, rgba.data())) {
         std::fprintf(stderr, "[vk][snap] saved %s (%ux%u)\n", out_path.string().c_str(), w, h);
     }
 }

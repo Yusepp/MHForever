@@ -13,10 +13,8 @@
 #include "hle.hpp"
 
 #include "mhf/psp/font_glyphs.hpp"
+#include "png.hpp"
 #include "stb_truetype.h"
-#define STB_IMAGE_WRITE_STATIC // the font's glyph sheets (MHF_GLYPH_SHEETS); static, the frontend has its own copy
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "stb_image_write.h"
 
 #include <algorithm>
 #include <bit>
@@ -359,7 +357,7 @@ void write_sheet(const Face &fc, std::uint32_t block) {
     std::error_code ec;
     std::filesystem::create_directories(g_sheet_folder, ec);
     const std::string path = (g_sheet_folder / name).string();
-    if (stbi_write_png(path.c_str(), size, size, 4, rgba.data(), size * 4) != 0) {
+    if (write_png(path, size, size, 4, rgba.data())) {
         std::fprintf(stderr, "[hle] sceLibFont: glyph sheet %s (%d characters)\n", path.c_str(), drawn);
     }
 }
