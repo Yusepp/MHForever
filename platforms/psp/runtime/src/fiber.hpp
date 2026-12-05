@@ -1,10 +1,11 @@
 #pragma once
 
-// Minimal cooperative fibers: Windows fibers on Windows, ucontext elsewhere.
-// Every PSP thread runs on one fiber; the scheduler runs on the host thread's own (converted) fiber.
+// Minimal cooperative fibers on minicoro coroutines (an assembly context switch on Linux and Windows x86-64).
+// Every PSP thread runs on one fiber; the scheduler resumes it on the host thread and it suspends back to it.
 
 #include <cstddef>
-#include <memory>
+
+struct mco_coro;
 
 namespace mhf::psp {
 
@@ -12,22 +13,21 @@ class Fiber {
 public:
     using Entry = void (*)(void *argument);
 
-    // Wraps the calling host thread so that it can switch to fibers and back. Call once per host thread.
-    static std::unique_ptr<Fiber> from_current_thread();
-
     Fiber(std::size_t stack_size, Entry entry, void *argument);
     ~Fiber();
     Fiber(const Fiber &) = delete;
     Fiber &operator=(const Fiber &) = delete;
 
-    // Saves the current execution state into `from` and resumes `to`.
-    static void switch_to(Fiber &from, Fiber &to);
-
-    struct Impl;
+    // Runs this fiber until it suspends. Called by the scheduler, never from inside a fiber.
+    void resume();
+    // Returns from the running fiber to the scheduler that resumed it.
+    static void suspend();
 
 private:
-    Fiber() = default;
-    std::unique_ptr<Impl> impl_;
+    static void start(mco_coro *coroutine);
+    mco_coro *coroutine_{};
+    Entry entry_;
+    void *argument_;
 };
 
 } // namespace mhf::psp

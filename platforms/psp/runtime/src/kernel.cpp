@@ -330,8 +330,7 @@ void Kernel::yield() {
 }
 
 void Kernel::switch_to_scheduler() {
-    Thread *t = current_;
-    Fiber::switch_to(*t->fiber, *scheduler_fiber_);
+    Fiber::suspend();
 }
 
 void Kernel::remove_from_wait_queue(Thread &t) {
@@ -605,7 +604,6 @@ std::uint64_t Kernel::next_interrupt_time() const {
 
 int Kernel::run_scheduler() {
     hle::profiler_register_thread("game");
-    scheduler_fiber_ = Fiber::from_current_thread();
     while (!exit_code_) {
         if (host_poll) {
             host_poll();
@@ -666,7 +664,7 @@ int Kernel::run_scheduler() {
         }
         current_ = next;
         next->state = ThreadState::Running;
-        Fiber::switch_to(*scheduler_fiber_, *next->fiber);
+        next->fiber->resume();
         current_ = nullptr;
         destroy_finished_fibers();
     }
@@ -677,7 +675,7 @@ void Kernel::exit_program(int code) {
     exit_code_ = code;
     if (current_ != nullptr) {
         current_->fiber_finished = true;
-        Fiber::switch_to(*current_->fiber, *scheduler_fiber_);
+        Fiber::suspend();
         std::abort(); // never resumed
     }
     // Outside any PSP thread (interrupt handler running on the scheduler's own stack): stop the process.

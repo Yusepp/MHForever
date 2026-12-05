@@ -3,8 +3,8 @@
 // PSP kernel objects and the thread scheduler (docs/05-runtime-hle.md §2).
 //
 // Scheduling follows the PSP: strict priority (lower value runs first), FIFO among equal priorities, a thread runs
-// until it blocks, yields, exits or a higher-priority thread becomes ready. Each thread is a host fiber; the scheduler
-// loop runs on the host thread's own fiber.
+// until it blocks, yields, exits or a higher-priority thread becomes ready. Each thread is a host fiber that the
+// scheduler loop resumes on the host thread.
 
 #include "fiber.hpp"
 #include "sysmem.hpp"
@@ -216,7 +216,6 @@ private:
     std::uint32_t module_gp_{};
     std::chrono::steady_clock::time_point boot_;
     std::map<int, std::unique_ptr<Thread>> threads_;
-    std::unique_ptr<Fiber> scheduler_fiber_;
     Thread *current_{};
     std::int64_t back_counter_{0};
     std::int64_t front_counter_{0};

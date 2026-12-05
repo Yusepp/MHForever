@@ -35,7 +35,7 @@ add_library(mhf_psp_runtime STATIC
 )
 target_include_directories(mhf_psp_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/../gpu)
-target_link_libraries(mhf_psp_runtime PUBLIC psprecomp_core mhf_psp_tools mhf_net PRIVATE mhf_stb_truetype mhf_save_crypto mhf_aemu_postoffice)
+target_link_libraries(mhf_psp_runtime PUBLIC psprecomp_core mhf_psp_tools mhf_net PRIVATE mhf_stb_truetype mhf_save_crypto mhf_aemu_postoffice mhf_minicoro)
 mhf_target_warnings(mhf_psp_runtime)
 # The movies: FFmpeg's H.264 decoder (cmake/ffmpeg.cmake).
 mhf_use_ffmpeg(mhf_psp_runtime)

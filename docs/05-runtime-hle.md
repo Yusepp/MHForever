@@ -53,8 +53,8 @@ strict development mode).
 ## 2. Threads and scheduling
 
 **Implemented (2026-10-16, `platforms/psp/runtime/src/kernel.cpp`)**: option 2, one host **fiber** per PSP thread
-(Windows fibers / `ucontext`), the scheduler on the host thread's own fiber. Recompiled code keeps using the native stack of
-the fiber, so no generated code has to know about threads. Semantics:
+(minicoro coroutines since 2026-12-05, Windows fibers / `ucontext` before), resumed by the scheduler on the host thread.
+Recompiled code keeps using the native stack of the fiber, so no generated code has to know about threads. Semantics:
 - strict priority (lower value first), FIFO among equal priorities; a thread runs until it blocks, yields, exits or a
   higher-priority thread becomes ready (checked after every HLE call that wakes threads or changes priorities); a preempted
   thread resumes first among its priority;
