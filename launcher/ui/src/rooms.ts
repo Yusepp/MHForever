@@ -1,5 +1,5 @@
 // Room codes for private rooms (docs/14-rooms-and-friends.md section 3): 8 characters of Crockford base32. The same rule
-// as the game's (platforms/psp/runtime/src/adhocctl.cpp) and the launcher's (launcher/native/launcher.cpp, room_code).
+// as the game's (platforms/psp/runtime/src/adhocctl.cpp) and the launcher's (launcher/native/settings.cpp, room_code).
 
 const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 

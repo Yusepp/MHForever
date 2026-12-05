@@ -48,9 +48,9 @@ void usage() {
                  "              enhancedLighting, vkAo, vkContactShadows, vkVolumetricFog, vkBloom, vkSsgi, vkSpecular,\n"
                  "              vkSoftParticles, vkFxaa, vkVignette, vkKillcamDof, vkSunShadows, vkDynamicLights,\n"
                  "              vkPbrMaterials, vkFroxelFog, vkRayTracing, vkWaterReflections, vkWeather, vkCombatVfx, widescreen\n"
-                 "        num:  scale 1-10, fps 30-180, hudSize 50-100, musicVolume 0-100, sfxVolume 0-100,\n"
+                 "        num:  scale 1-10, fps 0 or 30-360, hudSize 50-100, musicVolume 0-100, sfxVolume 0-100,\n"
                  "              analogCameraTurnSpeed 50-200, analogCameraTiltSpeed 50-200, mouseCameraSpeed 25-300,\n"
-                 "              anisotropy 1/2/4/8/16, shadowQuality 0-2, shadowDarkness 0-100\n"
+                 "              anisotropy 1/2/4/8/16, shadowQuality 0-2, shadowDarkness 0-100, upscaler 0/2, fsrQuality 0-5\n"
                  "  --font <font file> | default [--disc <id>]    a copy's text font (.ttf or .otf), or the default\n"
                  "  --play [<disc id>]                            start the game and wait until it ends\n"
                  "  --check-update                                check GitHub releases for a newer version\n"
@@ -60,10 +60,6 @@ void usage() {
                  "ULES01213 (Europe), ULUS10391 (North America), ULJM05500 (Japan) or ULJM05500-FUC (FUComplete) for\n"
                  "Freedom Unite, or ULES00318 (Europe), ULUS10084 (North America), ULJM05066 (Japan) or ULES00318-FDX\n"
                  "(Freedom DX) for Freedom, picks another.\n");
-}
-
-bool contains(const char *const *list, std::size_t count, const std::string &name) {
-    return std::any_of(list, list + count, [&](const char *item) { return name == item; });
 }
 
 // `--install <image.iso> [--in-place | --copy]`: the same setup as "Add my copy", without the window.
@@ -210,14 +206,14 @@ int set(const std::vector<std::string> &args) {
             return 2;
         }
         const std::string name = a.substr(0, eq), value = a.substr(eq + 1);
-        if (contains(kBoolSettings, std::size(kBoolSettings), name)) {
+        if (std::ranges::find(kBoolSettings, name) != std::end(kBoolSettings)) {
             if (value == "true" || value == "on" || value == "yes" || value == "1") partial[name] = true;
             else if (value == "false" || value == "off" || value == "no" || value == "0") partial[name] = false;
             else {
                 std::fprintf(stderr, "error: %s is true or false\n", name.c_str());
                 return 2;
             }
-        } else if (contains(kNumberSettings, std::size(kNumberSettings), name)) {
+        } else if (std::ranges::find(kNumberSettings, name) != std::end(kNumberSettings)) {
             char *end = nullptr;
             const long number = std::strtol(value.c_str(), &end, 10);
             if (value.empty() || *end != '\0') {

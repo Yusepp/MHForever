@@ -179,6 +179,14 @@ int main(int argc, char **argv) {
         partial["fullscreen"] = true;
         partial["fps"] = 100; // arbitrary decoupled target fps (30..360, or 0 for Uncapped)
         l.set_settings(partial);
+        const std::string prefix(45, 'a');
+        l.set_pseudonym(prefix + "🐈");
+        CHECK(l.state()["pseudonym"].as_string() == prefix);
+        friends.array()[0]["name"] = prefix + "猫x";
+        l.set_friends(friends, blocked);
+        CHECK(l.state()["friends"].as_array()[0]["name"].as_string() == prefix + "猫");
+        friends.array()[0]["name"] = "Rathalos rider";
+        l.set_friends(friends, blocked);
         l.set_pseudonym("Rathalos\x01Slayer");
         s = l.state();
         CHECK(s["settings"]["scale"].as_number() == 10);
@@ -1177,6 +1185,21 @@ int main(int argc, char **argv) {
         const auto on_disk = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
         CHECK(on_disk.has_value() && (*on_disk)["identitySeed"].as_string() == seed);
         CHECK(on_disk.has_value() && (*on_disk)["settings"]["itemPouchLoadouts"].is_bool());
+    }
+
+    // The bridge and CLI report the same display modes immediately and after a restart.
+    {
+        const fs::path data = dir / "display_modes";
+        Launcher launcher(dir, data);
+        Json patch;
+        patch["frameGen"] = 1e100;
+        patch["upscaler"] = 1; // legacy DLSS selection
+        launcher.set_settings(patch);
+        const Json current = launcher.state()["settings"];
+        CHECK(current["frameGen"].as_number() == 4);
+        CHECK(current["upscaler"].as_number() == 2);
+        Launcher restarted(dir, data);
+        CHECK(restarted.state()["settings"].dump() == current.dump());
     }
 
     // The player's copy (requires game data).

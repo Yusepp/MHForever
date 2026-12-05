@@ -16,7 +16,7 @@ namespace mhf::launcher {
 class Json {
 public:
     using Array = std::vector<Json>;
-    using Object = std::map<std::string, Json>;
+    using Object = std::map<std::string, Json, std::less<>>;
 
     Json() = default;
     Json(std::nullptr_t) {}

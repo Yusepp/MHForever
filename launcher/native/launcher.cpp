@@ -7,7 +7,8 @@
 #include "host/padmap.hpp"
 #include "install/data_dir.hpp"
 #include "install/installer.hpp"
-#include "overlay/song_panel.hpp"
+#include "settings.hpp"
+#include "vulkan_effects.hpp"
 #include "iso9660.hpp"
 #include "param_sfo.hpp"
 #include "platform.hpp"
@@ -17,7 +18,6 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
-#include <cmath>
 #include <ctime>
 #include <fstream>
 #include <iterator>
@@ -68,6 +68,13 @@ std::string game_program_name(const CatalogEntry &e) {
     return name + kProgramSuffix;
 }
 
+const CatalogEntry *entry_for(std::string_view disc_id) {
+    for (const auto &e : catalog()) {
+        if (disc_id == e.disc_id) return &e;
+    }
+    return nullptr;
+}
+
 constexpr const char *kAnyGame = ""; // chosen_copy: whichever game the chosen copy is of
 
 // The copy of `game_id` the player chose (launcher.json "selectedDisc"), else the first supported one. An empty
@@ -75,13 +82,12 @@ constexpr const char *kAnyGame = ""; // chosen_copy: whichever game the chosen c
 const Json *chosen_copy(const Json &data, const std::string &game_id, const CatalogEntry **entry_out) {
     const Json *first = nullptr;
     const CatalogEntry *first_entry = nullptr;
+    const std::string selected = data["selectedDisc"].as_string();
     for (const auto &g : data["games"].as_array()) {
-        const CatalogEntry *e = nullptr;
-        for (const auto &c : catalog()) {
-            if (g["discId"].as_string() == c.disc_id) e = &c;
-        }
+        const std::string disc_id = g["discId"].as_string();
+        const CatalogEntry *e = entry_for(disc_id);
         if (e == nullptr || (!game_id.empty() && game_id != e->game) || std::string(e->status) == "planned") continue;
-        if (g["discId"].as_string() == data["selectedDisc"].as_string()) {
+        if (disc_id == selected) {
             *entry_out = e;
             return &g;
         }
@@ -92,22 +98,6 @@ const Json *chosen_copy(const Json &data, const std::string &game_id, const Cata
     }
     *entry_out = first_entry;
     return first;
-}
-
-// The launcher's own settings: everything else is kept per copy of a game.
-bool is_launcher_setting(const std::string &key) {
-    return key == "copyImage" || key == "adhocServer" || key == "adhocRoom" || key == "checkUpdates" || key == "friendRelays";
-}
-
-// What a copy of a game uses: its own settings, over what the launcher.json "settings" hold (the values every copy started
-// from, and what a launcher.json from before the per-copy settings has).
-Json settings_for(const Json &data, const std::string &disc_id) {
-    Json s = data["settings"];
-    const Json &own = data["gameSettings"][disc_id];
-    if (own.is_object()) {
-        for (const auto &[k, v] : own.as_object()) s[k] = v;
-    }
-    return s;
 }
 
 std::optional<std::string> sha1_file(const fs::path &path, std::uint64_t size, const Progress *progress) {
@@ -126,125 +116,6 @@ std::optional<std::string> sha1_file(const fs::path &path, std::uint64_t size, c
     }
     const auto digest = sha.finish();
     return to_hex(digest.data(), digest.size());
-}
-
-Json default_settings() {
-    Json s;
-    s["scale"] = 4;
-    s["graphicsBackend"] = "vulkan";
-    s["aaMode"] = 1; // 0 = Off, 1 = FXAA, 2 = SMAA (older 2 = MSAA 4x and 3 = TAA load as SMAA); unused while FSR is on
-    s["enhancedLighting"] = false; // Vulkan compute GTAO, volumetric fog/sun shafts, bloom, rim light
-    s["vkAo"] = true;
-    s["vkContactShadows"] = true;
-    s["vkVolumetricFog"] = true;
-    s["vkBloom"] = true;
-    s["vkSsgi"] = true;
-    s["vkSpecular"] = true;
-    s["vkSoftParticles"] = true;
-    s["vkFxaa"] = true;
-    s["vkVignette"] = true;
-    s["vkKillcamDof"] = true;
-    s["vkSunShadows"] = true;
-    s["vkDynamicLights"] = true;
-    s["vkPbrMaterials"] = true;
-    s["vkFroxelFog"] = true;
-    s["vkRayTracing"] = false;
-    s["vkWaterReflections"] = true;
-    s["vkWeather"] = true;
-    s["vkCombatVfx"] = true;
-    s["upscaler"] = 0;   // 0 = Off (Native), 2 = FSR4 (HelixSR's)
-    s["fsrQuality"] = 2; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
-    s["fullscreen"] = false;
-    s["smoothTextures"] = false;
-    s["packMipmaps"] = false; // texture packs: mip levels made for images that ship none (softer far away, no shimmer)
-    s["anisotropy"] = 16;     // texture packs: anisotropic filtering, 1 (off), 2, 4, 8 or 16
-    s["projectedShadows"] = false; // projected shadows from the game's light (the in-game menu changes them too)
-    s["wholeMapShadows"] = true;   // the scenery casts as well as the hunter and monsters
-    s["shadowQuality"] = 0;        // 0 low, 1 medium, 2 high: the size of the shadow map
-    s["shadowDarkness"] = 50;      // 0..100: 50 is each zone as tuned
-    s["fps"] = 30; // host frame rate limit: 0 = Uncapped/VRR, or 30..360 fps cap
-    s["frameGen"] = 0; // frame generation: 0 = Off, 1 = Auto (one frame per refresh), 2..4 = x2..x4 frames per real frame
-    s["nativeRender"] = true; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
-    s["hudSize"] = 100; // the quest HUD's size in percent, 50..100 in steps of 10
-    s["widescreen"] = false; // the 3D fills a window wider than the PSP's screen (the in-game menu changes it too)
-    s["trueWeaponValues"] = false; // menus show attack and element without the game's display multipliers
-    s["fastSupplyBox"] = false; // the supply box takes the next button soon after a take-out
-    s["questAutoclear"] = false; // hold L + R + Select for 2 seconds during a quest to complete it
-    s["smithyBrowse"] = false; // the smithy's lists scroll with the R (materials) or Info panel open
-    s["smithyLayout"] = false; // and with Info open, Info on the left, the list and its materials on the right
-    s["analogCamera"] = false; // the right stick turns and tilts the camera by how far it is pushed
-    s["analogCameraTurnSpeed"] = 100; // and how fast, in percent of a full push: 50..200 in steps of 10
-    s["analogCameraTiltSpeed"] = 100;
-    s["mouseCamera"] = false;     // with the analog camera: the mouse turns and tilts it too
-    s["mouseCameraSpeed"] = 100;  // its sensitivity in percent: 25..300 in steps of 25
-    s["gatheringAssistance"] = false; // nearby indicators and automatic pickaxe/bug-net/bait selection
-    s["infiniteGatheringTools"] = false; // temporary high-tier pickaxe, bug net, and bait without carrying them
-    s["questBoxIcons"] = false; // contextual icons near base camp Blue Supply Box and Red Delivery Box
-    s["modernCarving"] = false; // holding Circle repeats gathering, carving, mining, and bug-catching
-    s["invulnerableCarveQuest"] = false; // ignores hits, roars and wind while carving after Quest Clear
-    s["betterSharpness"] = false; // segmented gauge next to the sharpness icon
-    s["keyQuestMarkers"] = false; // a gold key beside progression quests
-    s["hornSongs"] = false; // the hunting horn's songs over the quest HUD
-    s["hornSongsPlace"] = "next-to-sheet"; // and where: a place's name, or "custom:X,Y" (overlay/song_panel.hpp)
-    s["guildQuestScaling"] = false; // dynamic 1P-4P scaling for large-monster HP and part stagger in Guild quests
-    s["skipQuestClearTimer"] = false; // hold Select after Quest Clear to fast-forward 60s timer
-    s["itemPouchLoadouts"] = false; // save/load Item & Armor Sets from Item Box in Village/Hall
-    s["capturableIndicator"] = false; // cyan minimap dot when monster is capturable
-    s["questStartTracker"] = false; // reveal large monsters on the map for the first 60s of each quest
-    s["infiniteWhetstone"] = false; // sharpen without consuming Whetstones
-    s["damageNumbers"] = false; // World/Rise/Wilds-style floating damage numbers
-    s["comboBooksFromBox"] = false; // 100% combine rate once all 5 Books of Combos are owned
-    s["infinitePaintballs"] = false; // throw Paintballs without consuming them
-    s["copyImage"] = false; // keep a copy of the disc image in the data directory
-    s["checkUpdates"] = true; // ask GitHub for a newer release when the launcher starts
-    s["musicVolume"] = 100;
-    s["sfxVolume"] = 100;
-    // The language the game speaks and reads: empty keeps the game's own language screen at every start, and one of
-    // the languages of the disc makes the game start in it (the game's screen is answered, see `--language` in
-    // docs/06-mhfu-module.md). The regional releases offer their own set, so anything else is ignored.
-    s["language"] = "";
-    // FUComplete's own options, for FUComplete copies only (fuc_config.hpp). Its true raw display follows
-    // "trueWeaponValues", and its minimap size is never offered: the HUD size above does that for the whole HUD.
-    s["fucSaveRegion"] = fuc::kSaveRegions[1]; // which release's saves it loads (FUComplete's own default)
-    s["fucDosAudio"] = false;
-    s["fucFov"] = fuc::kFieldsOfView[0];
-    s["fucCamera"] = 4; // starting vertical camera position in quests, 1 (lowest) to 5 (highest)
-    s["fucHornTweak"] = false;
-    s["fucLaoEarlyKill"] = false;
-    s["fucFullChest"] = false;
-    s["fucDrinkBuff"] = false;
-    // Freedom DX's own options, for Freedom DX copies only (fdx_config.hpp); its minimap scale is never offered either.
-    for (const char *key : {"fdxHoldToGather", "fdxTrueRaw", "fdxLaoEarlyKill", "fdxSnsDebuff", "fdxFileReplacer", "fdxFelyneSkills",
-                            "fdxDrinkBuff", "fdxInstantSupply", "fdxOfflineTreasure"})
-        s[key] = false;
-    s["fdxDosBonus"] = 0; // 0 off, 1 with the blue Poogie outfit, 2 the pink one
-    s["fdxFov"] = 95;     // the game's field of view
-    s["fdxCamera"] = 4;   // starting vertical camera position in quests, 1 (lowest) to 5 (highest)
-    // Keyboard bindings (docs/07-launcher-ux.md section 5). Values are UI Events codes, so they name the key's
-    // position rather than the character printed on it, and they are the same on every keyboard layout.
-    const host::KeyBindings defaults;
-    Json keys;
-    for (const std::string_view action : host::kKeyActions) {
-        if (const std::string *key = host::key_binding(defaults, action)) keys[std::string(action)] = *key;
-    }
-    s["keys"] = keys;
-    // Controller bindings: SDL gamepad names (docs/07-launcher-ux.md section 5), joined with '+' when several press the button.
-    const host::PadBindings pad_defaults;
-    Json pad;
-    for (const std::string_view action : host::kPadActions) {
-        if (const std::string *source = host::pad_binding(pad_defaults, action)) pad[std::string(action)] = *source;
-    }
-    s["pad"] = pad;
-    s["adhocServer"] = ""; // PSP ad hoc server for online play ("host" or "host:port"); empty: offline
-    s["adhocRoom"] = "";   // private room code (docs/14-rooms-and-friends.md section 3); empty: the public halls
-    // The public Nostr relays friends meet through (docs/14 section 4.3): each forwards the ephemeral events the friends
-    // list uses (checked 2026-10-30) and says in its NIP-11 document that it takes public notes.
-    Json relays(Json::Array{});
-    for (const char *url : {"wss://nos.lol", "wss://relay.primal.net", "wss://nostr.mom", "wss://offchain.pub", "wss://relay.nostr.net"}) {
-        relays.array().push_back(url);
-    }
-    s["friendRelays"] = relays;
-    return s;
 }
 
 // The bindings a launcher.json holds; actions it does not mention keep their default.
@@ -267,47 +138,6 @@ host::PadBindings pad_bindings_from(const Json &pad) {
         if (std::string *slot = host::pad_binding(bindings, action)) *slot = value.as_string();
     }
     return bindings;
-}
-
-// "host" or "host:port": letters, digits, dots, dashes and underscores, and a port from 1 to 65535. Empty is "offline".
-bool valid_server(const std::string &text) {
-    if (text.empty()) return true;
-    if (text.size() > 253) return false;
-    const std::size_t colon = text.find(':');
-    const std::string host = text.substr(0, colon);
-    if (host.empty()) return false;
-    if (!std::all_of(host.begin(), host.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '-' || c == '_'; })) {
-        return false;
-    }
-    if (colon == std::string::npos) return true;
-    const std::string port = text.substr(colon + 1);
-    if (port.empty() || port.size() > 5 || !std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; })) return false;
-    const int value = std::stoi(port);
-    return value >= 1 && value <= 65535;
-}
-
-// An empty string is a pad button the player left without a source; otherwise every part must be a known one. The stick
-// is "left", "right" or empty.
-bool valid_pad_value(std::string_view action, const std::string &value) {
-    if (value.empty()) return true;
-    if (action == "stick") return value == "left" || value == "right";
-    std::size_t start = 0;
-    int parts = 0;
-    while (start <= value.size()) {
-        const std::size_t plus = value.find('+', start);
-        const std::string_view part = std::string_view(value).substr(start, plus == std::string::npos ? std::string::npos : plus - start);
-        if (++parts > 4 || std::find(host::kPadSources.begin(), host::kPadSources.end(), part) == host::kPadSources.end()) return false;
-        if (plus == std::string::npos) break;
-        start = plus + 1;
-    }
-    return true;
-}
-
-// An empty string is a button the player left without a key; anything else must look like a UI Events code.
-bool valid_key_code(const std::string &code) {
-    if (code.size() > 24) return false;
-    return std::all_of(code.begin(), code.end(),
-                       [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; });
 }
 
 } // namespace
@@ -380,24 +210,6 @@ std::string local_timestamp(const char *fmt) {
     char text[32];
     std::strftime(text, sizeof text, fmt, &tm);
     return std::string(text);
-}
-
-// The settings a copy keeps for itself (launcher.json "gameSettings"), started from the launcher's "settings" as
-// apply_settings() starts them.
-Json &own_settings(Json &data, const std::string &disc_id) {
-    Json &all = data["gameSettings"];
-    if (!all[disc_id].is_object()) {
-        Json seed = data["settings"];
-        if (seed.is_object()) {
-            for (const auto &[k, v] : data["settings"].as_object()) {
-                if (is_launcher_setting(k)) seed.object().erase(k);
-            }
-        } else {
-            seed = Json(Json::Object{});
-        }
-        all[disc_id] = seed;
-    }
-    return all[disc_id];
 }
 
 } // namespace
@@ -856,85 +668,7 @@ void Launcher::load() {
         data_["pseudonym"] = "Hunter";
         changed = true;
     }
-    const Json defaults = default_settings();
-    Json settings = defaults;
-    const Json &stored_settings = data_["settings"];
-    auto merge_object_defaults = [&](Json &dst, const Json &def_obj, const Json &src_obj, bool &modified) {
-        if (!def_obj.is_object()) return;
-        if (!dst.is_object()) dst = Json(Json::Object{});
-        for (const auto &[dk, dv] : def_obj.as_object()) {
-            if (!src_obj.is_object() || src_obj.as_object().find(dk) == src_obj.as_object().end()) {
-                dst[dk] = dv;
-                modified = true;
-            } else {
-                dst[dk] = src_obj[dk];
-            }
-        }
-        if (src_obj.is_object()) {
-            for (const auto &[sk, sv] : src_obj.as_object()) {
-                if (dst.as_object().find(sk) == dst.as_object().end()) dst[sk] = sv;
-            }
-        }
-    };
-    const auto migrate_display_settings = [&](Json &dst, const Json &stored) {
-        if (stored["graphicsBackend"].is_string() && stored["graphicsBackend"].as_string() != "vulkan") {
-            dst["graphicsBackend"] = "vulkan";
-            changed = true;
-        }
-        if (stored["frameGen"].is_number()) { // the old fps-derived Auto (-1), x5 and x6 are gone: Off and x4
-            const int v = static_cast<int>(std::round(stored["frameGen"].as_number()));
-            const int norm = v <= 0 ? 0 : std::min(v, 4);
-            if (norm != v) {
-                dst["frameGen"] = norm;
-                changed = true;
-            }
-        }
-        if (stored["fsrMode"].is_number()) { // the upscaler setting before "upscaler": any FSR is FSR4 now
-            if (!stored["upscaler"].is_number())
-                dst["upscaler"] = static_cast<int>(stored["fsrMode"].as_number()) != 0 ? 2 : 0;
-            dst.object().erase("fsrMode");
-            changed = true;
-        }
-        if (stored["upscaler"].is_number() && stored["upscaler"].as_number() != 0 &&
-            stored["upscaler"].as_number() != 2) { // DLSS, FSR4 Full and FSR3: FSR4 now
-            dst["upscaler"] = 2;
-            changed = true;
-        }
-    };
-    if (stored_settings.is_object()) {
-        for (const auto &[dk, dv] : defaults.as_object()) {
-            if (stored_settings.as_object().find(dk) == stored_settings.as_object().end()) changed = true;
-        }
-        for (const auto &[k, v] : stored_settings.as_object()) {
-            if ((k == "keys" || k == "pad") && v.is_object() && defaults[k].is_object()) {
-                Json merged;
-                merge_object_defaults(merged, defaults[k], v, changed);
-                settings[k] = std::move(merged);
-            } else {
-                settings[k] = v;
-            }
-        }
-    } else {
-        changed = true;
-    }
-    migrate_display_settings(settings, stored_settings);
-    data_["settings"] = settings;
-    if (!data_["gameSettings"].is_object()) {
-        data_["gameSettings"] = Json(Json::Object{});
-    } else {
-        for (auto &[disc, own] : data_["gameSettings"].object()) {
-            if (!own.is_object()) continue;
-            const Json stored = own;
-            migrate_display_settings(own, stored);
-            for (const char *nested : {"keys", "pad"}) {
-                if (own.as_object().find(nested) != own.as_object().end() && own[nested].is_object() && defaults[nested].is_object()) {
-                    Json merged;
-                    merge_object_defaults(merged, defaults[nested], own[nested], changed);
-                    own[nested] = std::move(merged);
-                }
-            }
-        }
-    }
+    if (upgrade_settings(data_)) changed = true;
     if (!data_["games"].is_array()) data_["games"] = Json(Json::Array{});
     if (!data_["stats"].is_object()) {
         Json stats;
@@ -995,13 +729,6 @@ std::string Launcher::nostr_key() const {
     }
     const auto key = hkdf_sha256(seed, sizeof seed, "mhf-nostr");
     return to_hex(key.data(), key.size());
-}
-
-const CatalogEntry *Launcher::entry_for(const std::string &disc_id) const {
-    for (const auto &e : catalog()) {
-        if (disc_id == e.disc_id) return &e;
-    }
-    return nullptr;
 }
 
 namespace {
@@ -1085,7 +812,7 @@ Json Launcher::state() {
     s["blocked"] = data_["blocked"].is_array() ? data_["blocked"] : Json(Json::Array{});
     const CatalogEntry *shown = nullptr;
     chosen_copy(data_, kAnyGame, &shown);
-    const Json defaults = default_settings();
+    const Json &defaults = default_settings();
     s["settings"] = settings_for(data_, shown != nullptr ? shown->disc_id : "");
     s["keyDefaults"] = defaults["keys"]; // what "Restore defaults" puts back
     s["padDefaults"] = defaults["pad"];
@@ -1168,13 +895,12 @@ void Launcher::import_game_controls() {
                                                                     "mouseCamera", "mouseCameraSpeed", "packMipmaps", "anisotropy",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality", "aaMode", "enhancedLighting",
                                                                     "frameGen", "fps",
-                                                                    "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi",
-                                                                    "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
-                                                                    "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx",
                                                                     "upscaler", "fsrQuality",
                                                                     "shadowDarkness", "widescreen"};
                 const std::string setting = name == "horn-songs" ? "hornSongs" : name == "hud-size" ? "hudSize" : name.substr(7);
-                if (setting != "hornSongs" && setting != "hudSize" && std::ranges::find(kGameOptions, setting) == std::end(kGameOptions)) continue;
+                if (setting != "hornSongs" && setting != "hudSize" &&
+                    std::ranges::find(kGameOptions, setting) == std::end(kGameOptions) &&
+                    std::ranges::find(psp::kVulkanEffectSettings, setting, &psp::VulkanEffectSetting::key) == std::end(psp::kVulkanEffectSettings)) continue;
                 int value = 0;
                 const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
                 if (text == "true" || text == "false") options[setting] = text == "true";
@@ -1217,135 +943,6 @@ void Launcher::set_settings(const Json &partial) {
     apply_settings(entry != nullptr ? entry->disc_id : "", partial);
 }
 
-// A room code as the game takes it: 8 characters of Crockford base32, "K7QF-29XM" -> "K7QF29XM" (O reads as 0, I and L
-// as 1). Empty when the text is not one. The same rule as the game's (platforms/psp/runtime/src/adhocctl.cpp).
-namespace {
-
-std::string room_code(const std::string &text) {
-    static const std::string alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    std::string code;
-    for (const char raw : text) {
-        if (raw == '-' || raw == ' ') continue;
-        char c = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
-        if (c == 'O') c = '0';
-        if (c == 'I' || c == 'L') c = '1';
-        if (alphabet.find(c) == std::string::npos) return {};
-        code.push_back(c);
-    }
-    return code.size() == 8 ? code : std::string();
-}
-
-} // namespace
-
-void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
-    Json &launcher_settings = data_["settings"];
-    // The copy's settings start as what the launcher.json "settings" hold, so nobody loses what they had set.
-    Json &s = !disc_id.empty() ? own_settings(data_, disc_id) : launcher_settings;
-    const auto num = [&](const char *key, double lo, double hi) {
-        if (partial[key].is_number()) s[key] = std::clamp(std::round(partial[key].as_number()), lo, hi);
-    };
-    num("scale", 1, 10); // whole multiples of the PSP's 480x272, as PPSSPP offers
-    if (partial["fps"].is_number()) { // 0 = Uncapped/VRR, or 30..360 fps presentation limit
-        const double v = std::round(partial["fps"].as_number());
-        s["fps"] = (v <= 0.0) ? 0.0 : std::clamp(v, 30.0, 360.0);
-    }
-    if (partial["frameGen"].is_number()) { // 0 = Off, 1 = Auto, 2..4 = x2..x4
-        const int v = static_cast<int>(std::round(partial["frameGen"].as_number()));
-        s["frameGen"] = v <= 0 ? 0 : std::min(v, 4);
-    }
-    num("musicVolume", 0, 100);
-    num("sfxVolume", 0, 100);
-    num("shadowQuality", 0, 2);
-    num("shadowDarkness", 0, 100);
-    num("aaMode", 0, 2);
-    if (partial["hudSize"].is_number()) { // the in-game menu's steps: 50, 60, ... 100
-        s["hudSize"] = std::clamp(std::round(partial["hudSize"].as_number() / 10.0), 5.0, 10.0) * 10.0;
-    }
-    for (const char *key : {"analogCameraTurnSpeed", "analogCameraTiltSpeed"}) { // 50, 60, ... 200
-        if (partial[key].is_number()) s[key] = std::clamp(std::round(partial[key].as_number() / 10.0), 5.0, 20.0) * 10.0;
-    }
-    if (partial["mouseCameraSpeed"].is_number()) { // 25, 50, ... 300
-        s["mouseCameraSpeed"] = std::clamp(std::round(partial["mouseCameraSpeed"].as_number() / 25.0), 1.0, 12.0) * 25.0;
-    }
-    if (partial["anisotropy"].is_number()) { // 1 (off), 2, 4, 8 or 16: the nearest power of two
-        const double level = std::clamp(partial["anisotropy"].as_number(), 1.0, 16.0);
-        s["anisotropy"] = std::exp2(std::round(std::log2(level)));
-    }
-    for (const char *key : {"fullscreen", "smoothTextures", "packMipmaps", "projectedShadows", "wholeMapShadows", "enhancedLighting",
-                            "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi", "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
-                            "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing", "vkWaterReflections", "vkWeather", "vkCombatVfx",
-                            "widescreen", "nativeRender", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
-                            "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
-                            "skipQuestClearTimer", "itemPouchLoadouts", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
-                            "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",
-                            "fucDrinkBuff", "fdxHoldToGather", "fdxTrueRaw", "fdxLaoEarlyKill", "fdxSnsDebuff", "fdxFileReplacer",
-                            "fdxFelyneSkills", "fdxDrinkBuff", "fdxInstantSupply", "fdxOfflineTreasure"}) {
-        if (partial[key].is_bool()) s[key] = partial[key];
-    }
-    num("fucCamera", 1, 5);
-    num("upscaler", 0, 2);
-    num("fsrQuality", 0, 5);
-    num("fdxDosBonus", 0, 2);
-    num("fdxFov", 0, 255);
-    num("fdxCamera", 1, 5);
-    for (const auto &[key, names] : {std::pair{"fucSaveRegion", std::vector<const char *>(fuc::kSaveRegions.begin(), fuc::kSaveRegions.end())},
-                                     std::pair{"fucFov", std::vector<const char *>(fuc::kFieldsOfView.begin(), fuc::kFieldsOfView.end())}}) {
-        if (!partial[key].is_string()) continue;
-        const std::string value = partial[key].as_string();
-        if (std::find(names.begin(), names.end(), value) != names.end()) s[key] = value;
-    }
-    if (partial["hornSongsPlace"].is_string() && overlay::parse_song_spot(partial["hornSongsPlace"].as_string())) {
-        s["hornSongsPlace"] = partial["hornSongsPlace"];
-    }
-
-    if (partial["language"].is_string()) {
-        const std::string language = partial["language"].as_string();
-        for (const char *known : {"", "en", "fr", "de", "es", "it"}) {
-            if (language == known) {
-                s["language"] = language;
-                break;
-            }
-        }
-    }
-    if (partial["copyImage"].is_bool()) launcher_settings["copyImage"] = partial["copyImage"];
-    if (partial["checkUpdates"].is_bool()) launcher_settings["checkUpdates"] = partial["checkUpdates"];
-    if (partial["adhocServer"].is_string() && valid_server(partial["adhocServer"].as_string())) launcher_settings["adhocServer"] = partial["adhocServer"];
-    if (partial["adhocRoom"].is_string()) { // "" or a valid code; anything else is ignored
-        const std::string text = partial["adhocRoom"].as_string(), code = room_code(text);
-        if (text.empty() || !code.empty()) launcher_settings["adhocRoom"] = code;
-    }
-    if (partial["friendRelays"].is_array()) { // wss:// addresses only, at most 8; a list with any other is ignored
-        const auto &list = partial["friendRelays"].as_array();
-        const bool valid = list.size() <= 8 && std::all_of(list.begin(), list.end(), [](const Json &r) {
-            const std::string url = r.as_string();
-            return url.size() > 6 && url.size() <= 200 && url.rfind("wss://", 0) == 0 &&
-                   std::all_of(url.begin(), url.end(), [](char c) { return c > 0x20 && c < 0x7F && c != '"' && c != '\\'; });
-        });
-        if (valid) launcher_settings["friendRelays"] = partial["friendRelays"];
-    }
-    if (partial["keys"].is_object()) {
-        Json &keys = s["keys"];
-        for (const auto &[action, value] : partial["keys"].as_object()) {
-            const bool known = std::any_of(host::kKeyActions.begin(), host::kKeyActions.end(),
-                                           [&](std::string_view name) { return action == name; });
-            if (!known || !value.is_string()) continue;
-            const std::string code = value.as_string();
-            if (!valid_key_code(code)) continue;
-            keys[action] = code;
-        }
-    }
-    if (partial["pad"].is_object()) {
-        Json &pad = s["pad"];
-        for (const auto &[action, value] : partial["pad"].as_object()) {
-            const bool known = std::any_of(host::kPadActions.begin(), host::kPadActions.end(),
-                                           [&](std::string_view name) { return action == name; });
-            if (!known || !value.is_string() || !valid_pad_value(action, value.as_string())) continue;
-            pad[action] = value.as_string();
-        }
-    }
-    save();
-}
-
 namespace {
 
 bool public_key(const std::string &text) {
@@ -1359,9 +956,8 @@ std::string printable(const std::string &text, std::size_t bytes) {
         if (static_cast<unsigned char>(c) >= 0x20 && c != 0x7F) out.push_back(c);
     }
     if (out.size() > bytes) {
+        while (bytes > 0 && (static_cast<unsigned char>(out[bytes]) & 0xC0) == 0x80) --bytes;
         out.resize(bytes);
-        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
-        if (!out.empty() && static_cast<unsigned char>(out.back()) >= 0xC0) out.pop_back();
     }
     return out;
 }
@@ -1436,11 +1032,7 @@ void Launcher::set_friends(const Json &friends, const Json &blocked) {
 }
 
 void Launcher::set_pseudonym(const std::string &name) {
-    std::string clean;
-    for (const char c : name) {
-        if (static_cast<unsigned char>(c) >= 0x20 && c != 0x7F) clean.push_back(c);
-    }
-    if (clean.size() > 48) clean.resize(48); // UTF-8 bytes; the UI limits to 16 characters
+    const std::string clean = printable(name, 48);
     if (clean.empty()) return;
     std::lock_guard lock(mutex_);
     data_["pseudonym"] = clean;
@@ -1767,15 +1359,10 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
     }
     {
         std::uint32_t vk_mask = 0u;
-        const char *const kVkKeys[18] = {"vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi",
-                                         "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
-                                         "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing",
-                                         "vkWaterReflections", "vkWeather", "vkCombatVfx"};
-        for (unsigned bit = 0u; bit < 18u; ++bit) {
-            const bool def = (bit != 14u); // vkRayTracing defaults to false (Ultra opt-in)
-            if (s[kVkKeys[bit]].as_bool(def)) vk_mask |= (1u << bit);
+        for (const auto &[key, bit] : psp::kVulkanEffectSettings) {
+            if (s[key].as_bool((psp::kVkEffectDefault & bit) != 0)) vk_mask |= bit;
         }
-        if (vk_mask != 0x3BFFFu) {
+        if (vk_mask != psp::kVkEffectDefault) {
             plan.args.push_back("--vulkan-effects-mask");
             plan.args.push_back(std::to_string(vk_mask));
         }

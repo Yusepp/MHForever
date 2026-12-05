@@ -209,12 +209,12 @@ Json::Object &Json::object() {
 const Json &Json::operator[](std::string_view key) const {
     if (!is_object()) return kNull;
     const auto &o = std::get<Object>(v_);
-    const auto it = o.find(std::string(key));
+    const auto it = o.find(key);
     return it == o.end() ? kNull : it->second;
 }
 
 bool Json::has(std::string_view key) const {
-    return is_object() && std::get<Object>(v_).count(std::string(key)) != 0;
+    return is_object() && std::get<Object>(v_).contains(key);
 }
 
 void Json::dump_to(std::string &out, bool pretty, int depth) const {

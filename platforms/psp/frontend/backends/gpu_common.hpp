@@ -4,6 +4,7 @@
 
 #include "backend.hpp"
 #include "../semantic_scene.hpp"
+#include "../vulkan_effects.hpp"
 
 #include "psprecomp/guest_memory.hpp"
 
@@ -95,33 +96,8 @@ struct LiveSettings {
     // Next-gen Vulkan lighting & atmosphere (multi-bounce GTAO, contact & projected sun shadows,
     // zone-aware volumetric fog/sun shafts, selective emissive bloom, SSGI bounce/flash, specular sheen,
     // soft 3D particles, pre-HUD FXAA, moody vignette, and 4x killcam bokeh).
-    enum VulkanEffectBits : std::uint32_t {
-        kVkEffectAo             = 1u << 0,
-        kVkEffectContactShadows = 1u << 1,
-        kVkEffectVolumetricFog  = 1u << 2,
-        kVkEffectBloom          = 1u << 3,
-        kVkEffectSsgi           = 1u << 4,
-        kVkEffectSpecular       = 1u << 5,
-        kVkEffectSoftParticles  = 1u << 6,
-        kVkEffectFxaa           = 1u << 7,
-        kVkEffectVignette       = 1u << 8,
-        kVkEffectKillcamDof     = 1u << 9,
-        kVkEffectSunShadows     = 1u << 10,
-        kVkEffectDynamicLights  = 1u << 11,
-        kVkEffectPbrMaterials   = 1u << 12,
-        kVkEffectFroxelFog      = 1u << 13,
-        kVkEffectRayTracing     = 1u << 14,
-        kVkEffectWaterReflections = 1u << 15,
-        kVkEffectWeather        = 1u << 16,
-        kVkEffectCombatVfx      = 1u << 17,
-        kVkEffectComputeMask    = kVkEffectAo | kVkEffectContactShadows | kVkEffectVolumetricFog |
-                                  kVkEffectBloom | kVkEffectSsgi | kVkEffectSpecular |
-                                  kVkEffectFxaa | kVkEffectVignette | kVkEffectSunShadows |
-                                  kVkEffectDynamicLights | kVkEffectFroxelFog | kVkEffectRayTracing |
-                                  kVkEffectWaterReflections | kVkEffectWeather | kVkEffectCombatVfx,
-        kVkEffectDefault        = 0x3BFFFu, // all ON except opt-in Ultra Ray Tracing
-        kVkEffectAll            = 0x3FFFFu,
-    };
+    using VulkanEffectBits = mhf::psp::VulkanEffectBits;
+    using enum VulkanEffectBits;
     std::atomic<bool> enhanced_lighting{false};
     std::atomic<std::uint32_t> vulkan_effects_mask{kVkEffectDefault};
     // Vulkan 3D anti-aliasing mode: 0 = Off, 1 = FXAA, 2 = SMAA. Ignored while FSR upscales (FSR resolves AA).

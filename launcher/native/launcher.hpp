@@ -189,7 +189,6 @@ private:
     void save();
     void apply_settings(const std::string &disc_id, const Json &partial); // mutex_ held; "" = no copy yet
     std::filesystem::path find_executable(const CatalogEntry &entry);
-    const CatalogEntry *entry_for(const std::string &disc_id) const;
     std::string nostr_key() const;
 
     std::filesystem::path base_;

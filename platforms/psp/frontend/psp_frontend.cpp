@@ -1542,19 +1542,13 @@ void save_controls(const Frontend::Impl &impl) {
             out << "option.fps=" << impl.target_fps << "\n";
         }
         if (impl.vulkan_lighting_known) {
-            static constexpr std::string_view kVkEffectNames[] = {
-                "vkAo", "vkContactShadows", "vkVolumetricFog", "vkBloom", "vkSsgi",
-                "vkSpecular", "vkSoftParticles", "vkFxaa", "vkVignette", "vkKillcamDof",
-                "vkSunShadows", "vkDynamicLights", "vkPbrMaterials", "vkFroxelFog", "vkRayTracing",
-                "vkWaterReflections", "vkWeather", "vkCombatVfx",
-            };
             const std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             out << "option.aaMode=" << impl.live.aa_mode.load(std::memory_order_relaxed) << "\n";
             out << "option.upscaler=" << impl.live.upscaler_mode.load(std::memory_order_relaxed) << "\n";
             out << "option.fsrQuality=" << impl.live.fsr_quality.load(std::memory_order_relaxed) << "\n";
             out << "option.enhancedLighting=" << (impl.live.enhanced_lighting ? "true" : "false") << "\n";
-            for (unsigned bit = 0u; bit < std::size(kVkEffectNames); ++bit) {
-                out << "option." << kVkEffectNames[bit] << "=" << ((m & (1u << bit)) ? "true" : "false") << "\n";
+            for (const auto &[key, bit] : kVulkanEffectSettings) {
+                out << "option." << key << "=" << ((m & bit) ? "true" : "false") << "\n";
             }
         }
         for (const Frontend::GameOption &o : impl.game_options) {

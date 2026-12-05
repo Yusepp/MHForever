@@ -129,10 +129,8 @@ file(CONFIGURE OUTPUT ${_catalog} CONTENT "${_catalog_text}")
 # ------------------------------------------------------------------ executable
 add_subdirectory(${CMAKE_SOURCE_DIR}/third_party/ppsspp_prx ${CMAKE_BINARY_DIR}/third_party/ppsspp_prx)
 
-add_executable(mhf_launcher
-    native/main.cpp
-    native/cli.cpp
-    native/launcher.cpp
+set(_launcher_sources
+    native/launcher.cpp native/settings.cpp
     native/json.cpp
     native/hash.cpp
     native/platform.cpp
@@ -143,6 +141,11 @@ add_executable(mhf_launcher
     native/install/installer.cpp
     native/fuc_config.cpp native/fdx_config.cpp
     native/install/prx_decryptor.cpp
+)
+
+add_executable(mhf_launcher
+    native/main.cpp native/cli.cpp
+    ${_launcher_sources}
     ${_ui_cpp}
     ${_icon_cpp}
 )
@@ -166,17 +169,7 @@ mhf_target_warnings(mhf_launcher)
 add_executable(mhf_launcher_cli
     native/cli_main.cpp
     native/cli.cpp
-    native/launcher.cpp
-    native/json.cpp
-    native/hash.cpp
-    native/platform.cpp
-    native/probe.cpp
-    native/updater.cpp
-    native/install/data_dir.cpp
-    native/install/executable_preparation.cpp
-    native/install/installer.cpp
-    native/fuc_config.cpp native/fdx_config.cpp
-    native/install/prx_decryptor.cpp
+    ${_launcher_sources}
 )
 target_include_directories(mhf_launcher_cli PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(mhf_launcher_cli PRIVATE mhf_core mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS})
@@ -241,7 +234,7 @@ endif()
 
 # ------------------------------------------------------------------ tests
 if(MHF_BUILD_TESTS)
-    add_executable(test_launcher tests/test_launcher.cpp native/launcher.cpp native/json.cpp native/hash.cpp
+    add_executable(test_launcher tests/test_launcher.cpp native/launcher.cpp native/settings.cpp native/json.cpp native/hash.cpp
                                  native/platform.cpp native/updater.cpp native/install/data_dir.cpp
                                  native/install/executable_preparation.cpp native/install/installer.cpp
                                  native/install/prx_decryptor.cpp native/fuc_config.cpp native/fdx_config.cpp ${_icon_cpp})
