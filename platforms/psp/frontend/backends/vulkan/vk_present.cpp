@@ -422,7 +422,7 @@ std::uint64_t VkBackend::native_gpu_wait_value() const {
         submitted_image_->timeline > completed)
         value = submitted_image_->timeline;
     if (native_worker_has_scene()) {
-        const std::uint64_t slot = std::max(guest_slot_signal(), native_wait_signal());
+        const std::uint64_t slot = native_wait_signal();
         if (slot > completed) value = value == 0u ? slot : std::min(value, slot);
     }
     return value;

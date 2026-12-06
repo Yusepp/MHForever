@@ -722,7 +722,11 @@ bool VkBackend::try_yield_vertex_decode() {
     if (now < *native_ge_yield_due_ || now < present_retry_ || now >= native_camera_window_->expires) return false;
     // Throttle host polling while the guest still owns the mutex.
     native_ge_yield_due_ = now + std::chrono::microseconds(500);
-    if (!gpu_frame_slot_ready(true)) return false;
+    // Guest work comes first: the GE waits for a native frame only when the GPU would otherwise run dry. With one
+    // still on it, the next waits for the GE to finish its list (a handoff per list held the GE back so long that
+    // the game slowed to a few scenes a second).
+    if (!gpu_frame_slot_ready(true) || ctx_.query_timeline(ctx_.graphics_timeline) < native_frame_signal())
+        return false;
     const auto [width, height] = window_size();
     if (width <= 0 || height <= 0 || static_cast<std::uint32_t>(width) != swapchain_.extent.width ||
         static_cast<std::uint32_t>(height) != swapchain_.extent.height) return false;
@@ -796,16 +800,16 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
         Clock::time_point begin, end;
         long long slept_us{};
         unsigned polls{};
-        std::uint64_t scene{}, guest_signal{}, native_signal{}, optional_signal{};
+        std::uint64_t scene{}, guest_signal{}, native_signal{}, wait_signal{};
     } wait;
     const auto trace_wait = [&] {
         if (wait.polls == 0) return;
         std::fprintf(stderr, "[vk][native-wait] reason=%.*s scene=%llu begin_us=%lld end_us=%lld "
-                             "wait_us=%lld polls=%u guest_signal=%llu native_signal=%llu optional_signal=%llu\n",
+                             "wait_us=%lld polls=%u guest_signal=%llu native_signal=%llu wait_signal=%llu\n",
                      static_cast<int>(wait.reason.size()), wait.reason.data(), static_cast<unsigned long long>(wait.scene),
                      render_trace_us(wait.begin), render_trace_us(wait.end), wait.slept_us, wait.polls,
                      static_cast<unsigned long long>(wait.guest_signal), static_cast<unsigned long long>(wait.native_signal),
-                     static_cast<unsigned long long>(wait.optional_signal));
+                     static_cast<unsigned long long>(wait.wait_signal));
         wait = {};
     };
     std::unique_lock lock(render_access_mutex_);
@@ -841,10 +845,10 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
             const auto begin = measure ? Clock::now() : Clock::time_point{};
             if (measure && (wait.reason != reason || wait.scene != frame_number_ ||
                             wait.guest_signal != guest_slot_signal() ||
-                            wait.native_signal != native_frame_signal() || wait.optional_signal != optional_submission_)) {
+                            wait.native_signal != native_frame_signal() || wait.wait_signal != native_wait_signal())) {
                 trace_wait();
                 wait = {reason, begin, {}, 0, 0, frame_number_, guest_slot_signal(),
-                        native_frame_signal(), optional_submission_};
+                        native_frame_signal(), native_wait_signal()};
             }
             if (!measure) trace_wait();
             if (due) {

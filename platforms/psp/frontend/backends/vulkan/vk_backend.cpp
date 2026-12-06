@@ -353,8 +353,9 @@ void VkBackend::ensure_recording(std::source_location from) {
     if (f.recording) return;
     const auto t0 = (prof_.enabled || pace_trace_) ? std::chrono::steady_clock::now()
                                                    : std::chrono::steady_clock::time_point{};
-    // Effects still use the shared logical slot even when command and upload resources are separate.
-    const auto wait_value = std::max(guest_slot_signal(), f.timeline_value);
+    // Native frames wait for their own slot only, unless they fall back to the shared effect resources.
+    const auto wait_value = recording_native_ && !native_shares_guest_slot()
+                                ? f.timeline_value : std::max(guest_slot_signal(), f.timeline_value);
     ctx_.wait_timeline(ctx_.graphics_timeline, wait_value);
     if (pace_trace_) {
         const auto after = std::chrono::steady_clock::now();
@@ -375,6 +376,16 @@ void VkBackend::ensure_recording(std::source_location from) {
 
     f.begin(ctx_);
     f.recording = true;
+    if (recording_native_) {
+        // The previous native frame may still be on the GPU, and the two share their images (targets, history,
+        // frame generation outputs): this frame's work starts after all of it. The GPU only drains at the boundary.
+        const VkMemoryBarrier2 all{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &all, 0, nullptr, 0, nullptr};
+        vkCmdPipelineBarrier2(f.cmd, &dep);
+    }
     if (guest_gpu_queries_ && !recording_native_) {
         const auto slot = static_cast<std::uint32_t>(frame_slot_ & 1);
         if (guest_query_done_[slot]) {

@@ -423,10 +423,20 @@ private:
     [[nodiscard]] int native_placement_slot() const noexcept {
         return native_frames_[0].cmd != VK_NULL_HANDLE ? native_next_slot() : effect_slot_ & 1;
     }
-    // What the GPU must have finished before the next native frame records (with the shared guest slot).
+    // Native frames use guest effect resources (indexed by the shared slot) when their own failed to allocate.
+    [[nodiscard]] bool native_shares_guest_slot() const noexcept {
+        return native_frames_[0].cmd == VK_NULL_HANDLE || !native_lighting_ ||
+               (sun_shadows_.ready() && !native_shadows_.sun.ready()) ||
+               (rt_shadows_.ready() && !native_shadows_.rt.ready());
+    }
+    // What the GPU must have finished before the next native frame records: the last use of its slot and of its
+    // placement output (the frame before last), so one native frame can be on the GPU while the next records.
+    // Auto is the exception: its frames go out at the display's pace and their blits share the one graphics queue,
+    // so a real frame queued ahead of them makes them miss their refresh. It keeps one native frame on the GPU.
     [[nodiscard]] std::uint64_t native_wait_signal() const noexcept {
-        return std::max({native_frame_signal(), optional_submission_,
-                         placement_output_until_[static_cast<std::size_t>(native_placement_slot())]});
+        const auto own = std::max(native_fg_ == 1 ? native_frame_signal() : native_reuse_signal(),
+                                  placement_output_until_[static_cast<std::size_t>(native_placement_slot())]);
+        return native_shares_guest_slot() ? std::max(own, guest_slot_signal()) : own;
     }
     [[nodiscard]] bool raw_slot_ready(int slot) const;
     [[nodiscard]] int pick_ready_raw_slot(int exclude_a, int exclude_b) const;
@@ -756,7 +766,6 @@ private:
     std::uint64_t last_native_queued_scene_{};
     std::chrono::steady_clock::time_point present_retry_{};
     bool graphics_failed_ = false;
-    std::uint64_t optional_submission_{};
     std::uint32_t quest_presents_{};
     int test_gpu_stall_ms_{};
     VkSemaphore test_gpu_gate_{VK_NULL_HANDLE};

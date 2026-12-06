@@ -5,9 +5,8 @@
 namespace mhf::psp::vkimpl {
 
 bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
-    auto needed = guest_slot_signal();
-    if (optional) needed = std::max(needed, native_wait_signal());
-    else if (recording_native_) needed = std::max(needed, native_frame_signal());
+    // A native frame being recorded presents under the rule it was admitted by: its own slot, not the frame before.
+    auto needed = optional || recording_native_ ? native_wait_signal() : guest_slot_signal();
     if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
     if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
@@ -15,8 +14,8 @@ bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
     const bool ready = completed >= needed;
     // Which submission a not-ready native frame waits on: shared slots (guest or effects) or its own frames.
     if (pace_trace_ && optional && !ready) {
-        if (completed < guest_slot_signal()) ++pace_wait_shared_;
-        else if (completed < native_frame_signal()) ++pace_wait_native_;
+        if (native_shares_guest_slot() && completed < guest_slot_signal()) ++pace_wait_shared_;
+        else if (completed < native_reuse_signal()) ++pace_wait_native_;
         else ++pace_wait_other_;
     }
     const auto scene = native_scene_pending_ ? blend_newer_.scene : (native_camera_window_ ? blend_older_.scene : 0u);
@@ -556,11 +555,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         !gpu_frame_slot_ready(true, placement_slot)) {
         return false;
     }
-    struct OptionalSubmission {
-        std::uint64_t &last;
-        const std::uint64_t &current;
-        ~OptionalSubmission() { last = current; }
-    } submission{optional_submission_, ctx_.graphics_timeline_value};
     if (prof_.enabled) ++prof_.interp_calls;
     ScopedTimer prof_scope(prof_.enabled, prof_.interp_ns);
     auto *old_raw = recording_on_native_worker_ ? &native_raw_
