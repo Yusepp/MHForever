@@ -4,7 +4,7 @@
 
 // Next-Gen GPU Compute Frame Interpolation (place_v2.comp):
 // - Dual-stream per-vertex interpolation for skinned/deforming meshes (hunters, monsters, cloth, particles)
-//   in blended eye space so camera/rigid arc motion is factored out and local skeletal motion runs at 120/180 FPS.
+//   in blended eye space so camera/rigid arc motion is factored out and local skeletal motion runs at the native frame rate.
 // - Smooth UV scroll interpolation (respecting kMaxScrollStep = 0.1 so flipbooks don't smear), plus vertex color/fog.
 // - Full Sutherland-Hodgman near-plane clipping (w >= 1e-4) emitting 2 deterministic triangles (6 vertices) per
 //   input triangle — zero foreground ground/fence popping, zero atomics!

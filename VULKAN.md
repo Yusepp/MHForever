@@ -62,7 +62,7 @@ Vulkan 1.3 eliminates almost all legacy Vulkan 1.0 boilerplate (`VkRenderPass`, 
 | **`VK_EXT_extended_dynamic_state3`** | Dynamic blend enable, blend equations, blend factors, and color write mask — collapses PSP blend/mask states to **1 pipeline per shader specialization**. | Small cached pipeline map keyed by `(blend_state, color_mask)`. |
 | **`VK_KHR_dynamic_rendering_local_read`** (Vulkan 1.4 core) | Tile-local attachment reads for shadow factor + apply on TBDR GPUs (Steam Deck / mobile / integrated GPUs). | Standard `SHADER_READ_ONLY_OPTIMAL` transition. |
 | **`VK_EXT_memory_budget`** | Live VRAM usage & budget telemetry through VMA for smart texture-pack eviction. | Fixed configurable byte budget (like OpenGL's `trim_pack_memory`). |
-| **`VK_KHR_present_id` / `VK_KHR_present_wait`** & **`VK_EXT_present_mode_fifo_latest_ready`** | Accurate, low-latency frame pacing for 60/120/180 fps without busy-wait spinning. | `MAILBOX` / `FIFO` / `IMMEDIATE` + `steady_clock` pacing. |
+| **`VK_KHR_present_id` / `VK_KHR_present_wait`** & **`VK_EXT_present_mode_fifo_latest_ready`** | Accurate, low-latency frame pacing at any native frame rate without busy-wait spinning. | `MAILBOX` / `FIFO` / `IMMEDIATE` + `steady_clock` pacing. |
 | **`VK_EXT_graphics_pipeline_library`** | Fast asynchronous pipeline linking if fallback blend variants are ever compiled on the fly. | Persistent on-disk `VkPipelineCache`. |
 | **`VK_KHR_portability_enumeration` / `subset`** | Future-proof macOS / MoltenVK compatibility. | Standard enumeration on Linux/Windows. |
 
@@ -175,13 +175,13 @@ platforms/psp/frontend/
     - On GPUs with an **async compute queue**, shadow map evaluation can overlap with 2D/UI preparation.
 
 ### 4.7 Decoupled Presentation Thread + GPU Compute `place_v2` Frame Interpolation
-This directly solves the #1 performance ceiling in MHForever's 120/180 fps mode:
+This directly solves the #1 performance ceiling of native frames above 30 fps:
 - **Two-Thread Vulkan Pipeline:**
   1. **GE Thread:** Runs `Ge::run()`, records the 30 Hz game frame's raw draws + `DrawSummary` + `TapeEntry` into an immutable `FrameSnapshot`, runs `Matcher::match()`, uploads the snapshot's raw unclipped triangles and matched matrix pairs **once per 30 Hz game flip**, and hands the snapshot + timeline value to the Presenter thread. The GE thread **immediately** moves on to the next game frame — never waiting for intermediate 120/180 Hz subframes or vsync!
   2. **Presenter / Interpolation Thread:** Owns its own Vulkan `VkCommandPool` and wakes at the exact target display interval (60 / 120 / 180 Hz). For each intermediate phase `t ∈ (0, 1)`:
      - **Compute Pass (`vkCmdDispatch`):** Runs `place_v2.comp`, which reads the older/newer matched transforms (uploaded via BDA), computes rigid-arc / affine eye-space interpolation per draw, re-projects all raw triangles to screen space, and writes `GpuVertex` directly into a device-local vertex buffer.
      - **Graphics Pass (`vkCmdBeginRendering`):** Renders the interpolated 3D scene + shadows + 2D HUD + overlay + menu blur directly from that device-local vertex buffer and presents to the swapchain (`vkQueuePresentKHR`).
-- **Impact:** Zero CPU `place_v2` vertex loops at 120/180 fps, zero CPU→GPU vertex re-uploads on intermediate frames, and zero GE-thread stalls from presentation!
+- **Impact:** Zero CPU `place_v2` vertex loops on native frames, zero CPU→GPU vertex re-uploads on intermediate frames, and zero GE-thread stalls from presentation!
 
 ---
 

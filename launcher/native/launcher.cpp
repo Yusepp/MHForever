@@ -1235,7 +1235,6 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back(language);
     }
     if (s["widescreen"].as_bool()) plan.args.push_back("--widescreen");
-    if (!s["nativeRender"].as_bool(true)) plan.args.push_back("--no-native-render");
     if (s["hudSize"].is_number() && s["hudSize"].as_number() < 100) {
         plan.args.push_back("--hud-size");
         plan.args.push_back(num("hudSize"));
@@ -1396,7 +1395,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--shadow-darkness");
         plan.args.push_back(num("shadowDarkness"));
     }
-    if (s["fps"].as_number() == 0.0 || s["fps"].as_number() > 30.0) {
+    if (s["fps"].is_number() && s["fps"].as_number() > 0.0) {
         plan.args.push_back("--fps");
         plan.args.push_back(num("fps"));
     }

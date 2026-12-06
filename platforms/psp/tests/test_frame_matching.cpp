@@ -297,41 +297,23 @@ int main() {
         MHF_CHECK(std::fabs(dot02) < 1e-4f);
     }
 
-    // FramePacer: arbitrary FPS limits, continuous monotonic alpha, 3-clock separation, pause freeze,
-    // and stall immunity (sim ticks advance without presents).
+    // FramePacer: FPS limits, the presentation counter and stall immunity (sim ticks advance without presents).
     {
-        using Clock = FramePacer::Clock;
-        const auto t0 = Clock::time_point{std::chrono::seconds(100)};
+        using namespace std::chrono_literals;
+        const auto t0 = FramePacer::TimePoint{} + 100s;
         FramePacer pacer(144);
         MHF_CHECK(pacer.fps_limit() == 144);
-        pacer.on_sim_tick(t0, true);
+        pacer.on_sim_tick(t0);
         MHF_CHECK(pacer.sim_tick_id() == 1u);
-
-        // Two fresh distinct phases within one 33.3 ms gameplay tick.
-        const auto t1 = t0 + std::chrono::milliseconds(8);
-        const auto t2 = t0 + std::chrono::milliseconds(17);
-        const float a1 = pacer.compute_alpha(t1);
-        MHF_CHECK(a1 > 0.2f && a1 < 0.3f);
-        const FrameClocks c1 = pacer.clocks_at(t1);
-        pacer.on_present(t1, a1);
-        const float a2 = pacer.compute_alpha(t2);
-        MHF_CHECK(a2 > a1 && a2 < 0.6f);
-        const FrameClocks c2 = pacer.clocks_at(t2);
-        MHF_CHECK(c2.sim_tick_id == c1.sim_tick_id && c2.render_seq_id == c1.render_seq_id + 1u);
-        MHF_CHECK(c2.visual_time_sec > c1.visual_time_sec);
-        pacer.on_present(t2, a2);
-
-        // Monotonic alpha guard: backward jitter never reverses animation phase.
-        MHF_CHECK(pacer.compute_alpha(t1) >= a2);
-
-        // Pause freezes visual_time_sec.
-        const FrameClocks cp = pacer.clocks_at(t2 + std::chrono::milliseconds(10), true);
-        MHF_CHECK(std::fabs(cp.visual_time_sec - c2.visual_time_sec) < 1e-9);
+        pacer.on_present(t0 + 8ms);
+        pacer.on_present(t0 + 17ms);
+        MHF_CHECK(pacer.render_seq_id() == 2u && pacer.sim_tick_id() == 1u);
 
         // Stall immunity: 10 sim ticks complete with no presents in between.
         pacer.set_fps_limit(0);
         MHF_CHECK(pacer.fps_limit() == 0);
-        for (int k = 1; k <= 10; ++k) pacer.on_sim_tick(t0 + std::chrono::microseconds(k * 33367LL), true);
+        MHF_CHECK(pacer.present_deadline(t0 + 18ms) == t0 + 18ms);
+        for (int k = 1; k <= 10; ++k) pacer.on_sim_tick(t0 + std::chrono::microseconds(k * 33367LL));
         MHF_CHECK(pacer.sim_tick_id() == 11u);
         MHF_CHECK(std::abs(pacer.tick_period_us() - 33367LL) < 50LL);
     }
@@ -339,9 +321,7 @@ int main() {
         using namespace std::chrono_literals;
         const auto now = FramePacer::TimePoint{} + 1s;
         FramePacer pacer(90);
-        pacer.on_sim_tick(now, false);
-        MHF_CHECK(std::fabs(pacer.clocks_at(now).visual_time_sec - 1.0 / 30.0) < 1e-9);
-        pacer.on_present(now, 1.0f);
+        pacer.on_present(now);
         MHF_CHECK(pacer.present_deadline(now + 1ms) == now + 11'111us);
         MHF_CHECK(pacer.present_deadline(now + 20ms) == now + 20ms);
     }

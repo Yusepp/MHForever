@@ -254,10 +254,10 @@ private:
 
     void ensure_recording(std::source_location from = std::source_location::current());
     [[nodiscard]] FrameSlice &recording_frame() noexcept {
-        return recording_native_ ? native_frame_ : frames_[frame_slot_];
+        return recording_native_ ? native_frames_[native_slot_] : frames_[frame_slot_];
     }
     [[nodiscard]] VkCommandBuffer recording_cmd() const noexcept {
-        return recording_native_ ? native_frame_.cmd : frames_[frame_slot_].cmd;
+        return recording_native_ ? native_frames_[native_slot_].cmd : frames_[frame_slot_].cmd;
     }
     [[nodiscard]] DisplayScratch &scratch() noexcept {
         return recording_native_ ? native_scratch_ : guest_scratch_;
@@ -278,8 +278,8 @@ private:
         return recording_native_ && native_shadows_.rt.ready() ? native_shadows_.rt : rt_shadows_;
     }
     [[nodiscard]] int active_rt_slot() const noexcept {
-        // The isolated native stream has its own BVH buffers (slot 0 of native_shadows_.rt).
-        return recording_native_ && native_shadows_.rt.ready() ? 0 : effect_slot_;
+        // The isolated native stream has its own BVH buffers, one ring slot per native frame slot.
+        return recording_native_ && native_shadows_.rt.ready() ? native_slot_ : effect_slot_;
     }
     void end_render_pass();
     void begin_target_pass(RenderTarget &rt, bool use_hdr = false);
@@ -315,14 +315,18 @@ private:
     };
     static const char *sample_kind_name(SampleKind kind);
     bool show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
-                           PresentSource source, bool non_blocking, std::optional<float> phase);
-    bool submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source, std::optional<float> phase);
+                           PresentSource source, bool non_blocking);
+    bool submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source);
     // Draws a texture (and the overlay) into an acquired swapchain image and leaves it ready to present.
     void record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_slot, float uv_max_x, float uv_max_y,
                                bool linear_filter);
     void present_ready_image(std::chrono::steady_clock::time_point now);
     [[nodiscard]] bool may_queue_native_present_early() const noexcept;
     void present_worker_main(std::stop_token stop);
+    void present_watch_main(std::stop_token stop);
+    void gpu_watch_main(std::stop_token stop);
+    void wake_native_worker();
+    [[nodiscard]] std::uint64_t native_gpu_wait_value() const;
     void native_render_worker_main(std::stop_token stop);
     [[nodiscard]] bool stage_native_vertices(std::unique_lock<std::mutex> &lock);
     [[nodiscard]] bool native_worker_has_scene() const noexcept;
@@ -331,7 +335,7 @@ private:
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     display_wakeup_for(const char **wait_reason, bool render_ahead) const;
     // Frame generation: real native frames render without waiting for the generated frames' presents, but never more
-    // than one bundle ahead (Auto: at most a few refreshes queued, so real frames stay free of the display's cadence).
+    // than two bundles ahead (Auto: at most a few refreshes queued, so real frames stay free of the display's cadence).
     // Under a frame-rate limit the GPU has time to spare, so the next one also starts just in time: once the frames
     // still queued cover no more than its measured render time, so it is done as the queue runs dry and shows the
     // newest input.
@@ -340,11 +344,13 @@ private:
         // Auto emits frames at the content rate, so the queue holds steady by itself (the planner drops content past
         // kFgAutoQueue); its bound is only a safety net. A tight one would hold each real frame until whole refreshes
         // drained and so lock real frames to a fraction of the refresh.
-        const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : static_cast<std::size_t>(native_fg_);
+        // xN: as FSR 3.1's swapchain, one bundle waits for the display while the next real frame renders (a bound
+        // of one bundle held each real frame until the one before started to show, leaving the GPU idle).
+        const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : 2u * static_cast<std::size_t>(native_fg_);
         if (fg_queue_.size() >= bound) return true;
         if (pacer_.fps_limit() <= 0) return false;
-        // The FPS limit paces real frames (as a game's limiter does under DLSS/FSR frame generation); shown frames
-        // follow the frame-gen spacing, so xN shows N times the limit and Auto still fills every refresh.
+        // The FPS limit paces real frames on a grid (fg_present_bundle): xN at N limit periods, so the frames shown
+        // stay at the limit; Auto still fills every refresh, its real frames held to the limit.
         if (steady_ns(std::chrono::steady_clock::now()) < fg_real_due_ns_) return true;
         std::chrono::nanoseconds queued{};
         for (const auto &image : fg_queue_)
@@ -403,11 +409,44 @@ private:
     [[nodiscard]] std::uint64_t guest_slot_signal() const noexcept {
         return frames_[frame_slot_].timeline_value;
     }
+    // A native frame with its own slots and effect resources stays out of the guest's slots: stamped into them, it
+    // made the next guest recording wait (under the render lock) for native frames and their frame generation.
+    [[nodiscard]] bool native_has_own_slots() const noexcept {
+        return recording_native_ && !native_shares_guest_slot();
+    }
     void advance_submission_slots() noexcept {
+        if (native_has_own_slots()) return;
         effect_slot_ = (effect_slot_ + 1) % kFramesInFlight;
         frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
     }
-    [[nodiscard]] std::uint64_t native_frame_signal() const noexcept { return native_frame_.timeline_value; }
+    // The newest native submission, and the one the next native frame reuses the slot of (the older one).
+    [[nodiscard]] std::uint64_t native_frame_signal() const noexcept {
+        return std::max(native_frames_[0].timeline_value, native_frames_[1].timeline_value);
+    }
+    [[nodiscard]] int native_next_slot() const noexcept {
+        return native_frames_[1].timeline_value < native_frames_[0].timeline_value ? 1 : 0;
+    }
+    [[nodiscard]] std::uint64_t native_reuse_signal() const noexcept {
+        return native_frames_[native_next_slot()].timeline_value;
+    }
+    [[nodiscard]] int native_placement_slot() const noexcept {
+        return native_frames_[0].cmd != VK_NULL_HANDLE ? native_next_slot() : effect_slot_ & 1;
+    }
+    // Native frames use guest effect resources (indexed by the shared slot) when their own failed to allocate.
+    [[nodiscard]] bool native_shares_guest_slot() const noexcept {
+        return native_frames_[0].cmd == VK_NULL_HANDLE || !native_lighting_ ||
+               (sun_shadows_.ready() && !native_shadows_.sun.ready()) ||
+               (rt_shadows_.ready() && !native_shadows_.rt.ready());
+    }
+    // What the GPU must have finished before the next native frame records: the last use of its slot and of its
+    // placement output (the frame before last), so one native frame can be on the GPU while the next records.
+    // Auto is the exception: its frames go out at the display's pace and their blits share the one graphics queue,
+    // so a real frame queued ahead of them makes them miss their refresh. It keeps one native frame on the GPU.
+    [[nodiscard]] std::uint64_t native_wait_signal() const noexcept {
+        const auto own = std::max(native_fg_ == 1 ? native_frame_signal() : native_reuse_signal(),
+                                  placement_output_until_[static_cast<std::size_t>(native_placement_slot())]);
+        return native_shares_guest_slot() ? std::max(own, guest_slot_signal()) : own;
+    }
     [[nodiscard]] bool raw_slot_ready(int slot) const;
     [[nodiscard]] int pick_ready_raw_slot(int exclude_a, int exclude_b) const;
     void apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr = false,
@@ -572,8 +611,8 @@ private:
     int scale_ = 4;
     psprecomp::GuestMemory &memory_;
     OverlayImage *overlay_ = nullptr;
-    int target_fps_ = 30;
-    FramePacer pacer_{30};
+    int target_fps_ = 0;
+    FramePacer pacer_;
     struct PendingPresent { std::uint32_t slot; float uv_x, uv_y; bool linear; PresentSource source; };
     std::optional<PendingPresent> pending_present_;
     struct NativeFrameTiming {
@@ -584,7 +623,6 @@ private:
         std::uint32_t image;
         std::uint64_t timeline, scene, tick;
         std::chrono::steady_clock::time_point submitted_at;
-        std::optional<float> phase;
         PresentSource source;
         std::uint64_t sequence;
         std::int64_t gpu_ready_us = 0;
@@ -595,7 +633,7 @@ private:
         NativeFrameTiming native_timing{};   // render start and content time (native frames)
         std::chrono::nanoseconds fg_spacing{-1}; // frame generation: time after the previous present (< 0: none)
         std::int64_t fg_render_start_ns = 0;      // frame generation, a bundle's first image: its real frame's start
-        std::chrono::steady_clock::time_point fg_due{}; // xN: the present worker shows it at this time (fg_timed)
+        std::uint64_t present_id = 0;             // its VK_KHR_present_id, given when handed to a present
         std::int64_t content_ns = 0;                    // frame generation: the content time it shows (traces)
     };
     std::optional<SubmittedImage> submitted_image_;
@@ -606,9 +644,11 @@ private:
         std::uint32_t image;
         std::uint64_t id;
         vk::Swapchain::Timing timing;
-        // Frame generation xN: presented at not_before, once the GPU reached ready_timeline (0: at once).
-        std::chrono::steady_clock::time_point not_before{};
+        // Frame generation xN: presented one spacing after the timed present before it, once the GPU reached
+        // ready_timeline (0: untimed, at once).
+        std::chrono::nanoseconds spacing{};
         std::uint64_t ready_timeline = 0;
+        std::chrono::steady_clock::time_point ready_at{}; // when the GPU reached it (present_watch_main), if watched
     };
     // A completed VK_EXT_present_timing report: when an earlier present reached the display.
     struct ScanoutReport {
@@ -627,7 +667,8 @@ private:
         std::optional<std::uint64_t> refresh_ns{};        // the swapchain's refresh, when its timing changed
     };
     PresentCompletion queue_present(const PresentJob &job);
-    std::chrono::steady_clock::time_point wait_present_time(const PresentJob &job);
+    std::chrono::steady_clock::time_point wait_present_gpu(const PresentJob &job);
+    void hand_timed_presents();
     void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
     std::uint64_t present_timing_counter_ = 0; // present worker: the swapchain timing-properties counter last read
     // Display feedback from present-timing reports (real display stages only): render start -> display latency and
@@ -694,11 +735,23 @@ private:
     }
     mutable std::mutex present_worker_mutex_;
     std::condition_variable_any present_worker_wake_;
-    std::optional<PresentJob> present_job_;
-    std::optional<PresentCompletion> present_completion_;
+    std::deque<PresentJob> present_jobs_;               // in present order
+    std::deque<PresentCompletion> present_completions_; // in the same order, taken by present_ready_image
     std::jthread present_worker_;
+    // xN frames first wait here for the GPU (present_watch_main), then go to present_jobs_.
+    std::condition_variable_any present_watch_wake_;
+    std::deque<PresentJob> present_watch_jobs_;
+    std::jthread present_watch_;
     mutable std::mutex render_access_mutex_;
     std::condition_variable_any native_render_wake_;
+    // Wakes the render worker when what it waits for is done (a present returned, the GPU reached a value), rather
+    // than on its next poll; the poll stays as the fallback. Set before notifying, read by the worker's wait.
+    std::atomic<bool> native_wake_pending_{false};
+    // The GPU timeline value the render worker waits for next (0: none), watched by gpu_watch_.
+    std::mutex gpu_watch_mutex_;
+    std::condition_variable_any gpu_watch_wake_;
+    std::uint64_t gpu_watch_value_{};
+    std::jthread gpu_watch_;
     std::condition_variable native_ge_handoff_done_;
     std::optional<std::chrono::steady_clock::time_point> native_ge_yield_due_;
     bool native_ge_handoff_{};
@@ -706,7 +759,6 @@ private:
     std::uint64_t display_work_generation_{};
     bool recording_on_native_worker_{};
     bool native_lock_trace_{};
-    bool native_stage_ahead_ = true;
     std::array<std::uint64_t, 2> placement_output_until_{};
     bool ge_lock_is_flip_{};
     std::chrono::steady_clock::time_point ge_lock_requested_{};
@@ -720,14 +772,16 @@ private:
     VkQueryPool native_gpu_queries_ = VK_NULL_HANDLE;
     std::uint64_t native_gpu_mask_{};
     double native_gpu_ns_per_tick_{};
-    std::uint64_t native_gpu_sample_seq_{};
+    std::array<std::uint64_t, kFramesInFlight> native_gpu_sample_seq_{}; // per native slot: the frame its queries time
+    [[nodiscard]] std::uint32_t native_gpu_query_base() const noexcept {
+        return static_cast<std::uint32_t>(native_slot_) * native_gpu_query_count();
+    }
     std::jthread native_render_worker_;
     std::chrono::microseconds render_lead_{3000};
     std::array<std::chrono::microseconds, 2> native_queue_delay_{};
     std::uint64_t last_native_queued_scene_{};
     std::chrono::steady_clock::time_point present_retry_{};
     bool graphics_failed_ = false;
-    std::uint64_t optional_submission_{};
     std::uint32_t quest_presents_{};
     int test_gpu_stall_ms_{};
     VkSemaphore test_gpu_gate_{VK_NULL_HANDLE};
@@ -801,14 +855,14 @@ private:
     // blend_newer_ is the one pending scene; blend_older_ stays paired with the active camera.
     std::optional<NativeScenePublication> native_scene_pending_;
     std::optional<NativeCameraWindow> native_camera_window_;
-    vk::BindlessDescriptors::TextureSlots submitted_native_textures_{};
-    std::uint64_t native_texture_timeline_{};
+    // Per native slot: the game textures its submitted frame draws, held until the GPU is done with it.
+    std::array<vk::BindlessDescriptors::TextureSlots, kFramesInFlight> submitted_native_textures_{};
+    std::array<std::uint64_t, kFramesInFlight> native_texture_timeline_{};
     bool native_admission_trace_{};
     bool native_draw_cpu_trace_{};
     // Last observed readiness for the pending scene and its required signal.
     mutable std::uint64_t admission_trace_scene_{}, admission_trace_signal_{};
     mutable bool admission_trace_ready_{};
-    bool native_camera_probe_ = true, native_camera_capture_{}, native_retain_scene_{};
     bool native_actor_motion_trace_{};
     std::chrono::microseconds native_test_period_{};
     std::chrono::steady_clock::time_point native_test_deadline_{};
@@ -884,7 +938,10 @@ private:
     std::array<FrameSlice, kFramesInFlight> frames_{};
     int frame_slot_ = 0;
     int effect_slot_ = 0;
-    FrameSlice native_frame_{};
+    // Native frames alternate between two slots (command buffer, upload rings, timing queries): the next one
+    // records while the GPU still draws the last one.
+    std::array<FrameSlice, kFramesInFlight> native_frames_{};
+    int native_slot_ = 0;
     bool recording_native_ = false;
 
     // Frame generation on the native render clock (vk_frame_gen.cpp). native_fg_ is 0 (off), 1 (Auto: one frame per
@@ -912,7 +969,26 @@ private:
     std::chrono::nanoseconds fg_real_period_{};              // smoothed interval between real frames
     std::chrono::steady_clock::time_point fg_present_at_{};  // the previous frame generation present on its grid
     std::int64_t native_rate_last_ns_ = 0, native_rate_period_ns_ = 0; // real native frame interval (menu)
-    std::chrono::nanoseconds fg_spacing_trim_{};              // xN: correction of the even spacing (fg_trim_spacing)
+    // xN pacing as in FSR 3.1's swapchain: the last intervals between real bundles becoming ready on the GPU. Frames
+    // are spaced a little under their mean (fg_xn_spacing), so the display drains the queue slightly faster than real
+    // frames arrive and never holds them back: the GPU sets the real rate, not the spacing derived from it.
+    struct FgReadyIntervals {
+        std::array<std::int64_t, 10> ns{};
+        std::uint32_t count = 0;
+        std::chrono::steady_clock::time_point last{};
+        [[nodiscard]] bool full() const noexcept { return count >= ns.size(); }
+        [[nodiscard]] double mean() const noexcept {
+            double sum = 0.0;
+            for (const auto v : ns) sum += static_cast<double>(v);
+            return sum / static_cast<double>(ns.size());
+        }
+        [[nodiscard]] double deviation() const noexcept {
+            const double m = mean();
+            double sum = 0.0;
+            for (const auto v : ns) sum += (static_cast<double>(v) - m) * (static_cast<double>(v) - m);
+            return std::sqrt(sum / static_cast<double>(ns.size()));
+        }
+    } fg_ready_{};
     std::int64_t fg_last_sample_ns_ = 0;   // content time of the newest real frame
     std::chrono::nanoseconds fg_render_cost_{8'000'000}; // smoothed real frame start -> its bundle done on the GPU
     std::int64_t fg_auto_content_ns_ = 0;  // Auto: content time of the last frame queued
@@ -936,7 +1012,7 @@ private:
     VkDescriptorSet fg_set_ = VK_NULL_HANDLE; // the one of fg_sets_ naming the current images
     std::uint32_t fg_set_index_ = 0;
     VkQueryPool fg_queries_ = VK_NULL_HANDLE; // begin/end of the generation (pace trace)
-    bool fg_query_written_ = false;
+    std::array<bool, kFramesInFlight> fg_query_written_{}; // per native slot
     double fg_gpu_us_sum_ = 0.0;
     std::uint32_t fg_gpu_samples_ = 0;
     bool init_frame_gen();
@@ -955,8 +1031,8 @@ private:
     [[nodiscard]] std::int64_t fg_refresh_ns() const noexcept;
     bool fg_present_bundle(std::uint64_t scene);
     bool fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing);
-    void fg_trim_spacing(std::chrono::steady_clock::time_point ready, std::chrono::steady_clock::time_point due,
-                         std::chrono::nanoseconds spacing);
+    void fg_note_ready(std::chrono::steady_clock::time_point ready) noexcept;
+    [[nodiscard]] std::chrono::nanoseconds fg_xn_spacing(std::uint32_t frames) const noexcept;
     // xN frames are timed by the present worker, so a busy render lock (GE flip, staging) cannot delay them.
     [[nodiscard]] bool fg_timed(const SubmittedImage &image) const noexcept {
         return native_fg_ >= 2 && image.fg_spacing.count() >= 0 && present_worker_.joinable();
@@ -1088,7 +1164,7 @@ private:
     // Guest frames that native rendering will replace: the previous scene was admitted, this one has no
     // framebuffer feedback (killcam, self-sampling) and no host overlay covers it, so it will not be shown.
     [[nodiscard]] bool native_presents_guest_scenes() const noexcept {
-        return native_camera_capture_ && native_last_publish_ok_ &&
+        return native_last_publish_ok_ &&
                !cur_snap_.unblendable && !(overlay_visible_ && overlay_continuous_) && native_camera_window_.has_value() &&
                std::chrono::steady_clock::now() < native_camera_window_->expires;
     }

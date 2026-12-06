@@ -6,7 +6,8 @@ settings → Video) or the in-game Display menu.
 
 ## 1. Native render clock (real frames at the GPU's rate)
 
-On by default (launcher **Native render clock**; `MHF_NATIVE_RENDER=0` turns it off and the game shows its 30 Hz frames).
+Always on with the Vulkan renderer. The game's own 30 Hz frame is shown only where no native frame can be drawn
+(menus and other 2D screens, loading, cuts, frames the game reads back) and by the software renderer.
 
 - Each game tick's 3D scene is kept (`vk_native.cpp`: retained scenes). A native render worker draws it again as often
   as the GPU allows, with the camera sampled at the frame's own time inside the window between two ticks.
@@ -19,7 +20,9 @@ On by default (launcher **Native render clock**; `MHF_NATIVE_RENDER=0` turns it 
 - Effect clocks (draw animation, water, weather, lighting) run on the sampled visual time, not the frame count.
 - The guest's own frame is drawn unlit while native frames are shown: it is only kept for what the game reads back
   (render to texture, VRAM copies, the killcam).
-- **Frame rate limit**: Uncapped, or a cap from 30 to 240 fps.
+- **Frame rate limit**: Uncapped (the default), or a cap from 60 to 240 fps on the frames shown. With frame
+  generation ×N the native worker renders a real frame every N limit periods, so ×2 at 120 fps renders 60 real
+  frames and shows 120. Auto always fills each refresh; under it the limit caps real frames.
 
 ## 2. Frame generation (images between real frames)
 

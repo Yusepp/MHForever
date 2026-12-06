@@ -17,14 +17,12 @@ namespace {
 
 // frame_gen.comp's modes and push constants.
 enum FrameGenMode : std::uint32_t {
-    kFgCaptureMotion = 0,
-    kFgCapturePre = 1,
-    kFgCaptureFinal = 2,
-    kFgClear = 3,
-    kFgSplat = 4,
-    kFgFill = 5,
-    kFgResolve = 6,
-    kFgCaptureLo = 7,
+    kFgCapture = 0,
+    kFgCaptureFinal = 1,
+    kFgClear = 2,
+    kFgSplat = 3,
+    kFgFill = 4,
+    kFgResolve = 5,
 };
 
 struct FrameGenPush {
@@ -83,7 +81,8 @@ bool VkBackend::init_frame_gen() {
     const VkDescriptorSetLayout layouts[2] = {fg_set_layout_, fg_set_layout_};
     const VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fg_pool_, 2, layouts};
     if (vkAllocateDescriptorSets(ctx_.device, &dsai, fg_sets_.data()) != VK_SUCCESS) return false;
-    const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2u, 0};
+    const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
+                                     2u * kFramesInFlight, 0};
     if (vkCreateQueryPool(ctx_.device, &qpci, nullptr, &fg_queries_) != VK_SUCCESS) fg_queries_ = VK_NULL_HANDLE;
     for (auto &present : fg_present_cmds_) {
         const VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
@@ -210,12 +209,21 @@ void VkBackend::fg_storage_layout() {
 }
 
 void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint32_t src_slot, VkDeviceAddress params) {
-    const bool display = mode == kFgCapturePre || mode == kFgCaptureFinal || mode == kFgResolve;
-    const bool field = (mode >= kFgClear && mode <= kFgFill) || mode == kFgCaptureLo; // the half-size motion field
-    const std::uint32_t w = display ? fg_disp_w_ : field ? (fg_render_w_ + 1u) / 2u : fg_render_w_;
-    const std::uint32_t h = display ? fg_disp_h_ : field ? (fg_render_h_ + 1u) / 2u : fg_render_h_;
-    const FrameGenPush push{params, fg_keys_.address, mode, fg_cur_, src_slot, fg_outs_, {fg_render_w_, fg_render_h_},
-                            {fg_disp_w_, fg_disp_h_}, {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]}};
+    const bool display = mode == kFgCaptureFinal || mode == kFgResolve;
+    const bool field = mode >= kFgClear && mode <= kFgFill; // the half-size motion field
+    // The capture covers both the render size (motion) and the display size (picture).
+    const std::uint32_t field_w = (fg_render_w_ + 1u) / 2u, field_h = (fg_render_h_ + 1u) / 2u;
+    const std::uint32_t w = display ? fg_disp_w_ : field ? field_w : std::max(fg_render_w_, fg_disp_w_);
+    const std::uint32_t h = display ? fg_disp_h_ : field ? field_h : std::max(fg_render_h_, fg_disp_h_);
+    const FrameGenPush push{params,
+                            fg_keys_.address,
+                            mode,
+                            fg_cur_,
+                            src_slot,
+                            fg_outs_,
+                            {fg_render_w_, fg_render_h_},
+                            {fg_disp_w_, fg_disp_h_},
+                            {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]}};
     VkCommandBuffer cmd = recording_cmd();
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg_pipe_);
     const VkDescriptorSet sets[2] = {descriptors_.set(), fg_set_};
@@ -271,9 +279,7 @@ bool VkBackend::fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t
     transition_resource(depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     fg_storage_layout();
-    fg_dispatch(kFgCaptureMotion, 1u, 0u, slice.address);
-    fg_dispatch(kFgCaptureLo, 1u, 0u, 0u);
-    fg_dispatch(kFgCapturePre, 1u, color.bindless_slot, 0u);
+    fg_dispatch(kFgCapture, 1u, color.bindless_slot, slice.address);
     fg_pre_captured_ = true;
     return true;
 }
@@ -359,15 +365,22 @@ std::uint32_t VkBackend::fg_plan_bundle(std::array<float, kFgBundle> &phases) {
     return count;
 }
 
-void VkBackend::fg_trim_spacing(std::chrono::steady_clock::time_point ready, std::chrono::steady_clock::time_point due,
-                                std::chrono::nanoseconds spacing) {
-    // A bundle's first frame ready after its slot: the display waited, so the frames are spaced too tightly; ready
-    // before it: it waited and added latency, so too loosely. A quarter of the error per bundle, at most a tenth of
-    // the spacing either way.
-    if (native_fg_ < 2 || spacing <= std::chrono::nanoseconds::zero() || fg_real_period_.count() == 0) return;
-    const auto error = std::clamp(std::chrono::duration_cast<std::chrono::nanoseconds>(ready - due), -spacing, spacing);
-    const auto bound = fg_real_period_ / (10 * native_fg_);
-    fg_spacing_trim_ = std::clamp(fg_spacing_trim_ + error / (4 * native_fg_), -bound, bound);
+void VkBackend::fg_note_ready(std::chrono::steady_clock::time_point ready) noexcept {
+    // A real bundle became ready on the GPU. A gap past 100 ms is a pause, not a rate: the window starts again.
+    if (fg_ready_.last.time_since_epoch().count() != 0) {
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(ready - fg_ready_.last).count();
+        if (dt > 100'000'000) fg_ready_.count = 0;
+        else if (dt > 0) fg_ready_.ns[fg_ready_.count++ % fg_ready_.ns.size()] = dt;
+    }
+    fg_ready_.last = ready;
+}
+
+std::chrono::nanoseconds VkBackend::fg_xn_spacing(std::uint32_t frames) const noexcept {
+    // FSR 3.1's frame pacing: the mean real interval split evenly, less a tenth of its deviation and 0.1 ms, so the
+    // display stays just ahead of the real frames. Until ten intervals are known, the smoothed CPU-side period.
+    if (!fg_ready_.full()) return fg_real_period_ / static_cast<std::int64_t>(frames);
+    const double spacing = fg_ready_.mean() / static_cast<double>(frames) - 0.1 * fg_ready_.deviation() - 100'000.0;
+    return std::chrono::nanoseconds(static_cast<std::int64_t>(std::max(spacing, 0.0)));
 }
 
 bool VkBackend::fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing) {
@@ -383,7 +396,10 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // Show the frames between the last two real frames (and the newest one when its time comes).
     std::array<float, kFgBundle> phases{};
     if (const int limit = pacer_.fps_limit(); limit > 0) {
-        const std::int64_t period = 1'000'000'000LL / limit;
+        // The limit counts shown frames: xN shows N per real frame, so its real frames are N limit periods apart.
+        // Auto shows one frame per refresh whatever the real rate, so there the limit paces real frames.
+        const std::int64_t shown_per_real = native_fg_ >= 2 ? native_fg_ : 1;
+        const std::int64_t period = 1'000'000'000LL * shown_per_real / limit;
         fg_real_due_ns_ = std::max(fg_real_due_ns_, native_frame_timing_.start_ns - period) + period;
     }
     const std::int64_t content_a = fg_last_sample_ns_; // A, for the trace
@@ -439,12 +455,12 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     std::uint32_t generated = 0;
     while (generated < count && phases[generated] < 0.999f) ++generated;
 
-    // GPU time of generation and blits, read back at the next real frame (the native slice has retired by then).
-    const std::uint32_t query = 0u;
+    // GPU time of generation and blits, two queries per native slot, read back when the slot is reused.
+    const std::uint32_t query = 2u * static_cast<std::uint32_t>(native_slot_);
     const bool time_gpu = pace_trace_ && fg_queries_ != VK_NULL_HANDLE && recording_native_;
     if (time_gpu) {
         std::array<std::uint64_t, 2> ticks{};
-        if (fg_query_written_ &&
+        if (fg_query_written_[native_slot_] &&
             vkGetQueryPoolResults(ctx_.device, fg_queries_, query, 2u, sizeof(ticks), ticks.data(),
                                   sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             fg_gpu_us_sum_ += static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) * native_gpu_ns_per_tick_ / 1000.0;
@@ -458,7 +474,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         }
         vkCmdResetQueryPool(recording_cmd(), fg_queries_, query, 2u);
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query);
-        fg_query_written_ = true;
+        fg_query_written_[native_slot_] = true;
     }
     // Generated frames come in chunks of fg_out_.size(): the first with the real frame, the others after the blits of
     // the chunk before (into the same images), so a long real interval needs no more images.
@@ -548,16 +564,15 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     const bool behind = waiting > 2u * count;
     if (behind)
         for (auto &queued : fg_queue_) queued.fg_spacing = std::chrono::nanoseconds::zero();
-    // xN: the measured real interval split evenly, trimmed by how early or late the bundles before this one were ready
-    // for their slot (fg_trim_spacing), so the display neither waits for real frames nor falls behind them (a late
-    // bundle restarts the grid). Auto: one refresh each; under FIFO the display spaces them.
-    auto spacing = native_fg_ >= 2 ? fg_real_period_ / static_cast<std::int64_t>(count) + fg_spacing_trim_
+    // xN: a little under the real interval split evenly (fg_xn_spacing), so a late bundle, not the display, is what
+    // waits (it restarts the grid). Auto: one refresh each; under FIFO the display spaces them.
+    auto spacing = native_fg_ >= 2 ? fg_xn_spacing(count)
                  : fg_display_paced() ? std::chrono::nanoseconds::zero()
                                       : std::chrono::nanoseconds(fg_refresh_ns());
     const auto submitted = std::chrono::steady_clock::now();
     for (std::uint32_t k = 0; k < count; ++k) {
         const bool real = k >= generated;
-        SubmittedImage image{images[k], sig, frame_number_, pacer_.sim_tick_id(), submitted, std::nullopt,
+        SubmittedImage image{images[k], sig, frame_number_, pacer_.sim_tick_id(), submitted,
                              {real ? SampleKind::NativeCamera : SampleKind::Interpolated, scene}, ++submit_sequence_};
         if (k == 0u) image.fg_render_start_ns = native_frame_timing_.start_ns;
         if (real) image.native_timing = std::exchange(native_frame_timing_, {});
@@ -567,6 +582,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         image.content_ns = real ? fg_last_sample_ns_ : content_a + static_cast<std::int64_t>(phases[k] * span);
         fg_queue_.push_back(image);
     }
+    hand_timed_presents(); // xN frames go to the present worker now, which times them
     return true;
 }
 
@@ -575,14 +591,15 @@ void VkBackend::set_frame_gen_mode(int mode) {
     reset_frame_gen();
     // x2..x4 present without vsync so they can run past the refresh; Auto fills each refresh exactly, so it presents
     // with FIFO (always supported) and holds the backlog at two.
-    native_fg_ = native_camera_probe_ && mode >= 1 ? std::min(mode, 4) : 0;
+    native_fg_ = mode >= 1 ? std::min(mode, 4) : 0;
     // Off keeps no frame generation memory (about 130 MB at 1080p); the next real frame with it on makes it again.
     if (native_fg_ == 0) release_frame_gen_images();
-    // Two bundles in flight (one presenting, one on the GPU) need about 2N - 1 images beyond the usual count; an Auto
-    // bundle holds up to kFgBundle. Off needs none, which saves seven images (about 56 MB at 1080p).
+    // Three bundles at once (one presenting, one waiting for the display, one on the GPU; fg_backlogged) need about
+    // 3N - 1 images beyond the usual count; an Auto bundle holds up to kFgBundle. Off needs none, which saves up to
+    // eleven images (about 90 MB at 1080p).
     const std::uint32_t images = native_fg_ == 0 ? 0u
                                  : native_fg_ == 1 ? static_cast<std::uint32_t>(kFgBundle)
-                                                   : 2u * static_cast<std::uint32_t>(native_fg_) - 1u;
+                                                   : 3u * static_cast<std::uint32_t>(native_fg_) - 1u;
     if (swapchain_.prefer_fifo != (native_fg_ == 1) || swapchain_.frame_gen_images != images) {
         swapchain_.prefer_fifo = native_fg_ == 1;
         swapchain_.frame_gen_images = images;
@@ -595,7 +612,7 @@ void VkBackend::reset_frame_gen() noexcept {
     fg_cur_valid_ = fg_pair_valid_ = fg_pre_captured_ = false;
     fg_last_real_ = {};
     fg_last_sample_ns_ = fg_auto_content_ns_ = 0;
-    fg_spacing_trim_ = {};
+    fg_ready_ = {};
 }
 
 } // namespace mhf::psp::vkimpl

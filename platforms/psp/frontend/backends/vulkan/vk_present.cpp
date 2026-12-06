@@ -27,7 +27,7 @@ VkResult VkBackend::wait_present_backlog() {
 }
 
 bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
-                                  PresentSource source, bool non_blocking, std::optional<float> phase) {
+                                  PresentSource source, bool non_blocking) {
     if (pace_trace_ && guest_unlit_ && source.kind == SampleKind::Guest) ++pace_unlit_guest_;
     const auto now = std::chrono::steady_clock::now();
     if (graphics_failed_ || now < present_retry_ || submitted_image_ || !fg_queue_.empty() ||
@@ -118,7 +118,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     }
 
     record_swapchain_blit(img_idx, tex_slot, uv_max_x, uv_max_y, linear_filter);
-    return submit_swapchain_image(img_idx, source, phase);
+    return submit_swapchain_image(img_idx, source);
 }
 
 void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_slot, float uv_max_x, float uv_max_y,
@@ -228,7 +228,7 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
                                       VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
 }
 
-bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source, std::optional<float> phase) {
+bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source) {
     FrameSlice &f = recording_frame();
     end_guest_gpu_timing();
     vkEndCommandBuffer(recording_cmd());
@@ -299,18 +299,18 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
     }
     advance_submission_slots();
     submitted_image_ = SubmittedImage{swap_img_idx, sig, frame_number_, pacer_.sim_tick_id(),
-                                      std::chrono::steady_clock::now(), phase, source, ++submit_sequence_};
+                                      std::chrono::steady_clock::now(), source, ++submit_sequence_};
     if (source.kind == SampleKind::NativeCamera) submitted_image_->native_timing = std::exchange(native_frame_timing_, {});
     if (frame_trace_) {
         const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
             submitted_image_->submitted_at.time_since_epoch()).count();
         std::fprintf(stderr,
                      "[vk][queue-submit] seq=%llu signal=%llu tick=%llu source=%llu next_source=%llu "
-                     "kind=%s phase=%.5f host_us=%lld native_cmd=%d render_worker=%d queue_wait_us=%lld\n",
+                     "kind=%s host_us=%lld native_cmd=%d render_worker=%d queue_wait_us=%lld\n",
                      static_cast<unsigned long long>(submitted_image_->sequence), static_cast<unsigned long long>(sig),
                      static_cast<unsigned long long>(submitted_image_->tick), static_cast<unsigned long long>(source.scene),
                      static_cast<unsigned long long>(source.next_scene), sample_kind_name(source.kind),
-                     static_cast<double>(phase.value_or(-1.0f)), static_cast<long long>(host_us), recording_native_,
+                     static_cast<long long>(host_us), recording_native_,
                      recording_on_native_worker_, static_cast<long long>(queue_wait.count()));
     }
     return true;
@@ -375,22 +375,90 @@ void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &c
 }
 
 void VkBackend::present_worker_main(std::stop_token stop) {
+    // As FSR 3.1's presenter thread, this thread times xN frames itself: each one spacing after the one before, on a
+    // grid restarted when the GPU or the display was late. They arrive as soon as they are submitted
+    // (hand_timed_presents), so neither waits for the render lock, which the GE holds for whole display lists.
+    std::chrono::steady_clock::time_point grid{};
     std::unique_lock lock(present_worker_mutex_);
-    while (present_worker_wake_.wait(lock, stop, [this] { return present_job_.has_value(); })) {
-        const auto job = *present_job_;
-        present_job_.reset();
+    while (present_worker_wake_.wait(lock, stop, [this] { return !present_jobs_.empty(); })) {
+        const auto job = present_jobs_.front();
+        present_jobs_.pop_front();
         lock.unlock();
-        const auto ready_at = job.not_before.time_since_epoch().count() != 0 ? wait_present_time(job)
-                                                                            : std::chrono::steady_clock::time_point{};
+        std::chrono::steady_clock::time_point ready_at{};
+        if (job.ready_timeline != 0u) {
+            ready_at = job.ready_at.time_since_epoch().count() != 0 ? job.ready_at : wait_present_gpu(job);
+            auto due = grid.time_since_epoch().count() != 0 ? grid + job.spacing : ready_at;
+            if (ready_at > due + kFgGridSlack) due = ready_at;
+            std::this_thread::sleep_until(due);
+            grid = due;
+        } else {
+            grid = {};
+        }
         auto completion = queue_present(job);
         completion.ready_at = ready_at;
+        if (job.ready_timeline != 0u && completion.returned_at > grid + kFgGridSlack) grid = completion.returned_at;
         lock.lock();
-        present_completion_ = completion;
+        present_completions_.push_back(completion);
+        lock.unlock();
+        wake_native_worker(); // it collects the completion and may render once a frame has gone out
+        lock.lock();
     }
 }
 
-std::chrono::steady_clock::time_point VkBackend::wait_present_time(const PresentJob &job) {
-    // The GPU first (bounded, so a lost device cannot hold the worker), then the slot.
+void VkBackend::present_watch_main(std::stop_token stop) {
+    // FSR 3.1's interpolation thread: each xN frame's GPU completion is timed as it happens. The presenter would only
+    // reach a queued frame after the present before it, so its time would follow the display's cadence, and the
+    // spacing derived from it (fg_xn_spacing) would copy that cadence instead of the real rate.
+    std::unique_lock lock(present_worker_mutex_);
+    while (present_watch_wake_.wait(lock, stop, [this] { return !present_watch_jobs_.empty(); })) {
+        auto job = present_watch_jobs_.front();
+        present_watch_jobs_.pop_front();
+        lock.unlock();
+        job.ready_at = wait_present_gpu(job);
+        lock.lock();
+        present_jobs_.push_back(job);
+        present_worker_wake_.notify_one();
+    }
+}
+
+void VkBackend::wake_native_worker() {
+    native_wake_pending_.store(true, std::memory_order_release);
+    // Taking the render lock orders this after a worker that is about to sleep. Held, the worker is busy and reads
+    // the flag before it sleeps; only one between reading it and sleeping misses this and falls back to its poll.
+    { std::unique_lock render(render_access_mutex_, std::try_to_lock); }
+    native_render_wake_.notify_all();
+}
+
+void VkBackend::gpu_watch_main(std::stop_token stop) {
+    std::unique_lock lock(gpu_watch_mutex_);
+    while (gpu_watch_wake_.wait(lock, stop, [this] { return gpu_watch_value_ != 0u; })) {
+        const std::uint64_t value = std::exchange(gpu_watch_value_, 0u);
+        lock.unlock();
+        // Bounded, so a lost device or a stop request cannot hold the thread.
+        const VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &ctx_.graphics_timeline,
+                                       &value};
+        if (vkWaitSemaphores(ctx_.device, &wait, 20'000'000ull) == VK_SUCCESS) wake_native_worker();
+        lock.lock();
+    }
+}
+
+std::uint64_t VkBackend::native_gpu_wait_value() const {
+    // The earliest GPU event the worker can act on: its submitted image becoming ready to present, or every
+    // submission a new native frame waits for (gpu_frame_slot_ready) being done.
+    const std::uint64_t completed = ctx_.query_timeline(ctx_.graphics_timeline);
+    std::uint64_t value = 0u;
+    if (submitted_image_ && !submitted_image_->ready && !submitted_image_->queued_to_worker &&
+        submitted_image_->timeline > completed)
+        value = submitted_image_->timeline;
+    if (native_worker_has_scene()) {
+        const std::uint64_t slot = native_wait_signal();
+        if (slot > completed) value = value == 0u ? slot : std::min(value, slot);
+    }
+    return value;
+}
+
+std::chrono::steady_clock::time_point VkBackend::wait_present_gpu(const PresentJob &job) {
+    // Bounded, so a lost device cannot hold the worker.
     auto ready = std::chrono::steady_clock::now();
     if (ctx_.query_timeline(ctx_.graphics_timeline) < job.ready_timeline) {
         const VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &ctx_.graphics_timeline,
@@ -398,8 +466,34 @@ std::chrono::steady_clock::time_point VkBackend::wait_present_time(const Present
         (void)vkWaitSemaphores(ctx_.device, &wait, 100'000'000ull);
         ready = std::chrono::steady_clock::now();
     }
-    std::this_thread::sleep_until(job.not_before);
     return ready;
+}
+
+void VkBackend::hand_timed_presents() {
+    // xN frames go to the present worker in present order as soon as they are submitted; an untimed image goes out
+    // by itself once the ones before it are done (present_ready_image).
+    if (!present_worker_.joinable()) return;
+    const auto now = std::chrono::steady_clock::now();
+    std::unique_lock lock(present_worker_mutex_, std::defer_lock);
+    const auto hand = [&](SubmittedImage &image) {
+        if (image.queued_to_worker) return true;
+        if (!fg_timed(image)) return false;
+        if (ctx_.caps.present_id || swapchain_.timing.id2) image.present_id = swapchain_.next_present_id++;
+        if (pace_trace_)
+            image.present_job_us = std::chrono::duration_cast<std::chrono::microseconds>(now - image.submitted_at).count();
+        image.queued_to_worker = true;
+        if (!lock.owns_lock()) lock.lock();
+        (present_watch_.joinable() ? present_watch_jobs_ : present_jobs_)
+            .push_back({swapchain_.handle, swapchain_.render_finished[image.image], image.image, image.present_id,
+                        swapchain_.timing, image.fg_spacing, image.timeline});
+        return true;
+    };
+    if (submitted_image_ && !hand(*submitted_image_)) return;
+    for (auto &image : fg_queue_)
+        if (!hand(image)) break;
+    if (!lock.owns_lock()) return;
+    lock.unlock();
+    (present_watch_.joinable() ? present_watch_wake_ : present_worker_wake_).notify_one();
 }
 
 bool VkBackend::may_queue_native_present_early() const noexcept {
@@ -435,9 +529,8 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         fg_queue_.pop_front();
     }
     if (graphics_failed_ || !submitted_image_) return;
+    hand_timed_presents();
     auto &pending = *submitted_image_;
-    std::uint64_t present_id = 0u;
-    if (ctx_.caps.present_id || swapchain_.timing.id2) present_id = swapchain_.next_present_id;
 
     if (!pending.ready) {
         std::uint64_t complete = 0u;
@@ -467,22 +560,14 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
     PresentCompletion completion{};
     if (pending.queued_to_worker) {
         std::lock_guard lock(present_worker_mutex_);
-        if (!present_completion_) return;
-        completion = *present_completion_;
-        present_completion_.reset();
+        if (present_completions_.empty()) return;
+        completion = present_completions_.front();
+        present_completions_.pop_front();
     } else {
-        const bool timed = fg_timed(pending);
-        if (!pending.ready && !may_queue_native_present_early() && !timed) return;
+        if (!pending.ready && !may_queue_native_present_early()) return;
         // Frame generation spaces its own frames; the FPS limit already paced their real frame.
         if (pending.fg_spacing.count() < 0 && now < pacer_.present_deadline(now)) return;
-        if (timed) {
-            // Its slot on the grid; handed over late, it restarts the grid.
-            pending.fg_due = fg_present_at_ + pending.fg_spacing;
-            if (now > pending.fg_due + kFgGridSlack) pending.fg_due = now;
-            fg_present_at_ = pending.fg_due;
-        } else if (pending.fg_spacing.count() >= 0 && !fg_take_present_slot(now, pending.fg_spacing)) {
-            return;
-        }
+        if (pending.fg_spacing.count() >= 0 && !fg_take_present_slot(now, pending.fg_spacing)) return;
         if (fg_display_paced()) {
             // FIFO shows each image for one refresh; only the backlog is held back here.
             const auto wait = wait_present_backlog();
@@ -491,21 +576,20 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         }
 
         // The per-image binary semaphore waits for the already-submitted render on the GPU.
-        pending.early_present = !pending.ready && !timed;
+        pending.early_present = !pending.ready;
         if (pace_trace_) {
             pending.present_job_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 now - pending.submitted_at).count();
         }
-        const PresentJob job{swapchain_.handle, swapchain_.render_finished[pending.image], pending.image, present_id,
-                             swapchain_.timing, timed ? pending.fg_due : std::chrono::steady_clock::time_point{},
-                             timed ? pending.timeline : 0u};
+        if (ctx_.caps.present_id || swapchain_.timing.id2) pending.present_id = swapchain_.next_present_id++;
+        const PresentJob job{swapchain_.handle, swapchain_.render_finished[pending.image], pending.image,
+                             pending.present_id, swapchain_.timing};
         if (present_worker_.joinable()) {
             // Keep the submitted image pending so acquisition and recreation cannot overtake the worker.
             pending.queued_to_worker = true;
             {
                 std::lock_guard lock(present_worker_mutex_);
-                assert(!present_job_ && !present_completion_);
-                present_job_ = job;
+                present_jobs_.push_back(job);
             }
             present_worker_wake_.notify_one();
             return;
@@ -515,16 +599,14 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
 
     auto image = pending;
     submitted_image_.reset();
-    if (image.fg_due.time_since_epoch().count() != 0) {
-        // A timed frame generation present: the GPU's lateness trims the spacing, and a present well past its slot
-        // (the GPU was late) restarts the grid from where it went out.
+    if (completion.ready_at.time_since_epoch().count() != 0) {
+        // A timed frame generation present (present_worker_main): a real bundle's GPU completion paces the spacing.
         if (image.fg_render_start_ns) {
-            fg_trim_spacing(completion.ready_at, image.fg_due, image.fg_spacing);
+            fg_note_ready(completion.ready_at);
             const auto cost = std::chrono::nanoseconds(steady_ns(completion.ready_at) - image.fg_render_start_ns);
             if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
                 fg_render_cost_ = (fg_render_cost_ * 7 + cost) / 8;
         }
-        if (completion.returned_at > image.fg_due + kFgGridSlack) fg_present_at_ = completion.returned_at;
         if (pace_trace_)
             image.gpu_ready_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 completion.ready_at.time_since_epoch()).count();
@@ -536,10 +618,9 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         fail_graphics("swapchain present", pres);
         return;
     }
-    if (ctx_.caps.present_id || swapchain_.timing.id2) ++swapchain_.next_present_id;
-    if (present_id != 0u && image.native_timing.start_ns) {
+    if (image.present_id != 0u && image.native_timing.start_ns) {
         auto timing = image.native_timing;
-        timing.present_id = present_id;
+        timing.present_id = image.present_id;
         native_timing_ring_[native_timing_next_++ % native_timing_ring_.size()] = timing;
     }
     if (completion.refresh_ns && *completion.refresh_ns != swapchain_.timing.refresh_ns) {
@@ -561,10 +642,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
             estimate = estimate.count() == 0 ? delay : (estimate * 7 + delay) / 8;
         }
     }
-    if (image.phase && image.tick == pacer_.sim_tick_id())
-        pacer_.on_present(last_present_wall_, *image.phase);
-    else
-        pacer_.on_overlay_present(last_present_wall_);
+    pacer_.on_present(last_present_wall_);
     if (pace_trace_) {
         ++pace_samples_[static_cast<std::size_t>(image.source.kind)];
         if (pace_last_present_ != std::chrono::steady_clock::time_point{})
@@ -584,7 +662,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
                      static_cast<long long>(host_us), static_cast<unsigned long long>(image.sequence),
                      static_cast<unsigned long long>(image.tick), static_cast<unsigned long long>(image.source.scene),
                      sample_kind_name(image.source.kind), static_cast<long long>(image.gpu_ready_us),
-                     static_cast<unsigned long long>(present_id), image.queued_to_worker,
+                     static_cast<unsigned long long>(image.present_id), image.queued_to_worker,
                      static_cast<long long>(completion.call_time.count()), image.early_present,
                      static_cast<long long>(image.present_job_us),
                      static_cast<long long>(completion.queue_wait.count()),
@@ -595,7 +673,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
 }
 
 void VkBackend::present_ordinary(std::uint32_t slot, float uv_x, float uv_y, bool linear, PresentSource source) {
-    if (show_to_swapchain(slot, uv_x, uv_y, linear, source, true, 1.0f)) {
+    if (show_to_swapchain(slot, uv_x, uv_y, linear, source, true)) {
         pending_present_.reset();
     } else if (!graphics_failed_ && slot != 0) {
         pending_present_ = PendingPresent{slot, uv_x, uv_y, linear, source};
@@ -649,7 +727,7 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
         if (submitted_image_->queued_to_worker) {
             reason("present_return");
             std::lock_guard lock(present_worker_mutex_);
-            return present_completion_ ? now : now + std::chrono::microseconds(500);
+            return !present_completions_.empty() ? now : now + std::chrono::microseconds(500);
         }
         if (submitted_image_->ready && fg_display_paced()) {
             // Held back by the FIFO backlog: the next refresh frees it.
@@ -745,7 +823,7 @@ void VkBackend::service_display(bool native_only) {
     if (native_only) return;
     if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
-                          {SampleKind::Overlay, last_shown_scene_}, true, std::nullopt);
+                          {SampleKind::Overlay, last_shown_scene_}, true);
         last_menu_draw_ = now;
     }
 }

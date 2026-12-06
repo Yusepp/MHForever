@@ -826,16 +826,17 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                 onSelect={(frameGen) => onChange({ frameGen })}
               />
             </div>
-            <ToggleRow label="Native render clock"
-              help="Renders real 3D frames above 30 FPS between the game's ticks. Turn off to get the original 30 FPS."
-              on={s.nativeRender ?? true} onToggle={() => onChange({ nativeRender: !(s.nativeRender ?? true) })} />
             <div className="srow">
               <div className="slabel">
                 <b>Frame rate limit</b>
                 <span>
                   {s.fps === 0
-                    ? 'Uncapped removes the software limit on presentation. Your graphics settings and display still affect the rate.'
-                    : `Limits presentation to ${s.fps} FPS.`}
+                    ? 'Renders as fast as your GPU allows. Your graphics settings and display still affect the rate.'
+                    : (s.frameGen ?? 0) >= 2
+                      ? `Shows at most ${s.fps} FPS: ${Math.round(s.fps / (s.frameGen ?? 2))} real frames, each followed by generated ones.`
+                      : (s.frameGen ?? 0) === 1
+                        ? `Auto fills every refresh; real frames are held to ${s.fps} FPS.`
+                        : `Shows at most ${s.fps} FPS.`}
                 </span>
               </div>
               <Segmented

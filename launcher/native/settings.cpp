@@ -38,9 +38,8 @@ Json make_default_settings() {
     s["wholeMapShadows"] = true;   // the scenery casts as well as the hunter and monsters
     s["shadowQuality"] = 0;        // 0 low, 1 medium, 2 high: the size of the shadow map
     s["shadowDarkness"] = 50;      // 0..100: 50 is each zone as tuned
-    s["fps"] = 30; // host frame rate limit: 0 = Uncapped/VRR, or 30..360 fps cap
+    s["fps"] = 0; // frame rate limit on native frames: 0 = Uncapped/VRR, or a 60..360 fps cap
     s["frameGen"] = 0; // frame generation: 0 = Off, 1 = Auto (one frame per refresh), 2..4 = x2..x4 frames per real frame
-    s["nativeRender"] = true; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
     s["hudSize"] = 100; // the quest HUD's size in percent, 50..100 in steps of 10
     // The performance overlay, with Steam's monitor's settings (psp::PerfOverlaySettings); the in-game menu changes it
     // too. Where: 0 Off, 1 top-left, 2 top-center, 3 top-right, 4 bottom-right, 5 bottom-center, 6 bottom-left. Detail
@@ -191,6 +190,12 @@ bool migrate_display(Json &settings) {
         settings["upscaler"] = 2;
         changed = true;
     }
+    if (settings.object().erase("nativeRender") != 0) changed = true; // the native render clock is always on now
+    // The old 30 fps limit (the default) held native frames at the game's own rate: Uncapped replaces it.
+    if (stored["fps"].is_number() && stored["fps"].as_number() > 0.0 && stored["fps"].as_number() < 60.0) {
+        settings["fps"] = 0;
+        changed = true;
+    }
     return changed;
 }
 
@@ -274,9 +279,9 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         if (partial[key].is_number()) s[key] = std::clamp(std::round(partial[key].as_number()), lo, hi);
     };
     num("scale", 1, 10); // whole multiples of the PSP's 480x272, as PPSSPP offers
-    if (partial["fps"].is_number()) { // 0 = Uncapped/VRR, or 30..360 fps presentation limit
+    if (partial["fps"].is_number()) { // 0 = Uncapped/VRR, or a 60..360 fps cap on native frames
         const double v = std::round(partial["fps"].as_number());
-        s["fps"] = (v <= 0.0) ? 0.0 : std::clamp(v, 30.0, 360.0);
+        s["fps"] = (v <= 0.0) ? 0.0 : std::clamp(v, 60.0, 360.0);
     }
     num("frameGen", 0, 4); // Off, Auto, x2..x4
     num("musicVolume", 0, 100);
@@ -304,7 +309,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         s["anisotropy"] = std::exp2(std::round(std::log2(level)));
     }
     for (const char *key : {"fullscreen", "smoothTextures", "packMipmaps", "projectedShadows", "wholeMapShadows", "enhancedLighting",
-                            "widescreen", "nativeRender", "perfOverlayKernelMetrics", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
+                            "widescreen", "perfOverlayKernelMetrics", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
                             "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
                             "skipQuestClearTimer", "itemPouchLoadouts", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
                             "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",

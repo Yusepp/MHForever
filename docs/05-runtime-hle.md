@@ -329,58 +329,11 @@ one ubershader (texture functions, fog, alpha test, depth range) and fixed-funct
   not updated; `MHF_GL_READBACK=1` copies targets back after every list, for tests), CLUT textures read from a render
   target, Bézier/spline patches. `homebrew_getest_opengl` runs the GE test through it (offscreen EGL, read back).
 - Debugging: `MHF_GL_DUMP=<dir>` (+ `MHF_GL_DUMP_EVERY=n`) writes presented frames as PPM.
-- *Frame interpolation* (enhancement, `--fps N`, 30 = off by default; tried on the real game at 60, 120 and 180): the
-  game's logic runs once per flip at 30 fps, so a higher rate can only come from the renderer. `N` is rounded to a whole
-  multiple k of 30, from 1 to 6 (30, 60, 90, 120, 150, 180). The backend keeps the batches of each flip (draw state +
-  final vertices). At the next flip it draws that flip's batches again into a scratch target, starting from the previous
-  picture, at phase j/k for j = 1 .. k-1, and then shows the flip itself. 3D batches are made again by the second
-  design (`frontend/frame_matching.*`, after Yakumo's, MIT, see `THIRD_PARTY.md`): the GE hands the backend every 3D
-  triangle before clipping (`Backend::triangle_unclipped`) and the state of every draw (`DrawInfo`: vertex, index and
-  texture addresses, vertex type, count, matrices, viewport). Whole draws are matched between flips by that identity;
-  instances of one mesh (the terrain is one mesh drawn many times, in an order that changes as the camera moves) are
-  paired by where they are once the camera's motion is taken out; the camera's motion is the one most single objects
-  agree on, each object (one pair of eye matrices) weighing the square root of its pairs of draws, so a town drawn as a
-  few objects of thousands of draws outweighs the walking hunters and the hunter's own pieces, and no single object (a
-  house's effect of 1144 draws stuck to the view) outweighs a room; it is followed along its arc; draws
-  without a partner follow the camera, and a camera that moved too much is a
-  cut. Each in-between picture moves each draw's triangles with its transforms blended to that moment and clips and
-  places them as the GE does, so the ground cannot tear; animated (skinned) models blend each point between its two
-  flips. 3D batches with sprites or lines, and every batch with `MHF_INTERP_V1=1`, use the first design: they are placed again from the world
-  position of every vertex (the GE keeps it, `Vertex::world`) through a camera interpolated between the previous flip's
-  view/projection and this one's; vertices that were drawn in the previous flip too (same guest address and same
-  drawing command, so a repeated model is told apart) are first moved back toward where they were, so objects that move
-  on their own are interpolated as well. In effects (blended, not writing depth), a piece of triangles joined by
-  shared points in which a triangle jumped more than twice its own size in one flip is not moved back: a particle system
-  reuses the memory of a particle that ended for a new one elsewhere, and moving it back drew the new particle on its way
-  from the old one (fragments around footsteps). Layers such as the snow over the terrain never jump like that and keep
-  their pairing. Placing the points again, instead of moving the screen-space vertices of
-  paired triangles, matters for terrain: the GE clips and culls it differently every flip, so triangle lists never
-  match. 2D batches (through mode) are paired with the previous flip's only when they have exactly the same draw state
-  (the game alternates two draw buffers, so which one a batch went to does not count), texture object and vertex count (looking ahead up to four batches), and a triangle is moved in screen space only when
-  it slid rigidly (no more than 32 PSP pixels, vertices within 1.5 px of each other's displacement) with the same
-  texture coordinates. Since every in-between picture starts from the previous picture, sprites that appear, vanish or
-  jump would show twice for a moment (item icons, lists): when more than 6 of them change in a flip that does not clear
-  the color buffer, that flip is shown as the game drew it (`menus` in the log). A flip that clears first (every 3D
-  scene with its HUD) is never skipped for this. Textures are never overwritten in place while recorded batches may still use them (the old one is retired
-  and deleted four flips later). Not interpolated, and shown as before: points behind the near plane, a camera that
-  turned too much (cuts), batches without a partner, flips whose render target was copied into or sampled while
-  being drawn, flips at an already fast pace (< 22 ms) or after a stall (> 150 ms), and the first flip after any of
-  those. The in-between pictures are made only while the GE has no display list to run (`Backend::next_wakeup`/`tick`,
-  honoured by the GE worker), so a heavy scene shows fewer of them instead of slowing the game down. A picture goes out at
-  the next slot of 1/k of the flip interval or, if the GE was busy, as soon as it is free, and it always sits exactly
-  on the slot nearest to that moment, so steady motion moves in whole shares of a flip's move; a late picture is shown
-  rather than dropped. The GE runs the game's next display list right after each flip (about 10 ms in heavy scenes)
-  and cannot make pictures meanwhile, which caps 180 fps at about 150 there; making the pictures on a thread of their
-  own is the planned fix (pausing the game's list for them made textures flicker). A flip appears (k-1)/k of a frame late:
-  17 ms at 60 fps, up to 28 ms at 180. `MHF_FPS=<n>` overrides the option, `MHF_INTERP_LOG=1` prints how often each
-  case happens, the pictures put on screen per second and what a picture costs; `MHF_PROFILE=1` (Windows) samples
-  where the game's thread and the drawing thread spend their time.
-  `homebrew_motiontest_interpolation` (60, 90, 120 and 180 fps: about k pictures per flip, equal steps, a static shape
-  that stays put) was retired with the OpenGL renderer (`af2c10c`): it read the pictures back through `MHF_GL_DUMP`,
-  which the Vulkan renderer has no counterpart for. The Swamp replay (`pace_report.py`) checks pacing now.
-  Limits: the cost of an in-between picture grows with the geometry of the scene, so 180 fps is not sustained in the
-  heaviest areas; the output has no vsync yet, so a monitor whose refresh differs from the target may show uneven
-  pacing or tearing.
+- *Frame interpolation* (removed): the OpenGL renderer once made in-between pictures from each 30 fps flip at a whole
+  multiple of 30 fps (`--fps 60..180`). The Vulkan renderer replaced it with the native render clock, which draws each
+  game tick's retained scene again at the GPU's own rate with the camera and the paired objects placed at the frame's
+  own time (`frontend/frame_matching.*`, after Yakumo's, MIT, see `THIRD_PARTY.md`). `--fps` is now a limit on those
+  frames (0 = Uncapped, 60..360): see [FRAMEGEN.md](../FRAMEGEN.md).
 - *Widescreen* (enhancement, off by default; `--widescreen`, the Video tab changes it while playing; 2026-11-11): in a window wider than 480:272 the game draws its 3D at the window's shape (up to 32:9; the camera hooks in `06-mhfu-module.md` §9) and a picture with 3D in it is stretched to the window. 2D drawn over such a picture is narrowed by as much, so it keeps its shape: the quest HUD toward the edge it sits at (the clock's layer to the left, the minimap and the item panel to the right, as `size_hud` places them), everything else toward the middle; what covers the whole screen (fades, backgrounds) is stretched with the picture. A narrowed draw is filtered and its texture coordinates pulled in by half a texel, as a sized HUD piece. A screen without 3D (menus, movies, loading) is shown at 480:272. The hunting horn's songs are drawn over the stretched picture, by the HUD at the left edge (top middle and the player's own spot stay around the middle). The in-game menu and the system dialogs keep 480:272. A window no wider than 480:272 and the software renderer change nothing. Name tags over hunters are 2D the game places where the head is (a weapon icon and a draw per letter): a small piece whose bottom sits on the top of a skinned 3D draw (a head or hood) is narrowed toward that draw's middle instead, and the other pieces of the same tag take the same anchor, so the tag stays over the head wherever the hunter is on screen. Debugging: `MHF_WINDOW_SIZE=2560x1080` opens the window at that size and `MHF_WINDOW_HIDDEN=1` keeps it hidden (with `MHF_GL_DUMP`, wide pictures can be checked without a wide screen).
 - *Projected shadows* (enhancement, off by default; `--projected-shadows` or `MHF_SHADOW=1` turns them on): the hunter,
   the monsters and, with Whole map shadows, the scenery cast shadows from the game's own light, and sides turned away from

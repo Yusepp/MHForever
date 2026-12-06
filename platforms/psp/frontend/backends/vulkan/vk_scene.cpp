@@ -5,9 +5,8 @@
 namespace mhf::psp::vkimpl {
 
 bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
-    auto needed = guest_slot_signal();
-    if (optional || recording_native_) needed = std::max(needed, native_frame_signal());
-    if (optional) needed = std::max(needed, optional_submission_);
+    // A native frame being recorded presents under the rule it was admitted by: its own slot, not the frame before.
+    auto needed = optional || recording_native_ ? native_wait_signal() : guest_slot_signal();
     if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
     if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
@@ -15,8 +14,8 @@ bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
     const bool ready = completed >= needed;
     // Which submission a not-ready native frame waits on: shared slots (guest or effects) or its own frames.
     if (pace_trace_ && optional && !ready) {
-        if (completed < guest_slot_signal()) ++pace_wait_shared_;
-        else if (completed < native_frame_signal()) ++pace_wait_native_;
+        if (native_shares_guest_slot() && completed < guest_slot_signal()) ++pace_wait_shared_;
+        else if (completed < native_reuse_signal()) ++pace_wait_native_;
         else ++pace_wait_other_;
     }
     const auto scene = native_scene_pending_ ? blend_newer_.scene : (native_camera_window_ ? blend_older_.scene : 0u);
@@ -545,7 +544,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const bool isolated_rt = &rt_shadows == &native_shadows_.rt;
     auto &images = scratch();
     const auto now = std::chrono::steady_clock::now();
-    const int placement_slot = effect_slot_ & 1;
+    // Native frames own the placement output of their slot; without native slots the shared effect slot does.
+    const int placement_slot = recording_native_ ? native_slot_ : effect_slot_ & 1;
     if (test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
         (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_)) {
         ++pace_stall_skips_;
@@ -555,11 +555,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         !gpu_frame_slot_ready(true, placement_slot)) {
         return false;
     }
-    struct OptionalSubmission {
-        std::uint64_t &last;
-        const std::uint64_t &current;
-        ~OptionalSubmission() { last = current; }
-    } submission{optional_submission_, ctx_.graphics_timeline_value};
     if (prof_.enabled) ++prof_.interp_calls;
     ScopedTimer prof_scope(prof_.enabled, prof_.interp_ns);
     auto *old_raw = recording_on_native_worker_ ? &native_raw_
@@ -568,7 +563,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         // No retained scene to draw: show the latest rendered frame again.
         if (last_shown_slot_ != 0)
             return show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
-                                     {SampleKind::Repeat, last_shown_scene_}, true, 1.0f);
+                                     {SampleKind::Repeat, last_shown_scene_}, true);
         return false;
     }
     SnapRawBuf &cur_old_buf = *old_raw;
@@ -580,7 +575,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const float native_back = native_paired ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
     if (native_paired) cur_new_buf_ptr = &native_raw_prev_;
     native_back_ = native_back;
-    const FrameClocks clocks = pacer_.clocks_at(now, false, phase);
     struct AnimPhaseScope {
         float &dst_phase;
         float &dst_vtime;
@@ -589,13 +583,13 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         float previous_phase, previous_time;
         std::uint64_t previous_sequence;
         bool previous_native;
-        AnimPhaseScope(float &dp, float &dt, std::uint64_t &dr, bool &dn, const FrameClocks &clock,
+        AnimPhaseScope(float &dp, float &dt, std::uint64_t &dr, bool &dn, float phase, std::uint64_t sequence,
                        const NativeRenderSample &native)
             : dst_phase(dp), dst_vtime(dt), dst_rseq(dr), dst_native(dn),
               previous_phase(dp), previous_time(dt), previous_sequence(dr), previous_native(dn) {
-            dst_phase = clock.phase;
+            dst_phase = std::clamp(phase, 0.0f, 1.0f);
             dst_vtime = static_cast<float>(native.visual_time_sec);
-            dst_rseq = clock.render_seq_id;
+            dst_rseq = sequence;
             dst_native = true;
         }
         ~AnimPhaseScope() {
@@ -605,20 +599,23 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             dst_native = previous_native;
         }
     } anim_phase_scope(active_anim_phase_, active_visual_time_sec_, active_render_seq_, active_native_sample_,
-                       clocks, native);
+                       phase, pacer_.render_seq_id(), native);
 
     ensure_recording();
     end_render_pass();
 
     const bool time_gpu = recording_on_native_worker_ && native_gpu_queries_;
     const bool time_passes = time_gpu && native_pass_timing_;
+    const std::uint32_t query_base = native_gpu_query_base();
     const auto mark_pass = [&](NativeGpuTimestamp mark) {
         if (time_passes)
-            vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, mark);
+            vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_,
+                                 query_base + mark);
     };
     if (time_gpu) {
-        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, 0, native_gpu_query_count());
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_, kGpuFrameBegin);
+        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, query_base, native_gpu_query_count());
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_,
+                             query_base + kGpuFrameBegin);
     }
 
     if (upscaler_.library_loaded()) {
@@ -871,12 +868,14 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const std::uint32_t raw_count = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
     const VkDeviceAddress new_addr = cur_new_buf_ptr ? cur_new_buf_ptr->buffer.address : 0;
     if (time_gpu && time_passes)
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_,
+                             query_base + kGpuPlacementBegin);
     interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.buffer.address, new_addr, tslice.address, raw_count,
                                     native_back, want_obj_motion,
                                     obj_motion_dphase);
     if (time_gpu && time_passes)
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_,
+                             query_base + kGpuPlacementEnd);
     f.placement_output = placement_slot;
     cur_old_buf.last_gpu_timeline = vk::after_recording(ctx_);
     if (cur_new_buf_ptr) cur_new_buf_ptr->last_gpu_timeline = vk::after_recording(ctx_);
@@ -887,11 +886,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph);
 
     // Update Partitioned RT BVH (static BLAS cached once per zone; dynamic character BLAS smoothly interpolated
-    // every subframe at 120/180 Hz so hunter/monster shadows glide with zero 30 Hz vibration!), OR render the
+    // every native frame so hunter/monster shadows glide with zero 30 Hz vibration!), OR render the
     // 2048x2048 Sun Shadow Map once per 30 Hz game frame (phase <= 0).
     // IMPORTANT: Use the EXACT interpolated terrain `world->eye` matrix & projection captured from the
     // `place_v2.comp` transform loop above so RT world-position reconstruction matches `interp_rt_.depth`
-    // identically on every single subframe (0.00 / 0.25 / 0.50 / 0.75) — zero 30 Hz shadow oscillation!
+    // identically on every native frame of a tick, whatever its phase — zero 30 Hz shadow oscillation!
     const interpolation::Matrix interp_view = has_exact_terrain_view ? exact_terrain_view : native.sampled_view;
     vk::LightingFrameInput interp_light_in = blend_older_.light_in;
     if (interp_light_in.fog_camera.valid) {
@@ -1071,7 +1070,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     sync_rendering_attachments(recording_cmd());
     vkCmdBeginRendering(recording_cmd(), &ri);
 
-    // Upload 2D/flat vertices once for this subframe.
+    // Upload 2D/flat vertices once for this native frame.
     VkDeviceSize flat_base_off = 0;
     bool flat_uploaded = false;
     if (!blend_older_.flat_verts.empty()) {
@@ -1390,7 +1389,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         ScopedTimer timer(time_draw_cpu, draw_cpu.lighting_ns);
         mark_pass(kGpuPostBegin);
         const vk::LightingGpuTiming timing{
-            time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE, kGpuTimestampCount};
+            time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE,
+            query_base + kGpuTimestampCount};
         apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
                       &interp_view, /*force_skip_aa=*/use_fsr, timing);
         mark_pass(kGpuPostEnd);
@@ -1501,7 +1501,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             }
         }
 
-        // Run enhanced lighting & AA strictly after 3D draws and before 2D HUD draws on 120/180 Hz subframes too!
+        // Run enhanced lighting & AA strictly after 3D draws and before 2D HUD draws on native frames too!
         if (!clear) {
             if (!rb.setup.through) {
                 interp_saw_3d = true;
@@ -1605,11 +1605,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
     }
     if (time_gpu)
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, kGpuFrameEnd);
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_,
+                             query_base + kGpuFrameEnd);
     const PresentSource source{SampleKind::NativeCamera, blend_older_.scene, 0u};
     const auto present_scene = [&](std::uint32_t slot, float uv_x, float uv_y) {
         const auto seq = submit_sequence_;
-        const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, true, phase);
+        const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, true);
         if (time_draw_cpu && submit_sequence_ != seq) {
             using Us = std::chrono::duration<double, std::micro>;
             std::fprintf(stderr,

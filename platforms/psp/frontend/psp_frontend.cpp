@@ -145,7 +145,7 @@ struct Frontend::Impl {
     GraphicsBackend backend{GraphicsBackend::Vulkan};
     int render_scale{4};
     bool smooth_textures{};
-    int target_fps{30};
+    int target_fps{0};
     int frame_gen{0}; // 0 = Off, 2..4 = x2..x4
     bool frame_gen_known{};
     // The performance overlay: where (LiveSettings::perf.corner, 0 while off) and how it shows. Runs while on and the
@@ -1061,7 +1061,7 @@ constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
 constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
 
 constexpr int kUpscalerChoices[] = {0, LiveSettings::kUpscalerFsr4}; // the menu's upscaler_mode values: Off, FSR4
-constexpr int kFpsChoices[] = {0, 30, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or host FPS cap
+constexpr int kFpsChoices[] = {0, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or a cap on native frames
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
 
@@ -1332,7 +1332,8 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         }
     }
     fps.value = fps_index;
-    fps.detail = "Limits presentation rate. Uncapped removes the software limit.";
+    fps.detail = "Caps the frames shown, generated ones included: x2 at 120 fps renders 60 real frames. Auto fills "
+                 "every refresh; under it the limit caps real frames. Uncapped renders as fast as the GPU allows.";
     overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fg, fps,
                                       menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
                                       menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},
