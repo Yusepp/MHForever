@@ -43,7 +43,7 @@ if(WIN32)
     target_link_libraries(mhf_psp_runtime PRIVATE winmm dbghelp) # timeBeginPeriod; the sampling profiler (profiler.cpp)
 endif()
 
-# mhf_psp_copy_fonts(<target>): puts the free fonts used by sceLibFont next to the executable, in fonts/, and the HD
+# mhf_psp_copy_fonts(<target>): puts the free fonts used by sceLibFont and the overlays next to the executable, in fonts/, and the HD
 # text drawn from them (assets/hd-text, a texture pack the GL frontend draws with or without the player's) in
 # fonts/hd-text/.
 function(mhf_psp_copy_fonts target)
@@ -52,6 +52,11 @@ function(mhf_psp_copy_fonts target)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${PROJECT_SOURCE_DIR}/third_party/fonts/liberation-sans/LiberationSans-Regular.ttf
                 ${PROJECT_SOURCE_DIR}/third_party/fonts/liberation-sans/LICENSE
+                $<TARGET_FILE_DIR:${target}>/fonts/
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${PROJECT_SOURCE_DIR}/third_party/fonts/selawik/selawk.ttf
+                ${PROJECT_SOURCE_DIR}/third_party/fonts/selawik/selawkb.ttf
+                ${PROJECT_SOURCE_DIR}/third_party/fonts/selawik/LICENSE-Selawik
                 $<TARGET_FILE_DIR:${target}>/fonts/
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MHF_NOTO_SANS_JP}
                 $<TARGET_FILE_DIR:${target}>/fonts/NotoSansJP-Regular.otf

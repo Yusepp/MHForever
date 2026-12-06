@@ -102,12 +102,14 @@ export interface Settings {
   texturePackSummary?: string;
   aaMode?: number;
   frameGen?: number; // 0 = Off, 1 = Auto, 2..4 = x2..x4
-  // The performance overlay: 0 Off, 1 FPS only, 2 Medium, 3 Full; 0 a column, 1 a row; 0..5 top left, top centre,
-  // top right, then bottom; 75..150 percent.
+  // The performance overlay, with Steam's monitor's settings: where (0 Off, then perfCorners), the detail level
+  // (perfLevels), the two graphs, text size 20..140 %, text contrast and background opacity 0..100 %.
   perfOverlay?: number;
-  perfOverlayLayout?: number;
-  perfOverlayPosition?: number;
+  perfOverlayLevel?: number;
+  perfOverlayKernelMetrics?: boolean; // Windows: the CPU temperature through PawnIO and the sensor service
   perfOverlaySize?: number;
+  perfOverlaySaturation?: number;
+  perfOverlayOpacity?: number;
   nativeRender?: boolean; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
   projectedShadows?: boolean;
   wholeMapShadows?: boolean;
@@ -183,6 +185,8 @@ export interface State {
   fdxData?: boolean; // the shown copy's saves hold Freedom DX's FDXDAT folder
   // HelixSR's FSR4 installed in MHForever's folder, and whether this launcher can install it
   helixsr?: { fsr4: boolean; installable: boolean };
+  // Windows' CPU temperature: whether this system needs MHForever's sensor service (with PawnIO), and whether it is in
+  cpuSensor?: { needed: boolean; installed: boolean };
 }
 
 // What a texture pack in a chosen folder holds for the shown copy of the game (Game settings > Texture pack), before
@@ -234,7 +238,10 @@ export type LauncherEvent =
   | { type: 'texturePackFailed'; message: string }
   | { type: 'helixsrProgress'; percent: number; text: string }
   | { type: 'helixsrDone' }
-  | { type: 'helixsrFailed'; message: string };
+  | { type: 'helixsrFailed'; message: string }
+  | { type: 'cpuSensorProgress'; text: string }
+  | { type: 'cpuSensorDone'; mode: 'install' | 'uninstall' }
+  | { type: 'cpuSensorFailed'; mode: 'install' | 'uninstall'; message: string };
 
 // A newer release of MHForever on GitHub.
 export interface UpdateInfo {
@@ -279,6 +286,10 @@ type Native = {
   // HelixSR's FSR4: 'install' downloads HelixSR and keeps its FSR4, 'cancel' stops the install (events:
   // helixsrProgress, then helixsrDone or helixsrFailed). Installing means the player accepted the license the UI showed.
   mhf_helixsr(mode: 'install' | 'cancel'): Promise<{ running: boolean; error?: string; state: State }>;
+  // Windows' CPU temperature: 'install' downloads PawnIO and installs the sensor service, 'uninstall' removes them; both
+  // ask Windows for administrator rights (events: cpuSensorProgress, then cpuSensorDone or cpuSensorFailed). Installing
+  // means the player said yes in the UI.
+  mhf_cpuSensor(mode: 'install' | 'uninstall'): Promise<{ running: boolean; error?: string; state: State }>;
   // Freedom DX: asks for the FDXDAT folder of the player's download and copies it into the copy's saves.
   mhf_fdxData(): Promise<{ picked?: boolean; error?: string; state: State }>;
 };
@@ -333,6 +344,7 @@ function simulated(): Native {
     savesFolderCustom: false,
     texturePackInstalled: false,
     helixsr: { fsr4: false, installable: true },
+    cpuSensor: { needed: true, installed: false },
   };
   const copy = () => JSON.parse(JSON.stringify(state)) as State;
   return {
@@ -429,6 +441,15 @@ function simulated(): Native {
         }, 400);
       }
       return { running: mode !== 'cancel', state: copy() };
+    },
+    async mhf_cpuSensor(mode) {
+      emit({ type: 'cpuSensorProgress', text: mode === 'install' ? 'Downloading PawnIO' : 'Removing' });
+      setTimeout(() => {
+        state.cpuSensor = { needed: true, installed: mode === 'install' };
+        emit({ type: 'cpuSensorDone', mode });
+        emit({ type: 'state', state: copy() });
+      }, 1500);
+      return { running: true, state: copy() };
     },
     async mhf_texturePack(mode) {
       const folder = 'D:\\Mods\\MH2G_KHD 1.3\\MAIN';

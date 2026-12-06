@@ -1,8 +1,8 @@
 #pragma once
 
 // The performance overlay's worker (LiveSettings::perf). While it lives, the Vulkan backend records frames; four times
-// a second the worker reads them, once a second this process's CPU and memory and the hardware sensors, and draws the
-// panel the backend shows over the game. Destroying it takes the panel down.
+// a second the worker reads them, once a second the computer's readings, and draws the bar the backend shows over the
+// game. Destroying it takes the bar down.
 
 #include "backends/gpu_common.hpp"
 #include "overlay/perf_panel.hpp"
@@ -18,11 +18,10 @@ namespace mhf::psp {
 class PerfMonitor {
 public:
     struct Style {
-        overlay::PerfLevel level = overlay::PerfLevel::fps;
-        bool horizontal = false;
-        int size = 100;      // percent
-        int frame_gen = 0;   // as Frontend::set_frame_gen, for its label
-        bool hidden = false; // the in-game menu is open
+        overlay::PerfLevel level = overlay::PerfLevel::single;
+        bool kernel_metrics = false; // Windows: the CPU temperature from the sensor service (perf/cpu_sensor.hpp)
+        int size = 100, saturation = 100, opacity = 100; // percent
+        bool hidden = false;    // the in-game menu is open
         bool operator==(const Style &) const = default;
     };
 

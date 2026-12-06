@@ -3,6 +3,7 @@
 // `window.__mhfEvent`.
 
 #include "cli.hpp"
+#include "cpu_sensor.hpp"
 #include "launcher.hpp"
 #include "platform.hpp"
 #include "probe.hpp"
@@ -36,6 +37,7 @@ namespace {
 
 using mhf::launcher::Json;
 using mhf::launcher::Launcher;
+namespace cpu_sensor = mhf::launcher::cpu_sensor;
 namespace platform = mhf::launcher::platform;
 namespace fs = std::filesystem;
 
@@ -407,6 +409,44 @@ void on_helixsr(const char *id, const Json &args) {
     reply(id, r);
 }
 
+// Windows' CPU temperature (cpu_sensor.hpp): 'install' downloads PawnIO and installs the sensor service, 'uninstall'
+// removes them; both ask Windows for administrator rights. Installing means the player said yes in the UI. Events:
+// cpuSensorProgress (text) while it runs, then cpuSensorDone (mode) or cpuSensorFailed (message).
+std::atomic<bool> g_cpu_sensor_running{false};
+
+void on_cpu_sensor(const char *id, const Json &args) {
+    Json r;
+    const std::string mode = args.as_array().empty() ? std::string() : args.as_array()[0].as_string();
+    r["error"] = std::string();
+    if (mode != "install" && mode != "uninstall") {
+        r["error"] = std::string("Unknown request.");
+    } else if (g_cpu_sensor_running.exchange(true)) {
+        r["error"] = std::string("The sensor service is being changed already.");
+    } else {
+        const fs::path base = g_app.launcher->base_dir(), downloads = g_app.launcher->data_dir() / "plugins" / "pawnio";
+        std::thread([mode, base, downloads] {
+            const std::string error = mode == "install"
+                                          ? cpu_sensor::install(base, downloads, downloads.parent_path(), [](const std::string &text) {
+                                                Json e;
+                                                e["type"] = "cpuSensorProgress";
+                                                e["text"] = text;
+                                                g_app.emit(e);
+                                            })
+                                          : cpu_sensor::uninstall(base);
+            g_cpu_sensor_running = false;
+            Json e;
+            e["type"] = error.empty() ? "cpuSensorDone" : "cpuSensorFailed";
+            e["mode"] = mode;
+            e["message"] = error;
+            g_app.emit(e);
+            g_app.emit_state();
+        }).detach();
+    }
+    r["running"] = g_cpu_sensor_running.load();
+    r["state"] = g_app.launcher->state();
+    reply(id, r);
+}
+
 void on_pick_executable(const char *id, const Json &) {
     if (const auto file = platform::open_file(native_window(), "Locate the decrypted executable (developer build)",
                                               "Executables", {"*.BIN", "*.bin", "*.elf", "*.prx"})) {
@@ -762,6 +802,7 @@ int main(int argc, char **argv) {
     bind("mhf_savesFolder", on_saves_folder);
     bind("mhf_texturePack", on_texture_pack);
     bind("mhf_helixsr", on_helixsr);
+    bind("mhf_cpuSensor", on_cpu_sensor);
     bind("mhf_updateInfo", on_update_info);
     bind("mhf_checkUpdate", on_check_update);
     bind("mhf_installUpdate", on_install_update);

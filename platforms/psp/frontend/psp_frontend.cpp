@@ -148,10 +148,9 @@ struct Frontend::Impl {
     int target_fps{30};
     int frame_gen{0}; // 0 = Off, 2..4 = x2..x4
     bool frame_gen_known{};
-    // The performance overlay (position: LiveSettings::perf). Runs while on and the GPU renderer draws.
-    overlay::PerfLevel perf_level{overlay::PerfLevel::off};
-    bool perf_horizontal{};
-    int perf_size{100};
+    // The performance overlay: where (LiveSettings::perf.corner, 0 while off) and how it shows. Runs while on and the
+    // GPU renderer draws.
+    PerfMonitor::Style perf_style;
     bool perf_known{}; // from the launcher or the Display tab: the controls file keeps it
     std::atomic<int> gpu_state{0};
     // System dialogs drawn over the game. Drawing one takes a few tens of milliseconds at 4x, so a worker thread
@@ -574,11 +573,14 @@ void Frontend::set_frame_gen(int mode) {
     impl_->live.frame_gen.store(norm, std::memory_order_relaxed);
 }
 
-void Frontend::set_perf_overlay(int level, bool horizontal, int position, int size) {
-    impl_->perf_level = static_cast<overlay::PerfLevel>(std::clamp(level, 0, 3));
-    impl_->perf_horizontal = horizontal;
-    impl_->live.perf.position = std::clamp(position, 0, 5);
-    impl_->perf_size = std::clamp(size, 75, 150);
+void Frontend::set_perf_overlay(const PerfOverlaySettings &settings) {
+    impl_->live.perf.corner = std::clamp(settings.corner, 0, 6);
+    PerfMonitor::Style &style = impl_->perf_style;
+    style.level = static_cast<overlay::PerfLevel>(std::clamp(settings.level, 0, 3));
+    style.kernel_metrics = settings.kernel_metrics;
+    style.size = std::clamp(settings.size, 20, 140);
+    style.saturation = std::clamp(settings.saturation, 0, 100);
+    style.opacity = std::clamp(settings.opacity, 0, 100);
     impl_->perf_known = true;
 }
 
@@ -969,7 +971,7 @@ enum MenuId {
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx,
-    kPerfOverlay, kPerfLayout, kPerfPosition, kPerfSize
+    kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
 constexpr int kFriendBase = 4000; // the Online tab's friend rows: kFriendBase + an index into Impl::friends
@@ -1061,7 +1063,6 @@ constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
 constexpr int kUpscalerChoices[] = {0, LiveSettings::kUpscalerFsr4}; // the menu's upscaler_mode values: Off, FSR4
 constexpr int kFpsChoices[] = {0, 30, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or host FPS cap
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
-constexpr int kPerfSizes[] = {75, 100, 125, 150};          // percent, of the performance overlay
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
 
 // The on-screen keyboard for a friend's room code (with a controller): these characters, then Delete and Join.
@@ -1383,25 +1384,44 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     }
     hud.detail = "Size of the quest HUD.";
     video.items.push_back(hud);
-    if (impl.gpu_state == 1) { // only the GPU renderer draws it
-        overlay::MenuItem perf = menu_item(Kind::Choice, kPerfOverlay, "Performance overlay", static_cast<int>(impl.perf_level));
-        perf.options = {"Off", "FPS only", "Medium", "Full"};
-        perf.detail = "Frame rates, frame times and hardware use, shown while playing.";
-        video.items.push_back(perf);
-    }
-    if (impl.gpu_state == 1 && impl.perf_level != overlay::PerfLevel::off) { // its settings unfold while it is on
-        overlay::MenuItem layout = menu_item(Kind::Choice, kPerfLayout, "Overlay layout", impl.perf_horizontal ? 1 : 0);
-        layout.options = {"Vertical", "Horizontal"};
-        video.items.push_back(layout);
-        overlay::MenuItem place = menu_item(Kind::Choice, kPerfPosition, "Overlay position", impl.live.perf.position.load());
-        place.options = {"Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right"};
-        video.items.push_back(place);
-        overlay::MenuItem size = menu_item(Kind::Choice, kPerfSize, "Overlay size");
-        for (std::size_t i = 0; i < std::size(kPerfSizes); ++i) {
-            size.options.push_back(std::to_string(kPerfSizes[i]) + "%");
-            if (kPerfSizes[i] == impl.perf_size) size.value = static_cast<int>(i);
+    // Its own tab, as QoL: only the GPU renderer draws it; its settings unfold while it is on, as Steam's.
+    overlay::MenuTab perf_tab{"Perf. Monitor", {}, "Frame rates and hardware use, shown while playing. Changes apply immediately.", {}};
+    if (impl.gpu_state == 1) {
+        const PerfMonitor::Style &perf = impl.perf_style;
+        perf_tab.items.push_back(menu_item(Kind::Heading, 0, "Performance monitor"));
+        overlay::MenuItem monitor = menu_item(Kind::Choice, kPerfOverlay, "Show performance monitor", impl.live.perf.corner.load());
+        monitor.options = {"Off", "Top-left", "Top-center", "Top-right", "Bottom-right", "Bottom-center", "Bottom-left"};
+        monitor.detail = "Hidden while this menu is open.";
+        perf_tab.items.push_back(monitor);
+        if (impl.live.perf.corner.load() != 0) {
+            const int level = static_cast<int>(perf.level);
+            overlay::MenuItem detail = menu_item(Kind::Choice, kPerfLevel, "Performance detail level", level);
+            detail.options = {"FPS", "FPS details", "CPU & GPU", "Full details"};
+            detail.detail = level == 0 ? "The frame rate alone."
+                            : level == 1 ? "FSR4 and FG when at work, then FPS with AVG, MAX, 1% low and the frame time."
+                            : level == 2 ? "Adds CPU and GPU use."
+                                         : "Adds clocks, temperatures, VRAM and RAM.";
+            perf_tab.items.push_back(detail);
+#if defined(_WIN32)
+            if (level >= 3) { // Windows reads the CPU temperature only through a kernel driver
+                overlay::MenuItem kernel = menu_item(Kind::Toggle, kPerfKernelMetrics, "Enable kernel driver based metrics (CPU Temperature)",
+                                                     perf.kernel_metrics ? 1 : 0);
+                kernel.detail = "Uses the PawnIO driver and MHForever's sensor service, installed from the launcher's settings.";
+                perf_tab.items.push_back(kernel);
+            }
+#endif
+            perf_tab.items.push_back(menu_item(Kind::Heading, 0, "Appearance"));
+            const auto slider = [&](int id, const char *label, int value, int min, int max) {
+                overlay::MenuItem row = menu_item(Kind::Slider, id, label, value);
+                row.min = min;
+                row.max = max;
+                row.step = 10;
+                perf_tab.items.push_back(row);
+            };
+            slider(kPerfSize, "Text size scaling", perf.size, 20, 140);
+            slider(kPerfSaturation, "Text contrast/saturation", perf.saturation, 0, 100);
+            slider(kPerfOpacity, "Background opacity", perf.opacity, 0, 100);
         }
-        video.items.push_back(size);
     }
     overlay::MenuTab controls{"Controls", {menu_item(Kind::Heading, 0, "Keyboard")}, "Select an action, then press the new key or button.", {}};
     for (std::size_t i = 0; i < host::kKeyActions.size(); ++i) {
@@ -1535,6 +1555,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         }
         v.tabs.push_back(std::move(vk_tab));
     }
+    if (!perf_tab.items.empty()) v.tabs.push_back(std::move(perf_tab));
     v.tabs.push_back(controls);
     if (impl.online) v.tabs.push_back(menu_online(impl));
     return v;
@@ -1576,10 +1597,13 @@ void save_controls(const Frontend::Impl &impl) {
             out << "option.shadowDarkness=" << static_cast<int>(impl.live.shadow_strength * 100.0f + 0.5f) << "\n";
         }
         if (impl.perf_known) {
-            out << "option.perfOverlay=" << static_cast<int>(impl.perf_level) << "\n";
-            out << "option.perfOverlayLayout=" << (impl.perf_horizontal ? 1 : 0) << "\n";
-            out << "option.perfOverlayPosition=" << impl.live.perf.position.load() << "\n";
-            out << "option.perfOverlaySize=" << impl.perf_size << "\n";
+            const PerfMonitor::Style &perf = impl.perf_style;
+            out << "option.perfOverlay=" << impl.live.perf.corner.load() << "\n";
+            out << "option.perfOverlayLevel=" << static_cast<int>(perf.level) << "\n";
+            out << "option.perfOverlayKernelMetrics=" << (perf.kernel_metrics ? "true" : "false") << "\n";
+            out << "option.perfOverlaySize=" << perf.size << "\n";
+            out << "option.perfOverlaySaturation=" << perf.saturation << "\n";
+            out << "option.perfOverlayOpacity=" << perf.opacity << "\n";
         }
         if (impl.frame_gen_known) {
             out << "option.frameGen=" << impl.frame_gen << "\n";
@@ -1623,19 +1647,19 @@ void apply_volumes(Frontend::Impl &impl, Runtime &rt) {
 // Shows the menu's main view again.
 void show_main(Frontend::Impl &impl) { impl.menu.set(menu_main(impl)); }
 
-// Builds the view shown again (its hints follow the keyboard or the controller).
 // Starts or stops the performance overlay as its settings ask, and hands them over.
 void sync_perf_monitor(Frontend::Impl &impl, const Runtime &rt) {
-    if (impl.perf_level == overlay::PerfLevel::off || impl.gpu_state != 1) {
+    if (impl.live.perf.corner.load() == 0 || impl.gpu_state != 1) {
         impl.perf_monitor.reset();
         return;
     }
-    const PerfMonitor::Style style{impl.perf_level, impl.perf_horizontal, impl.perf_size, impl.frame_gen,
-                                   impl.menu_open.load()};
+    PerfMonitor::Style style = impl.perf_style;
+    style.hidden = impl.menu_open.load();
     if (impl.perf_monitor) impl.perf_monitor->set_style(style);
     else impl.perf_monitor.emplace(impl.live, rt.options().font_directory, style);
 }
 
+// Builds the view shown again (its hints follow the keyboard or the controller).
 void refresh_menu(Frontend::Impl &impl) {
     if (impl.menu_confirming_quit) impl.menu.set(menu_confirm_quit(impl));
     else impl.menu.set(menu_main(impl));
@@ -2075,26 +2099,23 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             save_controls(impl); // the launcher keeps it for the next time
             break;
         case kPerfOverlay:
-            impl.perf_level = static_cast<overlay::PerfLevel>(std::clamp(e.value, 0, 3));
-            impl.perf_known = true;
-            save_controls(impl);
-            refresh_menu(impl); // its settings show while it is on
-            break;
-        case kPerfLayout:
-            impl.perf_horizontal = e.value != 0;
-            impl.perf_known = true;
-            save_controls(impl);
-            break;
-        case kPerfPosition:
-            impl.live.perf.position = std::clamp(e.value, 0, 5);
-            impl.perf_known = true;
-            save_controls(impl);
-            break;
+        case kPerfLevel:
+        case kPerfKernelMetrics:
         case kPerfSize:
-            impl.perf_size = kPerfSizes[std::clamp(e.value, 0, static_cast<int>(std::size(kPerfSizes)) - 1)];
+        case kPerfSaturation:
+        case kPerfOpacity: {
+            PerfMonitor::Style &perf = impl.perf_style;
+            if (e.id == kPerfOverlay) impl.live.perf.corner = std::clamp(e.value, 0, 6);
+            else if (e.id == kPerfLevel) perf.level = static_cast<overlay::PerfLevel>(std::clamp(e.value, 0, 3));
+            else if (e.id == kPerfKernelMetrics) perf.kernel_metrics = e.value != 0;
+            else if (e.id == kPerfSize) perf.size = std::clamp(e.value, 20, 140);
+            else if (e.id == kPerfSaturation) perf.saturation = std::clamp(e.value, 0, 100);
+            else perf.opacity = std::clamp(e.value, 0, 100);
             impl.perf_known = true;
             save_controls(impl);
+            if (e.id == kPerfOverlay || e.id == kPerfLevel) refresh_menu(impl); // the rows that apply show
             break;
+        }
         case kHudSize:
             if (e.value >= 0 && e.value < static_cast<int>(std::size(kHudSizes))) {
                 impl.live.hud_size = kHudSizes[e.value];

@@ -211,6 +211,13 @@ mode, where no second window can be shown.
   button, flips a toggle or steps a choice (left half back, right half forward), a click or drag on a slider's track sets
   its value, and the wheel changes the value under the pointer or else the tab. Positions come from
   `MenuRenderer::layout`, the same ones the menu is drawn at.
+- The Perf. Monitor tab (GPU renderer only; the launcher's game settings have the same tab): the performance monitor,
+  a one-line bar in the look of Steam's in-game monitor (`core/overlay/perf_panel.*`, drawn by `PerfMonitor` in
+  `platforms/psp/frontend/perf_monitor.*`). Its place (off or one of six), Steam's four detail levels, text size,
+  contrast and background opacity. From "FPS details" on it shows FSR4 and FG only while they are at work, then FPS with
+  AVG, MAX, 1% low and the frame time; the higher levels add CPU, GPU and RAM. On Windows the CPU temperature needs
+  "kernel driver based metrics": the launcher asks, then installs the PawnIO driver and a small service that shares only
+  the temperature (`core/perf/cpu_sensor.hpp`, `launcher/sensors/`); saying no installs nothing.
 - The Online tab (when a server is set; `14-rooms-and-friends.md` section 3.4): Halls Public / Private room, the room
   code with "Copy the room code", "Use the room code you copied" (from the clipboard) and "New room code", and a line
   that says when the change applies, and the server. The room and the server the player ends with go back to the

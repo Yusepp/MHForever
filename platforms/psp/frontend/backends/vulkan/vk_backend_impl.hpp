@@ -681,7 +681,6 @@ private:
                 }
                 native_vblank_ns_ = shown_ns;
                 record_native_display(report, shown_ns);
-                if (live_->perf.on.load(std::memory_order_relaxed)) live_->perf.frames.push({shown_ns, perf::FrameKind::Shown});
             }
             if (pace_trace_ && pace_last_scanout_ns_ != 0u && report.time_ns > pace_last_scanout_ns_)
                 pace_scanout_gaps_us_.push_back(static_cast<std::uint32_t>(

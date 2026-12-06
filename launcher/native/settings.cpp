@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <tuple>
 
 namespace mhf::launcher {
 namespace {
@@ -41,12 +42,16 @@ Json make_default_settings() {
     s["frameGen"] = 0; // frame generation: 0 = Off, 1 = Auto (one frame per refresh), 2..4 = x2..x4 frames per real frame
     s["nativeRender"] = true; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
     s["hudSize"] = 100; // the quest HUD's size in percent, 50..100 in steps of 10
-    // The performance overlay: 0 Off, 1 FPS only, 2 Medium, 3 Full; a column (0) or a row (1); 0..5 top left, top
-    // centre, top right, then bottom; 75..150 percent in steps of 25. The in-game menu changes it too.
+    // The performance overlay, with Steam's monitor's settings (psp::PerfOverlaySettings); the in-game menu changes it
+    // too. Where: 0 Off, 1 top-left, 2 top-center, 3 top-right, 4 bottom-right, 5 bottom-center, 6 bottom-left. Detail
+    // 0..3: FPS single value, FPS details, CPU & GPU, full details. Text size 20..140 percent, contrast and background
+    // opacity 0..100, in steps of 10.
     s["perfOverlay"] = 0;
-    s["perfOverlayLayout"] = 0;
-    s["perfOverlayPosition"] = 0;
+    s["perfOverlayLevel"] = 0;
+    s["perfOverlayKernelMetrics"] = false; // Windows: CPU temperature through PawnIO and the sensor service
     s["perfOverlaySize"] = 100;
+    s["perfOverlaySaturation"] = 100;
+    s["perfOverlayOpacity"] = 100;
     s["widescreen"] = false; // the 3D fills a window wider than the PSP's screen (the in-game menu changes it too)
     s["trueWeaponValues"] = false; // menus show attack and element without the game's display multipliers
     s["fastSupplyBox"] = false; // the supply box takes the next button soon after a take-out
@@ -279,11 +284,11 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     num("shadowQuality", 0, 2);
     num("shadowDarkness", 0, 100);
     num("aaMode", 0, 2);
-    num("perfOverlay", 0, 3);
-    num("perfOverlayLayout", 0, 1);
-    num("perfOverlayPosition", 0, 5);
-    if (partial["perfOverlaySize"].is_number()) { // the in-game menu's steps: 75, 100, 125, 150
-        s["perfOverlaySize"] = std::clamp(std::round(partial["perfOverlaySize"].as_number() / 25.0), 3.0, 6.0) * 25.0;
+    num("perfOverlay", 0, 6);
+    num("perfOverlayLevel", 0, 3);
+    for (const auto &[key, lo, hi] : {std::tuple{"perfOverlaySize", 2.0, 14.0}, std::tuple{"perfOverlaySaturation", 0.0, 10.0},
+                                      std::tuple{"perfOverlayOpacity", 0.0, 10.0}}) { // the in-game menu's steps of 10
+        if (partial[key].is_number()) s[key] = std::clamp(std::round(partial[key].as_number() / 10.0), lo, hi) * 10.0;
     }
     if (partial["hudSize"].is_number()) { // the in-game menu's steps: 50, 60, ... 100
         s["hudSize"] = std::clamp(std::round(partial["hudSize"].as_number() / 10.0), 5.0, 10.0) * 10.0;
@@ -299,7 +304,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         s["anisotropy"] = std::exp2(std::round(std::log2(level)));
     }
     for (const char *key : {"fullscreen", "smoothTextures", "packMipmaps", "projectedShadows", "wholeMapShadows", "enhancedLighting",
-                            "widescreen", "nativeRender", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
+                            "widescreen", "nativeRender", "perfOverlayKernelMetrics", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
                             "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
                             "skipQuestClearTimer", "itemPouchLoadouts", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
                             "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",

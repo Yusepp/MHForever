@@ -132,8 +132,7 @@ bool VkBackend::init() {
         native_pass_timing_ = trace_enabled("passes");
         native_lighting_timing_ = trace_enabled("lighting");
         native_pass_timing_ |= native_lighting_timing_;
-        // GPU timestamps: the performance overlay's GPU time, and the frame and pass traces.
-        {
+        if (frame_trace_ || native_pass_timing_) {
             std::uint32_t count = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
             std::vector<VkQueueFamilyProperties> families(count);
@@ -142,7 +141,6 @@ bool VkBackend::init() {
                 const auto bits = families[ctx_.families.graphics].timestampValidBits;
                 VkPhysicalDeviceProperties props{};
                 vkGetPhysicalDeviceProperties(ctx_.physical_device, &props);
-                live_->perf.integrated_gpu.store(props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
                 if (bits != 0 && props.limits.timestampComputeAndGraphics) {
                     const VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
                                                      VK_QUERY_TYPE_TIMESTAMP, native_gpu_query_count(), 0};
@@ -154,6 +152,15 @@ bool VkBackend::init() {
                     }
                 }
             }
+        }
+        {
+            // The performance overlay reads this adapter's counters (Windows: by LUID).
+            VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+            vkGetPhysicalDeviceProperties2(ctx_.physical_device, &props);
+            std::uint64_t luid = 0;
+            if (id.deviceLUIDValid) std::memcpy(&luid, id.deviceLUID, sizeof luid); // LUID: low part, then high part
+            live_->perf.adapter_luid.store(luid, std::memory_order_relaxed);
         }
         try {
             present_worker_ = std::jthread([this](std::stop_token stop) { present_worker_main(stop); });
@@ -2983,7 +2990,6 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     const bool vote_before_native = native_lighting_ && native_camera_capture_;
     if (vote_before_native) lighting_.end_frame_zone_vote();
     pacer_.on_sim_tick(now, false);
-    if (live_->perf.on.load(std::memory_order_relaxed)) live_->perf.frames.push({steady_ns(now), perf::FrameKind::Tick});
     ++pace_sim_ticks_;
     if (native_camera_capture_ && have_gpu_frame && frame_had_3d_) {
         publish_native_scene(guest_flip, now);

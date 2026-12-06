@@ -1,80 +1,243 @@
 #include "perf/sensors.hpp"
 
+#include "perf/cpu_sensor.hpp"
+
 #include <algorithm>
 #include <chrono>
-#include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
+#include <winsvc.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <cwchar>
+#include <map>
 #include <type_traits>
-#include <vector>
 #else
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #endif
 
 namespace mhf::perf {
 
+#if defined(_WIN32)
+
 namespace {
 
-std::int64_t steady_now_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+struct CloseQuery {
+    void operator()(PDH_HQUERY query) const noexcept { PdhCloseQuery(query); }
+};
+struct CloseHandleDeleter {
+    void operator()(HANDLE h) const noexcept { CloseHandle(h); }
+};
+struct UnmapDeleter {
+    void operator()(cpu_sensor::Block *block) const noexcept { UnmapViewOfFile(block); }
+};
+struct CloseServiceDeleter {
+    void operator()(SC_HANDLE h) const noexcept { CloseServiceHandle(h); }
+};
+using ServiceHandle = std::unique_ptr<std::remove_pointer_t<SC_HANDLE>, CloseServiceDeleter>;
+
+// An adapter opened for D3DKMT queries, closed with it.
+class KmtAdapter {
+public:
+    explicit KmtAdapter(std::uint64_t luid) {
+        D3DKMT_OPENADAPTERFROMLUID open{};
+        open.AdapterLuid.LowPart = static_cast<DWORD>(luid & 0xFFFFFFFFu);
+        open.AdapterLuid.HighPart = static_cast<LONG>(luid >> 32u);
+        if (D3DKMTOpenAdapterFromLuid(&open) >= 0) handle_ = open.hAdapter;
+    }
+    ~KmtAdapter() {
+        if (handle_ == 0) return;
+        const D3DKMT_CLOSEADAPTER close{handle_};
+        D3DKMTCloseAdapter(&close);
+    }
+    KmtAdapter(const KmtAdapter &) = delete;
+    KmtAdapter &operator=(const KmtAdapter &) = delete;
+
+    // Task Manager's GPU temperature.
+    [[nodiscard]] std::optional<double> celsius() const {
+        if (handle_ == 0) return std::nullopt;
+        D3DKMT_ADAPTER_PERFDATA data{};
+        D3DKMT_QUERYADAPTERINFO query{};
+        query.hAdapter = handle_;
+        query.Type = KMTQAITYPE_ADAPTERPERFDATA;
+        query.pPrivateDriverData = &data;
+        query.PrivateDriverDataSize = sizeof data;
+        if (D3DKMTQueryAdapterInfo(&query) < 0 || data.Temperature == 0) return std::nullopt;
+        return data.Temperature / 10.0;
+    }
+
+private:
+    D3DKMT_HANDLE handle_ = 0;
+};
+
+// The sensor service's CPU temperature (perf/cpu_sensor.hpp). Reading marks the block read, which keeps the service
+// running; when there is no fresh reading, the service is started (at most every ten seconds).
+class CpuSensor {
+public:
+    std::optional<double> celsius() {
+        namespace sensor = cpu_sensor;
+        const std::uint64_t now = GetTickCount64();
+        if (!block_) open();
+        if (block_ && block_->magic == sensor::kMagic) {
+            block_->read_ms = now;
+            if (now - block_->written_ms < sensor::kStaleMs && block_->celsius_x10 != INT32_MIN)
+                return block_->celsius_x10 / 10.0;
+        }
+        if (now - started_ms_ >= 10000u) {
+            started_ms_ = now;
+            start_service();
+        }
+        return std::nullopt;
+    }
+
+private:
+    void open() {
+        mapping_.reset(OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, cpu_sensor::kBlockName));
+        if (!mapping_) return;
+        block_.reset(static_cast<cpu_sensor::Block *>(
+            MapViewOfFile(mapping_.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(cpu_sensor::Block))));
+    }
+
+    static void start_service() {
+        const ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+        if (!manager) return;
+        if (const ServiceHandle service(OpenServiceW(manager.get(), cpu_sensor::kServiceName, SERVICE_START)); service)
+            StartServiceW(service.get(), 0, nullptr);
+    }
+
+    std::unique_ptr<void, CloseHandleDeleter> mapping_;
+    std::unique_ptr<cpu_sensor::Block, UnmapDeleter> block_; // declared after mapping_: unmapped first
+    std::uint64_t started_ms_ = 0;
+};
+
+// "luid_0x00000000_0x0000D1F0", as the GPU counters name an adapter.
+std::wstring luid_tag(std::uint64_t luid) {
+    wchar_t tag[40];
+    std::swprintf(tag, std::size(tag), L"luid_0x%08X_0x%08X", static_cast<unsigned>(luid >> 32u),
+                  static_cast<unsigned>(luid & 0xFFFFFFFFu));
+    return tag;
 }
 
 } // namespace
 
-#if defined(_WIN32)
-
 struct Sensors::Impl {
-    struct CloseQuery {
-        void operator()(PDH_HQUERY query) const noexcept { PdhCloseQuery(query); }
-    };
     std::unique_ptr<std::remove_pointer_t<PDH_HQUERY>, CloseQuery> query;
-    PDH_HCOUNTER gpu_engines = nullptr; // owned by `query`
+    // Owned by `query`: per "Processor Information" instance ("0,3"; "_Total") and per GPU engine and adapter.
+    PDH_HCOUNTER utility = nullptr, performance = nullptr, frequency = nullptr, engines = nullptr, dedicated = nullptr;
     std::vector<unsigned char> buffer;
+    std::uint64_t luid = 0;
+    std::unique_ptr<KmtAdapter> adapter;
+    std::unique_ptr<CpuSensor> cpu_sensor; // while the kernel driver metrics are on
 
     Impl() {
         PDH_HQUERY raw = nullptr;
         if (PdhOpenQueryW(nullptr, 0, &raw) != ERROR_SUCCESS) return;
         query.reset(raw);
-        // Every engine of every GPU this process uses ("pid_1234_luid_..._eng_0_engtype_3D").
-        const std::wstring path = L"\\GPU Engine(pid_" + std::to_wstring(GetCurrentProcessId()) + L"_*)\\Utilization Percentage";
-        if (PdhAddEnglishCounterW(query.get(), path.c_str(), 0, &gpu_engines) != ERROR_SUCCESS) {
-            query.reset();
-            return;
-        }
-        PdhCollectQueryData(query.get()); // a rate: the first value comes from the second collection
+        const auto add = [&](const wchar_t *path, PDH_HCOUNTER &counter) {
+            if (PdhAddEnglishCounterW(query.get(), path, 0, &counter) != ERROR_SUCCESS) counter = nullptr;
+        };
+        add(L"\\Processor Information(*)\\% Processor Utility", utility);
+        add(L"\\Processor Information(*)\\% Processor Performance", performance);
+        add(L"\\Processor Information(*)\\Processor Frequency", frequency);
+        add(L"\\GPU Engine(*)\\Utilization Percentage", engines);
+        add(L"\\GPU Adapter Memory(*)\\Dedicated Usage", dedicated);
+        PdhCollectQueryData(query.get()); // rates: the first values come from the second collection
     }
 
-    // Task Manager's measure: the busiest engine, not the sum of overlapping ones.
-    std::optional<double> gpu_busy() {
-        if (!query || PdhCollectQueryData(query.get()) != ERROR_SUCCESS) return std::nullopt;
+    // Every instance's value (uncapped: utility and performance pass 100% while boosting).
+    std::vector<std::pair<std::wstring, double>> values(PDH_HCOUNTER counter) {
+        std::vector<std::pair<std::wstring, double>> out;
+        if (counter == nullptr) return out;
+        constexpr DWORD kFormat = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
         DWORD bytes = 0, count = 0;
-        if (PdhGetFormattedCounterArrayW(gpu_engines, PDH_FMT_DOUBLE, &bytes, &count, nullptr) != PDH_MORE_DATA) return std::nullopt;
+        if (PdhGetFormattedCounterArrayW(counter, kFormat, &bytes, &count, nullptr) != static_cast<PDH_STATUS>(PDH_MORE_DATA)) return out;
         buffer.resize(bytes);
         auto *items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W *>(buffer.data());
-        if (PdhGetFormattedCounterArrayW(gpu_engines, PDH_FMT_DOUBLE, &bytes, &count, items) != ERROR_SUCCESS) return std::nullopt;
-        double busiest = 0.0;
+        if (PdhGetFormattedCounterArrayW(counter, kFormat, &bytes, &count, items) != ERROR_SUCCESS) return out;
         for (DWORD i = 0; i < count; ++i) {
-            if (items[i].FmtValue.CStatus == ERROR_SUCCESS) busiest = std::max(busiest, items[i].FmtValue.doubleValue);
+            if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA)
+                out.emplace_back(items[i].szName, items[i].FmtValue.doubleValue);
         }
-        return std::clamp(busiest, 0.0, 100.0);
+        return out;
+    }
+
+    void read_cpu(SystemReadings &r) {
+        std::map<std::wstring, double> mhz;
+        for (const auto &[name, base] : values(frequency)) mhz[name] = base;
+        for (const auto &[name, percent] : values(performance))
+            if (auto it = mhz.find(name); it != mhz.end()) it->second *= percent / 100.0;
+        double clock_sum = 0.0;
+        int clocks = 0;
+        for (const auto &[name, value] : mhz) {
+            if (name.find(L"_Total") != std::wstring::npos || value <= 0.0) continue;
+            clock_sum += value;
+            ++clocks;
+            r.cpu_peak_ghz = std::max(r.cpu_peak_ghz.value_or(0.0), value / 1000.0);
+        }
+        if (clocks > 0) r.cpu_ghz = clock_sum / clocks / 1000.0;
+        for (const auto &[name, percent] : values(utility)) {
+            if (name == L"_Total") {
+                r.cpu_percent = percent;
+            } else if (name.find(L"_Total") == std::wstring::npos) {
+                r.cpu_peak_percent = std::max(r.cpu_peak_percent.value_or(0.0), percent);
+            }
+        }
+    }
+
+    // Task Manager's GPU use: each engine summed over the processes, the busiest engine of the adapter.
+    void read_gpu(SystemReadings &r) {
+        const std::wstring tag = luid != 0 ? luid_tag(luid) : L"";
+        std::map<std::wstring, double> engine;
+        for (const auto &[name, percent] : values(engines)) {
+            const auto at = name.find(L"luid_");
+            if (at == std::wstring::npos || (!tag.empty() && name.compare(at, tag.size(), tag) != 0)) continue;
+            engine[name.substr(at)] += percent;
+        }
+        for (const auto &[name, percent] : engine) r.gpu_percent = std::clamp(std::max(r.gpu_percent.value_or(0.0), percent), 0.0, 100.0);
+        if (!tag.empty()) {
+            for (const auto &[name, bytes] : values(dedicated))
+                if (name.starts_with(tag)) r.vram_used = r.vram_used.value_or(0u) + static_cast<std::uint64_t>(bytes);
+            if (!adapter) adapter = std::make_unique<KmtAdapter>(luid);
+            r.gpu_celsius = adapter->celsius();
+        }
     }
 };
 
 Sensors::Sensors() : impl_(std::make_unique<Impl>()) {}
 Sensors::~Sensors() = default;
 
-SensorReadings Sensors::read() {
-    SensorReadings r;
-    r.gpu_busy_percent = impl_->gpu_busy();
+SystemReadings Sensors::read(std::uint64_t adapter_luid, bool kernel_metrics) {
+    Impl &s = *impl_;
+    SystemReadings r;
+    if (!kernel_metrics) s.cpu_sensor.reset();
+    else if (!s.cpu_sensor) s.cpu_sensor = std::make_unique<CpuSensor>();
+    if (s.cpu_sensor) r.cpu_celsius = s.cpu_sensor->celsius();
+    if (adapter_luid != s.luid) {
+        s.luid = adapter_luid;
+        s.adapter.reset();
+    }
+    if (s.query && PdhCollectQueryData(s.query.get()) == ERROR_SUCCESS) {
+        s.read_cpu(r);
+        s.read_gpu(r);
+    }
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof memory;
+    if (GlobalMemoryStatusEx(&memory)) {
+        r.ram_total = memory.ullTotalPhys;
+        r.ram_used = memory.ullTotalPhys - memory.ullAvailPhys;
+    }
     return r;
 }
 
@@ -101,22 +264,28 @@ std::optional<double> read_number(const fs::path &path) {
     }
 }
 
-// The first hwmon directory under `device` ("/sys/class/drm/renderD128/device/hwmon/hwmon7").
-fs::path first_hwmon(const fs::path &device) {
-    std::error_code ec;
-    for (const auto &entry : fs::directory_iterator(device / "hwmon", ec)) return entry.path();
-    return {};
+std::int64_t steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct CpuTimes {
+    std::uint64_t busy = 0, total = 0;
+};
+
+double busy_percent(const CpuTimes &now, const CpuTimes &before) {
+    const std::uint64_t total = now.total - before.total;
+    return total == 0 ? 0.0 : 100.0 * static_cast<double>(now.busy - before.busy) / static_cast<double>(total);
 }
 
 } // namespace
 
 struct Sensors::Impl {
+    CpuTimes last_all;
+    std::vector<std::pair<int, CpuTimes>> last_cores; // (cpuN, times)
+    fs::path cpu_hwmon;
+    fs::path gpu_device; // /sys/class/drm/renderD128/device
     std::int64_t last_wall_ns = 0;
     std::map<std::string, double> last_engine_ns; // DRM engine -> busy ns of this process's clients
-    fs::path gpu_hwmon, cpu_hwmon;
-    fs::path rapl;
-    std::optional<double> last_energy_uj;
-    double rapl_range_uj = 0.0;
 
     Impl() {
         std::error_code ec;
@@ -127,25 +296,71 @@ struct Sensors::Impl {
                 break;
             }
         }
-        // Readable only where the system allows it (root-only on current kernels).
-        const fs::path package = "/sys/class/powercap/intel-rapl:0";
-        if (read_number(package / "energy_uj")) {
-            rapl = package;
-            rapl_range_uj = read_number(package / "max_energy_range_uj").value_or(0.0);
+    }
+
+    void read_cpu(SystemReadings &r) {
+        std::ifstream stat("/proc/stat");
+        std::string line;
+        std::vector<std::pair<int, CpuTimes>> cores;
+        CpuTimes all;
+        while (std::getline(stat, line) && line.starts_with("cpu")) {
+            std::istringstream in(line);
+            std::string name;
+            std::uint64_t user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+            in >> name >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal;
+            const std::uint64_t busy = user + nice + system + irq + softirq + steal;
+            const CpuTimes times{busy, busy + idle + iowait};
+            if (name == "cpu") all = times;
+            else cores.emplace_back(std::atoi(name.c_str() + 3), times);
         }
+        if (last_all.total != 0 && all.total > last_all.total && cores.size() == last_cores.size()) {
+            r.cpu_percent = busy_percent(all, last_all);
+            for (std::size_t i = 0; i < cores.size(); ++i) {
+                const double percent = busy_percent(cores[i].second, last_cores[i].second);
+                r.cpu_peak_percent = std::max(r.cpu_peak_percent.value_or(0.0), percent);
+            }
+        }
+        last_all = all;
+        double khz_sum = 0.0;
+        int clocks = 0;
+        for (const auto &[cpu, times] : cores) {
+            const auto khz = read_number("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/scaling_cur_freq");
+            if (!khz || *khz <= 0.0) continue;
+            khz_sum += *khz;
+            ++clocks;
+            r.cpu_peak_ghz = std::max(r.cpu_peak_ghz.value_or(0.0), *khz / 1e6);
+        }
+        if (clocks > 0) r.cpu_ghz = khz_sum / clocks / 1e6;
+        last_cores = std::move(cores);
+        if (!cpu_hwmon.empty())
+            if (const auto mc = read_number(cpu_hwmon / "temp1_input")) r.cpu_celsius = *mc / 1000.0;
+    }
+
+    static void read_memory(SystemReadings &r) {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string key;
+        std::uint64_t kb = 0, total = 0, available = 0;
+        while (meminfo >> key >> kb) {
+            if (key == "MemTotal:") total = kb;
+            else if (key == "MemAvailable:") available = kb;
+            meminfo.ignore(64, '\n');
+        }
+        if (total == 0) return;
+        r.ram_total = total * 1024u;
+        r.ram_used = (total - std::min(total, available)) * 1024u;
     }
 
     // This process's GPU clients: their busy time per engine, deduplicated by drm-client-id (several file descriptors
-    // can share one client). Also finds the GPU's hwmon from the first render node.
-    std::optional<double> gpu_busy(std::int64_t now_ns) {
+    // can share one client); the busiest engine. Also finds the GPU from the first render node.
+    std::optional<double> fdinfo_busy(std::int64_t now_ns) {
         std::map<std::string, double> engine_ns, capacity;
         std::set<std::string> clients;
         std::error_code ec;
         for (const auto &entry : fs::directory_iterator("/proc/self/fd", ec)) {
             const fs::path target = fs::read_symlink(entry.path(), ec);
             if (ec || !target.string().starts_with("/dev/dri/")) continue;
-            if (gpu_hwmon.empty() && target.filename().string().starts_with("renderD"))
-                gpu_hwmon = first_hwmon(fs::path("/sys/class/drm") / target.filename() / "device");
+            if (gpu_device.empty() && target.filename().string().starts_with("renderD"))
+                gpu_device = fs::path("/sys/class/drm") / target.filename() / "device";
             std::ifstream info(fs::path("/proc/self/fdinfo") / entry.path().filename());
             std::string line, client;
             std::map<std::string, double> engines;
@@ -169,56 +384,38 @@ struct Sensors::Impl {
             busiest = std::max(busiest.value_or(0.0), (ns - last->second) / (wall_ns * engines) * 100.0);
         }
         last_engine_ns = std::move(engine_ns);
+        last_wall_ns = now_ns;
         if (busiest) busiest = std::clamp(*busiest, 0.0, 100.0);
         return busiest;
     }
 
-    std::optional<double> cpu_watts(std::int64_t now_ns) {
-        if (rapl.empty()) return std::nullopt;
-        const auto energy = read_number(rapl / "energy_uj");
-        std::optional<double> watts;
-        if (energy && last_energy_uj && now_ns > last_wall_ns && last_wall_ns != 0) {
-            double used = *energy - *last_energy_uj;
-            if (used < 0.0) used += rapl_range_uj; // the counter wrapped
-            watts = used / (static_cast<double>(now_ns - last_wall_ns) / 1000.0);
-        }
-        last_energy_uj = energy;
-        return watts;
-    }
-
-    static std::optional<double> battery_watts() {
+    void read_gpu(SystemReadings &r) {
+        // The whole GPU where the driver reports it (amdgpu), else this process's share.
+        const auto own = fdinfo_busy(steady_now_ns());
+        if (gpu_device.empty()) return;
+        r.gpu_percent = read_number(gpu_device / "gpu_busy_percent");
+        if (!r.gpu_percent) r.gpu_percent = own;
         std::error_code ec;
-        for (const auto &entry : fs::directory_iterator("/sys/class/power_supply", ec)) {
-            const fs::path p = entry.path();
-            if (read_line(p / "type") != "Battery" || read_line(p / "status") != "Discharging") continue;
-            if (const auto uw = read_number(p / "power_now")) return *uw / 1e6;
-            const auto ua = read_number(p / "current_now"), uv = read_number(p / "voltage_now");
-            if (ua && uv) return *ua * *uv / 1e12;
+        for (const auto &hwmon : fs::directory_iterator(gpu_device / "hwmon", ec)) {
+            if (const auto mc = read_number(hwmon.path() / "temp1_input")) r.gpu_celsius = *mc / 1000.0;
+            break;
         }
-        return std::nullopt;
+        const auto used = read_number(gpu_device / "mem_info_vram_used"), total = read_number(gpu_device / "mem_info_vram_total");
+        if (used && total && *total > 0.0) {
+            r.vram_used = static_cast<std::uint64_t>(*used);
+            r.vram_total = static_cast<std::uint64_t>(*total);
+        }
     }
 };
 
 Sensors::Sensors() : impl_(std::make_unique<Impl>()) {}
 Sensors::~Sensors() = default;
 
-SensorReadings Sensors::read() {
-    Impl &s = *impl_;
-    const std::int64_t now_ns = steady_now_ns();
-    SensorReadings r;
-    r.gpu_busy_percent = s.gpu_busy(now_ns);
-    r.cpu_watts = s.cpu_watts(now_ns);
-    s.last_wall_ns = now_ns;
-    if (!s.gpu_hwmon.empty()) {
-        auto uw = read_number(s.gpu_hwmon / "power1_average");
-        if (!uw) uw = read_number(s.gpu_hwmon / "power1_input");
-        if (uw) r.gpu_watts = *uw / 1e6;
-        if (const auto mc = read_number(s.gpu_hwmon / "temp1_input")) r.gpu_celsius = *mc / 1000.0;
-    }
-    if (!s.cpu_hwmon.empty()) {
-        if (const auto mc = read_number(s.cpu_hwmon / "temp1_input")) r.cpu_celsius = *mc / 1000.0;
-    }
-    r.battery_watts = Impl::battery_watts();
+SystemReadings Sensors::read(std::uint64_t, bool) {
+    SystemReadings r;
+    impl_->read_cpu(r);
+    Impl::read_memory(r);
+    impl_->read_gpu(r);
     return r;
 }
 

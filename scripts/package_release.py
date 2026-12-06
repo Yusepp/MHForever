@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble a release archive from binaries built elsewhere.
 
-  package_release.py --launcher <MHForever[.exe]> --game <mhfu[.exe]> --fonts <fonts dir>
+  package_release.py --launcher <MHForever[.exe]> --game <mhfu[.exe]> --fonts <fonts dir> [--fonts <dir>...]
                      [--ffmpeg-dlls <dir>] [--fsr-plugins <build>/plugins/fsr] [--platform windows|linux] [--version <version>] [--out <dir>]
 
 The version defaults to the one in `project(MHForever VERSION ...)` (CMakeLists.txt), so archives, the launcher and the
@@ -12,8 +12,9 @@ it also carries FFmpeg's DLLs (--ffmpeg-dlls, the folder CMake copies them to), 
 folder and a clean PC has none. It carries tools/install-helixsr.sh (Linux) or tools/install-helixsr.ps1 (Windows),
 with which the launcher fetches HelixSR's FSR4 on the player's PC: HelixSR itself is never in the archive. With
 --fsr-plugins it carries plugins/fsr: on Linux, the bridge built from third_party/ffx_vk_linux (Windows loads HelixSR's
-DLL itself). It never contains game data: the script refuses disc images, executables other than the two programs, and
-anything it does not know.
+DLL itself). With --sensor-service (Windows) it carries mhf-sensors.exe, the service the launcher installs with the PawnIO
+driver when the player turns the CPU temperature on; PawnIO itself is never in the archive. It never contains game data:
+the script refuses disc images, executables other than our programs, and anything it does not know.
 
 Windows produces MHForever-<version>-windows-x64.zip; Linux produces MHForever-<version>-linux-x64.tar.gz.
 """
@@ -95,10 +96,13 @@ def project_version() -> str:
 
 def check_inputs(args, launcher_name: str, game_name: str) -> dict[str, pathlib.Path] | None:
     files: dict[str, pathlib.Path] = {launcher_name: args.launcher, game_name: args.game}
-    if not args.fonts.is_dir():
-        print(f"error: {args.fonts} is not a folder", file=sys.stderr)
-        return None
-    for font in sorted(args.fonts.iterdir()):
+    fonts: list[pathlib.Path] = []
+    for folder in args.fonts:
+        if not folder.is_dir():
+            print(f"error: {folder} is not a folder", file=sys.stderr)
+            return None
+        fonts += sorted(folder.iterdir())
+    for font in fonts:
         if font.is_dir() and font.name == "hd-text":  # the HD text, a texture pack drawn with the game's font
             for image in sorted(font.iterdir()):
                 if image.suffix.lower() in {".png", ".ini"}:
@@ -220,7 +224,11 @@ def main() -> int:
     ap.add_argument("--launcher-cli", type=pathlib.Path, default=None,
                     help="the launcher without a window (MHForever-cli[.exe]): installs and starts the game where the "
                          "launcher's window cannot start (no WebKitGTK, as on the Steam Deck's SteamOS)")
-    ap.add_argument("--fonts", required=True, type=pathlib.Path)
+    ap.add_argument("--sensor-service", type=pathlib.Path, default=None,
+                    help="Windows: the sensor service (mhf-sensors.exe) the launcher installs, with PawnIO, when the "
+                         "player turns the CPU temperature on")
+    ap.add_argument("--fonts", required=True, type=pathlib.Path, action="append",
+                    help="a folder of fonts (repeatable)")
     ap.add_argument("--ffmpeg-dlls", type=pathlib.Path, default=None,
                     help="Windows: the folder holding FFmpeg's DLLs (CMake copies them to <build>/bin)")
     ap.add_argument("--fsr-plugins", type=pathlib.Path, default=None,
@@ -269,6 +277,14 @@ def main() -> int:
             return 2
         files[name] = args.launcher_cli
         programs.add(name)
+
+    if args.sensor_service is not None:
+        if args.platform != "windows" or not args.sensor_service.is_file():
+            print(f"error: --sensor-service needs Windows and an existing mhf-sensors.exe: {args.sensor_service}",
+                  file=sys.stderr)
+            return 2
+        files["mhf-sensors.exe"] = args.sensor_service
+        programs.add("mhf-sensors.exe")
 
     readme = (ROOT / readme_name).read_text(encoding="utf-8").replace("@VERSION@", args.version)
     folder = f"MHForever-{args.version}"

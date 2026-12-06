@@ -29,11 +29,17 @@ inline constexpr Color kPanelBottom{0.055f, 0.063f, 0.082f};
 inline constexpr Color kWhite{1.0f, 1.0f, 1.0f};
 inline constexpr Color kBlack{0.0f, 0.0f, 0.0f};
 
+// The font files a Painter draws with: regular text, and bold text (none: the regular font drawn twice).
+struct FontFaces {
+    std::string regular = "LiberationSans-Regular.ttf";
+    std::string bold;
+};
+
 class Painter {
 public:
-    // `font_directory` holds LiberationSans-Regular.ttf, and NotoSansJP-Regular.otf for the characters it lacks
-    // (Japanese save titles).
-    explicit Painter(const std::filesystem::path &font_directory);
+    // `font_directory` holds the faces' files and LiberationSans-Regular.ttf and NotoSansJP-Regular.otf, for the
+    // characters the faces lack (arrows, Japanese save titles).
+    explicit Painter(const std::filesystem::path &font_directory, const FontFaces &faces = {});
     ~Painter();
     Painter(const Painter &) = delete;
     Painter &operator=(const Painter &) = delete;
@@ -74,23 +80,27 @@ private:
         float advance;
         std::vector<unsigned char> bitmap;
     };
-    // The font, glyph and scale that draw `cp` at `pixel_size`: the main font, else the Japanese one, else '?'.
+    struct Face {
+        std::vector<unsigned char> data;
+        std::unique_ptr<stbtt_fontinfo> info; // null when the file is missing or unreadable
+        static Face load(const std::filesystem::path &file);
+    };
+    // The font, glyph and scale that draw `cp` at `pixel_size`: the face, else Liberation Sans, else the Japanese
+    // font, else '?'.
     struct Source {
         const stbtt_fontinfo *font;
         int index;
         float scale;
     };
-    [[nodiscard]] Source source(std::uint32_t cp, float pixel_size) const;
-    const Glyph &glyph(std::uint32_t cp, float pixel_size, float subx);
-    [[nodiscard]] float advance(std::uint32_t cp, float pixel_size) const;
+    [[nodiscard]] Source source(std::uint32_t cp, float pixel_size, bool bold) const;
+    const Glyph &glyph(std::uint32_t cp, float pixel_size, float subx, bool bold);
+    [[nodiscard]] float advance(std::uint32_t cp, float pixel_size, bool bold) const;
+    [[nodiscard]] bool faux_bold(bool bold) const { return bold && !bold_.info; }
     void blend(int x, int y, Color c, float a);
 
-    std::vector<unsigned char> font_data_;
-    std::unique_ptr<stbtt_fontinfo> font_;
+    Face regular_, bold_, fallback_, japanese_;
     bool font_ok_ = false;
-    std::vector<unsigned char> japanese_data_;
-    std::unique_ptr<stbtt_fontinfo> japanese_; // null when the file is missing
-    std::unordered_map<std::uint64_t, Glyph> glyphs_; // packed (codepoint, pixel size * 4, subpixel quarter)
+    std::unordered_map<std::uint64_t, Glyph> glyphs_; // packed (codepoint, bold, pixel size * 4, subpixel quarter)
 
     std::vector<std::uint32_t> *px_ = nullptr;
     int width_ = 0, height_ = 0;

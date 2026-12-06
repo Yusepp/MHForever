@@ -1,5 +1,7 @@
 #include "launcher.hpp"
 
+#include "cpu_sensor.hpp"
+
 #include "fdx_config.hpp"
 #include "fuc_config.hpp"
 #include "hash.hpp"
@@ -835,6 +837,13 @@ Json Launcher::state() {
         h["installable"] = !helixsr_script().empty();
         s["helixsr"] = h;
     }
+    {
+        // Windows' CPU temperature (cpu_sensor.hpp): whether this system needs the sensor service, and whether it is in.
+        Json c;
+        c["needed"] = cpu_sensor::needed();
+        c["installed"] = cpu_sensor::installed();
+        s["cpuSensor"] = c;
+    }
     Json games(Json::Array{});
     for (const auto &g : data_["games"].as_array()) {
         const CatalogEntry *e = entry_for(g["discId"].as_string());
@@ -896,7 +905,8 @@ void Launcher::import_game_controls() {
                                                                     "mouseCamera", "mouseCameraSpeed", "packMipmaps", "anisotropy",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality", "aaMode", "enhancedLighting",
                                                                     "frameGen", "fps",
-                                                                    "perfOverlay", "perfOverlayLayout", "perfOverlayPosition", "perfOverlaySize",
+                                                                    "perfOverlay", "perfOverlayLevel", "perfOverlayKernelMetrics",
+                                                                    "perfOverlaySize", "perfOverlaySaturation", "perfOverlayOpacity",
                                                                     "upscaler", "fsrQuality",
                                                                     "shadowDarkness", "widescreen"};
                 const std::string setting = name == "horn-songs" ? "hornSongs" : name == "hud-size" ? "hudSize" : name.substr(7);
@@ -1394,12 +1404,18 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--frame-gen");
         plan.args.push_back(num("frameGen"));
     }
-    for (const auto &[key, arg] : {std::pair{"perfOverlay", "--perf-overlay"}, std::pair{"perfOverlayLayout", "--perf-overlay-layout"},
-                                   std::pair{"perfOverlayPosition", "--perf-overlay-position"},
-                                   std::pair{"perfOverlaySize", "--perf-overlay-size"}}) {
-        if (!s[key].is_number()) continue;
-        plan.args.push_back(arg);
-        plan.args.push_back(num(key));
+    for (const auto &[key, arg] : {std::pair{"perfOverlay", "--perf-overlay"}, std::pair{"perfOverlayLevel", "--perf-overlay-level"},
+                                   std::pair{"perfOverlayKernelMetrics", "--perf-overlay-kernel-metrics"},
+                                   std::pair{"perfOverlaySize", "--perf-overlay-size"},
+                                   std::pair{"perfOverlaySaturation", "--perf-overlay-saturation"},
+                                   std::pair{"perfOverlayOpacity", "--perf-overlay-opacity"}}) {
+        if (s[key].is_bool()) {
+            plan.args.push_back(arg);
+            plan.args.push_back(s[key].as_bool() ? "1" : "0");
+        } else if (s[key].is_number()) {
+            plan.args.push_back(arg);
+            plan.args.push_back(num(key));
+        }
     }
     // Always sent, so the game cannot fall back to defaults that differ from what the launcher shows.
     plan.args.push_back("--keymap");

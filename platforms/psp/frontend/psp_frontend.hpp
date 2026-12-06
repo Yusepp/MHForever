@@ -30,6 +30,16 @@ enum class GraphicsBackend { Vulkan, Software };
     return std::nullopt;
 }
 
+// The performance overlay, with Steam's in-game monitor's settings.
+struct PerfOverlaySettings {
+    int corner = 0; // 0 off; 1 top-left, 2 top-center, 3 top-right, 4 bottom-right, 5 bottom-center, 6 bottom-left
+    int level = 0;  // FPS Single Value, FPS Details, FPS Details CPU & GPU Utilization, FPS CPU GPU & RAM Full Details
+    bool kernel_metrics = false; // Windows: CPU temperature through the sensor service the launcher installs
+    int size = 100;       // text size scaling, 20..140 percent
+    int saturation = 100; // text contrast/saturation, 0..100
+    int opacity = 100;    // background opacity, 0..100
+};
+
 class Frontend {
 public:
     Frontend();
@@ -90,9 +100,8 @@ public:
     void set_vulkan_effects_mask(std::uint32_t mask);
     void set_upscaler(int mode, int quality); // mode: LiveSettings::upscaler_mode
     void set_frame_gen(int mode); // 0 = Off, 2..4 = x2..x4
-    // The performance overlay: level 0..3 (Off, FPS only, Medium, Full), a row instead of a column, position 0..5 (top
-    // left, top centre, top right, then bottom), size 75..150 percent. The Display tab changes them while playing.
-    void set_perf_overlay(int level, bool horizontal, int position, int size);
+    // The performance overlay as the launcher keeps it; the Display tab changes it while playing.
+    void set_perf_overlay(const PerfOverlaySettings &settings);
     void set_aa_mode(int mode);
     // Publishes game-semantic world-space dynamic lights (e.g., elemental hit flashes, monster auras)
     // for the Vulkan renderer; safe to call from the host poll thread.

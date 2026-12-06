@@ -199,15 +199,13 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
         vkCmdDraw(cmd, 3, 1, 0, 0);
     }
 
-    // The performance overlay's panel, pixel for pixel in a corner or at the middle of an edge.
+    // The performance overlay's bar, pixel for pixel against a corner or the middle of the top or bottom edge.
     if (perf_visible_ && perf_tex_.bindless_slot != 0) {
         const auto pw = static_cast<float>(perf_tex_.width), ph = static_cast<float>(perf_tex_.height);
-        const int position = live_->perf.position.load(std::memory_order_relaxed);
-        const float margin = std::round(win_h * 0.012f);
-        const float px = std::max(0.0f, position % 3 == 0 ? margin
-                                        : position % 3 == 1 ? std::round((win_w - pw) * 0.5f)
-                                                            : win_w - pw - margin);
-        const float py = std::max(0.0f, position < 3 ? margin : win_h - ph - margin);
+        const int corner = live_->perf.corner.load(std::memory_order_relaxed); // 1..3 along the top, 4..6 back along the bottom
+        const int column = corner <= 3 ? corner - 1 : 6 - corner;
+        const float px = std::max(0.0f, column == 0 ? 0.0f : column == 1 ? std::round((win_w - pw) * 0.5f) : win_w - pw);
+        const float py = std::max(0.0f, corner <= 3 ? 0.0f : win_h - ph);
         const VkViewport pvp{px, py, pw, ph, 0.0f, 1.0f};
         const VkRect2D psc{{static_cast<std::int32_t>(px), static_cast<std::int32_t>(py)},
                            {static_cast<std::uint32_t>(std::min(pw, win_w - px)),
@@ -409,34 +407,26 @@ bool VkBackend::may_queue_native_present_early() const noexcept {
            submitted_image_ && submitted_image_->source.kind == SampleKind::NativeCamera;
 }
 
-// The performance overlay: every present, by kind; once a second, what only the backend measures.
+// The performance overlay: each present of a real or a generated frame (repeats are neither); once a second, the
+// device-local memory in use, for systems that report none of their own.
 void VkBackend::record_perf_present(SampleKind kind, std::chrono::steady_clock::time_point at) {
     auto &perf = live_->perf;
-    if (!perf.on.load(std::memory_order_relaxed)) return;
-    const auto frame = kind == SampleKind::Interpolated                          ? perf::FrameKind::Generated
-                       : kind == SampleKind::Repeat || kind == SampleKind::Overlay ? perf::FrameKind::Repeated
-                                                                                  : perf::FrameKind::Real;
-    perf.frames.push({steady_ns(at), frame});
+    if (!perf.on.load(std::memory_order_relaxed) || kind == SampleKind::Repeat || kind == SampleKind::Overlay) return;
+    perf.frames.push({steady_ns(at), kind == SampleKind::Interpolated ? perf::FrameKind::Generated : perf::FrameKind::Real});
     if (at - perf_published_ < std::chrono::seconds(1)) return;
     perf_published_ = at;
-    perf.latency_us.store(native_display_latency_ns_ > 0 ? static_cast<int>(native_display_latency_ns_ / 1000) : -1,
-                          std::memory_order_relaxed);
-    perf.refresh_us.store(static_cast<int>(native_refresh_ns_ / 1000), std::memory_order_relaxed);
-    perf.output_pixels.store(PerfOverlay::pack(swapchain_.extent.width, swapchain_.extent.height),
-                             std::memory_order_relaxed);
-    if (!ctx_.caps.memory_budget) return;
     VmaBudget heaps[VK_MAX_MEMORY_HEAPS]{};
     vmaGetHeapBudgets(ctx_.allocator, heaps);
     VkPhysicalDeviceMemoryProperties memory{};
     vkGetPhysicalDeviceMemoryProperties(ctx_.physical_device, &memory);
-    std::uint64_t used = 0, budget = 0;
+    std::uint64_t used = 0, total = 0;
     for (std::uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
         if ((memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0u) continue;
         used += heaps[i].usage;
-        budget += heaps[i].budget;
+        total += memory.memoryHeaps[i].size;
     }
     perf.vram_used.store(used, std::memory_order_relaxed);
-    perf.vram_budget.store(budget, std::memory_order_relaxed);
+    perf.vram_total.store(total, std::memory_order_relaxed);
 }
 
 void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {

@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { motion } from 'motion/react';
-import { api, regionTag, selectedGame, type SaveImportResult, type SaveScan, type Settings, type State, type UpdateInfo } from './bridge';
+import { api, onEvent, regionTag, selectedGame, type SaveImportResult, type SaveScan, type Settings, type State, type UpdateInfo } from './bridge';
 import { CopyIcon } from './icons';
 import { FdxOptions } from './FdxOptions';
 import { FucOptions } from './FucOptions';
 import { OnlineSettings } from './OnlineSettings';
 import { TexturePackSection } from './TexturePack';
 import { HelixSrInstall, shownUpscaler, upscalerHelp, upscalers } from './Upscaling';
-import { anisotropyLevels, frameGenModes, frameRates, hudSizes, perfLevels, perfPositions, perfSizes, resolutions, songPlaces } from './format';
+import { anisotropyLevels, frameGenModes, frameRates, hudSizes, perfCorners, perfLevelHelp, perfLevels, resolutions, songPlaces } from './format';
 import { setNavigationPaused } from './gamepad';
 import { keyGroups, keyLabel, reservedKeys } from './keys';
 import { anySourcePressed, assignSource, padGroups, padLabel, pressedSource, stickChoices } from './pad';
@@ -561,7 +561,7 @@ export function SettingsPage({ state, onChange, onPseudonym, onCopyCode, friendC
   );
 }
 
-type GameSettingsTab = 'display' | 'graphics' | 'gameplay' | 'controls' | 'audio' | 'copy';
+type GameSettingsTab = 'display' | 'graphics' | 'perf' | 'gameplay' | 'controls' | 'audio' | 'copy';
 type GraphicsPreset = 'original' | 'medium' | 'high' | 'ultra' | 'custom';
 
 type VkEffectKey =
@@ -671,6 +671,68 @@ const presetDescriptions: Record<GraphicsPreset, string> = {
   custom: 'Custom mix of anti-aliasing and Vulkan rendering features.',
 };
 
+// Steam's "kernel driver based metrics": Windows reads the CPU temperature only through a kernel driver, so turning it on
+// asks first, then installs PawnIO and MHForever's sensor service (Windows asks for administrator rights). Saying no
+// installs nothing and leaves it off; turning it off offers to remove them.
+function KernelMetrics({ s, state, onChange, onState, say }: {
+  s: Settings; state: State; onChange: (patch: Partial<Settings>) => void; onState: (s: State) => void; say: (text: string) => void;
+}) {
+  const [asking, setAsking] = useState<'install' | 'uninstall' | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => onEvent((e) => {
+    if (e.type === 'cpuSensorProgress') setBusy(e.text);
+    else if (e.type === 'cpuSensorDone') {
+      setBusy(null);
+      if (e.mode === 'install') { onChange({ perfOverlayKernelMetrics: true }); say('CPU temperature sensor installed'); }
+      else say('Sensor service and PawnIO removed');
+    } else if (e.type === 'cpuSensorFailed') {
+      setBusy(null);
+      if (e.message !== 'Cancelled.') say(e.message);
+    }
+  }), [onChange, say]);
+  if (!state.cpuSensor?.needed) return null;
+  const on = !!s.perfOverlayKernelMetrics;
+  const installed = !!state.cpuSensor.installed;
+  const run = (mode: 'install' | 'uninstall') => {
+    setAsking(null);
+    api.mhf_cpuSensor(mode).then((r) => { onState(r.state); if (r.error) say(r.error); else setBusy('Starting'); });
+  };
+  const label = 'Enable kernel driver based metrics (CPU Temperature)';
+  return (
+    <>
+      <ToggleRow label={label} help={installed ? 'Through the PawnIO driver and MHForever\'s sensor service.' : 'Windows shows the CPU temperature only through a kernel driver.'}
+        on={on} onToggle={() => {
+          if (busy) return;
+          if (on) { onChange({ perfOverlayKernelMetrics: false }); if (installed) setAsking('uninstall'); }
+          else if (installed) onChange({ perfOverlayKernelMetrics: true });
+          else setAsking('install');
+        }} />
+      {(asking || busy) && (
+        <div className="srow" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
+          <div className="slabel">
+            {busy && <><b>{busy}…</b><span className="prose">Windows may ask for administrator rights.</span></>}
+            {asking === 'install' && <>
+              <b>Install the PawnIO driver?</b>
+              <span className="prose">MHForever downloads PawnIO (open-source and signed, also used by LibreHardwareMonitor) and installs it with a small service that shares only the CPU temperature. Windows asks for administrator rights once.</span>
+              <span className="path">https://pawnio.eu</span>
+            </>}
+            {asking === 'uninstall' && <>
+              <b>Remove the sensor service too?</b>
+              <span className="prose">Removes MHForever's sensor service, and PawnIO if MHForever installed it. Keep them to turn this back on without asking.</span>
+            </>}
+          </div>
+          {asking && (
+            <div className="row-actions">
+              <button className="ghost mid" onClick={() => run(asking)}>{asking === 'install' ? 'Yes, install' : 'Remove'}</button>
+              <button className="ghost mid" onClick={() => setAsking(null)}>{asking === 'install' ? 'No' : 'Keep them'}</button>
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, onLocateExecutable, onState, say }: Omit<Props, 'onPseudonym' | 'onCopyCode'> & {
   onState: (s: State) => void;
   say: (text: string) => void;
@@ -702,6 +764,7 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
   const tabs: { id: GameSettingsTab; label: string }[] = [
     { id: 'display', label: 'Display' },
     { id: 'graphics', label: 'Graphics' },
+    { id: 'perf', label: 'Perf. Monitor' },
     { id: 'gameplay', label: 'Gameplay' },
     { id: 'controls', label: 'Controls' },
     { id: 'audio', label: 'Audio' },
@@ -789,47 +852,6 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               on={s.fullscreen} onToggle={() => onChange({ fullscreen: !s.fullscreen })} />
             {enhanced && <ToggleRow label="Widescreen" help="Fills wide windows and screens with a wider view."
               on={!!s.widescreen} onToggle={() => onChange({ widescreen: !s.widescreen })} />}
-            <div className="srow">
-              <div className="slabel">
-                <b>Performance overlay</b>
-                <span>Frame rates, frame times and hardware use, shown while playing (not over the in-game menu).</span>
-              </div>
-              <Segmented
-                label="Performance overlay"
-                value={s.perfOverlay ?? 0}
-                options={perfLevels.map((label, value) => ({ value, label }))}
-                onSelect={(perfOverlay) => onChange({ perfOverlay })}
-              />
-            </div>
-            {(s.perfOverlay ?? 0) > 0 && <>
-              <div className="srow">
-                <div className="slabel"><b>Overlay layout</b><span>A column, or a row across the screen.</span></div>
-                <Segmented
-                  label="Overlay layout"
-                  value={s.perfOverlayLayout ?? 0}
-                  options={[{ value: 0, label: 'Vertical' }, { value: 1, label: 'Horizontal' }]}
-                  onSelect={(perfOverlayLayout) => onChange({ perfOverlayLayout })}
-                />
-              </div>
-              <div className="srow">
-                <div className="slabel"><b>Overlay position</b></div>
-                <Segmented
-                  label="Overlay position"
-                  value={s.perfOverlayPosition ?? 0}
-                  options={perfPositions.map((label, value) => ({ value, label }))}
-                  onSelect={(perfOverlayPosition) => onChange({ perfOverlayPosition })}
-                />
-              </div>
-              <div className="srow">
-                <div className="slabel"><b>Overlay size</b></div>
-                <Segmented
-                  label="Overlay size"
-                  value={s.perfOverlaySize ?? 100}
-                  options={perfSizes.map((n) => ({ value: n, label: `${n}%` }))}
-                  onSelect={(perfOverlaySize) => onChange({ perfOverlaySize })}
-                />
-              </div>
-            </>}
           </motion.div>
 
           <motion.div className="glass section" {...rise(0.06)}>
@@ -996,6 +1018,44 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               </>
             )}
           </motion.div>
+        </>
+      )}
+
+      {tab === 'perf' && (
+        <>
+          <motion.div className="glass section" {...rise(0.03)}>
+            <h3>Performance Monitor</h3>
+            <div className="srow">
+              <div className="slabel">
+                <b>Show performance monitor</b>
+                <span>Frame rates and hardware use, shown while playing (not over the in-game menu). Also in game from Esc &gt; Perf. Monitor.</span>
+              </div>
+              <Segmented
+                label="Show performance monitor"
+                value={s.perfOverlay ?? 0}
+                options={perfCorners.map((label, value) => ({ value, label }))}
+                onSelect={(perfOverlay) => onChange({ perfOverlay })}
+              />
+            </div>
+            {(s.perfOverlay ?? 0) > 0 && <>
+              <div className="srow">
+                <div className="slabel"><b>Performance detail level</b><span>{perfLevelHelp[s.perfOverlayLevel ?? 0]}</span></div>
+                <Segmented
+                  label="Performance detail level"
+                  value={s.perfOverlayLevel ?? 0}
+                  options={perfLevels.map((label, value) => ({ value, label }))}
+                  onSelect={(perfOverlayLevel) => onChange({ perfOverlayLevel })}
+                />
+              </div>
+              {(s.perfOverlayLevel ?? 0) >= 3 && <KernelMetrics s={s} state={state} onChange={onChange} onState={onState} say={say} />}
+            </>}
+          </motion.div>
+          {(s.perfOverlay ?? 0) > 0 && <motion.div className="glass section" {...rise(0.06)}>
+            <h3>Appearance</h3>
+            <PercentSlider id="perf-size" label="Text size scaling" help="At 100%, its size on a 1080p screen." min={20} max={140} step={10} value={s.perfOverlaySize ?? 100} onCommit={(v) => onChange({ perfOverlaySize: v })} />
+            <PercentSlider id="perf-saturation" label="Text contrast/saturation" help="Lower is greyer and dimmer." min={0} max={100} step={10} value={s.perfOverlaySaturation ?? 100} onCommit={(v) => onChange({ perfOverlaySaturation: v })} />
+            <PercentSlider id="perf-opacity" label="Background opacity" help="The bar behind the text." min={0} max={100} step={10} value={s.perfOverlayOpacity ?? 100} onCommit={(v) => onChange({ perfOverlayOpacity: v })} />
+          </motion.div>}
         </>
       )}
 

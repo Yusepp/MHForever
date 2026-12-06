@@ -1,21 +1,28 @@
 #pragma once
 
-// Hardware readings for the performance overlay, only what the system reports (nothing estimated):
-// - GPU busy: this process's share of the busiest GPU engine. Linux: DRM fdinfo of its own GPU file descriptors;
-//   Windows: the "GPU Engine" performance counters of its process ID.
-// - Linux only: the GPU's hwmon power and temperature (of the GPU this process has open), the CPU temperature
-//   (k10temp, coretemp), CPU package power (RAPL, when readable without root) and battery discharge power.
+// The computer's readings for the performance overlay, as the system reports them (nothing estimated):
+// - CPU use of each logical core and its clock. Linux: /proc/stat and cpufreq; Windows: the "Processor Information"
+//   performance counters (% Processor Utility, Task Manager's measure, which passes 100% while the core boosts).
+// - Memory in use: Linux /proc/meminfo, Windows GlobalMemoryStatusEx.
+// - GPU busy (the busiest engine), temperature and dedicated memory in use. Linux: the amdgpu sysfs files of the GPU
+//   this process renders on (busy falls back to this process's own DRM fdinfo); Windows: the "GPU Engine" and "GPU
+//   Adapter Memory" counters and D3DKMT adapter performance data, of the adapter with the given LUID.
+// - The CPU temperature. Linux: k10temp, coretemp, zenpower. Windows: only through a kernel driver, so only when the
+//   player opted in and MHForever's sensor service is installed (perf/cpu_sensor.hpp).
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
 namespace mhf::perf {
 
-struct SensorReadings {
-    std::optional<double> gpu_busy_percent; // since the previous read
-    std::optional<double> gpu_watts, gpu_celsius;
-    std::optional<double> cpu_watts, cpu_celsius;
-    std::optional<double> battery_watts; // while discharging: what the whole computer draws
+struct SystemReadings {
+    std::optional<double> cpu_percent, cpu_peak_percent; // all cores; the busiest one
+    std::optional<double> cpu_ghz, cpu_peak_ghz;         // the cores' mean clock; the fastest
+    std::optional<double> cpu_celsius;
+    std::optional<std::uint64_t> ram_used, ram_total;
+    std::optional<double> gpu_percent, gpu_celsius;
+    std::optional<std::uint64_t> vram_used, vram_total;
 };
 
 class Sensors {
@@ -25,8 +32,10 @@ public:
     Sensors(const Sensors &) = delete;
     Sensors &operator=(const Sensors &) = delete;
 
-    // Rates (busy, RAPL power) cover the time since the previous read; the first read has none.
-    [[nodiscard]] SensorReadings read();
+    // Use and busy cover the time since the previous read; the first read has none. `adapter_luid` (Windows: the
+    // Vulkan device's LUID, high part in the upper 32 bits; 0 when not known yet) picks the GPU. `kernel_metrics`
+    // (Windows): read the CPU temperature from the sensor service, starting it when it is not running.
+    [[nodiscard]] SystemReadings read(std::uint64_t adapter_luid, bool kernel_metrics = false);
 
     struct Impl;
 

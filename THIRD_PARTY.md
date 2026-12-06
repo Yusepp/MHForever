@@ -22,6 +22,7 @@ Read `docs/02-architecture.md` §9 before adding anything.
 | AMD FidelityFX API headers | `third_party/ffx_api/`, `third_party/ffx_vk_linux/third_party/ffx/` | MIT | FidelityFX SDK 2.x, unmodified | https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK. See `third_party/ffx_api/LICENSE.txt`. The game's FSR calls (`vk_upscaler.cpp`) |
 | ffx-vk-linux | `third_party/ffx_vk_linux/` | MIT | `e1d5a41`, with MHForever's changes (`NOTICE.md`) | https://github.com/DuIslingr/ffx-vk-linux. Built into `plugins/fsr/libffx_vk_linux.so` (Linux): runs HelixSR's FSR4 DLL, when the player installed it, in the Linux game |
 | Liberation Sans Regular (font) | `third_party/fonts/liberation-sans/` | SIL OFL 1.1 | 2.1.5 | https://github.com/liberationfonts/liberation-fonts (TTF as packaged by Debian `fonts-liberation` 1:2.1.5) |
+| Selawik Regular and Bold (font) | `third_party/fonts/selawik/` | SIL OFL 1.1 | 1.01 | https://github.com/microsoft/Selawik (`Selawik_Release.zip`). The performance overlay's text, shipped in `fonts/` |
 | HD text (the game's character map at 16 times its size, and glyph sheets of every character at 8 times) | `assets/hd-text/` | made for MHForever by Kaneda, from Liberation Sans and Noto Sans JP (SIL OFL 1.1) | 2026-11-13 | The Latin character map the game builds at boot from MHForever's font, drawn again at 4096x4096; shipped in `fonts/hd-text/` and drawn as a built-in texture pack |
 
 Fetched at build time (not stored in the repository):
@@ -38,6 +39,7 @@ Fetched at build time (not stored in the repository):
 | Sora, Manrope (fonts via Fontsource) | launcher UI, bundled | SIL OFL 1.1 | 5.3.0 | https://fontsource.org |
 | Vite, vite-plugin-singlefile, TypeScript | build tools for the launcher UI (not shipped) | MIT / Apache-2.0 | see `package.json` | npm |
 | SDL3 | `core/host` (window, input, audio) | zlib | 3.2.24 (SHA-256 pinned in `cmake/sdl3.cmake`) | https://github.com/libsdl-org/SDL |
+| PawnIO driver installer and modules (`AMDFamily17.bin`, `IntelMSR.bin`) | Windows only: the performance overlay's CPU temperature (`core/perf/cpu_sensor.hpp`, `launcher/sensors/mhf_sensors.cpp`). Never shipped: the launcher downloads them only when the player turns "kernel driver based metrics" on and agrees, and checks their pinned SHA-256 | Driver GPL-2.0 with an exception for programs that talk to it through its ioctl interface; modules LGPL-2.1 (their `COPYING` is installed beside them); the installer may be redistributed unmodified | PawnIO.Setup 2.2.0; PawnIO.Modules 0.2.12 | https://pawnio.eu, https://github.com/namazso/PawnIO.Setup, https://github.com/namazso/PawnIO.Modules. Talked to only through the device's ioctls; no PawnIO code is part of MHForever |
 | pspdev toolchain + PSPSDK | builds our own `homebrew/` tests only | GPL/BSD (tools), BSD (SDK) | latest release | https://github.com/pspdev/pspdev |
 
 Generated data: `platforms/psp/hle/nids.csv` (library, NID, function name) is extracted by `scripts/extract_nids.py` from the

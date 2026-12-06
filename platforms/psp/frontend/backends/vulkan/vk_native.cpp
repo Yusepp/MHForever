@@ -445,11 +445,8 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                 return ticks * native_gpu_ns_per_tick_ / 1000.0;
             };
             const auto seq = static_cast<unsigned long long>(native_gpu_sample_seq_);
-            live_->perf.gpu_frame_us.store(static_cast<int>(elapsed_us(kGpuFrameBegin, kGpuFrameEnd)),
-                                           std::memory_order_relaxed);
-            if (frame_trace_ || native_pass_timing_)
-                std::fprintf(stderr, "[vk][native-gpu] seq=%llu draw_us=%.2f placement_us=%.2f\n", seq,
-                             elapsed_us(kGpuFrameBegin, kGpuFrameEnd), elapsed_us(kGpuPlacementBegin, kGpuPlacementEnd));
+            std::fprintf(stderr, "[vk][native-gpu] seq=%llu draw_us=%.2f placement_us=%.2f\n",
+                         seq, elapsed_us(kGpuFrameBegin, kGpuFrameEnd), elapsed_us(kGpuPlacementBegin, kGpuPlacementEnd));
             if (native_pass_timing_) {
                 const auto post_end = elapsed_us(kGpuFrameBegin, kGpuPostEnd);
                 const auto scene_end = elapsed_us(kGpuFrameBegin, kGpuSceneEnd);

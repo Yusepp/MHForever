@@ -41,19 +41,24 @@ std::uint32_t byte(float v) { return static_cast<std::uint32_t>(std::clamp(v * 2
 
 } // namespace
 
-Painter::Painter(const std::filesystem::path &font_directory) : font_(std::make_unique<stbtt_fontinfo>()) {
-    std::ifstream f(font_directory / "LiberationSans-Regular.ttf", std::ios::binary);
-    font_data_.assign(std::istreambuf_iterator<char>(f), {});
-    font_ok_ = !font_data_.empty() &&
-               stbtt_InitFont(font_.get(), font_data_.data(), stbtt_GetFontOffsetForIndex(font_data_.data(), 0)) != 0;
-    if (!font_ok_) std::fprintf(stderr, "[overlay] no font in %s\n", font_directory.string().c_str());
-    std::ifstream j(font_directory / "NotoSansJP-Regular.otf", std::ios::binary);
-    japanese_data_.assign(std::istreambuf_iterator<char>(j), {});
-    if (!japanese_data_.empty()) {
-        japanese_ = std::make_unique<stbtt_fontinfo>();
-        if (stbtt_InitFont(japanese_.get(), japanese_data_.data(), stbtt_GetFontOffsetForIndex(japanese_data_.data(), 0)) == 0)
-            japanese_.reset();
-    }
+Painter::Face Painter::Face::load(const std::filesystem::path &file) {
+    Face face;
+    std::ifstream in(file, std::ios::binary);
+    face.data.assign(std::istreambuf_iterator<char>(in), {});
+    if (face.data.empty()) return face;
+    face.info = std::make_unique<stbtt_fontinfo>();
+    if (stbtt_InitFont(face.info.get(), face.data.data(), stbtt_GetFontOffsetForIndex(face.data.data(), 0)) == 0)
+        face.info.reset();
+    return face;
+}
+
+Painter::Painter(const std::filesystem::path &font_directory, const FontFaces &faces)
+    : regular_(Face::load(font_directory / faces.regular)), japanese_(Face::load(font_directory / "NotoSansJP-Regular.otf")) {
+    font_ok_ = regular_.info != nullptr;
+    if (!font_ok_) std::fprintf(stderr, "[overlay] no font %s in %s\n", faces.regular.c_str(), font_directory.string().c_str());
+    if (!faces.bold.empty()) bold_ = Face::load(font_directory / faces.bold);
+    if (const std::string liberation = FontFaces{}.regular; faces.regular != liberation)
+        fallback_ = Face::load(font_directory / liberation);
 }
 
 Painter::~Painter() = default;
@@ -137,28 +142,30 @@ void Painter::fill_all(Color c, float alpha) {
     }
 }
 
-Painter::Source Painter::source(std::uint32_t cp, float pixel_size) const {
-    const float scale = stbtt_ScaleForPixelHeight(font_.get(), pixel_size);
-    if (const int gi = stbtt_FindGlyphIndex(font_.get(), static_cast<int>(cp)); gi != 0 || cp == ' ') return {font_.get(), gi, scale};
-    if (japanese_) {
-        if (const int gi = stbtt_FindGlyphIndex(japanese_.get(), static_cast<int>(cp)); gi != 0) {
-            // The same em as the main font (the two fonts' ascent-to-descent heights differ).
-            const float em = scale / stbtt_ScaleForMappingEmToPixels(font_.get(), 1.0f);
-            return {japanese_.get(), gi, stbtt_ScaleForMappingEmToPixels(japanese_.get(), em)};
-        }
+Painter::Source Painter::source(std::uint32_t cp, float pixel_size, bool bold) const {
+    const stbtt_fontinfo *main = bold && bold_.info ? bold_.info.get() : regular_.info.get();
+    const float scale = stbtt_ScaleForPixelHeight(main, pixel_size);
+    if (const int gi = stbtt_FindGlyphIndex(main, static_cast<int>(cp)); gi != 0 || cp == ' ') return {main, gi, scale};
+    // The others at the same em as the face (fonts' ascent-to-descent heights differ).
+    const float em = scale / stbtt_ScaleForMappingEmToPixels(main, 1.0f);
+    for (const Face *other : {&fallback_, &japanese_}) {
+        if (!other->info) continue;
+        if (const int gi = stbtt_FindGlyphIndex(other->info.get(), static_cast<int>(cp)); gi != 0)
+            return {other->info.get(), gi, stbtt_ScaleForMappingEmToPixels(other->info.get(), em)};
     }
-    return {font_.get(), stbtt_FindGlyphIndex(font_.get(), '?'), scale};
+    return {main, stbtt_FindGlyphIndex(main, '?'), scale};
 }
 
-const Painter::Glyph &Painter::glyph(std::uint32_t cp, float pixel_size, float subx) {
+const Painter::Glyph &Painter::glyph(std::uint32_t cp, float pixel_size, float subx, bool bold) {
     const int size_key = static_cast<int>(pixel_size * 4.0f + 0.5f);
     const int sub_key = static_cast<int>(subx * 4.0f) & 3;
-    const std::uint64_t key = (static_cast<std::uint64_t>(cp) << 24u) |
+    const bool face_bold = bold && bold_.info;
+    const std::uint64_t key = (static_cast<std::uint64_t>(cp) << 25u) | (static_cast<std::uint64_t>(face_bold) << 24u) |
                               (static_cast<std::uint64_t>(static_cast<std::uint32_t>(size_key) & 0x3FFFFFu) << 2u) |
                               static_cast<std::uint64_t>(sub_key);
     if (auto it = glyphs_.find(key); it != glyphs_.end()) return it->second;
     Glyph g{};
-    const auto [font, gi, scale] = source(cp, static_cast<float>(size_key) / 4.0f);
+    const auto [font, gi, scale] = source(cp, static_cast<float>(size_key) / 4.0f, bold);
     int adv = 0, lsb = 0;
     stbtt_GetGlyphHMetrics(font, gi, &adv, &lsb);
     g.advance = static_cast<float>(adv) * scale;
@@ -176,8 +183,8 @@ const Painter::Glyph &Painter::glyph(std::uint32_t cp, float pixel_size, float s
     return glyphs_.emplace(key, std::move(g)).first->second;
 }
 
-float Painter::advance(std::uint32_t cp, float pixel_size) const {
-    const auto [font, gi, scale] = source(cp, pixel_size);
+float Painter::advance(std::uint32_t cp, float pixel_size, bool bold) const {
+    const auto [font, gi, scale] = source(cp, pixel_size, bold);
     int adv, lsb;
     stbtt_GetGlyphHMetrics(font, gi, &adv, &lsb);
     return static_cast<float>(adv) * scale;
@@ -186,8 +193,8 @@ float Painter::advance(std::uint32_t cp, float pixel_size) const {
 float Painter::measure(const std::string &text, float size, bool bold, float tracking) const {
     float w = 0.0f;
     int glyphs = 0;
-    for (std::size_t i = 0; i < text.size(); ++glyphs) w += advance(next_codepoint(text, i), size * scale_);
-    return w / scale_ + (bold ? 0.4f : 0.0f) + tracking * static_cast<float>(glyphs);
+    for (std::size_t i = 0; i < text.size(); ++glyphs) w += advance(next_codepoint(text, i), size * scale_, bold);
+    return w / scale_ + (faux_bold(bold) ? 0.4f : 0.0f) + tracking * static_cast<float>(glyphs);
 }
 
 void Painter::image(float x, float y, float size, const std::uint32_t *source, int source_size, float opacity) {
@@ -247,7 +254,7 @@ float Painter::text(float x, float baseline, const std::string &str, float size,
     if (!font_ok_) return 0.0f;
     const float s = scale_;
     const float pixel_size = size * s;
-    const int passes = bold ? 2 : 1;
+    const int passes = faux_bold(bold) ? 2 : 1;
     const std::uint32_t cr = byte(c.r), cg = byte(c.g), cb = byte(c.b);
     const float base = baseline * s;
     const int base_y = static_cast<int>(std::lround(base));
@@ -259,7 +266,7 @@ float Painter::text(float x, float baseline, const std::string &str, float size,
         for (std::size_t i = 0; i < str.size();) {
             const std::uint32_t cp = next_codepoint(str, i);
             const float fl = std::floor(pen);
-            const Glyph &g = glyph(cp, pixel_size, pen - fl);
+            const Glyph &g = glyph(cp, pixel_size, pen - fl, bold);
             const int ox = static_cast<int>(fl) + g.x0, oy = base_y + g.y0;
             const int gy0 = std::max(0, clip_y0_ - oy);
             const int gy1 = std::min(g.h, clip_y1_ - oy);
@@ -280,17 +287,17 @@ float Painter::text(float x, float baseline, const std::string &str, float size,
         }
         if (pass == 0) final_pen = pen;
     }
-    return (final_pen - start_pen) / s + (bold ? 0.4f : 0.0f);
+    return (final_pen - start_pen) / s + (faux_bold(bold) ? 0.4f : 0.0f);
 }
 
 std::string Painter::fit(const std::string &str, float size, float max_width) const {
     if (measure(str, size) <= max_width) return str;
     const float pixel_size = size * scale_;
-    const float ellipsis = advance(0x2026, pixel_size);
+    const float ellipsis = advance(0x2026, pixel_size, false);
     float width = 0.0f;
     std::size_t end = 0;
     for (std::size_t next = 0; next < str.size();) {
-        width += advance(next_codepoint(str, next), pixel_size);
+        width += advance(next_codepoint(str, next), pixel_size, false);
         if ((width + ellipsis) / scale_ > max_width) break;
         end = next;
     }

@@ -5,7 +5,9 @@
 //             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--backend vulkan|software] [--scale N] [--fullscreen]
 //             [--smooth-textures] [--texture-pack <folder> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--quest-autoclear]
 //             [--smithy-browse [--smithy-layout]]
-//             [--perf-overlay 0-3 [--perf-overlay-layout 0|1] [--perf-overlay-position 0-5] [--perf-overlay-size 75-150]]
+//             [--perf-overlay 0-6 [--perf-overlay-level 0-3]
+//              [--perf-overlay-size 20-140] [--perf-overlay-saturation 0-100] [--perf-overlay-opacity 0-100]
+//              [--perf-overlay-kernel-metrics 0|1]]
 //             [--analog-camera [--analog-camera-turn-speed 50-200] [--analog-camera-tilt-speed 50-200]]
 //             [--mouse-camera [--mouse-camera-speed 25-300]]
 //             [--gathering-indicators] [--auto-gathering-tools] [--modern-carving] [--invulnerable-carve-quest]
@@ -1735,7 +1737,8 @@ int main(int argc, char **argv) {
     int target_fps = 30; // --fps N: 0 = Uncapped/VRR, or 30..360 fps host presentation cap
     int frame_gen = -2;  // --frame-gen M: 0 = Off, 2..4 = x2..x4 (-2 = the saved setting)
     int hud_size = 100; // --hud-size N: the quest HUD's size in percent (enhancement)
-    int perf_overlay = -1, perf_layout = 0, perf_position = 0, perf_size = 100; // Frontend::set_perf_overlay (-1: saved)
+    mhf::psp::PerfOverlaySettings perf; // --perf-overlay*: Frontend::set_perf_overlay
+    bool perf_given = false;            // none given: the saved setting
     bool widescreen = false; // --widescreen: the 3D fills a window wider than the PSP's screen (enhancement)
     // The projected shadows (enhancement): --projected-shadows turns them on, --no-whole-map-shadows leaves only the hunter and
     // monsters casting, --shadow-quality 0..2 (low by default), --shadow-darkness 0..100 (50: as each zone was tuned).
@@ -1793,10 +1796,16 @@ int main(int argc, char **argv) {
             const int v = std::stoi(argv[++i]);
             frame_gen = v <= 0 ? 0 : std::min(v, 4); // 1 = Auto
         }
-        else if (a == "--perf-overlay" && i + 1 < argc) perf_overlay = std::clamp(std::stoi(argv[++i]), 0, 3);
-        else if (a == "--perf-overlay-layout" && i + 1 < argc) perf_layout = std::clamp(std::stoi(argv[++i]), 0, 1);
-        else if (a == "--perf-overlay-position" && i + 1 < argc) perf_position = std::clamp(std::stoi(argv[++i]), 0, 5);
-        else if (a == "--perf-overlay-size" && i + 1 < argc) perf_size = std::clamp(std::stoi(argv[++i]), 75, 150);
+        else if (a.starts_with("--perf-overlay") && i + 1 < argc) { // set_perf_overlay clamps them
+            const int v = std::stoi(argv[++i]);
+            perf_given = true;
+            if (a == "--perf-overlay") perf.corner = v;
+            else if (a == "--perf-overlay-level") perf.level = v;
+            else if (a == "--perf-overlay-kernel-metrics") perf.kernel_metrics = v != 0;
+            else if (a == "--perf-overlay-size") perf.size = v;
+            else if (a == "--perf-overlay-saturation") perf.saturation = v;
+            else if (a == "--perf-overlay-opacity") perf.opacity = v;
+        }
         else if (a == "--hud-size" && i + 1 < argc) hud_size = std::clamp(std::stoi(argv[++i]), 50, 100); // enhancement
         else if (a == "--widescreen") widescreen = true; // enhancement, off by default
         else if (a == "--no-native-render") {
@@ -2182,7 +2191,7 @@ int main(int argc, char **argv) {
             frontend.set_aa_mode(aa_mode);
             frontend.set_upscaler(upscaler, fsr_quality);
             if (frame_gen != -2) frontend.set_frame_gen(frame_gen);
-            if (perf_overlay >= 0) frontend.set_perf_overlay(perf_overlay, perf_layout == 1, perf_position, perf_size);
+            if (perf_given) frontend.set_perf_overlay(perf);
             // The horn's songs over the quest HUD, read from the game a few times a second (horn_songs.hpp). The
             // in-game menu turns them on and off, so they are read even while off.
             g_gathering.input_blocked = [&frontend] { return frontend.game_input_blocked(); };

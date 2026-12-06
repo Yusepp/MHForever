@@ -136,6 +136,7 @@ set(_launcher_sources
     native/platform.cpp
     native/probe.cpp
     native/updater.cpp
+    native/cpu_sensor.cpp
     native/install/data_dir.cpp
     native/install/executable_preparation.cpp
     native/install/installer.cpp
@@ -181,6 +182,17 @@ endif()
 mhf_target_warnings(mhf_launcher_cli)
 add_dependencies(mhf_launcher mhf_launcher_cli)
 
+# Windows: the sensor service (sensors/mhf_sensors.cpp, perf/cpu_sensor.hpp), the CPU temperature through PawnIO. The
+# launcher runs it elevated to install it when the player turns the kernel driver metrics on.
+if(WIN32)
+    add_executable(mhf_sensors sensors/mhf_sensors.cpp)
+    target_include_directories(mhf_sensors PRIVATE ${PROJECT_SOURCE_DIR}/core)
+    target_link_libraries(mhf_sensors PRIVATE advapi32 bcrypt shell32 ole32)
+    set_target_properties(mhf_sensors PROPERTIES OUTPUT_NAME mhf-sensors)
+    mhf_target_warnings(mhf_sensors)
+    add_dependencies(mhf_launcher mhf_sensors)
+endif()
+
 # The launcher starts each game's program from its own folder, so building the launcher also builds every game program
 # that exists (a game target exists only when its generated code is configured) and places it (with its fonts) next to the launcher.
 # The copying is a target of its own that runs on every build of the launcher: a change to the game alone does not relink
@@ -217,6 +229,9 @@ if(UNIX AND NOT APPLE)
         install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/fonts/liberation-sans/
                 DESTINATION ${CMAKE_INSTALL_BINDIR}/fonts
                 FILES_MATCHING PATTERN "*.ttf" PATTERN "LICENSE")
+        install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/fonts/selawik/
+                DESTINATION ${CMAKE_INSTALL_BINDIR}/fonts
+                FILES_MATCHING PATTERN "*.ttf" PATTERN "LICENSE-Selawik")
         install(FILES ${MHF_NOTO_SANS_JP} DESTINATION ${CMAKE_INSTALL_BINDIR}/fonts RENAME NotoSansJP-Regular.otf)
         install(FILES ${PROJECT_SOURCE_DIR}/third_party/fonts/noto-sans-jp/LICENSE
                 DESTINATION ${CMAKE_INSTALL_BINDIR}/fonts RENAME LICENSE-NotoSansJP)
@@ -235,7 +250,7 @@ endif()
 # ------------------------------------------------------------------ tests
 if(MHF_BUILD_TESTS)
     add_executable(test_launcher tests/test_launcher.cpp native/launcher.cpp native/settings.cpp native/json.cpp native/hash.cpp
-                                 native/platform.cpp native/updater.cpp native/install/data_dir.cpp
+                                 native/platform.cpp native/updater.cpp native/cpu_sensor.cpp native/install/data_dir.cpp
                                  native/install/executable_preparation.cpp native/install/installer.cpp
                                  native/install/prx_decryptor.cpp native/fuc_config.cpp native/fdx_config.cpp ${_icon_cpp})
     target_include_directories(test_launcher PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})

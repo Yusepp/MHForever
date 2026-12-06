@@ -1,45 +1,48 @@
 #pragma once
 
-// The performance overlay's panel: draws a PerfSnapshot at one of three detail levels, as a column (MangoHud-like) or a
-// row (Steam-like), into an image only as large as the panel. Values a source did not report are drawn as N/A.
+// The performance overlay's panel, in the look of Steam's in-game performance monitor: one line on a black bar,
+//   FSR4 | FG 212 | FPS 106 AVG 104 MAX 139 1% 83 9.4ms | CPU 55%/↑111% 4.47/↑5.11 GHz | GPU 62% 30°C 10.8/23.6 GB | RAM 31.7/61.6 GB
+// at Steam's four detail levels. It draws into an image only as large as the bar; a value the system did not report is
+// left out.
 
 #include "overlay/painter.hpp"
 #include "perf/frame_stats.hpp"
+#include "perf/sensors.hpp"
 
 #include <cstdint>
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <vector>
 
 namespace mhf::overlay {
 
-enum class PerfLevel { off, fps, medium, full };
+enum class PerfLevel {
+    single,  // FPS Single Value
+    details, // FPS Details: the upscaler, frame generation, frame rates and the frame time
+    summary, // FPS Details, CPU & GPU Utilization
+    full,    // FPS, CPU, GPU & RAM Full Details
+};
+
+struct PerfStyle {
+    PerfLevel level = PerfLevel::single;
+    float scale = 1.0f;        // pixels per logical unit
+    float saturation = 1.0f;   // Text contrast/saturation, 0..1
+    float opacity = 1.0f;      // Background opacity, 0..1
+};
 
 struct PerfSnapshot {
-    perf::FrameSummary frames;
-    std::vector<float> real_graph, display_graph; // FrameStats::graph columns of the last 10 seconds (Full)
-    double refresh_ms = 0.0;                      // the graphs' reference line, 0 when unknown
-    std::string upscaler;                         // "FSR 4 Quality", "Native", "Native (FSR 4 not running)"
-    std::string upscaler_detail;                  // the FSR provider (Full), empty when none
-    std::string frame_gen;                        // "Off", "Auto", "x2"
-    bool frame_gen_on = false;
-    int render_w = 0, render_h = 0, output_w = 0, output_h = 0;
-    std::optional<double> cpu_percent, gpu_percent, gpu_ms, latency_ms;
-    std::optional<std::uint64_t> ram_bytes, ram_total_bytes, vram_bytes, vram_total_bytes;
-    bool integrated_gpu = false; // its "VRAM" is shared memory and its power reading covers the whole chip
-    std::optional<double> gpu_watts, gpu_celsius, cpu_watts, cpu_celsius, battery_watts;
+    perf::FrameSummary frames; // its `generated`: frame generation's rate (real and generated) comes first, as "FG"
+    std::string upscaler;      // the upscaler at work ("FSR4"), empty for none
+    perf::SystemReadings system;
 };
 
 class PerfPanel {
 public:
-    // `font_directory` as for Painter.
+    // `font_directory` holds the Selawik faces (and Liberation Sans for the arrows).
     explicit PerfPanel(const std::filesystem::path &font_directory);
 
-    // Draws `s` into `pixels` (premultiplied RGBA, `width` x `height`, sized to the panel) at `scale` pixels per
-    // logical unit. False when the level is off or no font could be loaded.
-    bool draw(const PerfSnapshot &s, PerfLevel level, bool horizontal, float scale, std::vector<std::uint32_t> &pixels,
-              int &width, int &height);
+    // Draws `s` into `pixels` (premultiplied RGBA, `width` x `height`, sized to the bar). False when no font loaded.
+    bool draw(const PerfSnapshot &s, const PerfStyle &style, std::vector<std::uint32_t> &pixels, int &width, int &height);
 
 private:
     Painter painter_;

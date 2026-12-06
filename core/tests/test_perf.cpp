@@ -1,6 +1,7 @@
 // The performance overlay's frame statistics (perf/frame_stats.hpp) and panel (overlay/perf_panel.hpp).
 
 #include "overlay/perf_panel.hpp"
+#include "perf/cpu_sensor.hpp"
 #include "perf/frame_stats.hpp"
 
 #include "check.hpp"
@@ -22,77 +23,44 @@ constexpr std::int64_t kStart = 1'000'000'000'000;
 
 bool near(double a, double b, double tolerance = 1.0) { return std::abs(a - b) <= tolerance; }
 
-// `seconds` of real frames at `fps`, each followed by `generated` evenly spaced generated presents, all reaching the
-// screen when `shown`.
-FrameStats run(int fps, int generated, int seconds, bool shown) {
+// `seconds` of real frames at `fps`, each followed by `generated` evenly spaced generated presents.
+FrameStats run(int fps, int generated, int seconds) {
     FrameStats stats;
     const std::int64_t period = 1'000'000'000 / fps, step = period / (generated + 1);
-    for (std::int64_t t = kStart; t < kStart + seconds * 1'000'000'000LL; t += period) {
-        for (int i = 0; i <= generated; ++i) {
-            const std::int64_t ns = t + i * step;
-            stats.add({ns, i == 0 ? FrameKind::Real : FrameKind::Generated});
-            if (shown) stats.add({ns + 2 * kMs, FrameKind::Shown});
-        }
-    }
+    for (std::int64_t t = kStart; t < kStart + seconds * 1'000'000'000LL; t += period)
+        for (int i = 0; i <= generated; ++i) stats.add({t + i * step, i == 0 ? FrameKind::Real : FrameKind::Generated});
     return stats;
 }
 
 } // namespace
 
 int main() {
-    // Display reports arrive 2 ms after their present.
-    const std::int64_t end = kStart + 3'000'000'000LL + 2 * kMs;
+    const std::int64_t end = kStart + 3'000'000'000LL;
 
-    // Frame generation off: real = display, nothing generated.
-    auto s = run(60, 0, 3, true).summary(end);
-    MHF_CHECK(near(s.real_fps, 60) && near(s.generated_fps, 0) && near(s.display_fps, 60) && s.display_measured);
-    MHF_CHECK(near(s.real_ms, 16.67, 0.1) && near(s.display_ms, 16.67, 0.1));
+    // Frame generation off, x2 and x4: the real rate stays, the presented rate multiplies, and generated frames are seen.
+    auto s = run(60, 0, 3).summary(end);
+    MHF_CHECK(near(s.real_fps, 60) && near(s.presented_fps, 60) && !s.generated);
+    MHF_CHECK(s.avg_fps && s.max_fps && s.low_fps && near(*s.avg_fps, 60) && near(*s.max_fps, 60) && near(*s.low_fps, 60));
+    MHF_CHECK(s.frame_ms && near(*s.frame_ms, 16.7, 0.1));
+    s = run(60, 1, 3).summary(end);
+    MHF_CHECK(near(s.real_fps, 60) && near(s.presented_fps, 120) && s.generated);
+    s = run(60, 3, 3).summary(end);
+    MHF_CHECK(near(s.real_fps, 60) && near(s.presented_fps, 240) && s.generated);
+    // Frame generation that stepped aside (Auto at the refresh rate): a second later FG is gone.
+    MHF_CHECK(!run(60, 1, 3).summary(end + 2'000'000'000LL).generated);
 
-    // x2 and x4: one and three generated presents per real frame.
-    s = run(60, 1, 3, true).summary(end);
-    MHF_CHECK(near(s.real_fps, 60) && near(s.generated_fps, 60) && near(s.display_fps, 120));
-    s = run(60, 3, 3, true).summary(end);
-    MHF_CHECK(near(s.real_fps, 60) && near(s.generated_fps, 180) && near(s.display_fps, 240));
-    MHF_CHECK(near(s.real_ms, 16.67, 0.1) && near(s.display_ms, 4.17, 0.1));
-
-    // Without display reports the display rate comes from the presents, and says so.
-    s = run(60, 1, 3, false).summary(end);
-    MHF_CHECK(!s.display_measured && near(s.display_fps, 120));
-
-    // Repeated presents are neither real nor generated.
-    {
-        FrameStats stats;
-        for (int i = 0; i < 120; ++i) {
-            stats.add({kStart + i * 16 * kMs, FrameKind::Real});
-            stats.add({kStart + i * 16 * kMs + 8 * kMs, FrameKind::Repeated});
-        }
-        const auto r = stats.summary(kStart + 120 * 16 * kMs);
-        MHF_CHECK(near(r.generated_fps, 0) && r.repeated_fps > 50 && near(r.display_fps, r.real_fps + r.repeated_fps, 2));
-    }
-
-    // One 100 ms stutter among 16.7 ms frames: kept whole in the graph and the 0.1% low, not in the mean.
+    // Five 100 ms stutters among 300 frames of 16.7 ms: the 1% low shows them, the average barely.
     {
         FrameStats stats;
         std::int64_t t = kStart;
         for (int i = 0; i < 300; ++i) {
-            t += (i == 200 ? 100 : 16) * kMs + (i == 200 ? 0 : 666'667);
+            const bool stutter = i % 60 == 30;
+            t += stutter ? 100 * kMs : 16 * kMs + 666'667;
             stats.add({t, FrameKind::Real});
         }
         const auto r = stats.summary(t);
-        MHF_CHECK(r.low01_fps && near(*r.low01_fps, 10.0, 0.5));
-        MHF_CHECK(r.low1_fps && *r.low1_fps > 50.0);
-        std::array<float, 120> columns{};
-        stats.graph(false, t, FrameStats::kHistoryNs, columns);
-        float peak = 0.0f;
-        for (const float c : columns) peak = std::max(peak, c);
-        MHF_CHECK(near(peak, 100.0, 0.01));
-    }
-
-    // Game ticks.
-    {
-        FrameStats stats;
-        for (int i = 0; i < 90; ++i) stats.add({kStart + i * 33'367'000LL, FrameKind::Tick});
-        MHF_CHECK(near(stats.summary(kStart + 89 * 33'367'000LL).tick_hz, 30));
+        MHF_CHECK(r.low_fps && near(*r.low_fps, 10.0, 0.01) && r.max_fps && near(*r.max_fps, 60));
+        MHF_CHECK(r.avg_fps && *r.avg_fps > 50.0);
     }
 
     // The ring hands over events in order, and a new consumer skips what came before it.
@@ -101,39 +69,54 @@ int main() {
         ring.push({5, FrameKind::Real});
         ring.skip();
         ring.push({7, FrameKind::Generated});
-        ring.push({9, FrameKind::Shown});
+        ring.push({9, FrameKind::Real});
         std::vector<FrameEvent> got;
         ring.drain([&](FrameEvent e) { got.push_back(e); });
-        MHF_CHECK(got.size() == 2 && got[0].ns == 7 && got[0].kind == FrameKind::Generated && got[1].kind == FrameKind::Shown);
+        MHF_CHECK(got.size() == 2 && got[0].ns == 7 && got[0].kind == FrameKind::Generated && got[1].kind == FrameKind::Real);
         for (std::size_t i = 0; i < FrameRing::kSize + 10; ++i) ring.push({static_cast<std::int64_t>(i), FrameKind::Real});
         got.clear();
         ring.drain([&](FrameEvent e) { got.push_back(e); });
         MHF_CHECK(got.size() == FrameRing::kSize && got.back().ns == static_cast<std::int64_t>(FrameRing::kSize + 9));
     }
 
-    // The panel: every level and layout draws a panel of its own size; Off draws nothing; N/A where unreported.
+    // The bar: one line whose width grows with the detail level and the upscaler's tag, whose height follows the scale.
     {
         using namespace mhf::overlay;
         PerfPanel panel(MHF_FONT_DIR);
         PerfSnapshot snap;
-        snap.frames = run(60, 1, 3, true).summary(end);
-        snap.upscaler = "FSR 4 Quality";
-        snap.frame_gen = "x2";
-        snap.frame_gen_on = true;
-        snap.real_graph.assign(120, 16.7f);
-        snap.display_graph.assign(120, 8.3f);
+        snap.frames = run(60, 1, 3).summary(end);
+        snap.system.cpu_percent = 23.0;
+        snap.system.gpu_percent = 62.0;
+        snap.system.ram_used = 8ull << 30;
+        snap.system.ram_total = 32ull << 30;
         std::vector<std::uint32_t> pixels;
-        int w = 0, h = 0;
-        MHF_CHECK(!panel.draw(snap, PerfLevel::off, false, 1.0f, pixels, w, h));
-        int fps_w = 0, medium_h = 0, full_h = 0, strip_w = 0, strip_h = 0;
-        MHF_CHECK(panel.draw(snap, PerfLevel::fps, false, 1.0f, pixels, fps_w, h));
-        MHF_CHECK(panel.draw(snap, PerfLevel::medium, false, 1.0f, pixels, w, medium_h));
-        MHF_CHECK(panel.draw(snap, PerfLevel::full, false, 1.0f, pixels, w, full_h));
-        MHF_CHECK(pixels.size() == static_cast<std::size_t>(w) * static_cast<std::size_t>(full_h));
-        MHF_CHECK(panel.draw(snap, PerfLevel::full, true, 1.0f, pixels, strip_w, strip_h));
-        MHF_CHECK(fps_w > 0 && medium_h > h && full_h > medium_h && strip_w > w && strip_h < medium_h);
+        PerfStyle style;
+        int widths[4]{}, h = 0, plain_h = 0;
+        for (int level = 0; level < 4; ++level) {
+            style.level = static_cast<PerfLevel>(level);
+            MHF_CHECK(panel.draw(snap, style, pixels, widths[level], h));
+            MHF_CHECK(pixels.size() == static_cast<std::size_t>(widths[level]) * static_cast<std::size_t>(h));
+            if (level == 0) plain_h = h;
+            MHF_CHECK(h == plain_h); // one line at every level
+        }
+        MHF_CHECK(widths[0] < widths[1] && widths[1] < widths[2] && widths[2] < widths[3]);
+        int w = 0;
+        snap.upscaler = "FSR4";
+        MHF_CHECK(panel.draw(snap, style, pixels, w, h) && w > widths[3]);
+        style.scale = 2.0f;
         int big_w = 0, big_h = 0;
-        MHF_CHECK(panel.draw(snap, PerfLevel::medium, false, 2.0f, pixels, big_w, big_h) && big_h >= medium_h * 2 - 1);
+        MHF_CHECK(panel.draw(snap, style, pixels, big_w, big_h) && big_h >= plain_h * 2 - 1);
+    }
+
+    // Windows' sensor service decodes the CPU's registers as Linux's k10temp and coretemp do.
+    {
+        namespace cs = mhf::perf::cpu_sensor;
+        MHF_CHECK(near(cs::amd_tctl(672u << 21u), 84.0, 0.01));             // 672 / 8
+        MHF_CHECK(near(cs::amd_tctl((672u << 21u) | 0x80000u), 35.0, 0.01)); // the -49 °C range
+        MHF_CHECK(near(cs::amd_tctl((672u << 21u) | 0x30000u), 35.0, 0.01));
+        const auto intel = cs::intel_package(35u << 16u, 100u << 16u);       // 35 °C below a TjMax of 100
+        MHF_CHECK(intel && near(*intel, 65.0, 0.01));
+        MHF_CHECK(!cs::intel_package(35u << 16u, 0u));
     }
 
     return mhf::test::finish("perf");

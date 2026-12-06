@@ -15,11 +15,11 @@ add_library(mhf_net STATIC
 target_include_directories(mhf_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 mhf_target_warnings(mhf_net)
 
-# Performance overlay measurements: frame statistics, this process's CPU and memory, hardware sensors.
-add_library(mhf_perf STATIC perf/frame_stats.cpp perf/process_usage.cpp perf/sensors.cpp)
+# Performance overlay measurements: frame statistics and the hardware sensors.
+add_library(mhf_perf STATIC perf/frame_stats.cpp perf/sensors.cpp)
 target_include_directories(mhf_perf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if(WIN32)
-    target_link_libraries(mhf_perf PRIVATE pdh)
+    target_link_libraries(mhf_perf PRIVATE pdh gdi32 advapi32) # the performance counters; D3DKMT (GPU temperature)
 endif()
 mhf_target_warnings(mhf_perf)
 
@@ -55,7 +55,7 @@ if(MHF_BUILD_TESTS)
 
     add_executable(test_perf tests/test_perf.cpp)
     target_include_directories(test_perf PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
-    target_compile_definitions(test_perf PRIVATE MHF_FONT_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts/liberation-sans")
+    target_compile_definitions(test_perf PRIVATE MHF_FONT_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts/selawik")
     target_link_libraries(test_perf PRIVATE mhf_overlay)
     mhf_target_warnings(test_perf)
     add_test(NAME overlay_perf COMMAND test_perf)
