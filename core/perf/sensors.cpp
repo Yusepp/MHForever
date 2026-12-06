@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <string>
 #include <utility>
@@ -23,6 +24,7 @@
 #else
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
@@ -238,6 +240,18 @@ SystemReadings Sensors::read(std::uint64_t adapter_luid, bool kernel_metrics) {
         r.ram_total = memory.ullTotalPhys;
         r.ram_used = memory.ullTotalPhys - memory.ullAvailPhys;
     }
+    // BatteryFlag 128: no system battery; 255: unknown. BatteryLifeTime is Windows' own estimate, -1 while plugged in.
+    SYSTEM_POWER_STATUS power{};
+    if (GetSystemPowerStatus(&power) && power.BatteryFlag != 255 && (power.BatteryFlag & 128) == 0 &&
+        power.BatteryLifePercent <= 100) {
+        SystemReadings::Battery battery;
+        battery.percent = power.BatteryLifePercent;
+        battery.plugged = power.ACLineStatus == 1;
+        battery.charging = (power.BatteryFlag & 8) != 0;
+        if (!battery.plugged && power.BatteryLifeTime != static_cast<DWORD>(-1))
+            battery.minutes = power.BatteryLifeTime / 60.0;
+        r.battery = battery;
+    }
     return r;
 }
 
@@ -264,6 +278,23 @@ std::optional<double> read_number(const fs::path &path) {
     }
 }
 
+// A binary sysfs file, whole (gpu_metrics is a few hundred bytes).
+std::string read_bytes(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// A little-endian field of a gpu_metrics table in milliwatts, as watts; none when the table is too short or the field
+// holds its "not supported" value (all bits set).
+template <typename T> std::optional<double> metrics_watts(const std::string &table, std::size_t offset) {
+    if (table.size() < offset + sizeof(T)) return std::nullopt;
+    T value = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        value |= static_cast<T>(static_cast<T>(static_cast<unsigned char>(table[offset + i])) << (8u * i));
+    if (value == static_cast<T>(~T{})) return std::nullopt;
+    return value / 1000.0;
+}
+
 std::int64_t steady_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -286,6 +317,9 @@ struct Sensors::Impl {
     fs::path gpu_device; // /sys/class/drm/renderD128/device
     std::int64_t last_wall_ns = 0;
     std::map<std::string, double> last_engine_ns; // DRM engine -> busy ns of this process's clients
+    fs::path battery;                             // /sys/class/power_supply/BAT0; empty on a desktop
+    std::optional<double> battery_watts;          // the power drawn, smoothed over some ten seconds
+    std::string battery_status;
 
     Impl() {
         std::error_code ec;
@@ -296,6 +330,47 @@ struct Sensors::Impl {
                 break;
             }
         }
+        // The system battery: a power supply of type Battery that does not power only a device (scope "Device":
+        // a mouse's, a pad's).
+        for (const auto &entry : fs::directory_iterator("/sys/class/power_supply", ec)) {
+            if (read_line(entry.path() / "type").value_or("") != "Battery") continue;
+            if (read_line(entry.path() / "scope").value_or("System") == "Device") continue;
+            battery = entry.path();
+            break;
+        }
+    }
+
+    // Charge and power from energy (µWh, µW) or, on batteries that report none, charge (µAh, µA) and voltage (µV).
+    // Read once a second; the time left follows the power averaged over some ten seconds, as it swings with the load.
+    void read_battery(SystemReadings &r) {
+        if (battery.empty()) return;
+        const auto status = read_line(battery / "status");
+        const auto capacity = read_number(battery / "capacity");
+        const auto voltage = read_number(battery / "voltage_now");
+        const auto scaled = [&](const char *energy, const char *charge) -> std::optional<double> {
+            if (const auto v = read_number(battery / energy)) return *v / 1e6; // Wh or W
+            if (const auto c = read_number(battery / charge); c && voltage) return *c / 1e6 * (*voltage / 1e6);
+            return std::nullopt;
+        };
+        const auto now = scaled("energy_now", "charge_now"), full = scaled("energy_full", "charge_full");
+        auto watts = scaled("power_now", "current_now");
+        if (!status || (!capacity && !(now && full && *full > 0.0))) return;
+        SystemReadings::Battery b;
+        b.percent = capacity ? *capacity : *now / *full * 100.0;
+        b.charging = *status == "Charging";
+        b.plugged = *status != "Discharging";
+        if (*status != battery_status) battery_watts.reset(); // from charging to discharging: a new average
+        battery_status = *status;
+        if (watts) {
+            *watts = std::abs(*watts);
+            battery_watts = battery_watts ? *battery_watts * 0.9 + *watts * 0.1 : *watts;
+            b.watts = watts;
+        }
+        if (battery_watts && *battery_watts >= 0.5 && now && full) {
+            if (*status == "Discharging") b.minutes = *now / *battery_watts * 60.0;
+            else if (b.charging && *full > *now) b.minutes = (*full - *now) / *battery_watts * 60.0;
+        }
+        r.battery = b;
     }
 
     void read_cpu(SystemReadings &r) {
@@ -334,6 +409,9 @@ struct Sensors::Impl {
         last_cores = std::move(cores);
         if (!cpu_hwmon.empty())
             if (const auto mc = read_number(cpu_hwmon / "temp1_input")) r.cpu_celsius = *mc / 1000.0;
+        // zenpower's power1 is the cores' (SVI2_P_Core); k10temp and coretemp report none.
+        if (!cpu_hwmon.empty() && read_line(cpu_hwmon / "name").value_or("") == "zenpower")
+            if (const auto uw = read_number(cpu_hwmon / "power1_input")) r.cpu_watts = *uw / 1e6;
     }
 
     static void read_memory(SystemReadings &r) {
@@ -395,9 +473,27 @@ struct Sensors::Impl {
         if (gpu_device.empty()) return;
         r.gpu_percent = read_number(gpu_device / "gpu_busy_percent");
         if (!r.gpu_percent) r.gpu_percent = own;
+        // An APU's gpu_metrics (format 2: Van Gogh, Rembrandt and older; 3: Strix and newer) splits its power into
+        // the CPU cores and the graphics; its hwmon power is the whole package's. A discrete GPU's (format 1) does
+        // not, and its hwmon power is the board's. Offsets as in the kernel's kgd_pp_interface.h.
+        const std::string metrics = read_bytes(gpu_device / "gpu_metrics");
+        const int format = metrics.size() >= 4 ? static_cast<unsigned char>(metrics[2]) : 0;
+        const int content = metrics.size() >= 4 ? static_cast<unsigned char>(metrics[3]) : 0;
+        if (format == 2) {
+            r.cpu_watts = metrics_watts<std::uint16_t>(metrics, content == 0 ? 46 : 42);
+            r.gpu_watts = metrics_watts<std::uint16_t>(metrics, content == 0 ? 50 : 46);
+        } else if (format == 3 && content == 0) {
+            r.cpu_watts = metrics_watts<std::uint32_t>(metrics, 132); // average_all_core_power
+            r.gpu_watts = metrics_watts<std::uint32_t>(metrics, 124); // average_gfx_power
+        }
         std::error_code ec;
         for (const auto &hwmon : fs::directory_iterator(gpu_device / "hwmon", ec)) {
             if (const auto mc = read_number(hwmon.path() / "temp1_input")) r.gpu_celsius = *mc / 1000.0;
+            if (format == 1 || format == 0) {
+                r.gpu_watts = read_number(hwmon.path() / "power1_average");
+                if (!r.gpu_watts) r.gpu_watts = read_number(hwmon.path() / "power1_input");
+                if (r.gpu_watts) *r.gpu_watts /= 1e6;
+            }
             break;
         }
         const auto used = read_number(gpu_device / "mem_info_vram_used"), total = read_number(gpu_device / "mem_info_vram_total");
@@ -416,6 +512,7 @@ SystemReadings Sensors::read(std::uint64_t, bool) {
     impl_->read_cpu(r);
     Impl::read_memory(r);
     impl_->read_gpu(r);
+    impl_->read_battery(r);
     return r;
 }
 

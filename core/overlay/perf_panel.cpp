@@ -16,6 +16,7 @@ constexpr Color kRed{0.88f, 0.38f, 0.38f};    // the first rate's label
 constexpr Color kYellow{0.85f, 0.85f, 0.38f}; // CPU
 constexpr Color kGreen{0.09f, 0.66f, 0.22f};  // GPU
 constexpr Color kPurple{0.63f, 0.44f, 0.91f}; // RAM
+constexpr Color kBlue{0.36f, 0.66f, 0.92f};   // the battery
 constexpr Color kValue{0.72f, 0.72f, 0.72f};
 constexpr Color kMinMax{0.63f, 0.63f, 0.63f};
 constexpr Color kUnit{0.60f, 0.60f, 0.63f};
@@ -88,6 +89,28 @@ void temperature(Line &line, const std::optional<double> &celsius) {
     line.value("\xC2\xB0" "C", kValue, 0.5f);
 }
 
+void watts(Line &line, const std::optional<double> &w) {
+    if (!w) return;
+    line.value(fixed(*w, *w < 10.0 ? 1 : 0), kValue, kWide);
+    line.unit("W");
+}
+
+// "BAT 72% 11.8W 1:52h" on battery; "BAT 38% CHG 0:45h" while charging, "AC" when plugged in and held.
+void battery(Line &line, const perf::SystemReadings::Battery &b, bool full) {
+    line.separator();
+    line.label("BAT", kBlue);
+    line.value(fixed(b.percent, 0) + "%");
+    if (b.plugged) line.tag(b.charging ? "CHG" : "AC");
+    if (full && !b.plugged) watts(line, b.watts);
+    if (b.minutes && *b.minutes < 100.0 * 60.0) {
+        const int minutes = static_cast<int>(*b.minutes + 0.5);
+        char text[16];
+        std::snprintf(text, sizeof text, "%d:%02d", minutes / 60, minutes % 60);
+        line.value(text, kValue, b.plugged ? kTight : kWide);
+        line.unit("h");
+    }
+}
+
 void memory(Line &line, const std::optional<std::uint64_t> &used, const std::optional<std::uint64_t> &total, float gap) {
     if (!used) return;
     line.value(total ? gib(*used) + "/" + gib(*total) : gib(*used), kValue, gap);
@@ -130,6 +153,7 @@ void build(Line &line, const PerfSnapshot &s, const PerfStyle &style) {
     line.value(percent(r.cpu_percent) + (full && r.cpu_peak_percent ? "/\xE2\x86\x91" + percent(r.cpu_peak_percent) : ""));
     if (full) {
         temperature(line, r.cpu_celsius);
+        watts(line, r.cpu_watts);
         if (r.cpu_ghz) {
             line.value(fixed(*r.cpu_ghz, 2) + (r.cpu_peak_ghz ? "/\xE2\x86\x91" + fixed(*r.cpu_peak_ghz, 2) : ""), kValue, kWide);
             line.unit("GHz");
@@ -138,12 +162,15 @@ void build(Line &line, const PerfSnapshot &s, const PerfStyle &style) {
     line.separator();
     line.label("GPU", kGreen);
     line.value(percent(r.gpu_percent));
-    if (!full) return;
-    temperature(line, r.gpu_celsius);
-    memory(line, r.vram_used, r.vram_total, kWide);
-    line.separator();
-    line.label("RAM", kPurple);
-    memory(line, r.ram_used, r.ram_total, kWord);
+    if (full) {
+        temperature(line, r.gpu_celsius);
+        watts(line, r.gpu_watts);
+        memory(line, r.vram_used, r.vram_total, kWide);
+        line.separator();
+        line.label("RAM", kPurple);
+        memory(line, r.ram_used, r.ram_total, kWord);
+    }
+    if (r.battery) battery(line, *r.battery, full);
 }
 
 } // namespace
