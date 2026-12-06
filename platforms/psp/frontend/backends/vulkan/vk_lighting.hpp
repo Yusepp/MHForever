@@ -388,9 +388,9 @@ private:
     Image bloom_tex_;      // quarter-res RGBA16F (Karis-extracted emissive bloom.rgb)
     Image bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
     Image ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
-    Image ssgi_source_tex_; // quarter-res RGBA16F scene color, what the bounce taps read
-    Image mist_tex_;        // half-res RGBA16F ground mist (scatter, transmittance) the composite upsamples
     Image ssgi_blur_tex_;  // quarter-res RGBA16F (Kawase-smoothed indirect bounce.rgb)
+    Image ssgi_source_tex_; // quarter-res RGBA16F (scene color.rgb, linear eye depth.a: what the bounce taps read)
+    Image mist_tex_;       // half-res RGBA16F (ground mist scatter.rgb, transmittance.a; the composite upsamples it)
     Image lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
     Image exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
     Image noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)

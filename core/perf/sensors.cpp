@@ -479,13 +479,15 @@ struct Sensors::Impl {
         const std::string metrics = read_bytes(gpu_device / "gpu_metrics");
         const int format = metrics.size() >= 4 ? static_cast<unsigned char>(metrics[2]) : 0;
         const int content = metrics.size() >= 4 ? static_cast<unsigned char>(metrics[3]) : 0;
+        std::optional<double> cpu_watts;
         if (format == 2) {
-            r.cpu_watts = metrics_watts<std::uint16_t>(metrics, content == 0 ? 46 : 42);
+            cpu_watts = metrics_watts<std::uint16_t>(metrics, content == 0 ? 46 : 42);
             r.gpu_watts = metrics_watts<std::uint16_t>(metrics, content == 0 ? 50 : 46);
         } else if (format == 3 && content == 0) {
-            r.cpu_watts = metrics_watts<std::uint32_t>(metrics, 132); // average_all_core_power
+            cpu_watts = metrics_watts<std::uint32_t>(metrics, 132); // average_all_core_power
             r.gpu_watts = metrics_watts<std::uint32_t>(metrics, 124); // average_gfx_power
         }
+        if (cpu_watts) r.cpu_watts = cpu_watts; // else zenpower's, when it has some
         std::error_code ec;
         for (const auto &hwmon : fs::directory_iterator(gpu_device / "hwmon", ec)) {
             if (const auto mc = read_number(hwmon.path() / "temp1_input")) r.gpu_celsius = *mc / 1000.0;
