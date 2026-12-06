@@ -706,7 +706,6 @@ private:
     std::uint64_t display_work_generation_{};
     bool recording_on_native_worker_{};
     bool native_lock_trace_{};
-    bool native_stage_ahead_ = true;
     std::array<std::uint64_t, 2> placement_output_until_{};
     bool ge_lock_is_flip_{};
     std::chrono::steady_clock::time_point ge_lock_requested_{};
@@ -808,7 +807,6 @@ private:
     // Last observed readiness for the pending scene and its required signal.
     mutable std::uint64_t admission_trace_scene_{}, admission_trace_signal_{};
     mutable bool admission_trace_ready_{};
-    bool native_camera_capture_{}, native_retain_scene_{};
     bool native_actor_motion_trace_{};
     std::chrono::microseconds native_test_period_{};
     std::chrono::steady_clock::time_point native_test_deadline_{};
@@ -1088,7 +1086,7 @@ private:
     // Guest frames that native rendering will replace: the previous scene was admitted, this one has no
     // framebuffer feedback (killcam, self-sampling) and no host overlay covers it, so it will not be shown.
     [[nodiscard]] bool native_presents_guest_scenes() const noexcept {
-        return native_camera_capture_ && native_last_publish_ok_ &&
+        return native_last_publish_ok_ &&
                !cur_snap_.unblendable && !(overlay_visible_ && overlay_continuous_) && native_camera_window_.has_value() &&
                std::chrono::steady_clock::now() < native_camera_window_->expires;
     }

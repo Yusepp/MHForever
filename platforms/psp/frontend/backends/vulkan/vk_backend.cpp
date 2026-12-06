@@ -85,7 +85,6 @@ bool VkBackend::init() {
                          game_texture_cache_limit_);
         }
     }
-    native_retain_scene_ = true;
     if (!native_frame_.init(ctx_)) {
         native_frame_.destroy(ctx_);
         std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
@@ -735,7 +734,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 const std::uint32_t bpp = rt.bytes_per_pixel();
                 const std::uint32_t rt_bytes = rt.stride * rt.height * bpp;
                 if (off >= rt_addr && off < rt_addr + rt_bytes) {
-                    if (native_camera_capture_) cur_snap_.unblendable = true;
+                    cur_snap_.unblendable = true;
                                 trace_stalled_target_use("texture", rt_addr, setup_.target);
                     const std::uint32_t rel_px = (off - rt_addr) / bpp;
                     const std::uint32_t oy = rel_px / rt.stride;
@@ -1516,29 +1515,27 @@ void VkBackend::draw_batch() {
         rt.content_scene = frame_number_ + 1u;
     }
 
-    if (native_camera_capture_) {
-        if (setup_.self_sampled || (native_camera_capture_ && setup_.is_killcam)) cur_snap_.unblendable = true;
-        RecordedBatch rb{};
-        rb.setup = setup_;
-        const std::uint32_t raw_cnt = static_cast<std::uint32_t>(cur_snap_.raw_verts.size()) - cur_raw_batch_start_;
-        if (cur_draw_eligible_ && !clear && !setup_.through && raw_cnt > 0) {
-            rb.use_gpu_raw = true;
-            rb.v_offset = cur_raw_batch_start_;
-            rb.v_count = raw_cnt;
-        } else {
-            rb.use_gpu_raw = false;
-            rb.v_offset = static_cast<std::uint32_t>(cur_snap_.flat_verts.size());
-            rb.v_count = static_cast<std::uint32_t>(batch_.size());
-            cur_snap_.flat_verts.insert(cur_snap_.flat_verts.end(), batch_.begin(), batch_.end());
-        }
-        cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
-        cur_snap_.batches.push_back(rb);
-        if (native_camera_capture_ && !cur_snap_.unblendable) {
-            const std::array slots{setup_.tex_slot, setup_.pbr_slots.normal_slot,
-                                   setup_.pbr_slots.rough_metal_slot, setup_.pbr_slots.emissive_slot};
-            for (const auto slot : slots)
-                if (slot != 0u) cur_snap_.texture_slots.set(slot);
-        }
+    if (setup_.self_sampled || setup_.is_killcam) cur_snap_.unblendable = true;
+    RecordedBatch rb{};
+    rb.setup = setup_;
+    const std::uint32_t raw_cnt = static_cast<std::uint32_t>(cur_snap_.raw_verts.size()) - cur_raw_batch_start_;
+    if (cur_draw_eligible_ && !clear && !setup_.through && raw_cnt > 0) {
+        rb.use_gpu_raw = true;
+        rb.v_offset = cur_raw_batch_start_;
+        rb.v_count = raw_cnt;
+    } else {
+        rb.use_gpu_raw = false;
+        rb.v_offset = static_cast<std::uint32_t>(cur_snap_.flat_verts.size());
+        rb.v_count = static_cast<std::uint32_t>(batch_.size());
+        cur_snap_.flat_verts.insert(cur_snap_.flat_verts.end(), batch_.begin(), batch_.end());
+    }
+    cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
+    cur_snap_.batches.push_back(rb);
+    if (!cur_snap_.unblendable) {
+        const std::array slots{setup_.tex_slot, setup_.pbr_slots.normal_slot,
+                               setup_.pbr_slots.rough_metal_slot, setup_.pbr_slots.emissive_slot};
+        for (const auto slot : slots)
+            if (slot != 0u) cur_snap_.texture_slots.set(slot);
     }
 
     if (cur_shadow_verts_.size() > cur_shadow_batch_start_) {
@@ -1723,8 +1720,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     if (prof_.enabled) ++prof_.draws;
     ScopedTimer prof_scope(prof_.enabled, prof_.draw_start_ns);
     cur_layer_ = draw.layer;
-    const auto sum = (!draw.through && !draw.clear) || native_camera_capture_ ? interpolation::summarize(draw)
-                                                                          : interpolation::DrawSummary{};
+    const auto sum = interpolation::summarize(draw);
     if (!draw.through && !draw.clear && sum.perspective &&
         std::fabs(draw.viewport[0]) >= 100.0f && std::fabs(draw.viewport[1]) >= 50.0f) {
         // The first 3D perspective draw of a frame is often the skybox (translation == 0,0,0).
@@ -1764,8 +1760,6 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
             }
         }
     }
-    if (!native_camera_capture_) return;
-
     const bool next_eligible = !draw.through && !draw.clear && sum.perspective;
     // Only flush batch_ on eligibility transitions (keeps full draw-call batching across identical-state draws!),
     // and discard any orphaned raw_verts from fully frustum-clipped draws when batch_ is empty.
@@ -1785,7 +1779,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
 }
 
 void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
-    if (!native_camera_capture_ || !cur_draw_eligible_ || cur_snap_.summaries.empty()) return;
+    if (!cur_draw_eligible_ || cur_snap_.summaries.empty()) return;
     apply_state(ge);
     if (setup_is_rt_caster_ && !cur_snap_.draw_rt_flags.empty()) {
         cur_snap_.draw_rt_flags.back() |=
@@ -1914,8 +1908,7 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
     push_v(b);
     push_v(c);
     const auto shadow_end = cur_shadow_verts_.size();
-    if (shadow_end == shadow_begin || !native_camera_capture_ ||
-        cur_draw_index_ >= cur_snap_.summaries.size()) return;
+    if (shadow_end == shadow_begin || cur_draw_index_ >= cur_snap_.summaries.size()) return;
     std::uint32_t raw_start = UINT32_MAX;
     if (shadow_end - shadow_begin == 3u && cur_snap_.draw_raw_count[cur_draw_index_] >= 3u) {
         // The GE can clip a triangle before casting it. Only an exact match with the raw triangle captured just
@@ -1962,7 +1955,7 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
     frame_tex_cache_.clear();
     have_state_ = false;
     last_state_gen_ = 0;
-    if (native_camera_capture_) cur_snap_.unblendable = true;
+    cur_snap_.unblendable = true;
     const std::uint32_t src_vram = src & 0x1FFFFFFFu;
     const std::uint32_t dst_vram = dst & 0x1FFFFFFFu;
     const bool src_in_vram = src_vram >= 0x04000000u && src_vram < 0x04800000u;
@@ -2956,47 +2949,43 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     const PresentSource shown_source{
         last_shown_scene_ == frame_number_ ? SampleKind::Guest : SampleKind::Repeat, last_shown_scene_};
 
-    if (native_camera_capture_) {
-        cur_snap_.scene = frame_number_;
-        cur_snap_.shown_addr = off;
-        std::swap(cur_snap_.shadow_verts, cur_shadow_verts_);
-        std::swap(cur_snap_.shadow_batches, cur_shadow_batches_);
-        std::swap(cur_snap_.shadow_sources, cur_shadow_sources_);
-        std::swap(cur_snap_.rt_static_verts, cur_rt_static_verts_);
-        std::swap(cur_snap_.rt_static_batches, cur_rt_static_batches_);
-        std::swap(cur_snap_.rt_dyn_verts, cur_rt_dyn_verts_);
-        cur_snap_.view_mat = cur_view_mat_;
-        cur_snap_.has_view_mat = has_cur_view_mat_;
-        cur_snap_.light_in = cur_light_in_;
-        // Native frames replace view_rot with the sampled camera: fix light 0 in the world with this frame's own.
-        vk::to_world_light0(cur_snap_.light_in);
-        cur_snap_.vfx_lights = cur_vfx_lights_;
-        cur_shadow_verts_.clear();
-        cur_shadow_batches_.clear();
-        cur_rt_static_verts_.clear();
-        cur_rt_static_batches_.clear();
-        cur_rt_dyn_verts_.clear();
-        cur_shadow_batch_start_ = 0u;
-        cur_rt_static_batch_start_ = 0u;
-        if (it != targets_.end()) {
-            cur_snap_.width = it->second.width;
-            cur_snap_.height = it->second.height;
-        }
-        interpolation::mark_eligible(cur_snap_.summaries, off);
+    cur_snap_.scene = frame_number_;
+    cur_snap_.shown_addr = off;
+    std::swap(cur_snap_.shadow_verts, cur_shadow_verts_);
+    std::swap(cur_snap_.shadow_batches, cur_shadow_batches_);
+    std::swap(cur_snap_.shadow_sources, cur_shadow_sources_);
+    std::swap(cur_snap_.rt_static_verts, cur_rt_static_verts_);
+    std::swap(cur_snap_.rt_static_batches, cur_rt_static_batches_);
+    std::swap(cur_snap_.rt_dyn_verts, cur_rt_dyn_verts_);
+    cur_snap_.view_mat = cur_view_mat_;
+    cur_snap_.has_view_mat = has_cur_view_mat_;
+    cur_snap_.light_in = cur_light_in_;
+    // Native frames replace view_rot with the sampled camera: fix light 0 in the world with this frame's own.
+    vk::to_world_light0(cur_snap_.light_in);
+    cur_snap_.vfx_lights = cur_vfx_lights_;
+    cur_shadow_verts_.clear();
+    cur_shadow_batches_.clear();
+    cur_rt_static_verts_.clear();
+    cur_rt_static_batches_.clear();
+    cur_rt_dyn_verts_.clear();
+    cur_shadow_batch_start_ = 0u;
+    cur_rt_static_batch_start_ = 0u;
+    if (it != targets_.end()) {
+        cur_snap_.width = it->second.width;
+        cur_snap_.height = it->second.height;
     }
-    const bool vote_before_native = native_lighting_ && native_camera_capture_;
+    interpolation::mark_eligible(cur_snap_.summaries, off);
+    const bool vote_before_native = native_lighting_ != nullptr;
     if (vote_before_native) lighting_.end_frame_zone_vote();
     pacer_.on_sim_tick(now, false);
     ++pace_sim_ticks_;
-    if (native_camera_capture_ && have_gpu_frame && frame_had_3d_) {
+    if (have_gpu_frame && frame_had_3d_) {
         publish_native_scene(guest_flip, now);
     } else {
         discard_native_scene();
     }
-    if (native_camera_capture_) {
-        cur_snap_.clear();
-        cur_raw_batch_start_ = 0;
-    }
+    cur_snap_.clear();
+    cur_raw_batch_start_ = 0;
     const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
                               (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
     if (stall_active) {
@@ -3045,7 +3034,6 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     }
     apply_live_scale();
     apply_live_fps();
-    native_camera_capture_ = native_retain_scene_ || pacer_.fps_limit() == 0;
 
     if (pace_trace_ && pace_sim_ticks_ >= 30u) {
         const auto pnow = std::chrono::steady_clock::now();
