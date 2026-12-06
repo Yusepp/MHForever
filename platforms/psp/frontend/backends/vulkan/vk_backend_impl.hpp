@@ -1132,35 +1132,45 @@ private:
     float native_back_ = 0.0f;                     // the last native frame's blend weight toward the previous scene
     unsigned pace_pair_eligible_ = 0, pace_pair_matched_ = 0, pace_pair_vertex_ = 0, pace_pair_late_ = 0;
     std::vector<std::uint32_t> planar_ranges_; // scratch: placed vertex ranges of the open water, for the mirror plane
-    std::vector<std::pair<std::uint32_t, PreparedDraw>> native_pair_results_; // draw index, partner fields
+    // One draw of a retained scene as native placement reads it. The transforms loop walks every draw each native
+    // frame, so this stays small; the matrices a paired draw blends with live in native_pairs_.
+    struct PreparedDraw {
+        static constexpr std::uint32_t kUnpaired = UINT32_MAX;
+        std::uint32_t old_start = 0;       // first raw vertex in the current scene
+        std::uint32_t new_start = 0;       // the partner's first raw vertex, for a vertex pair
+        std::uint32_t max_deform_bits = 0; // place_v2's per-vertex step guard, as float bits
+        std::uint32_t pair = kUnpaired;    // index into native_pairs_
+        bool active = false;               // has vertices
+        bool world_invertible = false;
+    };
+    // A draw paired with the same draw in the previous scene. Native pairs run backwards: eye_old is the current draw,
+    // eye_new its previous-scene partner and prev_view the partner's view, both carried into the current camera's eye
+    // space.
+    struct NativePair {
+        std::uint32_t draw = 0;      // index in the current scene
+        std::uint32_t new_start = 0; // with has_vertex_pair
+        bool has_rigid = false;      // rm holds the motion from eye_old to eye_new
+        bool has_vertex_pair = false;
+        bool has_inv_world_old = false;
+        bool unique_skin = false; // the only skinned instance of its mesh in both scenes
+        interpolation::Matrix eye_old{};
+        interpolation::Matrix eye_new{};
+        interpolation::Matrix inv_world_old{};
+        interpolation::Matrix prev_view{};
+        interpolation::RigidMotion rm{};
+    };
+    std::vector<PreparedDraw> prepared_draws_;
+    std::vector<PreparedDraw> pending_native_draws_;
+    std::vector<NativePair> native_pairs_;        // the active scene's pairs; prepared_draws_ index them
+    std::vector<NativePair> native_pair_results_; // written by native_pair_job_, copied into native_pairs_
+    [[nodiscard]] const NativePair *native_pair(const PreparedDraw &draw) const noexcept {
+        return draw.pair < native_pairs_.size() ? &native_pairs_[draw.pair] : nullptr;
+    }
     std::chrono::steady_clock::time_point native_pair_launched_{}, native_pair_deferred_{};
     std::future<std::uint64_t> native_pair_job_; // last: waits for the job before the members it reads go
     int raw_old_slot_ = -1;
     int raw_next_slot_ = 0;
 
-    struct PreparedDraw {
-        bool active = false;
-        bool has_partner = false;
-        bool has_rigid = false;
-        bool follow_cam = false;
-        bool has_inv_world_old = false;
-        bool has_vertex_pair = false;
-        bool proj_differs = false;
-        std::size_t partner = 0;
-        std::uint32_t old_start = 0;
-        std::uint32_t new_start = 0;
-        std::uint32_t max_deform_bits = 0;
-        interpolation::Matrix eye_old{};
-        interpolation::Matrix eye_new{};
-        interpolation::Matrix inv_world_old{};
-        interpolation::RigidMotion rm{};
-        // Native pairs run backwards: eye_old is the current draw, eye_new its previous-scene partner and prev_view
-        // the partner's view, both carried into the current camera's eye space.
-        interpolation::Matrix prev_view{};
-        bool unique_skin = false; // the only skinned instance of its mesh in both scenes
-    };
-    std::vector<PreparedDraw> prepared_draws_;
-    std::vector<PreparedDraw> pending_native_draws_;
 
     RenderTarget interp_rt_;
 

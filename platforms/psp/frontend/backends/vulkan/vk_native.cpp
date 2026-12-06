@@ -14,6 +14,7 @@ void VkBackend::prepare_native_draws(const InterpSnapshot &scene, std::vector<Pr
     std::memcpy(&shared_deform_bits, &kMaxDeformShared, sizeof(float));
     for (std::size_t i = 0; i < summaries.size(); ++i) {
         auto &draw = draws[i];
+        draw = PreparedDraw{};
         draw.active = i < counts.size() && counts[i] != 0u;
         if (!draw.active) continue;
         if (trace) {
@@ -21,11 +22,9 @@ void VkBackend::prepare_native_draws(const InterpSnapshot &scene, std::vector<Pr
             camera_eligible += summaries[i].eligible;
         }
         draw.old_start = i < starts.size() ? starts[i] : 0u;
-        draw.new_start = 0u;
         draw.max_deform_bits = shared_deform_bits;
-        draw.has_partner = draw.has_rigid = draw.follow_cam = draw.has_vertex_pair = draw.proj_differs = false;
-        // Native samples already have a camera transform and never match a second draw.
-        draw.has_inv_world_old = interpolation::affine_inverse(summaries[i].world, draw.inv_world_old);
+        interpolation::Matrix inverse;
+        draw.world_invertible = interpolation::affine_inverse(summaries[i].world, inverse);
     }
     if (trace)
         std::fprintf(stderr,
@@ -94,19 +93,19 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
         if (!vertex_pair && std::ranges::equal(eye_old, eye_new, [](float a, float b) {
                 return std::fabs(a - b) <= 1e-3f * std::max(1.0f, std::fabs(b));
             })) continue;
-        auto &draw = native_pair_results_.emplace_back(static_cast<std::uint32_t>(i), PreparedDraw{}).second;
-        draw.partner = old;
-        draw.has_partner = true;
-        draw.eye_old = eye_old;
-        draw.eye_new = eye_new;
-        draw.prev_view = prev_view;
-        draw.has_rigid = interpolation::rigid_between(draw.eye_old, draw.eye_new, draw.rm);
+        auto &pair = native_pair_results_.emplace_back();
+        pair.draw = static_cast<std::uint32_t>(i);
+        pair.eye_old = eye_old;
+        pair.eye_new = eye_new;
+        pair.prev_view = prev_view;
+        pair.has_rigid = interpolation::rigid_between(pair.eye_old, pair.eye_new, pair.rm);
+        pair.has_inv_world_old = interpolation::affine_inverse(current.world, pair.inv_world_old);
         if (vertex_pair) {
-            draw.new_start = previous.draw_raw_start[old];
-            draw.has_vertex_pair = true;
+            pair.new_start = previous.draw_raw_start[old];
+            pair.has_vertex_pair = true;
             ++native_pair_counts_[2];
             const auto keys = native_key_counts_.find(current.key_hash);
-            draw.unique_skin = keys != native_key_counts_.end() && keys->second == 0x00010001u;
+            pair.unique_skin = keys != native_key_counts_.end() && keys->second == 0x00010001u;
         }
     }
     return previous.scene;
@@ -379,21 +378,15 @@ bool VkBackend::activate_native_scene() {
     if (recording_on_native_worker_) {
         prepared_draws_.swap(pending_native_draws_);
         native_pair_scene_ = paired_scene;
+        native_pairs_.clear();
         if (paired_scene) {
             const auto shared = std::bit_cast<std::uint32_t>(kMaxDeformShared);
             const auto unique = std::bit_cast<std::uint32_t>(600.0f); // as frame generation's unique skinned meshes
-            for (auto &[index, pair] : native_pair_results_) {
-                if (index >= prepared_draws_.size() || !prepared_draws_[index].active) continue;
-                auto &draw = prepared_draws_[index];
-                draw.partner = pair.partner;
-                draw.has_partner = true;
-                draw.has_rigid = pair.has_rigid;
-                draw.rm = pair.rm;
-                draw.eye_old = pair.eye_old;
-                draw.eye_new = pair.eye_new;
-                draw.prev_view = pair.prev_view;
-                draw.has_vertex_pair = pair.has_vertex_pair;
-                draw.unique_skin = pair.unique_skin;
+            for (const auto &pair : native_pair_results_) {
+                if (pair.draw >= prepared_draws_.size() || !prepared_draws_[pair.draw].active) continue;
+                auto &draw = prepared_draws_[pair.draw];
+                draw.pair = static_cast<std::uint32_t>(native_pairs_.size());
+                native_pairs_.push_back(pair);
                 if (pair.has_vertex_pair) {
                     draw.new_start = pair.new_start;
                     draw.max_deform_bits = pair.unique_skin ? unique : shared;
@@ -403,6 +396,7 @@ bool VkBackend::activate_native_scene() {
     } else {
         prepare_native_draws(scene, prepared_draws_);
         native_pair_scene_ = 0u;
+        native_pairs_.clear();
     }
     if (native_shadows_.area != retained.current.area) {
         native_shadows_.area = retained.current.area;
@@ -600,9 +594,9 @@ void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> ve
         out[i] = {p[0], p[1], p[2], v.u, v.v};
     };
     // Equal-sized skinned meshes vertex by vertex, where the shadow triangle is an unclipped raw triangle.
-    const auto blend_vertices = [&](const ShadowSource &source, const PreparedDraw &pd,
+    const auto blend_vertices = [&](const ShadowSource &source, const PreparedDraw &pd, const NativePair &pair,
                                     const interpolation::DrawSummary &draw) {
-        if (!pd.has_vertex_pair || !prior || source.raw_start == UINT32_MAX || source.raw_start < pd.old_start)
+        if (!pair.has_vertex_pair || !prior || source.raw_start == UINT32_MAX || source.raw_start < pd.old_start)
             return false;
         const std::size_t first = pd.new_start + (source.raw_start - pd.old_start);
         if (first + (source.end - source.begin) > native_pair_prior_raw_.size()) return false;
@@ -611,7 +605,7 @@ void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> ve
             const auto &v = vertices[i];
             const float p[3]{v.x, v.y, v.z};
             auto eye = place(draw.view, p);
-            const auto then = place(pd.prev_view, native_pair_prior_raw_[first + i - source.begin].world_pos);
+            const auto then = place(pair.prev_view, native_pair_prior_raw_[first + i - source.begin].world_pos);
             const float dx = then[0] - eye[0], dy = then[1] - eye[1], dz = then[2] - eye[2];
             if (dx * dx + dy * dy + dz * dz < kMaxStep * kMaxStep)
                 for (std::size_t axis = 0; axis < 3u; ++axis) eye[axis] = std::lerp(eye[axis], then[axis], back);
@@ -622,14 +616,14 @@ void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> ve
     // Clipped shadow triangles and rigid parts follow the draw's own motion (one matrix per draw).
     std::uint32_t cached_draw = UINT32_MAX;
     interpolation::Matrix m;
-    const auto blend_transform = [&](const ShadowSource &source, const PreparedDraw &pd,
+    const auto blend_transform = [&](const ShadowSource &source, const NativePair &pair,
                                      const interpolation::DrawSummary &draw) -> bool {
         if (cached_draw != source.draw) {
             interpolation::Matrix eye;
-            if (pd.has_rigid) eye = interpolation::multiply(interpolation::rigid_at(pd.rm, back), draw.view);
-            else if (pd.has_inv_world_old)
-                eye = interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, back),
-                                              pd.inv_world_old);
+            if (pair.has_rigid) eye = interpolation::multiply(interpolation::rigid_at(pair.rm, back), draw.view);
+            else if (pair.has_inv_world_old)
+                eye = interpolation::multiply(interpolation::blend_affine(pair.eye_old, pair.eye_new, back),
+                                              pair.inv_world_old);
             else return false;
             m = interpolation::multiply(to_world, eye);
             cached_draw = source.draw;
@@ -660,15 +654,14 @@ void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> ve
     for (const auto &source : scene.shadow_sources) {
         if (source.draw >= scene.summaries.size() || source.end > vertices.size()) continue;
         const auto &draw = scene.summaries[source.draw];
-        if (!blend || source.draw >= prepared_draws_.size() || !prepared_draws_[source.draw].active ||
-            !prepared_draws_[source.draw].has_partner ||
-            (!blend_vertices(source, prepared_draws_[source.draw], draw) &&
-             !blend_transform(source, prepared_draws_[source.draw], draw))) {
+        const bool prepared = blend && source.draw < prepared_draws_.size() && prepared_draws_[source.draw].active;
+        const NativePair *pair = prepared ? native_pair(prepared_draws_[source.draw]) : nullptr;
+        if (pair == nullptr || (!blend_vertices(source, prepared_draws_[source.draw], *pair, draw) &&
+                                !blend_transform(source, *pair, draw))) {
             settle(source, draw);
             continue;
         }
-        const auto &pd = prepared_draws_[source.draw];
-        if (native_actor_motion_trace_ && pd.unique_skin && traced < 24u && draw.key_hash != traced_object) {
+        if (native_actor_motion_trace_ && pair->unique_skin && traced < 24u && draw.key_hash != traced_object) {
             traced_object = draw.key_hash;
             ++traced;
             const auto v = out[source.begin]; // trace only: reads back upload memory
@@ -690,8 +683,9 @@ void VkBackend::trace_native_object_motion(const NativeRenderSample &sample) con
     for (std::size_t i = 0; i < scene.summaries.size() && i < prepared_draws_.size() && traced < 24u; ++i) {
         const auto &pd = prepared_draws_[i];
         const auto &draw = scene.summaries[i];
-        if (!pd.active || !draw.eligible || !draw.skinned || !pd.has_partner) continue;
-        if (!pd.unique_skin) continue;
+        if (!pd.active || !draw.eligible || !draw.skinned) continue;
+        const NativePair *pair = native_pair(pd);
+        if (pair == nullptr || !pair->unique_skin) continue;
         const auto &raw = scene.raw_verts[pd.old_start];
         const auto apply = [](const interpolation::Matrix &m, const float *p) {
             std::array<float, 3> out;
@@ -700,11 +694,11 @@ void VkBackend::trace_native_object_motion(const NativeRenderSample &sample) con
             return out;
         };
         auto eye = apply(draw.view, raw.world_pos);
-        if (blend && pd.has_vertex_pair && pd.new_start < native_pair_prior_raw_.size()) {
-            const auto prior = apply(pd.prev_view, native_pair_prior_raw_[pd.new_start].world_pos);
+        if (blend && pair->has_vertex_pair && pd.new_start < native_pair_prior_raw_.size()) {
+            const auto prior = apply(pair->prev_view, native_pair_prior_raw_[pd.new_start].world_pos);
             for (std::size_t axis = 0; axis < 3u; ++axis) eye[axis] = std::lerp(eye[axis], prior[axis], native_back_);
-        } else if (blend && pd.has_rigid) {
-            eye = apply(interpolation::rigid_at(pd.rm, native_back_), eye.data());
+        } else if (blend && pair->has_rigid) {
+            eye = apply(interpolation::rigid_at(pair->rm, native_back_), eye.data());
         }
         const auto world = apply(sample.inverse_camera, eye.data());
         std::fprintf(stderr, "[vk][native-object-motion] seq=%llu scene=%llu object=%llx back=%.3f "

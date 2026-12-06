@@ -786,19 +786,19 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             cache_camera_view(older.view);
             used_world_to_eye = cached_cam_product;
         }
-        const bool blend_object = use_camera && native_paired && pd.has_partner;
+        const NativePair *pair = use_camera && native_paired ? native_pair(pd) : nullptr;
         tr.pair_info[2] = 0u;
-        if (blend_object && pd.has_vertex_pair) {
-            used_world_to_eye_new = interpolation::multiply(cam_rt, pd.prev_view);
+        if (pair && pair->has_vertex_pair) {
+            used_world_to_eye_new = interpolation::multiply(cam_rt, pair->prev_view);
             used_has_new = true;
             pack_3x4(used_world_to_eye, tr.mv_old);
             pack_3x4(used_world_to_eye_new, tr.mv_new);
             tr.pair_info[2] = 1u;
-        } else if (blend_object && (pd.has_rigid || pd.has_inv_world_old)) {
-            const auto object = pd.has_rigid
-                ? interpolation::multiply(interpolation::rigid_at(pd.rm, native_back), older.view)
-                : interpolation::multiply(interpolation::blend_affine(pd.eye_old, pd.eye_new, native_back),
-                                          pd.inv_world_old);
+        } else if (pair && (pair->has_rigid || pair->has_inv_world_old)) {
+            const auto object = pair->has_rigid
+                ? interpolation::multiply(interpolation::rigid_at(pair->rm, native_back), older.view)
+                : interpolation::multiply(interpolation::blend_affine(pair->eye_old, pair->eye_new, native_back),
+                                          pair->inv_world_old);
             used_world_to_eye = interpolation::multiply(cam_rt, object);
             pack_3x4(used_world_to_eye, tr.mv_old);
             pack_3x4(used_world_to_eye, tr.mv_new);
@@ -806,11 +806,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             if (obj_motion_dphase > 0.0f && interpolation::affine_inverse(used_world_to_eye, eye_to_world)) {
                 // The same object one frame earlier, under the current camera.
                 const float back_prev = native_back + obj_motion_dphase;
-                const auto object_prev = pd.has_rigid
-                    ? interpolation::multiply(interpolation::rigid_at(pd.rm, back_prev), older.view)
+                const auto object_prev = pair->has_rigid
+                    ? interpolation::multiply(interpolation::rigid_at(pair->rm, back_prev), older.view)
                     : interpolation::multiply(
-                          interpolation::blend_affine(pd.eye_old, pd.eye_new, std::min(back_prev, 1.0f)),
-                          pd.inv_world_old);
+                          interpolation::blend_affine(pair->eye_old, pair->eye_new, std::min(back_prev, 1.0f)),
+                          pair->inv_world_old);
                 pack_3x4(interpolation::multiply(interpolation::multiply(cam_rt, object_prev), eye_to_world),
                          tr.mv_prev);
             }
@@ -837,7 +837,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const auto &vp = blend_older_.viewports[i];
         set_placement_viewport(tr, vp);
         // Pick the largest static perspective terrain draw's exact world->eye matrix (skips skybox / small props!).
-        if (!older.skinned && older.perspective && pd.has_inv_world_old &&
+        if (!older.skinned && older.perspective && pd.world_invertible &&
             std::fabs(vp[0]) >= 100.0f && std::fabs(vp[1]) >= 50.0f) {
             const std::uint32_t vc = blend_older_.draw_raw_count[i];
             // A native camera delta can add translation to a skybox or an
@@ -877,8 +877,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
     f.placement_output = placement_slot;
-    cur_old_buf.last_gpu_timeline = ctx_.graphics_timeline_value + 1u;
-    if (cur_new_buf_ptr) cur_new_buf_ptr->last_gpu_timeline = ctx_.graphics_timeline_value + 1u;
+    cur_old_buf.last_gpu_timeline = vk::after_recording(ctx_);
+    if (cur_new_buf_ptr) cur_new_buf_ptr->last_gpu_timeline = vk::after_recording(ctx_);
 
     // 3. Render interpolated 3D + 2D batches into interp_rt_ via Dynamic Rendering.
     const int aa = effective_aa_mode();

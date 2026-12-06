@@ -2195,7 +2195,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     }
 
     pending_vram_rb_.active = true;
-    pending_vram_rb_.timeline_value = ctx_.graphics_timeline_value + 1u;
+    pending_vram_rb_.timeline_value = vk::after_recording(ctx_);
     pending_vram_rb_.address = shown->address;
     pending_vram_rb_.stride = shown->stride;
     pending_vram_rb_.format = shown->format;
