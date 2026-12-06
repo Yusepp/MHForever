@@ -1332,7 +1332,8 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         }
     }
     fps.value = fps_index;
-    fps.detail = "Limits presentation rate. Uncapped removes the software limit.";
+    fps.detail = "Caps the frames shown, generated ones included: x2 at 120 fps renders 60 real frames. Auto fills "
+                 "every refresh; under it the limit caps real frames. Uncapped renders as fast as the GPU allows.";
     overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fg, fps,
                                       menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
                                       menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},

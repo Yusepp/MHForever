@@ -20,7 +20,9 @@ Always on with the Vulkan renderer. The game's own 30 Hz frame is shown only whe
 - Effect clocks (draw animation, water, weather, lighting) run on the sampled visual time, not the frame count.
 - The guest's own frame is drawn unlit while native frames are shown: it is only kept for what the game reads back
   (render to texture, VRAM copies, the killcam).
-- **Frame rate limit**: Uncapped, or a cap from 30 to 240 fps.
+- **Frame rate limit**: Uncapped (the default), or a cap from 60 to 240 fps on the frames shown. With frame
+  generation ×N the native worker renders a real frame every N limit periods, so ×2 at 120 fps renders 60 real
+  frames and shows 120. Auto always fills each refresh; under it the limit caps real frames.
 
 ## 2. Frame generation (images between real frames)
 

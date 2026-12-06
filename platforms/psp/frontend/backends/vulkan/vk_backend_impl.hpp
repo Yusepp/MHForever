@@ -343,8 +343,8 @@ private:
         const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : static_cast<std::size_t>(native_fg_);
         if (fg_queue_.size() >= bound) return true;
         if (pacer_.fps_limit() <= 0) return false;
-        // The FPS limit paces real frames (as a game's limiter does under DLSS/FSR frame generation); shown frames
-        // follow the frame-gen spacing, so xN shows N times the limit and Auto still fills every refresh.
+        // The FPS limit paces real frames on a grid (fg_present_bundle): xN at N limit periods, so the frames shown
+        // stay at the limit; Auto still fills every refresh, its real frames held to the limit.
         if (steady_ns(std::chrono::steady_clock::now()) < fg_real_due_ns_) return true;
         std::chrono::nanoseconds queued{};
         for (const auto &image : fg_queue_)
