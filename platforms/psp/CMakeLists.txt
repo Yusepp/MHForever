@@ -52,6 +52,7 @@ if(MHF_WITH_SDL)
         frontend/backends/vulkan/vk_swapchain.cpp
         frontend/backends/vulkan/vk_descriptors.cpp
         frontend/backends/vulkan/vk_buffers.cpp
+        frontend/backends/vulkan/vk_resources.cpp
         frontend/backends/vulkan/vk_pipelines.cpp
         frontend/backends/vulkan/vk_transfer.cpp
         frontend/backends/vulkan/vk_lighting.cpp

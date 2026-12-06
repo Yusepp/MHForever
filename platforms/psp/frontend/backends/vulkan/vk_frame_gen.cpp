@@ -96,7 +96,7 @@ bool VkBackend::init_frame_gen() {
     return true;
 }
 
-void VkBackend::fg_images(const std::function<void(VkImageResource &, bool shown)> &fn) {
+void VkBackend::fg_images(const std::function<void(vk::Image &, bool shown)> &fn) {
     for (auto &h : fg_hist_) {
         fn(h.pre, false);
         fn(h.final, true);
@@ -109,12 +109,8 @@ void VkBackend::fg_images(const std::function<void(VkImageResource &, bool shown
 }
 
 void VkBackend::destroy_frame_gen() {
-    fg_images([&](VkImageResource &r, bool shown) { r.destroy_immediate(ctx_, shown ? &descriptors_ : nullptr); });
-    fg_retired_keys_.push_back(fg_keys_);
-    fg_keys_ = {};
-    for (auto &k : fg_retired_keys_)
-        if (k.buffer != VK_NULL_HANDLE) vmaDestroyBuffer(ctx_.allocator, k.buffer, k.alloc);
-    fg_retired_keys_.clear();
+    fg_images([&](vk::Image &r, bool shown) { r.destroy_now(ctx_, shown ? &descriptors_ : nullptr); });
+    fg_keys_.destroy_now(ctx_);
     if (fg_queries_ != VK_NULL_HANDLE) vkDestroyQueryPool(ctx_.device, fg_queries_, nullptr);
     fg_queries_ = VK_NULL_HANDLE;
     for (auto &pc : fg_present_cmds_)
@@ -132,27 +128,21 @@ void VkBackend::destroy_frame_gen() {
     fg_set_layout_ = VK_NULL_HANDLE;
 }
 
+void VkBackend::release_frame_gen_images() {
+    fg_images([&](vk::Image &r, bool) { retire_image(r); });
+    retirer_.retire(fg_keys_, vk::after_recording(ctx_));
+    fg_set_ = VK_NULL_HANDLE;
+    fg_disp_w_ = fg_disp_h_ = fg_render_w_ = fg_render_h_ = 0;
+}
+
 bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp_h, std::uint32_t render_w,
                                         std::uint32_t render_h) {
     if (fg_sets_[0] == VK_NULL_HANDLE) return false;
     if (fg_set_ != VK_NULL_HANDLE && fg_disp_w_ == disp_w && fg_disp_h_ == disp_h && fg_render_w_ == render_w &&
         fg_render_h_ == render_h)
         return true;
-    // Old images are destroyed once the frames that use them retire; the other descriptor set takes the new ones.
-    fg_images([&](VkImageResource &r, bool) { retire_image(r); });
-    std::uint64_t completed = 0;
-    vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed);
-    std::erase_if(fg_retired_keys_, [&](const FrameGenKeys &k) {
-        if (k.retire_at > completed) return false;
-        vmaDestroyBuffer(ctx_.allocator, k.buffer, k.alloc);
-        return true;
-    });
-    if (fg_keys_.buffer != VK_NULL_HANDLE) {
-        fg_keys_.retire_at = ctx_.graphics_timeline_value;
-        fg_retired_keys_.push_back(fg_keys_);
-        fg_keys_ = {};
-    }
-    fg_set_ = VK_NULL_HANDLE;
+    // The images and keys in use go to the retirer; the other descriptor set takes the new ones.
+    release_frame_gen_images();
     reset_frame_gen();
     constexpr VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
     constexpr VkImageUsageFlags shown = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -160,39 +150,26 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     bool ok = true;
     const auto field_w = (render_w + 1u) / 2u, field_h = (render_h + 1u) / 2u;
     for (auto &h : fg_hist_) {
-        ok = ok && h.pre.create(ctx_, nullptr, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, storage, color) &&
-             h.final.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color) &&
-             h.linz.create(ctx_, nullptr, render_w, render_h, VK_FORMAT_R32_SFLOAT, storage, color) &&
-             h.mv.create(ctx_, nullptr, render_w, render_h, VK_FORMAT_R16G16_SFLOAT, storage, color) &&
-             h.lo.create(ctx_, nullptr, field_w, field_h, VK_FORMAT_R32G32B32A32_SFLOAT, storage, color);
+        ok = ok && h.pre.create(ctx_, nullptr, "frame gen pre", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, storage, color) &&
+             h.final.create(ctx_, &descriptors_, "frame gen final", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color) &&
+             h.linz.create(ctx_, nullptr, "frame gen depth", render_w, render_h, VK_FORMAT_R32_SFLOAT, storage, color) &&
+             h.mv.create(ctx_, nullptr, "frame gen motion", render_w, render_h, VK_FORMAT_R16G16_SFLOAT, storage, color) &&
+             h.lo.create(ctx_, nullptr, "frame gen field", field_w, field_h, VK_FORMAT_R32G32B32A32_SFLOAT, storage, color);
     }
     for (auto &fill : fg_fill_)
-        ok = ok && fill.create(ctx_, nullptr, field_w, field_h, VK_FORMAT_R16G16B16A16_SFLOAT, storage, color);
-    if (ok) {
-        fg_keys_.bytes = VkDeviceSize{field_w} * field_h * kFgOuts * sizeof(std::uint64_t);
-        const VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, fg_keys_.bytes,
-                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                     VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        ok = vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &fg_keys_.buffer, &fg_keys_.alloc, nullptr) == VK_SUCCESS;
-        if (ok) {
-            const VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, fg_keys_.buffer};
-            fg_keys_.address = vkGetBufferDeviceAddress(ctx_.device, &bdai);
-        } else {
-            fg_keys_ = {};
-        }
-    }
+        ok = ok && fill.create(ctx_, nullptr, "frame gen fill", field_w, field_h, VK_FORMAT_R16G16B16A16_SFLOAT, storage, color);
+    ok = ok && fg_keys_.create(ctx_, "frame gen keys", VkDeviceSize{field_w} * field_h * kFgOuts * sizeof(std::uint64_t),
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                               vk::device_memory());
     for (auto &out : fg_out_)
-        ok = ok && out.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color);
+        ok = ok && out.create(ctx_, &descriptors_, "frame gen out", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color);
     if (!ok) {
-        fg_images([&](VkImageResource &r, bool) { retire_image(r); });
-        fg_disp_w_ = fg_disp_h_ = fg_render_w_ = fg_render_h_ = 0;
+        release_frame_gen_images();
         return false;
     }
     std::array<VkDescriptorImageInfo, kFgImages> ii{};
     std::size_t n = 0;
-    const auto info = [&](const VkImageResource &r) { ii[n++] = {VK_NULL_HANDLE, r.view, VK_IMAGE_LAYOUT_GENERAL}; };
+    const auto info = [&](const vk::Image &r) { ii[n++] = {VK_NULL_HANDLE, r.view, VK_IMAGE_LAYOUT_GENERAL}; };
     for (auto &h : fg_hist_) info(h.pre);
     for (auto &h : fg_hist_) info(h.final);
     for (auto &h : fg_hist_) info(h.linz);
@@ -217,7 +194,7 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
 }
 
 void VkBackend::fg_storage_layout() {
-    fg_images([&](VkImageResource &r, bool) {
+    fg_images([&](vk::Image &r, bool) {
         transition_resource(r, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     });
@@ -253,7 +230,7 @@ void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint3
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-bool VkBackend::fg_capture_pre(VkImageResource &color, VkImageResource &depth, std::uint32_t disp_w,
+bool VkBackend::fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t disp_w,
                                std::uint32_t disp_h, std::uint32_t render_w, std::uint32_t render_h, float jx,
                                float jy) {
     end_render_pass();
@@ -301,7 +278,7 @@ bool VkBackend::fg_capture_pre(VkImageResource &color, VkImageResource &depth, s
     return true;
 }
 
-void VkBackend::fg_capture_final(VkImageResource &color) {
+void VkBackend::fg_capture_final(vk::Image &color) {
     end_render_pass();
     transition_resource(color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);

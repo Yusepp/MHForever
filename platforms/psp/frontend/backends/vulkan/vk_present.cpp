@@ -61,7 +61,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
         static_cast<std::uint32_t>(pw) != swapchain_.extent.width ||
         static_cast<std::uint32_t>(ph) != swapchain_.extent.height) {
         // Submit already-recorded 3D work & layout transitions before recreating the swapchain
-        // so tracked VkImageResource::layout values stay 100% synchronized with GPU state!
+        // so tracked vk::Image::layout values stay 100% synchronized with GPU state!
         submit_recorded_without_present();
         if (swapchain_.recreate(ctx_, pw, ph)) {
             pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format);

@@ -188,8 +188,10 @@ bool VkBackend::init() {
     return true;
 }
 
+// Teardown order: workers stop, the GPU goes idle, owners destroy their objects or hand them to the retirer, the
+// retirer drains, then device-lifetime objects, the swapchain and the context (VMA, device, surface, instance).
+// Safe after a partial init and on a second call: the context releases whatever handles it holds.
 void VkBackend::shutdown() {
-    if (ctx_.device == VK_NULL_HANDLE) return;
     if (native_render_worker_.joinable()) {
         native_render_worker_.request_stop();
         native_render_worker_.join();
@@ -199,55 +201,39 @@ void VkBackend::shutdown() {
         present_worker_.request_stop();
         present_worker_.join();
     }
+    if (ctx_.device != VK_NULL_HANDLE) destroy_device_objects();
+    ctx_.shutdown();
+}
+
+void VkBackend::destroy_device_objects() {
+    if (ctx_.allocator != VK_NULL_HANDLE && trace_enabled("memory")) vk::print_memory_by_name(ctx_);
     ctx_.wait_idle();
     if (test_gpu_gate_) vkDestroySemaphore(ctx_.device, test_gpu_gate_, nullptr);
     if (native_gpu_queries_) vkDestroyQueryPool(ctx_.device, native_gpu_queries_, nullptr);
     if (guest_gpu_queries_) vkDestroyQueryPool(ctx_.device, guest_gpu_queries_, nullptr);
+    test_gpu_gate_ = VK_NULL_HANDLE;
+    native_gpu_queries_ = VK_NULL_HANDLE;
+    guest_gpu_queries_ = VK_NULL_HANDLE;
 
     for (auto &[addr, rt] : targets_) {
-        rt.color.destroy_immediate(ctx_, &descriptors_);
-        rt.depth.destroy_immediate(ctx_, &descriptors_);
+        rt.color.destroy_now(ctx_, &descriptors_);
+        rt.depth.destroy_now(ctx_, &descriptors_);
     }
     targets_.clear();
-
-    for (auto &[hash, tex] : textures_) {
-        tex.image.destroy_immediate(ctx_, &descriptors_);
-    }
+    for (auto &[hash, tex] : textures_) tex.image.destroy_now(ctx_, &descriptors_);
     textures_.clear();
 
-    cpu_display_tex_.destroy_immediate(ctx_, &descriptors_);
-    copy_tex_.destroy_immediate(ctx_, &descriptors_);
-    for (auto *image : guest_scratch_.images()) image->destroy_immediate(ctx_, &descriptors_);
-    for (auto *image : native_scratch_.images()) image->destroy_immediate(ctx_, &descriptors_);
-    overlay_tex_.destroy_immediate(ctx_, &descriptors_);
-    blur_a_.destroy_immediate(ctx_, &descriptors_);
-    blur_b_.destroy_immediate(ctx_, &descriptors_);
-    killcam_clean_.destroy_immediate(ctx_, &descriptors_);
-    killcam_staging_.destroy_immediate(ctx_, &descriptors_);
-    killcam_pinned_.image.destroy_immediate(ctx_, &descriptors_);
-    for (auto &ks : killcam_slots_) ks.image.destroy_immediate(ctx_, &descriptors_);
-    vram_rb_img_.destroy_immediate(ctx_, nullptr);
-    if (vram_rb_buf_ != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx_.allocator, vram_rb_buf_, vram_rb_alloc_);
-        vram_rb_buf_ = VK_NULL_HANDLE;
-        vram_rb_alloc_ = VK_NULL_HANDLE;
-        vram_rb_mapped_ = nullptr;
-    }
+    for (vk::Image *image : {&cpu_display_tex_, &copy_tex_, &overlay_tex_, &blur_a_, &blur_b_, &killcam_clean_,
+                             &killcam_staging_, &killcam_pinned_.image, &interp_rt_.color, &interp_rt_.depth,
+                             &fsr_out_color_, &fsr_out_depth_, &vram_rb_img_})
+        image->destroy_now(ctx_, &descriptors_);
+    for (auto *image : guest_scratch_.images()) image->destroy_now(ctx_, &descriptors_);
+    for (auto *image : native_scratch_.images()) image->destroy_now(ctx_, &descriptors_);
+    for (auto &ks : killcam_slots_) ks.image.destroy_now(ctx_, &descriptors_);
+    vram_rb_buf_.destroy_now(ctx_);
     destroy_frame_gen();
-    interp_rt_.color.destroy_immediate(ctx_, &descriptors_);
-    interp_rt_.depth.destroy_immediate(ctx_, &descriptors_);
-    fsr_out_color_.destroy_immediate(ctx_, &descriptors_);
-    fsr_out_depth_.destroy_immediate(ctx_, &descriptors_);
-    auto destroy_snap_buf = [&](SnapRawBuf &sb) {
-        if (sb.buf != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(ctx_.allocator, sb.buf, sb.alloc);
-            sb = SnapRawBuf{};
-        }
-    };
-    for (auto &slot : raw_ring_) destroy_snap_buf(slot);
-    destroy_snap_buf(native_raw_);
-    destroy_snap_buf(native_raw_staging_);
-    destroy_snap_buf(native_raw_prev_);
+    for (auto &slot : raw_ring_) slot.buffer.destroy_now(ctx_);
+    for (SnapRawBuf *raw : {&native_raw_, &native_raw_staging_, &native_raw_prev_}) raw->buffer.destroy_now(ctx_);
 
     pack_streamer_.shutdown(ctx_, descriptors_);
     native_shadows_.rt.shutdown(ctx_, descriptors_);
@@ -270,27 +256,20 @@ void VkBackend::shutdown() {
     pipelines_.shutdown(ctx_);
     descriptors_.shutdown(ctx_);
     swapchain_.destroy(ctx_);
-    ctx_.shutdown();
 }
 
-void VkBackend::retire_image(VkImageResource &res) {
-    if (res.image == VK_NULL_HANDLE && res.view == VK_NULL_HANDLE) return;
+void VkBackend::retire_image(vk::Image &res) {
+    if (res.empty()) return;
+    // Clear the borrowed copies of the view and slot before they can be reused.
     if (res.view != VK_NULL_HANDLE) {
         lighting_.invalidate_scene_view(res.view);
         if (native_lighting_) native_lighting_->invalidate_scene_view(res.view);
     }
-    const std::uint64_t retire_at = ctx_.graphics_timeline_value + 7u;
     if (res.bindless_slot != 0) {
         if (res.bindless_slot == last_shown_slot_) last_shown_slot_ = 0;
         if (res.bindless_slot == blur_src_slot_) blur_src_slot_ = 0;
-        descriptors_.free_texture(res.bindless_slot, retire_at);
-        res.bindless_slot = 0;
     }
-    retired_images_.push_back({res.image, res.alloc, res.view, retire_at});
-    res.image = VK_NULL_HANDLE;
-    res.alloc = VK_NULL_HANDLE;
-    res.view = VK_NULL_HANDLE;
-    res.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    retirer_.retire(res, &descriptors_, vk::after_retained_scenes(ctx_));
 }
 
 void VkBackend::collect_retired(std::uint64_t completed) {
@@ -300,12 +279,7 @@ void VkBackend::collect_retired(std::uint64_t completed) {
     }
     descriptors_.collect_retired(completed);
     pack_streamer_.collect_staging(ctx_, completed);
-    while (!retired_images_.empty() && retired_images_.front().retire_value <= completed) {
-        const auto &r = retired_images_.front();
-        if (r.view != VK_NULL_HANDLE) vkDestroyImageView(ctx_.device, r.view, nullptr);
-        if (r.image != VK_NULL_HANDLE) vmaDestroyImage(ctx_.allocator, r.image, r.alloc);
-        retired_images_.pop_front();
-    }
+    retirer_.collect(ctx_, completed);
 }
 
 vk::BindlessDescriptors::TextureSlots VkBackend::leased_scene_textures() const noexcept {
@@ -413,7 +387,7 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph) {
     if (pw == 0 || ph == 0) return false;
     if (images.hdr_color.image == VK_NULL_HANDLE || images.hdr_color.width != pw || images.hdr_color.height != ph) {
         retire_image(images.hdr_color);
-        if (!images.hdr_color.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
+        if (!images.hdr_color.create(ctx_, &descriptors_, images.name, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT,
                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT)) {
@@ -422,7 +396,7 @@ bool VkBackend::ensure_hdr_targets(std::uint32_t pw, std::uint32_t ph) {
     }
     if (images.mat_id.image == VK_NULL_HANDLE || images.mat_id.width != pw || images.mat_id.height != ph) {
         retire_image(images.mat_id);
-        if (!images.mat_id.create(ctx_, nullptr, pw, ph, VK_FORMAT_R8_UINT,
+        if (!images.mat_id.create(ctx_, nullptr, images.name, pw, ph, VK_FORMAT_R8_UINT,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
@@ -435,7 +409,7 @@ bool VkBackend::ensure_obj_motion_target(std::uint32_t pw, std::uint32_t ph) {
     auto &motion = scratch().obj_motion;
     if (motion.image == VK_NULL_HANDLE || motion.width != pw || motion.height != ph) {
         retire_image(motion);
-        if (!motion.create(ctx_, &descriptors_, pw, ph, pipelines_.obj_motion_format,
+        if (!motion.create(ctx_, &descriptors_, scratch().name, pw, ph, pipelines_.obj_motion_format,
                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                            VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
@@ -444,7 +418,7 @@ bool VkBackend::ensure_obj_motion_target(std::uint32_t pw, std::uint32_t ph) {
     return motion.bindless_slot != 0;
 }
 
-void VkBackend::transition_resource(VkImageResource &res, VkImageLayout new_layout,
+void VkBackend::transition_resource(vk::Image &res, VkImageLayout new_layout,
                                     VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
     if (res.image == VK_NULL_HANDLE || res.layout == new_layout) return;
     VkPipelineStageFlags2 src_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -495,12 +469,12 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
         rt.height = h;
         rt.format = format;
         rt.content_scene = 0;
-        rt.color.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
+        rt.color.create(ctx_, &descriptors_, "render target color", pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                             VK_IMAGE_USAGE_STORAGE_BIT |
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                         VK_IMAGE_ASPECT_COLOR_BIT);
-        rt.depth.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_D32_SFLOAT,
+        rt.depth.create(ctx_, &descriptors_, "render target depth", pw, ph, VK_FORMAT_D32_SFLOAT,
                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                         VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -594,7 +568,7 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_hdr) {
     rt.last_draw = frame_number_;
 }
 
-bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels) {
+bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels) {
     ensure_recording();
     end_render_pass();
 
@@ -603,18 +577,18 @@ bool VkBackend::upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::ui
     if (!slice.ptr) return false;
 
     if (dst.image == VK_NULL_HANDLE || dst.width != w || dst.height != h) {
-        VkImageResource replacement;
-        if (!replacement.create(ctx_, &descriptors_, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+        vk::Image replacement;
+        if (!replacement.create(ctx_, &descriptors_, "uploaded texture", w, h, VK_FORMAT_R8G8B8A8_UNORM,
                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                 VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
         if (replacement.bindless_slot == 0) {
-            replacement.destroy_immediate(ctx_, &descriptors_);
+            replacement.destroy_now(ctx_, &descriptors_);
             return false;
         }
         retire_image(dst);
-        dst = replacement;
+        dst = std::move(replacement);
     }
 
     std::memcpy(slice.ptr, rgba_pixels, bytes);
@@ -772,7 +746,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                         end_render_pass();
                         if (copy_tex_.image == VK_NULL_HANDLE || copy_tex_.width != rt.color.width || copy_tex_.height != rt.color.height) {
                             retire_image(copy_tex_);
-                            copy_tex_.create(ctx_, &descriptors_, rt.color.width, rt.color.height, VK_FORMAT_R8G8B8A8_UNORM,
+                            copy_tex_.create(ctx_, &descriptors_, "target copy", rt.color.width, rt.color.height, VK_FORMAT_R8G8B8A8_UNORM,
                                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                              VK_IMAGE_ASPECT_COLOR_BIT);
                         }
@@ -2069,7 +2043,7 @@ void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
         retire_image(killcam_clean_);
         killcam_clean_valid_ = false;
         killcam_clean_target_ = UINT32_MAX;
-        killcam_clean_.create(ctx_, &descriptors_, cw, ch, VK_FORMAT_R8G8B8A8_UNORM,
+        killcam_clean_.create(ctx_, &descriptors_, "killcam", cw, ch, VK_FORMAT_R8G8B8A8_UNORM,
                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                               VK_IMAGE_ASPECT_COLOR_BIT);
     }
@@ -2099,14 +2073,14 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     if (pending_vram_rb_.active && ctx_.query_timeline(ctx_.graphics_timeline) >= pending_vram_rb_.timeline_value) {
         const PendingVramReadback p = pending_vram_rb_;
         pending_vram_rb_.active = false;
-        if (vram_rb_mapped_ != nullptr) {
-            vmaInvalidateAllocation(ctx_.allocator, vram_rb_alloc_, 0, VK_WHOLE_SIZE);
+        if (vram_rb_buf_.mapped != nullptr) {
+            vmaInvalidateAllocation(ctx_.allocator, vram_rb_buf_.alloc, 0, VK_WHOLE_SIZE);
             // A clean snapshot's alpha holds renderer data; the game's copy of a shown frame is opaque.
             if (p.has_killcam_hires) {
-                auto *px = static_cast<std::uint8_t *>(vram_rb_mapped_);
+                auto *px = static_cast<std::uint8_t *>(vram_rb_buf_.mapped);
                 for (std::uint32_t i = 0; i < kW * kH; ++i) px[i * 4u + 3u] = 255u;
             }
-            const auto *rgba = static_cast<const std::uint8_t *>(vram_rb_mapped_);
+            const auto *rgba = static_cast<const std::uint8_t *>(vram_rb_buf_.mapped);
             const std::uint32_t bpp = p.format == 3u ? 4u : 2u;
             for (std::uint32_t y = 0; y < p.height; ++y) {
                 std::uint8_t *row = memory_.raw_pointer(0x04000000u + p.address + y * p.stride * bpp, p.width * bpp);
@@ -2148,29 +2122,20 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     shown->last_vram_copy = frame_number_;
 
     if (vram_rb_img_.image == VK_NULL_HANDLE) {
-        vram_rb_img_.create(ctx_, nullptr, kW, kH, VK_FORMAT_R8G8B8A8_UNORM,
+        vram_rb_img_.create(ctx_, nullptr, "vram readback", kW, kH, VK_FORMAT_R8G8B8A8_UNORM,
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT);
     }
-    if (vram_rb_buf_ == VK_NULL_HANDLE) {
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0,
-                               static_cast<VkDeviceSize>(kW) * kH * 4u,
-                               VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO;
-        vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VmaAllocationInfo info{};
-        if (vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &vram_rb_buf_, &vram_rb_alloc_, &info) == VK_SUCCESS) {
-            vram_rb_mapped_ = info.pMappedData;
-        }
-    }
-    if (vram_rb_img_.image == VK_NULL_HANDLE || vram_rb_buf_ == VK_NULL_HANDLE) return;
+    if (vram_rb_buf_.empty())
+        vram_rb_buf_.create(ctx_, "vram readback", VkDeviceSize{kW} * kH * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            vk::readback_memory());
+    if (vram_rb_img_.image == VK_NULL_HANDLE || vram_rb_buf_.empty()) return;
 
     // Prefer the HUD-free clean 3D snapshot when available so the killcam never bakes in the HUD!
     // A guest frame replaced by native rendering skipped its lighting: read the lit native snapshot.
     const bool use_clean = (captured_clean_3d_ || (guest_unlit_ && killcam_clean_native_ && killcam_clean_valid_)) &&
                            killcam_clean_.image != VK_NULL_HANDLE;
-    VkImageResource &src_img = use_clean ? killcam_clean_ : shown->color;
+    vk::Image &src_img = use_clean ? killcam_clean_ : shown->color;
     const std::uint32_t src_w = use_clean ? killcam_clean_.width : std::min(kW, shown->width) * static_cast<std::uint32_t>(scale_);
     const std::uint32_t src_h = use_clean ? killcam_clean_.height : std::min(kH, shown->height) * static_cast<std::uint32_t>(scale_);
 
@@ -2181,7 +2146,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     if (use_clean) {
         if (killcam_staging_.image == VK_NULL_HANDLE || killcam_staging_.width != src_w || killcam_staging_.height != src_h) {
             retire_image(killcam_staging_);
-            killcam_staging_.create(ctx_, &descriptors_, src_w, src_h, VK_FORMAT_R8G8B8A8_UNORM,
+            killcam_staging_.create(ctx_, &descriptors_, "killcam", src_w, src_h, VK_FORMAT_R8G8B8A8_UNORM,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                     VK_IMAGE_ASPECT_COLOR_BIT, 1u, VK_SAMPLE_COUNT_1_BIT, true);
         }
@@ -2223,7 +2188,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {kW, kH, 1};
     vkCmdCopyImageToBuffer(recording_cmd(), vram_rb_img_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           vram_rb_buf_, 1, &region);
+                           vram_rb_buf_.buffer, 1, &region);
 
     // Restore shown->color back to shader-read layout if we transitioned it.
     if (!use_clean) {
@@ -2266,22 +2231,16 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
         width = std::min(width, 480u - fx);
         height = std::min(height, 272u - fy);
     }
-    VkImageResource &src_img = use_clean ? killcam_clean_ : from.color;
+    vk::Image &src_img = use_clean ? killcam_clean_ : from.color;
 
-    VkImageResource tmp_img;
-    tmp_img.create(ctx_, nullptr, width, height, VK_FORMAT_R8G8B8A8_UNORM,
+    vk::Image tmp_img;
+    tmp_img.create(ctx_, nullptr, "framebuffer readback", width, height, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    VkBuffer rb_buf = VK_NULL_HANDLE;
-    VmaAllocation rb_alloc = VK_NULL_HANDLE;
-    VmaAllocationInfo rb_info{};
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0,
-                           static_cast<VkDeviceSize>(width) * height * 4u,
-                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO;
-    vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    if (tmp_img.image == VK_NULL_HANDLE || vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &rb_buf, &rb_alloc, &rb_info) != VK_SUCCESS) {
-        tmp_img.destroy_immediate(ctx_, nullptr);
+    vk::Buffer rb_buf;
+    if (tmp_img.image == VK_NULL_HANDLE ||
+        !rb_buf.create(ctx_, "framebuffer readback", VkDeviceSize{width} * height * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       vk::readback_memory())) {
+        tmp_img.destroy_now(ctx_, nullptr);
         return;
     }
 
@@ -2298,7 +2257,7 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
         auto &ks = killcam_pinned_;
         if (ks.image.image == VK_NULL_HANDLE || ks.image.width != pin_w || ks.image.height != pin_h) {
             retire_image(ks.image);
-            ks.image.create(ctx_, &descriptors_, pin_w, pin_h, VK_FORMAT_R8G8B8A8_UNORM,
+            ks.image.create(ctx_, &descriptors_, "killcam", pin_w, pin_h, VK_FORMAT_R8G8B8A8_UNORM,
                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
                             1u, VK_SAMPLE_COUNT_1_BIT, true);
         }
@@ -2343,7 +2302,7 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {width, height, 1};
     vkCmdCopyImageToBuffer(recording_cmd(), tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           rb_buf, 1, &region);
+                           rb_buf.buffer, 1, &region);
 
     end_guest_gpu_timing();
     vkEndCommandBuffer(recording_cmd());
@@ -2356,19 +2315,19 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     {
         std::lock_guard lock(ctx_.graphics_queue_mutex);
         if (!submit_graphics(si, sig)) {
-            vmaDestroyBuffer(ctx_.allocator, rb_buf, rb_alloc);
-            tmp_img.destroy_immediate(ctx_, nullptr);
+            rb_buf.destroy_now(ctx_);
+            tmp_img.destroy_now(ctx_, nullptr);
             return;
         }
     }
     ctx_.wait_timeline(ctx_.graphics_timeline, sig);
 
-    vmaInvalidateAllocation(ctx_.allocator, rb_alloc, 0, VK_WHOLE_SIZE);
+    vmaInvalidateAllocation(ctx_.allocator, rb_buf.alloc, 0, VK_WHOLE_SIZE);
     if (use_clean) {
-        auto *px = static_cast<std::uint8_t *>(rb_info.pMappedData);
+        auto *px = static_cast<std::uint8_t *>(rb_buf.mapped);
         for (std::uint32_t i = 0; i < width * height; ++i) px[i * 4u + 3u] = 255u;
     }
-    const auto *rgba = static_cast<const std::uint8_t *>(rb_info.pMappedData);
+    const auto *rgba = static_cast<const std::uint8_t *>(rb_buf.mapped);
     for (std::uint32_t y = 0; y < height; ++y) {
         std::uint8_t *row = memory_.raw_pointer(dst + ((dy + y) * dst_stride + dx) * bpp, width * bpp);
         if (!row) continue;
@@ -2397,8 +2356,9 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
                         rgba + static_cast<std::size_t>(y) * width * 4u, copy_w * 4u);
         }
     }
-    vmaDestroyBuffer(ctx_.allocator, rb_buf, rb_alloc);
-    tmp_img.destroy_immediate(ctx_, nullptr);
+    // The readback waited for its submit above, so the GPU is done with both.
+    rb_buf.destroy_now(ctx_);
+    tmp_img.destroy_now(ctx_, nullptr);
     ensure_recording();
 }
 
@@ -2553,16 +2513,10 @@ void VkBackend::read_back() {
     // Synchronous diagnostic readback when MHF_VK_READBACK=1 (matches MHF_GL_READBACK=1 for pixel tests).
     for (auto &[addr, rt] : targets_) {
         if (rt.last_draw != frame_number_) continue;
-        const std::size_t bytes = static_cast<std::size_t>(rt.color.width) * rt.color.height * 4u;
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes,
-                               VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO;
-        vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        VkBuffer rb_buf = VK_NULL_HANDLE;
-        VmaAllocation rb_alloc = VK_NULL_HANDLE;
-        VmaAllocationInfo rb_info{};
-        if (vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &rb_buf, &rb_alloc, &rb_info) != VK_SUCCESS) continue;
+        vk::Buffer rb_buf;
+        if (!rb_buf.create(ctx_, "framebuffer readback", VkDeviceSize{rt.color.width} * rt.color.height * 4u,
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, vk::readback_memory()))
+            continue;
 
         transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -2570,10 +2524,10 @@ void VkBackend::read_back() {
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {rt.color.width, rt.color.height, 1};
         vkCmdCopyImageToBuffer(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               rb_buf, 1, &region);
+                               rb_buf.buffer, 1, &region);
 
         end_guest_gpu_timing();
-    vkEndCommandBuffer(recording_cmd());
+        vkEndCommandBuffer(recording_cmd());
         recording_frame().recording = false;
 
         const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
@@ -2584,14 +2538,14 @@ void VkBackend::read_back() {
         {
             std::lock_guard lock(ctx_.graphics_queue_mutex);
             if (!submit_graphics(si, sig)) {
-                vmaDestroyBuffer(ctx_.allocator, rb_buf, rb_alloc);
+                rb_buf.destroy_now(ctx_);
                 return;
             }
         }
         ctx_.wait_timeline(ctx_.graphics_timeline, sig);
 
-        vmaInvalidateAllocation(ctx_.allocator, rb_alloc, 0, VK_WHOLE_SIZE);
-    const auto *rgba = static_cast<const std::uint8_t *>(rb_info.pMappedData);
+        vmaInvalidateAllocation(ctx_.allocator, rb_buf.alloc, 0, VK_WHOLE_SIZE);
+        const auto *rgba = static_cast<const std::uint8_t *>(rb_buf.mapped);
         const std::uint32_t bpp = rt.bytes_per_pixel();
         for (std::uint32_t y = 0; y < rt.height; ++y) {
             std::uint8_t *row = memory_.raw_pointer(0x04000000u + rt.address + y * rt.stride * bpp, rt.width * bpp);
@@ -2602,7 +2556,7 @@ void VkBackend::read_back() {
                 pack_pixel(p, rt.format, row + x * bpp);
             }
         }
-        vmaDestroyBuffer(ctx_.allocator, rb_buf, rb_alloc);
+        rb_buf.destroy_now(ctx_); // the submit above completed
         ensure_recording();
     }
     have_state_ = false;
@@ -2639,14 +2593,14 @@ void VkBackend::upload_overlay_if_needed() {
 void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv_max_y) {
     constexpr std::uint32_t kBw = 480u, kBh = 272u;
     if (blur_a_.image == VK_NULL_HANDLE) {
-        blur_a_.create(ctx_, &descriptors_, kBw, kBh, VK_FORMAT_R8G8B8A8_UNORM,
+        blur_a_.create(ctx_, &descriptors_, "menu blur", kBw, kBh, VK_FORMAT_R8G8B8A8_UNORM,
                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-        blur_b_.create(ctx_, &descriptors_, kBw, kBh, VK_FORMAT_R8G8B8A8_UNORM,
+        blur_b_.create(ctx_, &descriptors_, "menu blur", kBw, kBh, VK_FORMAT_R8G8B8A8_UNORM,
                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     }
     if (blur_a_.image == VK_NULL_HANDLE || blur_b_.image == VK_NULL_HANDLE) return;
 
-    auto run_pass = [&](VkImageResource &dst, std::uint32_t in_slot, float u_scale, float v_scale,
+    auto run_pass = [&](vk::Image &dst, std::uint32_t in_slot, float u_scale, float v_scale,
                         float dx, float dy, float dim) {
         transition_resource(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -2741,7 +2695,7 @@ void VkBackend::submit_recorded_without_present() {
     advance_submission_slots();
 }
 
-void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w, std::uint32_t vis_h) {
+void VkBackend::maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std::uint32_t vis_h) {
     if (!live_) return;
     const std::uint64_t req = live_->snap_request_frame.exchange(0u, std::memory_order_relaxed);
     if (req == 0u || src.image == VK_NULL_HANDLE) return;
@@ -2756,17 +2710,12 @@ void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
 
-    const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4u;
-    VkBuffer stage_buf = VK_NULL_HANDLE;
-    VmaAllocation stage_alloc = VK_NULL_HANDLE;
-    VmaAllocationInfo stage_info{};
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes,
-                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VmaAllocationCreateInfo aci{};
-    aci.usage = VMA_MEMORY_USAGE_AUTO;
-    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    if (vmaCreateBuffer(ctx_.allocator, &bci, &aci, &stage_buf, &stage_alloc, &stage_info) != VK_SUCCESS ||
-        !stage_info.pMappedData) {
+    vk::Buffer stage_buf;
+    if (!stage_buf.create(ctx_, "snapshot readback", VkDeviceSize{w} * h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          vk::readback_memory()))
+        return;
+    if (stage_buf.mapped == nullptr) {
+        stage_buf.destroy_now(ctx_);
         return;
     }
 
@@ -2778,16 +2727,16 @@ void VkBackend::maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w
     reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     reg.imageExtent = {w, h, 1};
     vkCmdCopyImageToBuffer(recording_cmd(), src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           stage_buf, 1, &reg);
+                           stage_buf.buffer, 1, &reg);
     transition_resource(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     submit_recorded_without_present();
     ctx_.wait_idle();
 
-    vmaInvalidateAllocation(ctx_.allocator, stage_alloc, 0, VK_WHOLE_SIZE);
+    vmaInvalidateAllocation(ctx_.allocator, stage_buf.alloc, 0, VK_WHOLE_SIZE);
     std::vector<std::uint32_t> rgba(static_cast<std::size_t>(w) * h);
-    std::memcpy(rgba.data(), stage_info.pMappedData, rgba.size() * 4u);
-    vmaDestroyBuffer(ctx_.allocator, stage_buf, stage_alloc);
+    std::memcpy(rgba.data(), stage_buf.mapped, rgba.size() * 4u);
+    stage_buf.destroy_now(ctx_);
     for (std::uint32_t &px : rgba) px |= 0xFF000000u; // opaque, as the screen shows it
 
     char fname[64];

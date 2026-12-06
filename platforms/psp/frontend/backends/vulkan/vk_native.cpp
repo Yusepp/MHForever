@@ -942,7 +942,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
                      static_cast<unsigned long long>(scene), render_trace_us(stage_begin), render_trace_us(stage_release));
     }
     const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    std::memcpy(dst.mapped, source.raw_verts.data(), bytes);
+    std::memcpy(dst.buffer.mapped, source.raw_verts.data(), bytes);
     const auto copied = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     prepare_native_draws(source, pending_native_draws_, log_endpoint && native_admission_trace_);
     if (native_pair_job_.valid()) native_pair_job_.wait(); // it reads the staged draws being replaced
@@ -989,7 +989,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         std::fprintf(stderr, "[vk][native-raw-stage] scene=%llu bytes=%zu unlocked_copy_us=%lld superseded=%d "
                              "ahead=%d gpu_busy=%d raw_capacity=%zu unlocked_prep_us=%lld\n",
                      static_cast<unsigned long long>(scene), bytes, static_cast<long long>(us), !current,
-                     native_stage_ahead_, gpu_busy, native_raw_.cap + native_raw_staging_.cap,
+                     native_stage_ahead_, gpu_busy, native_raw_.buffer.size + native_raw_staging_.buffer.size,
                      static_cast<long long>(prep_us));
     }
     return current && !ge_waiting_for_render_.load(std::memory_order_relaxed);

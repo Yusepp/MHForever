@@ -11,6 +11,7 @@
 #include "vk_lighting.hpp"
 #include "vk_pipelines.hpp"
 #include "vk_raytracing.hpp"
+#include "vk_resources.hpp"
 #include "vk_shadows.hpp"
 #include "vk_swapchain.hpp"
 #include "vk_transfer.hpp"
@@ -83,90 +84,6 @@ inline bool is_water_overlay_blend(std::uint32_t enabled, std::uint32_t mode, st
     return (enabled & 1u) && (mode & 0xFFFu) == 0x0A2u && (fixed_b & 0xFFFFFFu) == 0xFFFFFFu;
 }
 
-struct VkImageResource {
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation alloc = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
-    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    std::uint32_t width = 0, height = 0, mip_levels = 1;
-    std::uint32_t bindless_slot = 0;
-
-    bool create(const vk::Context &ctx, vk::BindlessDescriptors *desc, std::uint32_t w, std::uint32_t h,
-                VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags asp, std::uint32_t mips = 1,
-                VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool opaque_alpha = false) {
-        width = w;
-        height = h;
-        format = fmt;
-        aspect = asp;
-        mip_levels = mips;
-        layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = fmt;
-        ici.extent = {w, h, 1};
-        ici.mipLevels = mips;
-        ici.arrayLayers = 1;
-        ici.samples = samples;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = usage;
-
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(ctx.allocator, &ici, &vaci, &image, &alloc, nullptr) != VK_SUCCESS) return false;
-
-        // A blit/readback scratch image only needs the image handle.
-        constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if ((usage & ~transfer) == 0) return true;
-
-        VkImageViewCreateInfo ivci{};
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = image;
-        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = fmt;
-        ivci.subresourceRange = {asp, 0, mips, 0, 1};
-        // Sampled as a displayed picture (killcam): the stored alpha holds renderer data, not coverage.
-        if (opaque_alpha) ivci.components.a = VK_COMPONENT_SWIZZLE_ONE;
-        if (vkCreateImageView(ctx.device, &ivci, nullptr, &view) != VK_SUCCESS) {
-            vmaDestroyImage(ctx.allocator, image, alloc);
-            image = VK_NULL_HANDLE;
-            alloc = VK_NULL_HANDLE;
-            return false;
-        }
-        if (desc && (usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
-            bindless_slot = desc->allocate_texture(ctx, view);
-        }
-        return true;
-    }
-
-    void destroy_immediate(const vk::Context &ctx, vk::BindlessDescriptors *desc) {
-        if (desc && bindless_slot != 0) {
-            desc->free_texture(bindless_slot, 0);
-            bindless_slot = 0;
-        }
-        if (view != VK_NULL_HANDLE) {
-            vkDestroyImageView(ctx.device, view, nullptr);
-            view = VK_NULL_HANDLE;
-        }
-        if (image != VK_NULL_HANDLE) {
-            vmaDestroyImage(ctx.allocator, image, alloc);
-            image = VK_NULL_HANDLE;
-            alloc = VK_NULL_HANDLE;
-        }
-        layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    }
-};
-
-struct RetiredImage {
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation alloc = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    std::uint64_t retire_value = 0;
-};
-
 struct RenderTarget {
     std::uint32_t address = 0;
     std::uint32_t stride = 512;
@@ -176,14 +93,14 @@ struct RenderTarget {
     std::uint64_t last_draw = 0;
     std::uint64_t content_scene = 0;
     std::uint64_t last_vram_copy = 0;
-    VkImageResource color;
-    VkImageResource depth;
+    vk::Image color;
+    vk::Image depth;
 
     [[nodiscard]] std::uint32_t bytes_per_pixel() const noexcept { return format == 3u ? 4u : 2u; }
 };
 
 struct CachedTexture {
-    VkImageResource image;
+    vk::Image image;
     std::uint64_t last_used = 0;
 };
 
@@ -273,10 +190,12 @@ struct FrameSlice {
 };
 
 struct DisplayScratch {
-    VkImageResource soft_depth_copy, water_bg_color, water_bg_depth, water_replay_mat;
-    VkImageResource hdr_color, mat_id;
-    VkImageResource obj_motion; // native FSR pass: eye-space object displacement to the previous frame
-    VkImageResource water_planar_color, water_planar_depth; // the scene mirrored in the water plane (half res)
+    explicit DisplayScratch(const char *label) : name(label) {}
+    const char *name; // labels the allocations (MHF_TRACE=memory)
+    vk::Image soft_depth_copy, water_bg_color, water_bg_depth, water_replay_mat;
+    vk::Image hdr_color, mat_id;
+    vk::Image obj_motion; // native FSR pass: eye-space object displacement to the previous frame
+    vk::Image water_planar_color, water_planar_depth; // the scene mirrored in the water plane (half res)
 
     auto images() noexcept {
         return std::array{&soft_depth_copy, &water_bg_color, &water_bg_depth, &water_replay_mat,
@@ -317,7 +236,9 @@ public:
 
 private:
     void shutdown();
-    void retire_image(VkImageResource &res);
+    void destroy_device_objects();
+    // Hands `res` to the retirer and clears the backend's borrowed copies of its view and bindless slot.
+    void retire_image(vk::Image &res);
     void collect_retired(std::uint64_t completed);
     void trim_game_texture_cache(bool force_test = false);
 
@@ -352,7 +273,7 @@ private:
     }
     void end_render_pass();
     void begin_target_pass(RenderTarget &rt, bool use_hdr = false);
-    void transition_resource(VkImageResource &res, VkImageLayout new_layout,
+    void transition_resource(vk::Image &res, VkImageLayout new_layout,
                              VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);
     [[nodiscard]] int effective_aa_mode() const noexcept {
         return LiveSettings::normalize_aa_mode(live_->aa_mode.load(std::memory_order_relaxed));
@@ -371,10 +292,10 @@ private:
     void draw_batch();
     void reset_main_raster_state();
     void trace_stalled_target_use(const char *kind, std::uint32_t source, std::uint32_t destination);
-    bool upload_texture_2d(VkImageResource &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
+    bool upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
     void upload_overlay_if_needed();
     void submit_recorded_without_present();
-    void maybe_save_vk_snapshot(VkImageResource &src, std::uint32_t vis_w, std::uint32_t vis_h);
+    void maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std::uint32_t vis_h);
     enum class SampleKind : std::uint8_t { Guest, Native, NativeCamera, Interpolated, Repeat, Overlay, Count };
     struct PresentSource {
         SampleKind kind;
@@ -630,11 +551,7 @@ private:
         }
     };
     struct SnapRawBuf {
-        VkBuffer buf = VK_NULL_HANDLE;
-        VmaAllocation alloc = VK_NULL_HANDLE;
-        VkDeviceAddress addr = 0;
-        void *mapped = nullptr;
-        std::size_t cap = 0;
+        vk::Buffer buffer; // host-visible vertices the placement shaders read by address
         std::uint64_t last_gpu_timeline = 0;
     };
     bool prepare_snap_raw(SnapRawBuf &dst, std::size_t bytes, bool non_blocking);
@@ -908,8 +825,8 @@ private:
     } native_shadows_;
     vk::GpuInterpolator interpolator_;
     vk::VkUpscaler upscaler_;
-    VkImageResource fsr_out_color_;
-    VkImageResource fsr_out_depth_;
+    vk::Image fsr_out_color_;
+    vk::Image fsr_out_depth_;
     std::uint32_t fsr_jitter_idx_ = 0;
     float active_jitter_ndc_[2]{0.0f, 0.0f};
     float active_lod_bias_ = 0.0f;
@@ -946,8 +863,8 @@ private:
     bool setup_is_rt_caster_ = false;
     bool setup_rt_world_identity_ = false;
 
-    VkImageResource blur_a_;
-    VkImageResource blur_b_;
+    vk::Image blur_a_;
+    vk::Image blur_b_;
     std::uint32_t blur_src_slot_ = 0;
 
     void build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv_max_y);
@@ -961,26 +878,19 @@ private:
     // Frame generation on the native render clock (vk_frame_gen.cpp). native_fg_ is 0 (off), 1 (Auto: one frame per
     // refresh) or the frames shown per real frame (2..4); the history keeps the last two real frames.
     struct FrameGenHistory {
-        VkImageResource pre;   // display size, before the HUD
-        VkImageResource final; // display size, as shown
-        VkImageResource linz;  // render size, linear eye depth
-        VkImageResource mv;    // render size, uv motion to the real frame before
-        VkImageResource lo;    // half render size, the nearest of each 2x2 pixels: motion xy, linear depth z
+        vk::Image pre;   // display size, before the HUD
+        vk::Image final; // display size, as shown
+        vk::Image linz;  // render size, linear eye depth
+        vk::Image mv;    // render size, uv motion to the real frame before
+        vk::Image lo;    // half render size, the nearest of each 2x2 pixels: motion xy, linear depth z
     };
     int native_fg_ = 0;
     std::array<FrameGenHistory, 2> fg_hist_{};
-    std::array<VkImageResource, 3> fg_fill_{}; // one motion field per generated frame
+    std::array<vk::Image, 3> fg_fill_{}; // one motion field per generated frame
     // Splat keys per generated frame and field texel: nearest depth (high 32 bits) and its motion (half2, low 32 bits).
-    struct FrameGenKeys {
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VmaAllocation alloc = VK_NULL_HANDLE;
-        VkDeviceAddress address = 0;
-        VkDeviceSize bytes = 0;
-        std::uint64_t retire_at = 0; // retired buffers: the timeline value after which it is unused
-    };
-    FrameGenKeys fg_keys_{};
-    std::vector<FrameGenKeys> fg_retired_keys_;
-    std::array<VkImageResource, 3> fg_out_{};
+    vk::Buffer fg_keys_; // per-pixel packed depth keys of the generated frames
+
+    std::array<vk::Image, 3> fg_out_{};
     std::uint32_t fg_disp_w_ = 0, fg_disp_h_ = 0, fg_render_w_ = 0, fg_render_h_ = 0;
     std::uint32_t fg_cur_ = 0;
     bool fg_cur_valid_ = false;     // fg_hist_[fg_cur_] holds a whole real frame
@@ -1019,14 +929,15 @@ private:
     std::uint32_t fg_gpu_samples_ = 0;
     bool init_frame_gen();
     void destroy_frame_gen();
-    void fg_images(const std::function<void(VkImageResource &, bool shown)> &fn);
+    void release_frame_gen_images();
+    void fg_images(const std::function<void(vk::Image &, bool shown)> &fn);
     bool ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp_h, std::uint32_t render_w,
                                  std::uint32_t render_h);
     void fg_storage_layout();
     void fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint32_t src_slot, VkDeviceAddress params);
-    bool fg_capture_pre(VkImageResource &color, VkImageResource &depth, std::uint32_t disp_w, std::uint32_t disp_h,
+    bool fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t disp_w, std::uint32_t disp_h,
                         std::uint32_t render_w, std::uint32_t render_h, float jx, float jy);
-    void fg_capture_final(VkImageResource &color);
+    void fg_capture_final(vk::Image &color);
     void fg_generate(const float *phases, std::uint32_t outs);
     std::uint32_t fg_plan_bundle(std::array<float, kFgBundle> &phases);
     [[nodiscard]] std::int64_t fg_refresh_ns() const noexcept;
@@ -1073,13 +984,13 @@ private:
     // share textures across hundreds of skinned draw calls) + persistent pack-lookup cache keyed by content hash.
     std::unordered_map<std::uint64_t, FrameTexBinding> frame_tex_cache_;
     std::unordered_map<std::uint64_t, PackCacheEntry> pack_cache_;
-    std::deque<RetiredImage> retired_images_;
+    vk::Retirer retirer_; // retired images and buffers of the backend and its subsystems
 
-    VkImageResource cpu_display_tex_;
-    VkImageResource copy_tex_;
-    DisplayScratch guest_scratch_, native_scratch_;
+    vk::Image cpu_display_tex_;
+    vk::Image copy_tex_;
+    DisplayScratch guest_scratch_{"guest scratch"}, native_scratch_{"native scratch"};
     bool main_has_water_ = false;
-    VkImageResource overlay_tex_;
+    vk::Image overlay_tex_;
     bool main_depth_snapped_ = false;
     bool main_water_snapped_ = false;
     vk::RingRef main_water_params_; // the guest frame's water block, reallocated once its ring moved on
@@ -1111,7 +1022,7 @@ private:
     // upgrades it to full internal resolution without HUD baked in, supporting both full-frame and tiled/striped draws).
     static constexpr std::size_t kKillcamSlots = 4;
     struct KillcamSlot {
-        VkImageResource image;
+        vk::Image image;
         std::vector<std::uint32_t> thumb; // 480x272 RGBA8 reference for full-frame or sub-tile matching
         bool valid = false;
         std::uint64_t frame = 0;
@@ -1126,8 +1037,8 @@ private:
         std::uint32_t height = 272;
         bool has_killcam_hires = false;
     };
-    VkImageResource killcam_clean_;
-    VkImageResource killcam_staging_;
+    vk::Image killcam_clean_;
+    vk::Image killcam_staging_;
     std::uint32_t killcam_clean_target_ = UINT32_MAX;
     bool killcam_clean_valid_ = false;
     KillcamSlot killcam_pinned_{};
@@ -1164,10 +1075,8 @@ private:
     float batch_skin_min_[3]{1e20f, 1e20f, 1e20f};
     float batch_skin_max_[3]{-1e20f, -1e20f, -1e20f};
     std::uint32_t batch_skin_cnt_ = 0;
-    VkImageResource vram_rb_img_;
-    VkBuffer vram_rb_buf_ = VK_NULL_HANDLE;
-    VmaAllocation vram_rb_alloc_ = VK_NULL_HANDLE;
-    void *vram_rb_mapped_ = nullptr;
+    vk::Image vram_rb_img_;
+    vk::Buffer vram_rb_buf_;
     PendingVramReadback pending_vram_rb_{};
 
     std::uint32_t last_shown_slot_ = 0;

@@ -68,36 +68,22 @@ bool VkBackend::prepare_snap_raw(SnapRawBuf &dst, std::size_t rbytes, bool non_b
             ctx_.wait_timeline(ctx_.graphics_timeline, dst.last_gpu_timeline);
         }
     }
-    if (dst.cap < rbytes || dst.buf == VK_NULL_HANDLE) {
+    if (dst.buffer.size < rbytes) {
         // The slot's last GPU use has completed, including when replacing its buffer.
-        if (dst.buf != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(ctx_.allocator, dst.buf, dst.alloc);
-            dst = SnapRawBuf{};
-        }
-        dst.cap = std::max(rbytes, std::size_t{4u << 20});
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, dst.cap,
+        dst.buffer.destroy_now(ctx_);
+        dst.last_gpu_timeline = 0;
+        if (!dst.buffer.create(ctx_, "snapshot vertices", std::max(rbytes, std::size_t{4u << 20}),
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                               VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO;
-        vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        VmaAllocationInfo rinfo{};
-        if (vmaCreateBuffer(ctx_.allocator, &bci, &vaci, &dst.buf, &dst.alloc, &rinfo) != VK_SUCCESS) {
-            dst = SnapRawBuf{};
+                               vk::upload_memory()))
             return false;
-        }
-        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, dst.buf};
-        dst.addr = vkGetBufferDeviceAddress(ctx_.device, &bdai);
-        dst.mapped = rinfo.pMappedData;
     }
-    return dst.mapped && dst.addr != 0;
+    return dst.buffer.mapped && dst.buffer.address != 0;
 }
 
 bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts, bool non_blocking) {
     const std::size_t rbytes = verts.size() * sizeof(vk::RawGpuVertex);
     if (!prepare_snap_raw(dst, rbytes, non_blocking)) return false;
-    std::memcpy(dst.mapped, verts.data(), rbytes);
+    std::memcpy(dst.buffer.mapped, verts.data(), rbytes);
     if (pace_trace_) pace_raw_bytes_ += rbytes;
     return true;
 }
@@ -110,7 +96,7 @@ void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
     if (images.soft_depth_copy.image == VK_NULL_HANDLE ||
         images.soft_depth_copy.width != rt.depth.width || images.soft_depth_copy.height != rt.depth.height) {
         retire_image(images.soft_depth_copy);
-        if (!images.soft_depth_copy.create(ctx_, &descriptors_, rt.depth.width, rt.depth.height, VK_FORMAT_D32_SFLOAT,
+        if (!images.soft_depth_copy.create(ctx_, &descriptors_, images.name, rt.depth.width, rt.depth.height, VK_FORMAT_D32_SFLOAT,
                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                      VK_IMAGE_ASPECT_DEPTH_BIT)) {
             return;
@@ -136,7 +122,7 @@ void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
 bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     auto &images = scratch();
     if (rt.depth.image == VK_NULL_HANDLE) return false;
-    VkImageResource &src_col = (use_hdr && images.hdr_color.image != VK_NULL_HANDLE) ? images.hdr_color : rt.color;
+    vk::Image &src_col = (use_hdr && images.hdr_color.image != VK_NULL_HANDLE) ? images.hdr_color : rt.color;
     if (src_col.image == VK_NULL_HANDLE) return false;
     ensure_recording();
     end_render_pass();
@@ -149,7 +135,7 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     if (images.water_bg_color.image == VK_NULL_HANDLE || images.water_bg_color.width != rw ||
         images.water_bg_color.height != rh || images.water_bg_color.format != col_fmt) {
         retire_image(images.water_bg_color);
-        if (!images.water_bg_color.create(ctx_, &descriptors_, rw, rh, col_fmt,
+        if (!images.water_bg_color.create(ctx_, &descriptors_, images.name, rw, rh, col_fmt,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                     VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
@@ -158,7 +144,7 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     if (images.water_bg_depth.image == VK_NULL_HANDLE || images.water_bg_depth.width != rw ||
         images.water_bg_depth.height != rh) {
         retire_image(images.water_bg_depth);
-        if (!images.water_bg_depth.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
+        if (!images.water_bg_depth.create(ctx_, &descriptors_, images.name, rw, rh, VK_FORMAT_D32_SFLOAT,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                     VK_IMAGE_ASPECT_DEPTH_BIT)) {
             return false;
@@ -447,11 +433,11 @@ bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, s
     if (fsr_out_color_.image == VK_NULL_HANDLE || fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
         retire_image(fsr_out_color_);
         retire_image(fsr_out_depth_);
-        if (!fsr_out_color_.create(ctx_, &descriptors_, disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
+        if (!fsr_out_color_.create(ctx_, &descriptors_, "upscaler out color", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                        VK_IMAGE_USAGE_STORAGE_BIT,
                                    VK_IMAGE_ASPECT_COLOR_BIT) ||
-            !fsr_out_depth_.create(ctx_, nullptr, disp_w, disp_h, VK_FORMAT_D32_SFLOAT,
+            !fsr_out_depth_.create(ctx_, nullptr, "upscaler out depth", disp_w, disp_h, VK_FORMAT_D32_SFLOAT,
                                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)) {
             return false;
         }
@@ -578,7 +564,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     ScopedTimer prof_scope(prof_.enabled, prof_.interp_ns);
     auto *old_raw = recording_on_native_worker_ ? &native_raw_
                   : raw_old_slot_ >= 0 ? &raw_ring_[raw_old_slot_] : nullptr;
-    if (blend_older_.raw_verts.empty() || !old_raw || old_raw->buf == VK_NULL_HANDLE) {
+    if (blend_older_.raw_verts.empty() || !old_raw || old_raw->buffer.empty()) {
         // No retained scene to draw: show the latest rendered frame again.
         if (last_shown_slot_ != 0)
             return show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
@@ -590,7 +576,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // Native objects are drawn back from the newest scene toward their previous-scene partners by this weight.
     // Paired even at the newest endpoint (weight 0), so the frame still knows where its objects were before.
     const bool native_paired = recording_on_native_worker_ && native_pair_scene_ != 0u &&
-                               native_pair_scene_ == native_raw_prev_scene_ && native_raw_prev_.buf != VK_NULL_HANDLE;
+                               native_pair_scene_ == native_raw_prev_scene_ && !native_raw_prev_.buffer.empty();
     const float native_back = native_paired ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
     if (native_paired) cur_new_buf_ptr = &native_raw_prev_;
     native_back_ = native_back;
@@ -700,12 +686,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         interp_rt_.width = blend_older_.width;
         interp_rt_.height = blend_older_.height;
         interp_rt_.stride = blend_older_.width;
-        interp_rt_.color.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
+        interp_rt_.color.create(ctx_, &descriptors_, "interp target color", pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                 VK_IMAGE_ASPECT_COLOR_BIT);
-        interp_rt_.depth.create(ctx_, &descriptors_, pw, ph, VK_FORMAT_D32_SFLOAT,
+        interp_rt_.depth.create(ctx_, &descriptors_, "interp target depth", pw, ph, VK_FORMAT_D32_SFLOAT,
                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                 VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -882,10 +868,10 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
     // 2. GPU Compute: dual-stream per-vertex interpolation + Sutherland-Hodgman near-plane clipping!
     const std::uint32_t raw_count = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
-    const VkDeviceAddress new_addr = cur_new_buf_ptr ? cur_new_buf_ptr->addr : 0;
+    const VkDeviceAddress new_addr = cur_new_buf_ptr ? cur_new_buf_ptr->buffer.address : 0;
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
-    interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.addr, new_addr, tslice.address, raw_count,
+    interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.buffer.address, new_addr, tslice.address, raw_count,
                                     native_back, want_obj_motion,
                                     obj_motion_dphase);
     if (time_gpu && time_passes)
@@ -1212,7 +1198,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             if (images.water_replay_mat.image == VK_NULL_HANDLE ||
                 images.water_replay_mat.width != rw || images.water_replay_mat.height != rh) {
                 retire_image(images.water_replay_mat);
-                if (!images.water_replay_mat.create(ctx_, nullptr, rw, rh, VK_FORMAT_R8_UINT,
+                if (!images.water_replay_mat.create(ctx_, nullptr, images.name, rw, rh, VK_FORMAT_R8_UINT,
                                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return;
             }
             if (images.water_replay_mat.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
@@ -1328,14 +1314,14 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         if (images.water_planar_color.image == VK_NULL_HANDLE || images.water_planar_color.width != rw ||
             images.water_planar_color.height != rh || images.water_planar_color.format != bg.format) {
             retire_image(images.water_planar_color);
-            if (!images.water_planar_color.create(ctx_, &descriptors_, rw, rh, bg.format,
+            if (!images.water_planar_color.create(ctx_, &descriptors_, images.name, rw, rh, bg.format,
                                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                                   VK_IMAGE_ASPECT_COLOR_BIT)) return;
         }
         if (images.water_planar_depth.image == VK_NULL_HANDLE || images.water_planar_depth.width != rw ||
             images.water_planar_depth.height != rh) {
             retire_image(images.water_planar_depth);
-            if (!images.water_planar_depth.create(ctx_, &descriptors_, rw, rh, VK_FORMAT_D32_SFLOAT,
+            if (!images.water_planar_depth.create(ctx_, &descriptors_, images.name, rw, rh, VK_FORMAT_D32_SFLOAT,
                                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                                   VK_IMAGE_ASPECT_DEPTH_BIT)) return;
         }
