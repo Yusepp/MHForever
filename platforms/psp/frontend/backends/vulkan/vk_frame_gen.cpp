@@ -587,11 +587,12 @@ void VkBackend::set_frame_gen_mode(int mode) {
     native_fg_ = mode >= 1 ? std::min(mode, 4) : 0;
     // Off keeps no frame generation memory (about 130 MB at 1080p); the next real frame with it on makes it again.
     if (native_fg_ == 0) release_frame_gen_images();
-    // Two bundles in flight (one presenting, one on the GPU) need about 2N - 1 images beyond the usual count; an Auto
-    // bundle holds up to kFgBundle. Off needs none, which saves seven images (about 56 MB at 1080p).
+    // Three bundles at once (one presenting, one waiting for the display, one on the GPU; fg_backlogged) need about
+    // 3N - 1 images beyond the usual count; an Auto bundle holds up to kFgBundle. Off needs none, which saves up to
+    // eleven images (about 90 MB at 1080p).
     const std::uint32_t images = native_fg_ == 0 ? 0u
                                  : native_fg_ == 1 ? static_cast<std::uint32_t>(kFgBundle)
-                                                   : 2u * static_cast<std::uint32_t>(native_fg_) - 1u;
+                                                   : 3u * static_cast<std::uint32_t>(native_fg_) - 1u;
     if (swapchain_.prefer_fifo != (native_fg_ == 1) || swapchain_.frame_gen_images != images) {
         swapchain_.prefer_fifo = native_fg_ == 1;
         swapchain_.frame_gen_images = images;

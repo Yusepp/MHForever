@@ -334,7 +334,7 @@ private:
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     display_wakeup_for(const char **wait_reason, bool render_ahead) const;
     // Frame generation: real native frames render without waiting for the generated frames' presents, but never more
-    // than one bundle ahead (Auto: at most a few refreshes queued, so real frames stay free of the display's cadence).
+    // than two bundles ahead (Auto: at most a few refreshes queued, so real frames stay free of the display's cadence).
     // Under a frame-rate limit the GPU has time to spare, so the next one also starts just in time: once the frames
     // still queued cover no more than its measured render time, so it is done as the queue runs dry and shows the
     // newest input.
@@ -343,7 +343,9 @@ private:
         // Auto emits frames at the content rate, so the queue holds steady by itself (the planner drops content past
         // kFgAutoQueue); its bound is only a safety net. A tight one would hold each real frame until whole refreshes
         // drained and so lock real frames to a fraction of the refresh.
-        const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : static_cast<std::size_t>(native_fg_);
+        // xN: as FSR 3.1's swapchain, one bundle waits for the display while the next real frame renders (a bound
+        // of one bundle held each real frame until the one before started to show, leaving the GPU idle).
+        const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : 2u * static_cast<std::size_t>(native_fg_);
         if (fg_queue_.size() >= bound) return true;
         if (pacer_.fps_limit() <= 0) return false;
         // The FPS limit paces real frames on a grid (fg_present_bundle): xN at N limit periods, so the frames shown
