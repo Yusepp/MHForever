@@ -13,6 +13,7 @@
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
 #include "vk_froxel_fog.hpp"
+#include "vk_resources.hpp"
 #include "../gpu_common.hpp"
 #include "texture_pack.hpp"
 
@@ -207,7 +208,8 @@ inline void to_world_light0(LightingFrameInput &in) noexcept {
 
 class LightingPipeline {
 public:
-    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, const LiveSettings *live,
+    // `retirer` takes resized images and upload buffers; it must outlive this object.
+    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, Retirer &retirer, const LiveSettings *live,
               bool classify_textures = true);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
@@ -268,7 +270,7 @@ public:
     [[nodiscard]] bool active_is_snowy_peak() const noexcept { return active_biome_ == BiomeKind::SnowyPeak; }
     [[nodiscard]] bool active_weather_is_rain() const noexcept { return active_weather_is_rain_; }
     [[nodiscard]] int active_zone() const noexcept { return active_zone_; }
-    [[nodiscard]] std::uint32_t noise3d_slot() const noexcept { return noise3d_tex_.slot; }
+    [[nodiscard]] std::uint32_t noise3d_slot() const noexcept { return noise3d_tex_.bindless_slot; }
     void fill_water_frame_params(struct WaterFrameParams &out, const LightingFrameInput &in,
                                  const float *view_mat, float vp_w, float vp_h, float elapsed_sec,
                                  std::uint32_t bg_color_slot, std::uint32_t bg_depth_slot) const noexcept;
@@ -309,18 +311,10 @@ private:
     void ensure_fallback_mat(VkCommandBuffer cmd);
     void fill_biome_params(LightingComputeParams &p, const LightingFrameInput &in) noexcept;
 
-    struct Target2D {
-        VkImage image = VK_NULL_HANDLE;
-        VmaAllocation alloc = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
-        std::uint32_t slot = 0;
-        std::uint32_t w = 0, h = 0;
-        void destroy(const Context &ctx, BindlessDescriptors &desc);
-    };
-
-    bool upload_static_texture(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, Target2D &tex,
-                               VkBuffer &stage_buf, VmaAllocation &stage_alloc, VkFormat format,
-                               std::uint32_t w, std::uint32_t h, const std::vector<std::uint8_t> &bytes);
+    // Creates `tex` and records the copy of `bytes` into it; the staging buffer is retired after this recording.
+    bool upload_static_texture(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, Image &tex,
+                               const char *name, VkFormat format, std::uint32_t w, std::uint32_t h,
+                               const std::vector<std::uint8_t> &bytes);
 
     static constexpr std::size_t kSceneSetCount = 16;
 
@@ -371,7 +365,8 @@ private:
 
     static constexpr std::uint32_t kSnowGridSize = 512u;
     static constexpr float kSnowWorldSize = 2400.0f; // 24m x 24m rolling snow heightfield (4.6875 cm/texel)
-    std::array<Target2D, 2> snow_tex_{};
+    Retirer *retirer_ = nullptr;
+    std::array<Image, 2> snow_tex_{};
     int snow_idx_ = 0;
     bool snow_valid_ = false;
     std::uint16_t snow_area_ = 0u;
@@ -381,37 +376,29 @@ private:
     bool snow_boot_left_ = false;
     float snow_stride_accum_ = 0.0f;
 
-    Target2D gtao_tex_;       // half-res RGBA8 (ao, nx, ny, contact_shadow)
-    Target2D gtao_blur_tex_;  // half-res RGBA8 (denoised ao, crisp nx, ny, denoised contact_shadow)
-    Target2D vol_tex_;        // quarter-res RGBA16F (in_scatter.rgb, transmittance)
-    Target2D bloom_tex_;      // quarter-res RGBA16F (Karis-extracted emissive bloom.rgb)
-    Target2D bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
-    Target2D ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
-    Target2D ssgi_blur_tex_;  // quarter-res RGBA16F (Kawase-smoothed indirect bounce.rgb)
-    Target2D lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
-    Target2D exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
-    Target2D noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
-    VkBuffer noise3d_stage_buf_ = VK_NULL_HANDLE;
-    VmaAllocation noise3d_stage_alloc_ = VK_NULL_HANDLE;
+    Image gtao_tex_;       // half-res RGBA8 (ao, nx, ny, contact_shadow)
+    Image gtao_blur_tex_;  // half-res RGBA8 (denoised ao, crisp nx, ny, denoised contact_shadow)
+    Image vol_tex_;        // quarter-res RGBA16F (in_scatter.rgb, transmittance)
+    Image bloom_tex_;      // quarter-res RGBA16F (Karis-extracted emissive bloom.rgb)
+    Image bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
+    Image ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
+    Image ssgi_blur_tex_;  // quarter-res RGBA16F (Kawase-smoothed indirect bounce.rgb)
+    Image lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
+    Image exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
+    Image noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
     // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
-    Target2D fire_noise_tex_;
-    VkBuffer fire_noise_stage_buf_ = VK_NULL_HANDLE;
-    VmaAllocation fire_noise_stage_alloc_ = VK_NULL_HANDLE;
-    Target2D fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)
+    Image fire_noise_tex_;
+    Image fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
     bool ssgi_alternate_ = false;
     bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets
     bool ssgi_parity_ = false;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
-    Target2D smaa_edges_tex_;   // full-res RGBA8 SMAA edges (rg used)
-    Target2D smaa_weights_tex_; // full-res RGBA8 SMAA blending weights
-    Target2D smaa_area_tex_;    // 160x560 RG8 SMAA area lookup (third_party/smaa/AreaTex.h)
-    Target2D smaa_search_tex_;  // 64x16 R8 SMAA search lookup (third_party/smaa/SearchTex.h)
-    VkBuffer smaa_area_stage_buf_ = VK_NULL_HANDLE;
-    VmaAllocation smaa_area_stage_alloc_ = VK_NULL_HANDLE;
-    VkBuffer smaa_search_stage_buf_ = VK_NULL_HANDLE;
-    VmaAllocation smaa_search_stage_alloc_ = VK_NULL_HANDLE;
+    Image smaa_edges_tex_;   // full-res RGBA8 SMAA edges (rg used)
+    Image smaa_weights_tex_; // full-res RGBA8 SMAA blending weights
+    Image smaa_area_tex_;    // 160x560 RG8 SMAA area lookup (third_party/smaa/AreaTex.h)
+    Image smaa_search_tex_;  // 64x16 R8 SMAA search lookup (third_party/smaa/SearchTex.h)
 
     const LiveSettings *live_ = nullptr;
     // Zone & biome classification tables (populated once from LiveSettings).
@@ -456,7 +443,7 @@ private:
     std::array<VkDescriptorSet, kMatSetCount> mat_sets_{};
     std::array<VkImageView, kMatSetCount> mat_set_views_{};
     std::size_t mat_set_cursor_ = 0;
-    Target2D fallback_mat_tex_;
+    Image fallback_mat_tex_;
     bool fallback_mat_cleared_ = false;
     // Analytic interactive water ripple ring buffer (continuous at 120/180 Hz, 0 VRAM).
     struct RippleRing {

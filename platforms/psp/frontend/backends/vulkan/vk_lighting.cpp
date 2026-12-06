@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <tuple>
 #include <unordered_set>
 
 namespace mhf::psp::vk {
@@ -96,26 +97,22 @@ enum PassSlot : std::size_t {
 
 } // namespace
 
-void LightingPipeline::Target2D::destroy(const Context &ctx, BindlessDescriptors &desc) {
-    if (slot != 0) {
-        desc.free_texture(slot, 0);
-        slot = 0;
-    }
-    if (view != VK_NULL_HANDLE) {
-        vkDestroyImageView(ctx.device, view, nullptr);
-        view = VK_NULL_HANDLE;
-    }
-    if (image != VK_NULL_HANDLE) {
-        vmaDestroyImage(ctx.allocator, image, alloc);
-        image = VK_NULL_HANDLE;
-        alloc = VK_NULL_HANDLE;
-    }
-    w = 0;
-    h = 0;
+namespace {
+
+// Points binding 0 of a lighting storage set at `view`. The sets are not update-after-bind: callers make sure no
+// submitted frame still uses `set`.
+void write_storage_image(const Context &ctx, VkDescriptorSet set, VkImageView view) {
+    const VkDescriptorImageInfo info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
+                                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &info, nullptr, nullptr};
+    vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
 }
 
-bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, const LiveSettings *live,
-                            bool classify_textures) {
+} // namespace
+
+bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, Retirer &retirer,
+                            const LiveSettings *live, bool classify_textures) {
+    retirer_ = &retirer;
     VkDescriptorSetLayoutBinding b{};
     b.binding = 0;
     b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -183,30 +180,11 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
         mat_set_cursor_ = 0;
 
         // 1x1 R8_UINT fallback texture (cleared to MaterialClass::Unknown = 0) when HDR/MRT is inactive.
-        VkImageCreateInfo fci{};
-        fci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        fci.imageType = VK_IMAGE_TYPE_2D;
-        fci.format = VK_FORMAT_R8_UINT;
-        fci.extent = {1u, 1u, 1u};
-        fci.mipLevels = 1u;
-        fci.arrayLayers = 1u;
-        fci.samples = VK_SAMPLE_COUNT_1_BIT;
-        fci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        fci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        VmaAllocationCreateInfo fvaci{};
-        fvaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(ctx.allocator, &fci, &fvaci, &fallback_mat_tex_.image, &fallback_mat_tex_.alloc, nullptr) != VK_SUCCESS) {
+        if (!fallback_mat_tex_.create(ctx, nullptr, "lighting fallback material", 1u, 1u, VK_FORMAT_R8_UINT,
+                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                      VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
-        VkImageViewCreateInfo fvci{};
-        fvci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        fvci.image = fallback_mat_tex_.image;
-        fvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        fvci.format = VK_FORMAT_R8_UINT;
-        fvci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(ctx.device, &fvci, nullptr, &fallback_mat_tex_.view) != VK_SUCCESS) return false;
-        fallback_mat_tex_.w = 1u;
-        fallback_mat_tex_.h = 1u;
         fallback_mat_cleared_ = false;
     }
 
@@ -498,44 +476,26 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 }
 
 void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
-    gtao_tex_.destroy(ctx, desc);
-    gtao_blur_tex_.destroy(ctx, desc);
-    vol_tex_.destroy(ctx, desc);
-    bloom_tex_.destroy(ctx, desc);
-    bloom_blur_tex_.destroy(ctx, desc);
-    ssgi_tex_.destroy(ctx, desc);
-    ssgi_blur_tex_.destroy(ctx, desc);
-    lit_tmp_tex_.destroy(ctx, desc);
-    exposure_tex_.destroy(ctx, desc);
-    noise3d_tex_.destroy(ctx, desc);
-    if (noise3d_stage_buf_ != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx.allocator, noise3d_stage_buf_, noise3d_stage_alloc_);
-        noise3d_stage_buf_ = VK_NULL_HANDLE;
-        noise3d_stage_alloc_ = VK_NULL_HANDLE;
-    }
-    fire_noise_tex_.destroy(ctx, desc);
-    if (fire_noise_stage_buf_ != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx.allocator, fire_noise_stage_buf_, fire_noise_stage_alloc_);
-        fire_noise_stage_buf_ = VK_NULL_HANDLE;
-        fire_noise_stage_alloc_ = VK_NULL_HANDLE;
-    }
-    fire_half_tex_.destroy(ctx, desc);
+    gtao_tex_.destroy_now(ctx, &desc);
+    gtao_blur_tex_.destroy_now(ctx, &desc);
+    vol_tex_.destroy_now(ctx, &desc);
+    bloom_tex_.destroy_now(ctx, &desc);
+    bloom_blur_tex_.destroy_now(ctx, &desc);
+    ssgi_tex_.destroy_now(ctx, &desc);
+    ssgi_blur_tex_.destroy_now(ctx, &desc);
+    lit_tmp_tex_.destroy_now(ctx, &desc);
+    exposure_tex_.destroy_now(ctx, &desc);
+    noise3d_tex_.destroy_now(ctx, &desc);
+    fire_noise_tex_.destroy_now(ctx, &desc);
+    fire_half_tex_.destroy_now(ctx, &desc);
     exposure_initialized_ = false;
     exposure_reset_ = true;
-    smaa_edges_tex_.destroy(ctx, desc);
-    smaa_weights_tex_.destroy(ctx, desc);
-    smaa_area_tex_.destroy(ctx, desc);
-    smaa_search_tex_.destroy(ctx, desc);
-    for (auto [buf, alloc] : {std::pair{&smaa_area_stage_buf_, &smaa_area_stage_alloc_},
-                              std::pair{&smaa_search_stage_buf_, &smaa_search_stage_alloc_}}) {
-        if (*buf != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(ctx.allocator, *buf, *alloc);
-            *buf = VK_NULL_HANDLE;
-            *alloc = VK_NULL_HANDLE;
-        }
-    }
-    snow_tex_[0].destroy(ctx, desc);
-    snow_tex_[1].destroy(ctx, desc);
+    smaa_edges_tex_.destroy_now(ctx, &desc);
+    smaa_weights_tex_.destroy_now(ctx, &desc);
+    smaa_area_tex_.destroy_now(ctx, &desc);
+    smaa_search_tex_.destroy_now(ctx, &desc);
+    snow_tex_[0].destroy_now(ctx, &desc);
+    snow_tex_[1].destroy_now(ctx, &desc);
     snow_valid_ = false;
     auto kill_pipe = [&](VkPipeline &p) {
         if (p != VK_NULL_HANDLE) {
@@ -579,7 +539,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         vkDestroyDescriptorPool(ctx.device, storage_pool_, nullptr);
         storage_pool_ = VK_NULL_HANDLE;
     }
-    fallback_mat_tex_.destroy(ctx, desc);
+    fallback_mat_tex_.destroy_now(ctx, &desc);
     fallback_mat_cleared_ = false;
     mat_set_views_.fill(VK_NULL_HANDLE);
     if (mat_pool_ != VK_NULL_HANDLE) {
@@ -750,8 +710,8 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
     const std::uint32_t qw = std::max(full_w / 4u, 1u);
     const std::uint32_t qh = std::max(full_h / 4u, 1u);
 
-    auto needs_recreate = [](const Target2D &t, std::uint32_t w, std::uint32_t h) {
-        return t.image == VK_NULL_HANDLE || t.w != w || t.h != h;
+    auto needs_recreate = [](const Image &t, std::uint32_t w, std::uint32_t h) {
+        return t.image == VK_NULL_HANDLE || t.width != w || t.height != h;
     };
     const bool any_recreate =
         needs_recreate(gtao_tex_, hw, hh) || needs_recreate(gtao_blur_tex_, hw, hh) ||
@@ -761,6 +721,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
     if (!any_recreate) return true;
     ssgi_valid_ = false;
 
+    // A resolution change rewrites the storage sets below in place, so no submitted frame may still use them.
     const std::array existing{gtao_tex_.image, gtao_blur_tex_.image, vol_tex_.image, bloom_tex_.image,
                               bloom_blur_tex_.image, ssgi_tex_.image, ssgi_blur_tex_.image, exposure_tex_.image};
     if (std::ranges::any_of(existing, [](VkImage image) { return image != VK_NULL_HANDLE; }))
@@ -771,127 +732,59 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         exposure_reset_ = true;
     }
 
-    auto make_target = [&](Target2D &t, std::uint32_t w, std::uint32_t h, VkFormat fmt, VkDescriptorSet dset,
-                           VkImageUsageFlags extra_usage = 0) -> bool {
-        if (t.image != VK_NULL_HANDLE && t.w == w && t.h == h) return true;
-        t.destroy(ctx, desc);
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = fmt;
-        ici.extent = {w, h, 1};
-        ici.mipLevels = 1;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | extra_usage;
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(ctx.allocator, &ici, &vaci, &t.image, &t.alloc, nullptr) != VK_SUCCESS) return false;
-
-        VkImageViewCreateInfo ivci{};
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = t.image;
-        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = fmt;
-        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(ctx.device, &ivci, nullptr, &t.view) != VK_SUCCESS) return false;
-
-        t.w = w;
-        t.h = h;
-        t.slot = desc.allocate_texture(ctx, t.view);
-        VkDescriptorImageInfo dii{VK_NULL_HANDLE, t.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, 0, 0, 1,
-                                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
-        vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
-        return t.slot != 0;
+    auto make_target = [&](Image &t, const char *name, std::uint32_t w, std::uint32_t h, VkFormat fmt,
+                           VkDescriptorSet dset) -> bool {
+        if (!needs_recreate(t, w, h)) return true;
+        t.destroy_now(ctx, &desc); // the GPU is idle (above)
+        if (!t.create(ctx, &desc, name, w, h, fmt, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT)) {
+            return false;
+        }
+        write_storage_image(ctx, dset, t.view);
+        return t.bindless_slot != 0;
     };
 
-    return make_target(gtao_tex_, hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_set_) &&
-           make_target(gtao_blur_tex_, hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_blur_set_) &&
-           make_target(vol_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, vol_set_) &&
-           make_target(bloom_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_set_) &&
-           make_target(bloom_blur_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_blur_set_) &&
-           make_target(ssgi_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_set_) &&
-           make_target(ssgi_blur_tex_, qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_blur_set_) &&
-           make_target(exposure_tex_, 1u, 1u, VK_FORMAT_R16_SFLOAT, exposure_set_);
+    return make_target(gtao_tex_, "lighting gtao", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_set_) &&
+           make_target(gtao_blur_tex_, "lighting gtao blur", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_blur_set_) &&
+           make_target(vol_tex_, "lighting volumetrics", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, vol_set_) &&
+           make_target(bloom_tex_, "lighting bloom", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_set_) &&
+           make_target(bloom_blur_tex_, "lighting bloom blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT,
+                       bloom_blur_set_) &&
+           make_target(ssgi_tex_, "lighting ssgi", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_set_) &&
+           make_target(ssgi_blur_tex_, "lighting ssgi blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_blur_set_) &&
+           make_target(exposure_tex_, "lighting exposure", 1u, 1u, VK_FORMAT_R16_SFLOAT, exposure_set_);
 }
 
 bool LightingPipeline::ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc,
                                       std::uint32_t full_w, std::uint32_t full_h) {
-    if (lit_tmp_tex_.image != VK_NULL_HANDLE && lit_tmp_tex_.w == full_w && lit_tmp_tex_.h == full_h) {
+    if (lit_tmp_tex_.image != VK_NULL_HANDLE && lit_tmp_tex_.width == full_w && lit_tmp_tex_.height == full_h) {
         return true;
     }
+    // lit_tmp_set_ is rewritten in place (resolution change only), so no submitted frame may still use it.
     if (lit_tmp_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
-    lit_tmp_tex_.destroy(ctx, desc);
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ici.extent = {full_w, full_h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &lit_tmp_tex_.image, &lit_tmp_tex_.alloc, nullptr) != VK_SUCCESS) {
+    lit_tmp_tex_.destroy_now(ctx, &desc);
+    if (!lit_tmp_tex_.create(ctx, &desc, "lighting composite", full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT)) {
         return false;
     }
-    VkImageViewCreateInfo ivci{};
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = lit_tmp_tex_.image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &lit_tmp_tex_.view) != VK_SUCCESS) {
-        lit_tmp_tex_.destroy(ctx, desc);
-        return false;
-    }
-    lit_tmp_tex_.w = full_w;
-    lit_tmp_tex_.h = full_h;
-    lit_tmp_tex_.slot = desc.allocate_texture(ctx, lit_tmp_tex_.view);
-    VkDescriptorImageInfo dii{VK_NULL_HANDLE, lit_tmp_tex_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lit_tmp_set_, 0, 0, 1,
-                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
-    vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
-    return lit_tmp_tex_.slot != 0;
+    write_storage_image(ctx, lit_tmp_set_, lit_tmp_tex_.view);
+    return lit_tmp_tex_.bindless_slot != 0;
 }
 
 bool LightingPipeline::ensure_fire_half(const Context &ctx, BindlessDescriptors &desc,
                                         std::uint32_t w, std::uint32_t h) {
-    if (fire_half_tex_.image != VK_NULL_HANDLE && fire_half_tex_.w == w && fire_half_tex_.h == h) return true;
-    if (fire_half_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
-    fire_half_tex_.destroy(ctx, desc);
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-    ici.extent = {w, h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &fire_half_tex_.image, &fire_half_tex_.alloc, nullptr) != VK_SUCCESS)
-        return false;
-    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr};
-    ivci.image = fire_half_tex_.image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &fire_half_tex_.view) != VK_SUCCESS) {
-        fire_half_tex_.destroy(ctx, desc);
+    if (fire_half_tex_.image != VK_NULL_HANDLE && fire_half_tex_.width == w && fire_half_tex_.height == h) return true;
+    // Only its bindless slot refers to it, so the old image can stay alive for frames still in flight.
+    retirer_->retire(fire_half_tex_, &desc, after_retained_scenes(ctx));
+    if (!fire_half_tex_.create(ctx, &desc, "lighting fire", w, h, VK_FORMAT_R16G16B16A16_SFLOAT,
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                               VK_IMAGE_ASPECT_COLOR_BIT)) {
         return false;
     }
-    fire_half_tex_.w = w;
-    fire_half_tex_.h = h;
-    fire_half_tex_.slot = desc.allocate_texture(ctx, fire_half_tex_.view);
-    if (fire_half_tex_.slot == 0u) {
-        fire_half_tex_.destroy(ctx, desc);
+    if (fire_half_tex_.bindless_slot == 0u) {
+        fire_half_tex_.destroy_now(ctx, &desc);
         return false;
     }
     return true;
@@ -900,54 +793,31 @@ bool LightingPipeline::ensure_fire_half(const Context &ctx, BindlessDescriptors 
 bool LightingPipeline::ensure_smaa_targets(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                                            std::uint32_t full_w, std::uint32_t full_h) {
     if (smaa_area_tex_.image == VK_NULL_HANDLE &&
-        !upload_static_texture(cmd, ctx, desc, smaa_area_tex_, smaa_area_stage_buf_, smaa_area_stage_alloc_,
-                               VK_FORMAT_R8G8_UNORM, AREATEX_WIDTH, AREATEX_HEIGHT,
+        !upload_static_texture(cmd, ctx, desc, smaa_area_tex_, "smaa area lookup", VK_FORMAT_R8G8_UNORM, AREATEX_WIDTH, AREATEX_HEIGHT,
                                std::vector<std::uint8_t>(std::begin(areaTexBytes), std::end(areaTexBytes)))) {
         return false;
     }
     if (smaa_search_tex_.image == VK_NULL_HANDLE &&
-        !upload_static_texture(cmd, ctx, desc, smaa_search_tex_, smaa_search_stage_buf_, smaa_search_stage_alloc_,
-                               VK_FORMAT_R8_UNORM, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT,
+        !upload_static_texture(cmd, ctx, desc, smaa_search_tex_, "smaa search lookup", VK_FORMAT_R8_UNORM, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT,
                                std::vector<std::uint8_t>(std::begin(searchTexBytes), std::end(searchTexBytes)))) {
         return false;
     }
-    if (smaa_edges_tex_.image != VK_NULL_HANDLE && smaa_edges_tex_.w == full_w && smaa_edges_tex_.h == full_h &&
-        smaa_weights_tex_.image != VK_NULL_HANDLE && smaa_weights_tex_.w == full_w && smaa_weights_tex_.h == full_h) {
+    if (smaa_edges_tex_.image != VK_NULL_HANDLE && smaa_edges_tex_.width == full_w &&
+        smaa_edges_tex_.height == full_h && smaa_weights_tex_.image != VK_NULL_HANDLE &&
+        smaa_weights_tex_.width == full_w && smaa_weights_tex_.height == full_h) {
         return true;
     }
+    // The SMAA storage sets are rewritten in place (resolution change only), so no submitted frame may still use them.
     if (smaa_edges_tex_.image != VK_NULL_HANDLE || smaa_weights_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
-    for (auto [t, set] : {std::pair{&smaa_edges_tex_, smaa_edges_set_}, std::pair{&smaa_weights_tex_, smaa_weights_set_}}) {
-        t->destroy(ctx, desc);
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-        ici.extent = {full_w, full_h, 1};
-        ici.mipLevels = 1;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(ctx.allocator, &ici, &vaci, &t->image, &t->alloc, nullptr) != VK_SUCCESS) return false;
-
-        VkImageViewCreateInfo ivci{};
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = t->image;
-        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(ctx.device, &ivci, nullptr, &t->view) != VK_SUCCESS) return false;
-
-        t->w = full_w;
-        t->h = full_h;
-        t->slot = desc.allocate_texture(ctx, t->view);
-        VkDescriptorImageInfo dii{VK_NULL_HANDLE, t->view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
-                                 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
-        vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
-        if (t->slot == 0) return false;
+    for (auto [t, set, name] : {std::tuple{&smaa_edges_tex_, smaa_edges_set_, "smaa edges"},
+                                std::tuple{&smaa_weights_tex_, smaa_weights_set_, "smaa weights"}}) {
+        t->destroy_now(ctx, &desc);
+        if (!t->create(ctx, &desc, name, full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
+            return false;
+        }
+        write_storage_image(ctx, set, t->view);
+        if (t->bindless_slot == 0) return false;
     }
     return true;
 }
@@ -957,10 +827,10 @@ void LightingPipeline::run_smaa(VkCommandBuffer cmd, BindlessDescriptors &desc, 
                                 void *params_cpu_ptr, VkDeviceAddress params_bda) {
     SmaaComputeParams sp{};
     sp.slots[0] = color_slot;
-    sp.slots[1] = smaa_edges_tex_.slot;
-    sp.slots[2] = smaa_weights_tex_.slot;
-    sp.slots[3] = smaa_area_tex_.slot;
-    sp.samplers[0] = smaa_search_tex_.slot;
+    sp.slots[1] = smaa_edges_tex_.bindless_slot;
+    sp.slots[2] = smaa_weights_tex_.bindless_slot;
+    sp.slots[3] = smaa_area_tex_.bindless_slot;
+    sp.samplers[0] = smaa_search_tex_.bindless_slot;
     sp.samplers[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
     sp.samplers[2] = BindlessDescriptors::sampler_index(false, false, true, true, 1);
     sp.size[0] = w;
@@ -1011,42 +881,19 @@ void LightingPipeline::run_smaa(VkCommandBuffer cmd, BindlessDescriptors &desc, 
 
 bool LightingPipeline::ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc) {
     if (snow_tex_[0].image != VK_NULL_HANDLE && snow_tex_[1].image != VK_NULL_HANDLE) return true;
+    // One half survived a failed creation; its storage set is rewritten in place below.
     if (snow_tex_[0].image != VK_NULL_HANDLE || snow_tex_[1].image != VK_NULL_HANDLE) ctx.wait_idle();
     snow_valid_ = false;
     snow_idx_ = 0;
-    for (int i = 0; i < 2; ++i) {
-        Target2D &t = snow_tex_[static_cast<std::size_t>(i)];
-        t.destroy(ctx, desc);
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = VK_FORMAT_R16_SFLOAT;
-        ici.extent = {kSnowGridSize, kSnowGridSize, 1u};
-        ici.mipLevels = 1u;
-        ici.arrayLayers = 1u;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        VmaAllocationCreateInfo vaci{};
-        vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (vmaCreateImage(ctx.allocator, &ici, &vaci, &t.image, &t.alloc, nullptr) != VK_SUCCESS) return false;
-
-        VkImageViewCreateInfo ivci{};
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = t.image;
-        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = VK_FORMAT_R16_SFLOAT;
-        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(ctx.device, &ivci, nullptr, &t.view) != VK_SUCCESS) return false;
-
-        t.w = kSnowGridSize;
-        t.h = kSnowGridSize;
-        t.slot = desc.allocate_texture(ctx, t.view);
-        VkDescriptorImageInfo dii{VK_NULL_HANDLE, t.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, snow_sets_[static_cast<std::size_t>(i)],
-                                 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
-        vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
-        if (t.slot == 0) return false;
+    for (std::size_t i = 0; i < snow_tex_.size(); ++i) {
+        Image &t = snow_tex_[i];
+        t.destroy_now(ctx, &desc);
+        if (!t.create(ctx, &desc, "lighting snow", kSnowGridSize, kSnowGridSize, VK_FORMAT_R16_SFLOAT,
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
+            return false;
+        }
+        write_storage_image(ctx, snow_sets_[i], t.view);
+        if (t.bindless_slot == 0) return false;
     }
     return true;
 }
@@ -1208,7 +1055,7 @@ void LightingPipeline::fill_water_frame_params(WaterFrameParams &out, const Ligh
 
     out.slots[0] = bg_color_slot;
     out.slots[1] = bg_depth_slot;
-    out.slots[2] = noise3d_tex_.slot;
+    out.slots[2] = noise3d_tex_.bindless_slot;
     out.slots[3] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
 
     out.ripple_count = static_cast<std::uint32_t>(kMaxRipples);
@@ -1472,7 +1319,7 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
 }
 
 bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
-    if (noise3d_tex_.image != VK_NULL_HANDLE && noise3d_tex_.slot != 0u) return true;
+    if (noise3d_tex_.image != VK_NULL_HANDLE && noise3d_tex_.bindless_slot != 0u) return true;
     // Generate a tileable 32x32x32 3D Perlin-Worley vapor noise volume packed into a 256x128 (8x4) R8_UNORM atlas (32 KB).
     constexpr std::uint32_t kN = 32u;
     constexpr std::uint32_t kCols = 8u;
@@ -1528,12 +1375,11 @@ bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, B
         }
     }
 
-    return upload_static_texture(cmd, ctx, desc, noise3d_tex_, noise3d_stage_buf_, noise3d_stage_alloc_,
-                                 VK_FORMAT_R8_UNORM, kAtlasW, kAtlasH, dst);
+    return upload_static_texture(cmd, ctx, desc, noise3d_tex_, "lighting vapor noise", VK_FORMAT_R8_UNORM, kAtlasW, kAtlasH, dst);
 }
 
 bool LightingPipeline::ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
-    if (fire_noise_tex_.image != VK_NULL_HANDLE && fire_noise_tex_.slot != 0u) return true;
+    if (fire_noise_tex_.image != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u) return true;
     // Lattice values for vol_fire.frag's smooth value noise: one bilinear fetch returns the
     // x/y-interpolated values of slices z and z+1, so the shader only mixes the two by f.z.
     constexpr std::uint32_t kN = 32u;
@@ -1559,67 +1405,25 @@ bool LightingPipeline::ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx
             }
         }
     }
-    return upload_static_texture(cmd, ctx, desc, fire_noise_tex_, fire_noise_stage_buf_, fire_noise_stage_alloc_,
-                                 VK_FORMAT_R8G8_UNORM, kAtlasW, kAtlasH, bytes);
+    return upload_static_texture(cmd, ctx, desc, fire_noise_tex_, "lighting fire noise", VK_FORMAT_R8G8_UNORM, kAtlasW, kAtlasH, bytes);
 }
 
 bool LightingPipeline::upload_static_texture(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
-                                             Target2D &tex, VkBuffer &stage_buf, VmaAllocation &stage_alloc,
-                                             VkFormat format, std::uint32_t w, std::uint32_t h,
-                                             const std::vector<std::uint8_t> &bytes) {
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes.size(),
-                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VmaAllocationCreateInfo bvaci{};
-    bvaci.usage = VMA_MEMORY_USAGE_AUTO;
-    bvaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    bvaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VmaAllocationInfo binfo{};
-    if (stage_buf != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx.allocator, stage_buf, stage_alloc);
-        stage_buf = VK_NULL_HANDLE;
-        stage_alloc = VK_NULL_HANDLE;
-    }
-    if (vmaCreateBuffer(ctx.allocator, &bci, &bvaci, &stage_buf, &stage_alloc, &binfo) != VK_SUCCESS ||
-        !binfo.pMappedData) {
-        if (stage_buf != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(ctx.allocator, stage_buf, stage_alloc);
-            stage_buf = VK_NULL_HANDLE;
-            stage_alloc = VK_NULL_HANDLE;
-        }
+                                             Image &tex, const char *name, VkFormat format, std::uint32_t w,
+                                             std::uint32_t h, const std::vector<std::uint8_t> &bytes) {
+    Buffer stage;
+    if (!stage.create(ctx, "lighting upload staging", bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      upload_memory())) {
         return false;
     }
-    std::memcpy(binfo.pMappedData, bytes.data(), bytes.size());
-
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = format;
-    ici.extent = {w, h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    VmaAllocationCreateInfo ivaci{};
-    ivaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &ivaci, &tex.image, &tex.alloc, nullptr) != VK_SUCCESS) {
+    if (!tex.create(ctx, &desc, name, w, h, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT) ||
+        tex.bindless_slot == 0u) {
+        tex.destroy_now(ctx, &desc);
+        stage.destroy_now(ctx);
         return false;
     }
-    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr};
-    ivci.image = tex.image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = format;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &tex.view) != VK_SUCCESS) {
-        tex.destroy(ctx, desc);
-        return false;
-    }
-    tex.w = w;
-    tex.h = h;
-    tex.slot = desc.allocate_texture(ctx, tex.view);
-    if (tex.slot == 0u) {
-        tex.destroy(ctx, desc);
-        return false;
-    }
+    std::memcpy(stage.mapped, bytes.data(), bytes.size());
 
     Context::cmd_transition_image(cmd, tex.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1628,12 +1432,13 @@ bool LightingPipeline::upload_static_texture(VkCommandBuffer cmd, const Context 
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
-    vkCmdCopyBufferToImage(cmd, stage_buf, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vkCmdCopyBufferToImage(cmd, stage.buffer, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     Context::cmd_transition_image(cmd, tex.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    retirer_->retire(stage, after_recording(ctx));
     return true;
 }
 
@@ -1737,14 +1542,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.vz_and_size[3] = static_cast<float>(scene_h);
     base.tex_slots[0] = src_color_slot;
     base.tex_slots[1] = scene_depth_slot;
-    base.tex_slots[2] = need_gtao_pass ? gtao_blur_tex_.slot : 0u;
-    base.tex_slots[3] = want_vol ? vol_tex_.slot : 0u;
-    base.aux_slots[0] = want_bloom ? bloom_blur_tex_.slot : 0u;
+    base.tex_slots[2] = need_gtao_pass ? gtao_blur_tex_.bindless_slot : 0u;
+    base.tex_slots[3] = want_vol ? vol_tex_.bindless_slot : 0u;
+    base.aux_slots[0] = want_bloom ? bloom_blur_tex_.bindless_slot : 0u;
     base.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
-    base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.slot : 0u;
-    base.ext_slots[1] = need_gtao_pass ? gtao_tex_.slot : 0u;
+    base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.bindless_slot : 0u;
+    base.ext_slots[1] = need_gtao_pass ? gtao_tex_.bindless_slot : 0u;
     base.phase1_slots[0] = gbuf_normal_slot;
-    base.phase1_slots[1] = exposure_tex_.slot;
+    base.phase1_slots[1] = exposure_tex_.bindless_slot;
     base.phase1_slots[2] = (use_hdr_src ? 1u : 0u) | ((exposure_reset_ || !exposure_initialized_) ? 2u : 0u);
     base.phase1_slots[3] = 0u;
     base.lights_bda = lights_bda;
@@ -1759,7 +1564,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         base.shadow_info[1] = 0u;
     }
     base.shadow_info[2] = rt_shadow_slot;
-    base.shadow_info[3] = noise3d_tex_.slot;
+    base.shadow_info[3] = noise3d_tex_.bindless_slot;
     const float *fog_view = in.fog_camera.valid ? in.fog_camera.world_to_eye.data() : view_mat;
     if (fog_view != nullptr) {
         // Rigid column-major inverse: [R | t; 0 1] -> [R^T | -R^T t; 0 1]
@@ -1845,16 +1650,16 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
 
     auto *slots = reinterpret_cast<LightingComputeParams *>(params_cpu_ptr);
-    slots[kPassGtao]        = base; slots[kPassGtao].aux_slots[2]        = gtao_tex_.w;       slots[kPassGtao].aux_slots[3]        = gtao_tex_.h;
-    slots[kPassVol]         = base; slots[kPassVol].aux_slots[2]         = vol_tex_.w;        slots[kPassVol].aux_slots[3]         = vol_tex_.h;
-    slots[kPassBloom]       = base; slots[kPassBloom].aux_slots[2]       = bloom_tex_.w;      slots[kPassBloom].aux_slots[3]       = bloom_tex_.h;
-    slots[kPassSsgi]        = base; slots[kPassSsgi].aux_slots[2]        = ssgi_tex_.w;       slots[kPassSsgi].aux_slots[3]        = ssgi_tex_.h;
-    slots[kPassGtaoDenoise] = base; slots[kPassGtaoDenoise].aux_slots[2] = gtao_blur_tex_.w;  slots[kPassGtaoDenoise].aux_slots[3] = gtao_blur_tex_.h;
-    slots[kPassBloomBlur]   = base; slots[kPassBloomBlur].aux_slots[0]   = bloom_tex_.slot;   slots[kPassBloomBlur].aux_slots[2]   = bloom_blur_tex_.w; slots[kPassBloomBlur].aux_slots[3] = bloom_blur_tex_.h;
-    slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.w;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.h;
+    slots[kPassGtao]        = base; slots[kPassGtao].aux_slots[2]        = gtao_tex_.width;       slots[kPassGtao].aux_slots[3]        = gtao_tex_.height;
+    slots[kPassVol]         = base; slots[kPassVol].aux_slots[2]         = vol_tex_.width;        slots[kPassVol].aux_slots[3]         = vol_tex_.height;
+    slots[kPassBloom]       = base; slots[kPassBloom].aux_slots[2]       = bloom_tex_.width;      slots[kPassBloom].aux_slots[3]       = bloom_tex_.height;
+    slots[kPassSsgi]        = base; slots[kPassSsgi].aux_slots[2]        = ssgi_tex_.width;       slots[kPassSsgi].aux_slots[3]        = ssgi_tex_.height;
+    slots[kPassGtaoDenoise] = base; slots[kPassGtaoDenoise].aux_slots[2] = gtao_blur_tex_.width;  slots[kPassGtaoDenoise].aux_slots[3] = gtao_blur_tex_.height;
+    slots[kPassBloomBlur]   = base; slots[kPassBloomBlur].aux_slots[0]   = bloom_tex_.bindless_slot;   slots[kPassBloomBlur].aux_slots[2]   = bloom_blur_tex_.width; slots[kPassBloomBlur].aux_slots[3] = bloom_blur_tex_.height;
+    slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.bindless_slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.width;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.height;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
     if (aa == AaPass::Fxaa) {
-        slots[kPassAa] = base; slots[kPassAa].aux_slots[0] = lit_tmp_tex_.slot; slots[kPassAa].aux_slots[2] = scene_w; slots[kPassAa].aux_slots[3] = scene_h;
+        slots[kPassAa] = base; slots[kPassAa].aux_slots[0] = lit_tmp_tex_.bindless_slot; slots[kPassAa].aux_slots[2] = scene_w; slots[kPassAa].aux_slots[3] = scene_h;
     }
     slots[kPassExposure]    = base; slots[kPassExposure].aux_slots[2]    = 1u;                slots[kPassExposure].aux_slots[3]    = 1u;
 
@@ -1964,7 +1769,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
                 active_mist.wind_x, active_mist.wind_z,
                 in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
-                noise3d_tex_.slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
+                noise3d_tex_.bindless_slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
                 (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
                 lights_bda, base.light_count,
                 use_host_actors ? wake_buf.data() : in.fog_actors,
@@ -2012,13 +1817,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool run_gather = need_gtao_pass || run_2d_vol || need_bloom_src || run_ssgi;
     if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, false);
     if (need_gtao_pass)
-        run_timed_gather(LightingGpuTiming::Gtao, gtao_pipe_, gtao_set_, gtao_tex_.w, gtao_tex_.h, kPassGtao);
+        run_timed_gather(LightingGpuTiming::Gtao, gtao_pipe_, gtao_set_, gtao_tex_.width, gtao_tex_.height, kPassGtao);
     if (run_2d_vol)
-        run_timed_gather(LightingGpuTiming::Volumetric2d, vol_pipe_, vol_set_, vol_tex_.w, vol_tex_.h, kPassVol);
+        run_timed_gather(LightingGpuTiming::Volumetric2d, vol_pipe_, vol_set_, vol_tex_.width, vol_tex_.height, kPassVol);
     if (need_bloom_src)
-        run_timed_gather(LightingGpuTiming::BloomExtract, bloom_pipe_, bloom_set_, bloom_tex_.w, bloom_tex_.h, kPassBloom);
+        run_timed_gather(LightingGpuTiming::BloomExtract, bloom_pipe_, bloom_set_, bloom_tex_.width, bloom_tex_.height, kPassBloom);
     if (run_ssgi)
-        run_timed_gather(LightingGpuTiming::Ssgi, ssgi_pipe_, ssgi_set_, ssgi_tex_.w, ssgi_tex_.h, kPassSsgi);
+        run_timed_gather(LightingGpuTiming::Ssgi, ssgi_pipe_, ssgi_set_, ssgi_tex_.width, ssgi_tex_.height, kPassSsgi);
     if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, true);
     if (run_exposure) {
         timing.mark(cmd, LightingGpuTiming::Exposure, false);
@@ -2041,10 +1846,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     flush_barriers();
     const bool run_denoise = need_gtao_pass || want_bloom || run_ssgi;
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, false);
-    if (need_gtao_pass) run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.w, gtao_blur_tex_.h, kPassGtaoDenoise);
-    if (want_bloom)     run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.w, bloom_blur_tex_.h, kPassBloomBlur);
+    if (need_gtao_pass) run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.width, gtao_blur_tex_.height, kPassGtaoDenoise);
+    if (want_bloom)     run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.width, bloom_blur_tex_.height, kPassBloomBlur);
     if (run_ssgi) {
-        run_pass(glow_blur_pipe_, ssgi_blur_set_, ssgi_blur_tex_.w, ssgi_blur_tex_.h, kPassSsgiBlur);
+        run_pass(glow_blur_pipe_, ssgi_blur_set_, ssgi_blur_tex_.width, ssgi_blur_tex_.height, kPassSsgiBlur);
     }
 
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, true);
@@ -2095,7 +1900,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             sp.grid_info[3] = 0.9992f; // ~40s gentle wind-fill healing at 30 Hz
             sp.shift_and_flags[0] = shift_tx;
             sp.shift_and_flags[1] = shift_tz;
-            sp.shift_and_flags[2] = static_cast<std::int32_t>(snow_tex_[static_cast<std::size_t>(snow_idx_)].slot);
+            sp.shift_and_flags[2] = static_cast<std::int32_t>(snow_tex_[static_cast<std::size_t>(snow_idx_)].bindless_slot);
             sp.shift_and_flags[3] = do_reset ? 1 : 0;
             sp.counts[1] = kSnowGridSize;
 
@@ -2202,7 +2007,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             snow_last_frame_ = in.frame_index;
         }
         if (snow_valid_) {
-            slots[kPassComposite].lights_pad = snow_tex_[static_cast<std::size_t>(snow_idx_)].slot;
+            slots[kPassComposite].lights_pad = snow_tex_[static_cast<std::size_t>(snow_idx_)].bindless_slot;
             slots[kPassComposite].snow_grid_info[0] = snow_origin_x_;
             slots[kPassComposite].snow_grid_info[1] = snow_origin_z_;
             slots[kPassComposite].snow_grid_info[2] = kSnowWorldSize;
@@ -2276,7 +2081,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const std::uint32_t fire_h = std::max((scene_h + 1u) / 2u, 1u);
     const std::uint32_t vol_fire_count =
         (want_pbr && fog_view != nullptr && in.fire_volume_count > 0u && vol_fire_pipe_ != VK_NULL_HANDLE &&
-         vol_fire_composite_pipe_ != VK_NULL_HANDLE && fire_noise_tex_.slot != 0u &&
+         vol_fire_composite_pipe_ != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u &&
          ensure_fire_half(ctx, desc, fire_w, fire_h))
             ? std::min<std::uint32_t>(in.fire_volume_count, static_cast<std::uint32_t>(LightingFrameInput::kMaxFireVolumes))
             : 0u;
@@ -2300,9 +2105,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             vfp.time_and_count[2] = static_cast<float>(fire_w);
             vfp.time_and_count[3] = static_cast<float>(fire_h);
             vfp.slots[0] = scene_depth_slot;
-            vfp.slots[1] = fire_noise_tex_.slot;
+            vfp.slots[1] = fire_noise_tex_.bindless_slot;
             vfp.slots[2] = base.aux_slots[1];
-            vfp.slots[3] = fire_half_tex_.slot;
+            vfp.slots[3] = fire_half_tex_.bindless_slot;
             for (std::uint32_t fi = 0u; fi < vol_fire_count; ++fi) {
                 const auto &fv = in.fire_volumes[fi];
                 vfp.fire_pos_rad[fi][0] = fv.x;
@@ -2367,7 +2172,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 ? (in.fog_camera.hunter_feet[1] - 80.0f)
                 : (base.inv_view[13] - 650.0f);
             wp.slots[0] = scene_depth_slot;
-            wp.slots[1] = noise3d_tex_.slot;
+            wp.slots[1] = noise3d_tex_.bindless_slot;
             wp.slots[2] = base.aux_slots[1];
             wp.slots[3] = inst_count;
 
@@ -2381,7 +2186,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             cvp.time_and_count[0] = elapsed_sec;
             cvp.time_and_count[1] = static_cast<float>(active_hit_count);
             cvp.slots[0] = scene_depth_slot;
-            cvp.slots[1] = noise3d_tex_.slot;
+            cvp.slots[1] = noise3d_tex_.bindless_slot;
             cvp.slots[2] = base.aux_slots[1];
             static_assert(sizeof(CombatVfxParams) <= 2u * sizeof(LightingComputeParams));
             std::memcpy(&slots[kSlotCombatVfx], &cvp, sizeof(cvp));
@@ -2512,7 +2317,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &bindless_set, 0, nullptr);
         timing.mark(cmd, LightingGpuTiming::Aa, false);
         if (aa == AaPass::Smaa) {
-            run_smaa(cmd, desc, lit_tmp_tex_.slot, scene_set, scene_w, scene_h,
+            run_smaa(cmd, desc, lit_tmp_tex_.bindless_slot, scene_set, scene_w, scene_h,
                      static_cast<std::uint8_t *>(params_cpu_ptr) + kPassAa * sizeof(LightingComputeParams),
                      params_bda + kPassAa * sizeof(LightingComputeParams));
         } else {
@@ -2585,10 +2390,10 @@ bool LightingPipeline::dispatch_aa_only(VkCommandBuffer cmd, const Context &ctx,
 
     timing.mark(cmd, LightingGpuTiming::Aa, false);
     if (aa == AaPass::Smaa) {
-        run_smaa(cmd, desc, lit_tmp_tex_.slot, scene_set, scene_w, scene_h, params_cpu_ptr, params_bda);
+        run_smaa(cmd, desc, lit_tmp_tex_.bindless_slot, scene_set, scene_w, scene_h, params_cpu_ptr, params_bda);
     } else {
         LightingComputeParams p{};
-        p.aux_slots[0] = lit_tmp_tex_.slot;
+        p.aux_slots[0] = lit_tmp_tex_.bindless_slot;
         p.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
         p.aux_slots[2] = scene_w;
         p.aux_slots[3] = scene_h;

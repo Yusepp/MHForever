@@ -31,7 +31,7 @@ bool VkBackend::init() {
     if (!pipelines_.init(ctx_, descriptors_.layout(), swapchain_.format)) return false;
     pack_streamer_.init(ctx_, live_->texture_pack_folder, live_->texture_pack_game,
                         live_->builtin_textures_folder, live_->texture_pack_mipmaps.load());
-    lighting_.init(ctx_, descriptors_.layout(), live_);
+    lighting_.init(ctx_, descriptors_.layout(), retirer_, live_);
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
     rt_shadows_.init(ctx_, descriptors_.layout(), retirer_);
     interpolator_.init(ctx_);
@@ -93,7 +93,7 @@ bool VkBackend::init() {
             std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
         } else if (active_lighting().ready()) {
             native_lighting_ = std::make_unique<vk::LightingPipeline>();
-            if (!native_lighting_->init(ctx_, descriptors_.layout(), live_, false)) {
+            if (!native_lighting_->init(ctx_, descriptors_.layout(), retirer_, live_, false)) {
                 native_lighting_->shutdown(ctx_, descriptors_);
                 native_lighting_.reset();
                 std::fprintf(stderr, "[vk] native lighting allocation failed, using shared lighting history\n");
