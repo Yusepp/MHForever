@@ -48,6 +48,13 @@ int main() {
     MHF_CHECK(near(s.real_fps, 60) && near(s.presented_fps, 240) && s.generated);
     // Frame generation that stepped aside (Auto at the refresh rate): a second later FG is gone.
     MHF_CHECK(!run(60, 1, 3).summary(end + 2'000'000'000LL).generated);
+    // Auto at the refresh rate, every present generated and the first of its frame: still 60 real, and FG at work.
+    {
+        FrameStats stats;
+        for (std::int64_t t = kStart; t < end; t += 1'000'000'000 / 60) stats.add({t, FrameKind::RealGenerated});
+        const auto r = stats.summary(end);
+        MHF_CHECK(near(r.real_fps, 60) && near(r.presented_fps, 60) && r.generated);
+    }
 
     // Five 100 ms stutters among 300 frames of 16.7 ms: the 1% low shows them, the average barely.
     {

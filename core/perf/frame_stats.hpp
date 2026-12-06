@@ -13,8 +13,10 @@
 namespace mhf::perf {
 
 enum class FrameKind : std::uint8_t {
-    Real,      // a present with newly rendered content
-    Generated, // a present made by frame generation
+    Real,          // a present with newly rendered content
+    Generated,     // a present made by frame generation, of content already shown
+    RealGenerated, // a generated present that is the first to show a newly rendered frame (Auto often skips the real
+                   // image itself): a real frame, and frame generation at work
 };
 
 struct FrameEvent {

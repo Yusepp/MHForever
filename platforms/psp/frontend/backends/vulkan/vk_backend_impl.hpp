@@ -697,7 +697,7 @@ private:
             return;
         }
     }
-    void record_perf_present(SampleKind kind, std::chrono::steady_clock::time_point at);
+    void record_perf_present(SampleKind kind, std::uint64_t render, std::chrono::steady_clock::time_point at);
     // Scanout intervals feed the pace summary; MHF_PACE_TRACE=2 also logs each report.
     void record_scanouts(const PresentCompletion &completion) {
         for (std::uint32_t i = 0; i < std::min<std::uint32_t>(completion.scanout_count, completion.scanouts.size()); ++i) {
@@ -1092,6 +1092,7 @@ private:
     std::uint64_t perf_gen_ = 0;
     bool perf_visible_ = false;
     std::chrono::steady_clock::time_point perf_published_{};
+    std::uint64_t perf_render_ = 0; // the native render the overlay last counted as a real frame
     std::uint64_t overlay_shown_at_ms_ = 0;
     bool overlay_visible_ = false;
     bool overlay_continuous_ = false;

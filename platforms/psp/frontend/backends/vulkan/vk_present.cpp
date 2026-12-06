@@ -502,11 +502,21 @@ bool VkBackend::may_queue_native_present_early() const noexcept {
 }
 
 // The performance overlay: each present of a real or a generated frame (repeats are neither); once a second, the
-// device-local memory in use, for systems that report none of their own.
-void VkBackend::record_perf_present(SampleKind kind, std::chrono::steady_clock::time_point at) {
+// device-local memory in use, for systems that report none of their own. With frame generation a real frame is the
+// first present of its render (`render`: the submit's timeline value, shared by a bundle's images), generated or not:
+// Auto shows one frame per refresh, mostly generated ones, and often skips the real image itself, so counting real
+// images alone would report a few real frames a second.
+void VkBackend::record_perf_present(SampleKind kind, std::uint64_t render, std::chrono::steady_clock::time_point at) {
     auto &perf = live_->perf;
     if (!perf.on.load(std::memory_order_relaxed) || kind == SampleKind::Repeat || kind == SampleKind::Overlay) return;
-    perf.frames.push({steady_ns(at), kind == SampleKind::Interpolated ? perf::FrameKind::Generated : perf::FrameKind::Real});
+    bool real = true;
+    if (kind == SampleKind::NativeCamera || kind == SampleKind::Interpolated) {
+        real = render != perf_render_;
+        perf_render_ = render;
+    }
+    const bool generated = kind == SampleKind::Interpolated;
+    perf.frames.push({steady_ns(at), !real ? perf::FrameKind::Generated
+                                     : generated ? perf::FrameKind::RealGenerated : perf::FrameKind::Real});
     if (at - perf_published_ < std::chrono::seconds(1)) return;
     perf_published_ = at;
     VmaBudget heaps[VK_MAX_MEMORY_HEAPS]{};
@@ -629,7 +639,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
                      static_cast<unsigned long long>(swapchain_.timing.refresh_ns));
     }
     if (completion.scanout_count != 0u) record_scanouts(completion);
-    record_perf_present(image.source.kind, completion.returned_at);
+    record_perf_present(image.source.kind, image.timeline, completion.returned_at);
     last_present_wall_ = completion.returned_at;
     if (image.source.kind == SampleKind::NativeCamera) {
         const bool first = image.source.scene != last_native_queued_scene_;
