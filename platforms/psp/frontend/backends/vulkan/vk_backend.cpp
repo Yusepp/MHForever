@@ -2977,7 +2977,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     interpolation::mark_eligible(cur_snap_.summaries, off);
     const bool vote_before_native = native_lighting_ != nullptr;
     if (vote_before_native) lighting_.end_frame_zone_vote();
-    pacer_.on_sim_tick(now, false);
+    pacer_.on_sim_tick(now);
     ++pace_sim_ticks_;
     if (have_gpu_frame && frame_had_3d_) {
         publish_native_scene(guest_flip, now);

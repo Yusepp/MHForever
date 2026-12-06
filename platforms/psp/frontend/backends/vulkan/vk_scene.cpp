@@ -568,7 +568,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         // No retained scene to draw: show the latest rendered frame again.
         if (last_shown_slot_ != 0)
             return show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
-                                     {SampleKind::Repeat, last_shown_scene_}, true, 1.0f);
+                                     {SampleKind::Repeat, last_shown_scene_}, true);
         return false;
     }
     SnapRawBuf &cur_old_buf = *old_raw;
@@ -580,7 +580,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const float native_back = native_paired ? std::clamp(1.0f - phase, 0.0f, 1.0f) : 0.0f;
     if (native_paired) cur_new_buf_ptr = &native_raw_prev_;
     native_back_ = native_back;
-    const FrameClocks clocks = pacer_.clocks_at(now, false, phase);
     struct AnimPhaseScope {
         float &dst_phase;
         float &dst_vtime;
@@ -589,13 +588,13 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         float previous_phase, previous_time;
         std::uint64_t previous_sequence;
         bool previous_native;
-        AnimPhaseScope(float &dp, float &dt, std::uint64_t &dr, bool &dn, const FrameClocks &clock,
+        AnimPhaseScope(float &dp, float &dt, std::uint64_t &dr, bool &dn, float phase, std::uint64_t sequence,
                        const NativeRenderSample &native)
             : dst_phase(dp), dst_vtime(dt), dst_rseq(dr), dst_native(dn),
               previous_phase(dp), previous_time(dt), previous_sequence(dr), previous_native(dn) {
-            dst_phase = clock.phase;
+            dst_phase = std::clamp(phase, 0.0f, 1.0f);
             dst_vtime = static_cast<float>(native.visual_time_sec);
-            dst_rseq = clock.render_seq_id;
+            dst_rseq = sequence;
             dst_native = true;
         }
         ~AnimPhaseScope() {
@@ -605,7 +604,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             dst_native = previous_native;
         }
     } anim_phase_scope(active_anim_phase_, active_visual_time_sec_, active_render_seq_, active_native_sample_,
-                       clocks, native);
+                       phase, pacer_.render_seq_id(), native);
 
     ensure_recording();
     end_render_pass();
@@ -1609,7 +1608,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const PresentSource source{SampleKind::NativeCamera, blend_older_.scene, 0u};
     const auto present_scene = [&](std::uint32_t slot, float uv_x, float uv_y) {
         const auto seq = submit_sequence_;
-        const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, true, phase);
+        const bool presented = show_to_swapchain(slot, uv_x, uv_y, true, source, true);
         if (time_draw_cpu && submit_sequence_ != seq) {
             using Us = std::chrono::duration<double, std::micro>;
             std::fprintf(stderr,

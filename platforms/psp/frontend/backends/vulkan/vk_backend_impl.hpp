@@ -315,8 +315,8 @@ private:
     };
     static const char *sample_kind_name(SampleKind kind);
     bool show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
-                           PresentSource source, bool non_blocking, std::optional<float> phase);
-    bool submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source, std::optional<float> phase);
+                           PresentSource source, bool non_blocking);
+    bool submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source);
     // Draws a texture (and the overlay) into an acquired swapchain image and leaves it ready to present.
     void record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_slot, float uv_max_x, float uv_max_y,
                                bool linear_filter);
@@ -584,7 +584,6 @@ private:
         std::uint32_t image;
         std::uint64_t timeline, scene, tick;
         std::chrono::steady_clock::time_point submitted_at;
-        std::optional<float> phase;
         PresentSource source;
         std::uint64_t sequence;
         std::int64_t gpu_ready_us = 0;

@@ -557,7 +557,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     const auto submitted = std::chrono::steady_clock::now();
     for (std::uint32_t k = 0; k < count; ++k) {
         const bool real = k >= generated;
-        SubmittedImage image{images[k], sig, frame_number_, pacer_.sim_tick_id(), submitted, std::nullopt,
+        SubmittedImage image{images[k], sig, frame_number_, pacer_.sim_tick_id(), submitted,
                              {real ? SampleKind::NativeCamera : SampleKind::Interpolated, scene}, ++submit_sequence_};
         if (k == 0u) image.fg_render_start_ns = native_frame_timing_.start_ns;
         if (real) image.native_timing = std::exchange(native_frame_timing_, {});

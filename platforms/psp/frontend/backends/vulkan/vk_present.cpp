@@ -27,7 +27,7 @@ VkResult VkBackend::wait_present_backlog() {
 }
 
 bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
-                                  PresentSource source, bool non_blocking, std::optional<float> phase) {
+                                  PresentSource source, bool non_blocking) {
     if (pace_trace_ && guest_unlit_ && source.kind == SampleKind::Guest) ++pace_unlit_guest_;
     const auto now = std::chrono::steady_clock::now();
     if (graphics_failed_ || now < present_retry_ || submitted_image_ || !fg_queue_.empty() ||
@@ -118,7 +118,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     }
 
     record_swapchain_blit(img_idx, tex_slot, uv_max_x, uv_max_y, linear_filter);
-    return submit_swapchain_image(img_idx, source, phase);
+    return submit_swapchain_image(img_idx, source);
 }
 
 void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_slot, float uv_max_x, float uv_max_y,
@@ -228,7 +228,7 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
                                       VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
 }
 
-bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source, std::optional<float> phase) {
+bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source) {
     FrameSlice &f = recording_frame();
     end_guest_gpu_timing();
     vkEndCommandBuffer(recording_cmd());
@@ -299,18 +299,18 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
     }
     advance_submission_slots();
     submitted_image_ = SubmittedImage{swap_img_idx, sig, frame_number_, pacer_.sim_tick_id(),
-                                      std::chrono::steady_clock::now(), phase, source, ++submit_sequence_};
+                                      std::chrono::steady_clock::now(), source, ++submit_sequence_};
     if (source.kind == SampleKind::NativeCamera) submitted_image_->native_timing = std::exchange(native_frame_timing_, {});
     if (frame_trace_) {
         const auto host_us = std::chrono::duration_cast<std::chrono::microseconds>(
             submitted_image_->submitted_at.time_since_epoch()).count();
         std::fprintf(stderr,
                      "[vk][queue-submit] seq=%llu signal=%llu tick=%llu source=%llu next_source=%llu "
-                     "kind=%s phase=%.5f host_us=%lld native_cmd=%d render_worker=%d queue_wait_us=%lld\n",
+                     "kind=%s host_us=%lld native_cmd=%d render_worker=%d queue_wait_us=%lld\n",
                      static_cast<unsigned long long>(submitted_image_->sequence), static_cast<unsigned long long>(sig),
                      static_cast<unsigned long long>(submitted_image_->tick), static_cast<unsigned long long>(source.scene),
                      static_cast<unsigned long long>(source.next_scene), sample_kind_name(source.kind),
-                     static_cast<double>(phase.value_or(-1.0f)), static_cast<long long>(host_us), recording_native_,
+                     static_cast<long long>(host_us), recording_native_,
                      recording_on_native_worker_, static_cast<long long>(queue_wait.count()));
     }
     return true;
@@ -561,10 +561,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
             estimate = estimate.count() == 0 ? delay : (estimate * 7 + delay) / 8;
         }
     }
-    if (image.phase && image.tick == pacer_.sim_tick_id())
-        pacer_.on_present(last_present_wall_, *image.phase);
-    else
-        pacer_.on_overlay_present(last_present_wall_);
+    pacer_.on_present(last_present_wall_);
     if (pace_trace_) {
         ++pace_samples_[static_cast<std::size_t>(image.source.kind)];
         if (pace_last_present_ != std::chrono::steady_clock::time_point{})
@@ -595,7 +592,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
 }
 
 void VkBackend::present_ordinary(std::uint32_t slot, float uv_x, float uv_y, bool linear, PresentSource source) {
-    if (show_to_swapchain(slot, uv_x, uv_y, linear, source, true, 1.0f)) {
+    if (show_to_swapchain(slot, uv_x, uv_y, linear, source, true)) {
         pending_present_.reset();
     } else if (!graphics_failed_ && slot != 0) {
         pending_present_ = PendingPresent{slot, uv_x, uv_y, linear, source};
@@ -745,7 +742,7 @@ void VkBackend::service_display(bool native_only) {
     if (native_only) return;
     if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
-                          {SampleKind::Overlay, last_shown_scene_}, true, std::nullopt);
+                          {SampleKind::Overlay, last_shown_scene_}, true);
         last_menu_draw_ = now;
     }
 }
