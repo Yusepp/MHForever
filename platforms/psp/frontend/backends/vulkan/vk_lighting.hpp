@@ -79,7 +79,7 @@ struct alignas(16) LightingComputeParams {
     float mist_tint[4]{};           // rgb = multiplicative mist tint, w = mist_enabled (1.0 or 0.0)
     float ground_hf_info[4]{};      // x = hf_origin_x, y = hf_origin_z, z = hf_cell_size, w = hf_grid_n (64.0 or 0.0)
     float snow_grid_info[4]{};      // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
-    float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, yzw unused
+    float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot
 };
 static_assert(sizeof(LightingComputeParams) == 512);
 
@@ -216,7 +216,7 @@ public:
     [[nodiscard]] bool ready() const noexcept {
         return gtao_pipe_ != VK_NULL_HANDLE && gtao_denoise_pipe_ != VK_NULL_HANDLE &&
                vol_pipe_ != VK_NULL_HANDLE && bloom_pipe_ != VK_NULL_HANDLE &&
-               ssgi_pipe_ != VK_NULL_HANDLE && ssgi_source_pipe_ != VK_NULL_HANDLE &&
+               ssgi_pipe_ != VK_NULL_HANDLE && ssgi_source_pipe_ != VK_NULL_HANDLE && mist_pipe_ != VK_NULL_HANDLE &&
                glow_blur_pipe_ != VK_NULL_HANDLE &&
                comp_pipe_ != VK_NULL_HANDLE &&
                comp_inplace_pipe_ != VK_NULL_HANDLE && exposure_pipe_ != VK_NULL_HANDLE &&
@@ -330,6 +330,7 @@ private:
     VkDescriptorSet ssgi_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_blur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_source_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet mist_set_ = VK_NULL_HANDLE;
     VkDescriptorSet lit_tmp_set_ = VK_NULL_HANDLE;
     VkDescriptorSet exposure_set_ = VK_NULL_HANDLE;
     VkDescriptorSet smaa_edges_set_ = VK_NULL_HANDLE;
@@ -353,6 +354,7 @@ private:
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_source_pipe_ = VK_NULL_HANDLE;
+    VkPipeline mist_pipe_ = VK_NULL_HANDLE; // composite layout
     VkPipeline glow_blur_pipe_ = VK_NULL_HANDLE;
     VkPipeline comp_pipe_ = VK_NULL_HANDLE;
     VkPipeline comp_inplace_pipe_ = VK_NULL_HANDLE;
@@ -387,6 +389,7 @@ private:
     Image bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
     Image ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
     Image ssgi_source_tex_; // quarter-res RGBA16F scene color, what the bounce taps read
+    Image mist_tex_;        // half-res RGBA16F ground mist (scatter, transmittance) the composite upsamples
     Image ssgi_blur_tex_;  // quarter-res RGBA16F (Kawase-smoothed indirect bounce.rgb)
     Image lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
     Image exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
