@@ -17,14 +17,12 @@ namespace {
 
 // frame_gen.comp's modes and push constants.
 enum FrameGenMode : std::uint32_t {
-    kFgCaptureMotion = 0,
-    kFgCapturePre = 1,
-    kFgCaptureFinal = 2,
-    kFgClear = 3,
-    kFgSplat = 4,
-    kFgFill = 5,
-    kFgResolve = 6,
-    kFgCaptureLo = 7,
+    kFgCapture = 0,
+    kFgCaptureFinal = 1,
+    kFgClear = 2,
+    kFgSplat = 3,
+    kFgFill = 4,
+    kFgResolve = 5,
 };
 
 struct FrameGenPush {
@@ -210,12 +208,21 @@ void VkBackend::fg_storage_layout() {
 }
 
 void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint32_t src_slot, VkDeviceAddress params) {
-    const bool display = mode == kFgCapturePre || mode == kFgCaptureFinal || mode == kFgResolve;
-    const bool field = (mode >= kFgClear && mode <= kFgFill) || mode == kFgCaptureLo; // the half-size motion field
-    const std::uint32_t w = display ? fg_disp_w_ : field ? (fg_render_w_ + 1u) / 2u : fg_render_w_;
-    const std::uint32_t h = display ? fg_disp_h_ : field ? (fg_render_h_ + 1u) / 2u : fg_render_h_;
-    const FrameGenPush push{params, fg_keys_.address, mode, fg_cur_, src_slot, fg_outs_, {fg_render_w_, fg_render_h_},
-                            {fg_disp_w_, fg_disp_h_}, {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]}};
+    const bool display = mode == kFgCaptureFinal || mode == kFgResolve;
+    const bool field = mode >= kFgClear && mode <= kFgFill; // the half-size motion field
+    // The capture covers both the render size (motion) and the display size (picture).
+    const std::uint32_t field_w = (fg_render_w_ + 1u) / 2u, field_h = (fg_render_h_ + 1u) / 2u;
+    const std::uint32_t w = display ? fg_disp_w_ : field ? field_w : std::max(fg_render_w_, fg_disp_w_);
+    const std::uint32_t h = display ? fg_disp_h_ : field ? field_h : std::max(fg_render_h_, fg_disp_h_);
+    const FrameGenPush push{params,
+                            fg_keys_.address,
+                            mode,
+                            fg_cur_,
+                            src_slot,
+                            fg_outs_,
+                            {fg_render_w_, fg_render_h_},
+                            {fg_disp_w_, fg_disp_h_},
+                            {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]}};
     VkCommandBuffer cmd = recording_cmd();
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg_pipe_);
     const VkDescriptorSet sets[2] = {descriptors_.set(), fg_set_};
@@ -271,9 +278,7 @@ bool VkBackend::fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t
     transition_resource(depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     fg_storage_layout();
-    fg_dispatch(kFgCaptureMotion, 1u, 0u, slice.address);
-    fg_dispatch(kFgCaptureLo, 1u, 0u, 0u);
-    fg_dispatch(kFgCapturePre, 1u, color.bindless_slot, 0u);
+    fg_dispatch(kFgCapture, 1u, color.bindless_slot, slice.address);
     fg_pre_captured_ = true;
     return true;
 }

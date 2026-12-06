@@ -52,14 +52,13 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer KeyBuf {
 };
 const uint64_t kNoKey = 0xFFFFFFFFFFFFFFFFul;
 
-const uint kCaptureMotion = 0u; // render size: linz[cur], mv[cur]
-const uint kCapturePre = 1u;    // display size: pre[cur] = texture src
-const uint kCaptureFinal = 2u;  // display size: final[cur] = texture src
-const uint kClear = 3u;         // field size
-const uint kSplat = 4u;         // field size, z & 1 = 0 for B, 1 for A
-const uint kFill = 5u;          // field size
-const uint kResolve = 6u;       // display size
-const uint kCaptureLo = 7u;     // field size: lo[cur] from linz[cur], mv[cur]
+const uint kCapture = 0u;      // the larger of render and display size: linz[cur], mv[cur] and lo[cur] from the
+                               // depth, pre[cur] = texture src
+const uint kCaptureFinal = 1u; // display size: final[cur] = texture src
+const uint kClear = 2u;        // field size
+const uint kSplat = 3u;        // field size, z & 1 = 0 for B, 1 for A
+const uint kFill = 4u;         // field size
+const uint kResolve = 5u;      // display size
 
 layout(push_constant) uniform FrameGenPush {
     MotionParamsBuf params;
@@ -85,19 +84,6 @@ uint key_index(ivec2 fp) {
     return (g_k * fs.y + uint(fp.y)) * fs.x + uint(fp.x);
 }
 
-// The nearest surface of each 2x2 block, so thin foreground keeps its motion in the half-size field.
-void capture_lo(ivec2 fp) {
-    ivec2 hi = ivec2(pc.render_size) - 1;
-    ivec2 ip = min(fp * 2, hi);
-    float z = 3.0e38;
-    for (int k = 0; k < 4; ++k) {
-        ivec2 q = min(fp * 2 + ivec2(k & 1, k >> 1), hi);
-        float zq = imageLoad(u_linz[pc.cur], q).r;
-        if (zq < z) { z = zq; ip = q; }
-    }
-    imageStore(u_lo[pc.cur], fp, vec4(imageLoad(u_mv[pc.cur], ip).xy, z, 0.0));
-}
-
 float linear_eye_z(MotionParams p, float d) {
     float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
     float denom = zn + p.proj_info.z;
@@ -105,16 +91,12 @@ float linear_eye_z(MotionParams p, float d) {
     return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
 }
 
-// motion_vectors.comp's reprojection, plus the pixel's linear depth.
-void capture_motion(ivec2 ip) {
-    MotionParams p = pc.params.p;
+// motion_vectors.comp's reprojection (xy) and the pixel's linear depth (z).
+vec3 pixel_motion(MotionParams p, ivec2 ip) {
     float d = texelFetch(u_textures[p.slots.x], ip, 0).r;
     bool sky = d >= 0.99995;
-    imageStore(u_linz[pc.cur], ip, vec4(sky ? kSky : linear_eye_z(p, d)));
-    if (p.slots.w == 0u) {
-        imageStore(u_mv[pc.cur], ip, vec4(0.0));
-        return;
-    }
+    float linz = sky ? kSky : linear_eye_z(p, d);
+    if (p.slots.w == 0u) return vec3(0.0, 0.0, linz);
     vec4 obj = p.obj_slots.x != 0u ? texelFetch(u_textures[p.obj_slots.x], ip, 0) : vec4(0.0);
     vec2 uv_curr = (vec2(ip) + 0.5) / vec2(pc.render_size);
     vec2 ndc_screen = (uv_curr * 2.0 - 1.0) - p.jitter_proj.xy;
@@ -132,7 +114,34 @@ void capture_motion(ivec2 ip) {
     float prev_w = max(-view_prev.z, 1e-4);
     vec2 ndc_prev_gl = vec2(view_prev.x * p.jitter_proj.z, view_prev.y * p.jitter_proj.w) / prev_w;
     vec2 uv_prev = vec2(ndc_prev_gl.x, -ndc_prev_gl.y) * 0.5 + 0.5;
-    imageStore(u_mv[pc.cur], ip, vec4(uv_prev - uv_curr, 0.0, 0.0));
+    return vec3(uv_prev - uv_curr, linz);
+}
+
+shared vec3 s_motion[8][8];
+
+// Each pixel's depth and motion, the picture before the HUD, and per 2x2 block the nearest surface for the half-size
+// field (so thin foreground keeps its motion there), from the motion this workgroup just computed. One pass instead of
+// three, so the motion is not read back. Every invocation reaches the barrier.
+void capture(ivec2 ip) {
+    uvec2 l = gl_LocalInvocationID.xy;
+    vec3 m = vec3(0.0, 0.0, 3.0e38); // past the render size: never the nearest
+    if (all(lessThan(ip, ivec2(pc.render_size)))) {
+        m = pixel_motion(pc.params.p, ip);
+        imageStore(u_linz[pc.cur], ip, vec4(m.z));
+        imageStore(u_mv[pc.cur], ip, vec4(m.xy, 0.0, 0.0));
+    }
+    if (all(lessThan(ip, ivec2(pc.disp_size))))
+        imageStore(u_pre[pc.cur], ip, vec4(texelFetch(u_textures[pc.src_slot], ip, 0).rgb, 1.0));
+    s_motion[l.y][l.x] = m;
+    barrier();
+    ivec2 fp = ip / 2;
+    if ((l.x & 1u) != 0u || (l.y & 1u) != 0u || any(greaterThanEqual(fp, ivec2(field_size())))) return;
+    vec3 lo = m;
+    for (int k = 1; k < 4; ++k) {
+        vec3 c = s_motion[l.y + uint(k >> 1)][l.x + uint(k & 1)];
+        if (c.z < lo.z) lo = c;
+    }
+    imageStore(u_lo[pc.cur], fp, vec4(lo, 0.0));
 }
 
 // Where the nearest of a 2x2 block of B (frame 0) or A (frame 1) pixels is at time t, as a field position, and its
@@ -284,21 +293,22 @@ void resolve(ivec2 ip) {
 
 void main() {
     ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
-    bool display = pc.mode == kCapturePre || pc.mode == kCaptureFinal || pc.mode == kResolve;
-    bool field = (pc.mode >= kClear && pc.mode <= kFill) || pc.mode == kCaptureLo;
-    uvec2 size = display ? pc.disp_size : (field ? field_size() : pc.render_size);
+    if (pc.mode == kCapture) { // bounds per invocation, past the barrier
+        capture(ip);
+        return;
+    }
+    bool display = pc.mode == kCaptureFinal || pc.mode == kResolve;
+    bool field = pc.mode >= kClear && pc.mode <= kFill;
+    uvec2 size = display ? pc.disp_size : field ? field_size() : pc.render_size;
     if (ip.x >= int(size.x) || ip.y >= int(size.y)) return;
     g_k = pc.mode == kSplat ? gl_GlobalInvocationID.z / 2u : gl_GlobalInvocationID.z;
     g_t = pc.phases[min(g_k, 3u)];
     switch (pc.mode) {
-    case kCaptureMotion: capture_motion(ip); break;
-    case kCapturePre: imageStore(u_pre[pc.cur], ip, vec4(texelFetch(u_textures[pc.src_slot], ip, 0).rgb, 1.0)); break;
     case kCaptureFinal: imageStore(u_final[pc.cur], ip, vec4(texelFetch(u_textures[pc.src_slot], ip, 0).rgb, 1.0)); break;
     case kClear:
         pc.keys.v[key_index(ip)] = kNoKey;
         break;
     case kSplat: splat(ip, gl_GlobalInvocationID.z & 1u); break;
-    case kCaptureLo: capture_lo(ip); break;
     case kFill: fill(ip); break;
     case kResolve: resolve(ip); break;
     }
