@@ -6,8 +6,8 @@ namespace mhf::psp::vkimpl {
 
 bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
     auto needed = guest_slot_signal();
-    if (optional || recording_native_) needed = std::max(needed, native_frame_signal());
-    if (optional) needed = std::max(needed, optional_submission_);
+    if (optional) needed = std::max(needed, native_wait_signal());
+    else if (recording_native_) needed = std::max(needed, native_frame_signal());
     if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
     if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
@@ -545,7 +545,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const bool isolated_rt = &rt_shadows == &native_shadows_.rt;
     auto &images = scratch();
     const auto now = std::chrono::steady_clock::now();
-    const int placement_slot = effect_slot_ & 1;
+    // Native frames own the placement output of their slot; without native slots the shared effect slot does.
+    const int placement_slot = recording_native_ ? native_slot_ : effect_slot_ & 1;
     if (test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
         (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_)) {
         ++pace_stall_skips_;
@@ -611,13 +612,16 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
     const bool time_gpu = recording_on_native_worker_ && native_gpu_queries_;
     const bool time_passes = time_gpu && native_pass_timing_;
+    const std::uint32_t query_base = native_gpu_query_base();
     const auto mark_pass = [&](NativeGpuTimestamp mark) {
         if (time_passes)
-            vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, mark);
+            vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_,
+                                 query_base + mark);
     };
     if (time_gpu) {
-        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, 0, native_gpu_query_count());
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_, kGpuFrameBegin);
+        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, query_base, native_gpu_query_count());
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_,
+                             query_base + kGpuFrameBegin);
     }
 
     if (upscaler_.library_loaded()) {
@@ -870,12 +874,14 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const std::uint32_t raw_count = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
     const VkDeviceAddress new_addr = cur_new_buf_ptr ? cur_new_buf_ptr->buffer.address : 0;
     if (time_gpu && time_passes)
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementBegin);
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_,
+                             query_base + kGpuPlacementBegin);
     interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.buffer.address, new_addr, tslice.address, raw_count,
                                     native_back, want_obj_motion,
                                     obj_motion_dphase);
     if (time_gpu && time_passes)
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_, kGpuPlacementEnd);
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_,
+                             query_base + kGpuPlacementEnd);
     f.placement_output = placement_slot;
     cur_old_buf.last_gpu_timeline = vk::after_recording(ctx_);
     if (cur_new_buf_ptr) cur_new_buf_ptr->last_gpu_timeline = vk::after_recording(ctx_);
@@ -1389,7 +1395,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         ScopedTimer timer(time_draw_cpu, draw_cpu.lighting_ns);
         mark_pass(kGpuPostBegin);
         const vk::LightingGpuTiming timing{
-            time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE, kGpuTimestampCount};
+            time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE,
+            query_base + kGpuTimestampCount};
         apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
                       &interp_view, /*force_skip_aa=*/use_fsr, timing);
         mark_pass(kGpuPostEnd);
@@ -1604,7 +1611,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
     }
     if (time_gpu)
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, kGpuFrameEnd);
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_,
+                             query_base + kGpuFrameEnd);
     const PresentSource source{SampleKind::NativeCamera, blend_older_.scene, 0u};
     const auto present_scene = [&](std::uint32_t slot, float uv_x, float uv_y) {
         const auto seq = submit_sequence_;

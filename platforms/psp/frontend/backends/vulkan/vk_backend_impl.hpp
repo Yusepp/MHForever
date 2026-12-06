@@ -254,10 +254,10 @@ private:
 
     void ensure_recording(std::source_location from = std::source_location::current());
     [[nodiscard]] FrameSlice &recording_frame() noexcept {
-        return recording_native_ ? native_frame_ : frames_[frame_slot_];
+        return recording_native_ ? native_frames_[native_slot_] : frames_[frame_slot_];
     }
     [[nodiscard]] VkCommandBuffer recording_cmd() const noexcept {
-        return recording_native_ ? native_frame_.cmd : frames_[frame_slot_].cmd;
+        return recording_native_ ? native_frames_[native_slot_].cmd : frames_[frame_slot_].cmd;
     }
     [[nodiscard]] DisplayScratch &scratch() noexcept {
         return recording_native_ ? native_scratch_ : guest_scratch_;
@@ -278,8 +278,8 @@ private:
         return recording_native_ && native_shadows_.rt.ready() ? native_shadows_.rt : rt_shadows_;
     }
     [[nodiscard]] int active_rt_slot() const noexcept {
-        // The isolated native stream has its own BVH buffers (slot 0 of native_shadows_.rt).
-        return recording_native_ && native_shadows_.rt.ready() ? 0 : effect_slot_;
+        // The isolated native stream has its own BVH buffers, one ring slot per native frame slot.
+        return recording_native_ && native_shadows_.rt.ready() ? native_slot_ : effect_slot_;
     }
     void end_render_pass();
     void begin_target_pass(RenderTarget &rt, bool use_hdr = false);
@@ -410,7 +410,24 @@ private:
         effect_slot_ = (effect_slot_ + 1) % kFramesInFlight;
         frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
     }
-    [[nodiscard]] std::uint64_t native_frame_signal() const noexcept { return native_frame_.timeline_value; }
+    // The newest native submission, and the one the next native frame reuses the slot of (the older one).
+    [[nodiscard]] std::uint64_t native_frame_signal() const noexcept {
+        return std::max(native_frames_[0].timeline_value, native_frames_[1].timeline_value);
+    }
+    [[nodiscard]] int native_next_slot() const noexcept {
+        return native_frames_[1].timeline_value < native_frames_[0].timeline_value ? 1 : 0;
+    }
+    [[nodiscard]] std::uint64_t native_reuse_signal() const noexcept {
+        return native_frames_[native_next_slot()].timeline_value;
+    }
+    [[nodiscard]] int native_placement_slot() const noexcept {
+        return native_frames_[0].cmd != VK_NULL_HANDLE ? native_next_slot() : effect_slot_ & 1;
+    }
+    // What the GPU must have finished before the next native frame records (with the shared guest slot).
+    [[nodiscard]] std::uint64_t native_wait_signal() const noexcept {
+        return std::max({native_frame_signal(), optional_submission_,
+                         placement_output_until_[static_cast<std::size_t>(native_placement_slot())]});
+    }
     [[nodiscard]] bool raw_slot_ready(int slot) const;
     [[nodiscard]] int pick_ready_raw_slot(int exclude_a, int exclude_b) const;
     void apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr = false,
@@ -729,7 +746,10 @@ private:
     VkQueryPool native_gpu_queries_ = VK_NULL_HANDLE;
     std::uint64_t native_gpu_mask_{};
     double native_gpu_ns_per_tick_{};
-    std::uint64_t native_gpu_sample_seq_{};
+    std::array<std::uint64_t, kFramesInFlight> native_gpu_sample_seq_{}; // per native slot: the frame its queries time
+    [[nodiscard]] std::uint32_t native_gpu_query_base() const noexcept {
+        return static_cast<std::uint32_t>(native_slot_) * native_gpu_query_count();
+    }
     std::jthread native_render_worker_;
     std::chrono::microseconds render_lead_{3000};
     std::array<std::chrono::microseconds, 2> native_queue_delay_{};
@@ -810,8 +830,9 @@ private:
     // blend_newer_ is the one pending scene; blend_older_ stays paired with the active camera.
     std::optional<NativeScenePublication> native_scene_pending_;
     std::optional<NativeCameraWindow> native_camera_window_;
-    vk::BindlessDescriptors::TextureSlots submitted_native_textures_{};
-    std::uint64_t native_texture_timeline_{};
+    // Per native slot: the game textures its submitted frame draws, held until the GPU is done with it.
+    std::array<vk::BindlessDescriptors::TextureSlots, kFramesInFlight> submitted_native_textures_{};
+    std::array<std::uint64_t, kFramesInFlight> native_texture_timeline_{};
     bool native_admission_trace_{};
     bool native_draw_cpu_trace_{};
     // Last observed readiness for the pending scene and its required signal.
@@ -892,7 +913,10 @@ private:
     std::array<FrameSlice, kFramesInFlight> frames_{};
     int frame_slot_ = 0;
     int effect_slot_ = 0;
-    FrameSlice native_frame_{};
+    // Native frames alternate between two slots (command buffer, upload rings, timing queries): the next one
+    // records while the GPU still draws the last one.
+    std::array<FrameSlice, kFramesInFlight> native_frames_{};
+    int native_slot_ = 0;
     bool recording_native_ = false;
 
     // Frame generation on the native render clock (vk_frame_gen.cpp). native_fg_ is 0 (off), 1 (Auto: one frame per
@@ -944,7 +968,7 @@ private:
     VkDescriptorSet fg_set_ = VK_NULL_HANDLE; // the one of fg_sets_ naming the current images
     std::uint32_t fg_set_index_ = 0;
     VkQueryPool fg_queries_ = VK_NULL_HANDLE; // begin/end of the generation (pace trace)
-    bool fg_query_written_ = false;
+    std::array<bool, kFramesInFlight> fg_query_written_{}; // per native slot
     double fg_gpu_us_sum_ = 0.0;
     std::uint32_t fg_gpu_samples_ = 0;
     bool init_frame_gen();

@@ -428,10 +428,13 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     if (!native_camera_window_ || now >= native_camera_window_->expires || now < present_retry_ ||
         !gpu_frame_slot_ready(true)) return;
     const auto cpu_start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (recording_on_native_worker_ && native_gpu_sample_seq_ != 0u) {
+    if (native_frames_[0].cmd != VK_NULL_HANDLE) native_slot_ = native_next_slot();
+    if (recording_on_native_worker_ && native_gpu_sample_seq_[native_slot_] != 0u) {
+        // The slot's last frame has retired (gpu_frame_slot_ready), so its timestamps are there.
         struct Timestamp { std::uint64_t ticks, available; };
         std::array<Timestamp, kGpuTimestampCount + vk::LightingGpuTiming::query_count> times{};
-        const auto result = vkGetQueryPoolResults(ctx_.device, native_gpu_queries_, 0, native_gpu_query_count(),
+        const auto result = vkGetQueryPoolResults(ctx_.device, native_gpu_queries_, native_gpu_query_base(),
+                                                  native_gpu_query_count(),
                                                   sizeof(times), times.data(), sizeof(Timestamp),
                                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
         if ((result == VK_SUCCESS || result == VK_NOT_READY) &&
@@ -441,7 +444,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                 const auto ticks = (times[end].ticks - times[begin].ticks) & native_gpu_mask_;
                 return ticks * native_gpu_ns_per_tick_ / 1000.0;
             };
-            const auto seq = static_cast<unsigned long long>(native_gpu_sample_seq_);
+            const auto seq = static_cast<unsigned long long>(native_gpu_sample_seq_[native_slot_]);
             std::fprintf(stderr, "[vk][native-gpu] seq=%llu draw_us=%.2f placement_us=%.2f\n",
                          seq, elapsed_us(kGpuFrameBegin, kGpuFrameEnd), elapsed_us(kGpuPlacementBegin, kGpuPlacementEnd));
             if (native_pass_timing_) {
@@ -457,7 +460,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             }
             if (native_lighting_timing_) {
                 using Timing = vk::LightingGpuTiming;
-                const Timing timing{native_gpu_queries_, kGpuTimestampCount};
+                const Timing timing{native_gpu_queries_, kGpuTimestampCount}; // indices into times[]
                 const auto pass_us = [&](Timing::Pass pass) {
                     return elapsed_us(timing.index(pass, false), timing.index(pass, true));
                 };
@@ -473,7 +476,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                              pass_us(Timing::BloomExtract), pass_us(Timing::Ssgi));
             }
         }
-        native_gpu_sample_seq_ = 0;
+        native_gpu_sample_seq_[native_slot_] = 0;
     }
     auto &window = *native_camera_window_;
     // A fresh scene and its follow-up samples have different queue delays. Align
@@ -517,7 +520,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         for (std::size_t i = 0; i < sample.sampled_projection.size(); ++i)
             sample.sampled_projection[i] = std::lerp(window.previous.projection[i], window.current.projection[i], phase);
     }
-    if (native_frame_.cmd != VK_NULL_HANDLE) {
+    if (native_frames_[0].cmd != VK_NULL_HANDLE) {
         submit_recorded_without_present();
         if (graphics_failed_) return;
         recording_native_ = true;
@@ -545,7 +548,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             }
         }
         if (native_scene_pending_) native_scene_pending_->used_active_handoff = true;
-        if (recording_on_native_worker_ && native_gpu_queries_) native_gpu_sample_seq_ = submit_sequence_;
+        if (recording_on_native_worker_ && native_gpu_queries_) native_gpu_sample_seq_[native_slot_] = submit_sequence_;
         const bool held = window.stationary || phase == window.last_phase;
         window.last_phase = phase;
         if (frame_trace_) {

@@ -85,8 +85,8 @@ bool VkBackend::init() {
                          game_texture_cache_limit_);
         }
     }
-    if (!native_frame_.init(ctx_)) {
-        native_frame_.destroy(ctx_);
+    if (!native_frames_[0].init(ctx_) || !native_frames_[1].init(ctx_)) {
+        for (auto &frame : native_frames_) frame.destroy(ctx_);
         std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
     } else if (active_lighting().ready()) {
         native_lighting_ = std::make_unique<vk::LightingPipeline>();
@@ -98,11 +98,11 @@ bool VkBackend::init() {
             native_lighting_->set_ssgi_alternate(true);
         }
     }
-    if (native_frame_.cmd) {
+    if (native_frames_[0].cmd) {
         if (sun_shadows_.ready() && !native_shadows_.sun.init(ctx_, descriptors_.layout(), descriptors_))
             native_shadows_.sun.shutdown(ctx_, descriptors_);
-        // One native command slice: its previous frame has retired before the next records, so one static BLAS.
-        if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout(), retirer_, 1))
+        // Two native frames can be on the GPU, each tracing its own ring slot (static BLAS included).
+        if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout(), retirer_, kFramesInFlight))
             native_shadows_.rt.shutdown(ctx_, descriptors_);
     }
     if (const char *pt = std::getenv("MHF_PACE_TRACE")) {
@@ -116,11 +116,11 @@ bool VkBackend::init() {
                      swapchain_.extent.width, swapchain_.extent.height, swapchain_.images.size(),
                      swapchain_.timing.enabled ? "present_timing" : "unavailable",
                      static_cast<unsigned long long>(swapchain_.timing.refresh_ns));
-        if (native_frame_.cmd)
+        if (native_frames_[0].cmd)
             std::fprintf(stderr, "[vk][native-shadow-config] sun_isolated=%d rt_isolated=%d\n",
                          native_shadows_.sun.ready(), native_shadows_.rt.ready());
     }
-    if (native_frame_.cmd) {
+    if (native_frames_[0].cmd) {
         native_lock_trace_ = trace_enabled("lock");
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
@@ -139,7 +139,8 @@ bool VkBackend::init() {
                 vkGetPhysicalDeviceProperties(ctx_.physical_device, &props);
                 if (bits != 0 && props.limits.timestampComputeAndGraphics) {
                     const VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
-                                                     VK_QUERY_TYPE_TIMESTAMP, native_gpu_query_count(), 0};
+                                                     VK_QUERY_TYPE_TIMESTAMP,
+                                                     native_gpu_query_count() * kFramesInFlight, 0};
                     if (vkCreateQueryPool(ctx_.device, &info, nullptr, &native_gpu_queries_) == VK_SUCCESS) {
                         native_gpu_mask_ = UINT64_MAX >> (64u - bits);
                         native_gpu_ns_per_tick_ = props.limits.timestampPeriod;
@@ -266,7 +267,7 @@ void VkBackend::destroy_device_objects() {
 
     collect_retired(UINT64_MAX);
 
-    native_frame_.destroy(ctx_);
+    for (auto &frame : native_frames_) frame.destroy(ctx_);
     for (auto &frame : frames_) frame.destroy(ctx_);
 
     pipelines_.shutdown(ctx_);
@@ -289,16 +290,18 @@ void VkBackend::retire_image(vk::Image &res) {
 }
 
 void VkBackend::collect_retired(std::uint64_t completed) {
-    if (native_texture_timeline_ != 0u && completed >= native_texture_timeline_) {
-        submitted_native_textures_.reset();
-        native_texture_timeline_ = 0u;
+    for (std::size_t slot = 0; slot < native_texture_timeline_.size(); ++slot) {
+        if (native_texture_timeline_[slot] != 0u && completed >= native_texture_timeline_[slot]) {
+            submitted_native_textures_[slot].reset();
+            native_texture_timeline_[slot] = 0u;
+        }
     }
     descriptors_.collect_retired(completed);
     retirer_.collect(ctx_, completed);
 }
 
 vk::BindlessDescriptors::TextureSlots VkBackend::leased_scene_textures() const noexcept {
-    auto leased = submitted_native_textures_;
+    auto leased = submitted_native_textures_[0] | submitted_native_textures_[1];
     if (!cur_snap_.unblendable) leased |= cur_snap_.texture_slots;
     if (native_scene_pending_) leased |= blend_newer_.texture_slots;
     if (native_camera_window_) leased |= blend_older_.texture_slots;
@@ -341,7 +344,8 @@ void VkBackend::trim_game_texture_cache(bool force_test) {
         std::fprintf(stderr, "[vk][scene-texture-trim] scene=%llu evicted=%zu leased=%zu exhausted=%d "
                              "test=%d native_signal=%llu\n",
                      static_cast<unsigned long long>(frame_number_), evict_count, protected_count, exhausted,
-                     force_test, static_cast<unsigned long long>(native_texture_timeline_));
+                     force_test, static_cast<unsigned long long>(std::max(native_texture_timeline_[0],
+                                                                          native_texture_timeline_[1])));
 }
 
 void VkBackend::ensure_recording(std::source_location from) {
@@ -1050,7 +1054,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                 };
                 if (in(frames_[0].params)) return &f == &frames_[0] ? "guest0-current" : "guest0";
                 if (in(frames_[1].params)) return &f == &frames_[1] ? "guest1-current" : "guest1";
-                if (in(native_frame_.params)) return &f == &native_frame_ ? "native-current" : "native";
+                if (in(native_frames_[0].params)) return &f == &native_frames_[0] ? "native0-current" : "native0";
+                if (in(native_frames_[1].params)) return &f == &native_frames_[1] ? "native1-current" : "native1";
                 return "unknown";
             }();
             std::fprintf(stderr, "[vk][stale-ring] water params %llx outside the recording ring (scene=%llu native=%d "
@@ -2691,8 +2696,8 @@ bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal,
     ctx_.graphics_timeline_value = signal;
     if (before) signal = before_signal;
     if (recording_native_ || active_native_sample_) {
-        submitted_native_textures_ = blend_older_.texture_slots;
-        native_texture_timeline_ = signal;
+        submitted_native_textures_[native_slot_] = blend_older_.texture_slots;
+        native_texture_timeline_[native_slot_] = signal;
     }
     auto &frame = recording_frame();
     frame.timeline_value = signal;

@@ -81,7 +81,8 @@ bool VkBackend::init_frame_gen() {
     const VkDescriptorSetLayout layouts[2] = {fg_set_layout_, fg_set_layout_};
     const VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fg_pool_, 2, layouts};
     if (vkAllocateDescriptorSets(ctx_.device, &dsai, fg_sets_.data()) != VK_SUCCESS) return false;
-    const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2u, 0};
+    const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
+                                     2u * kFramesInFlight, 0};
     if (vkCreateQueryPool(ctx_.device, &qpci, nullptr, &fg_queries_) != VK_SUCCESS) fg_queries_ = VK_NULL_HANDLE;
     for (auto &present : fg_present_cmds_) {
         const VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
@@ -447,12 +448,12 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     std::uint32_t generated = 0;
     while (generated < count && phases[generated] < 0.999f) ++generated;
 
-    // GPU time of generation and blits, read back at the next real frame (the native slice has retired by then).
-    const std::uint32_t query = 0u;
+    // GPU time of generation and blits, two queries per native slot, read back when the slot is reused.
+    const std::uint32_t query = 2u * static_cast<std::uint32_t>(native_slot_);
     const bool time_gpu = pace_trace_ && fg_queries_ != VK_NULL_HANDLE && recording_native_;
     if (time_gpu) {
         std::array<std::uint64_t, 2> ticks{};
-        if (fg_query_written_ &&
+        if (fg_query_written_[native_slot_] &&
             vkGetQueryPoolResults(ctx_.device, fg_queries_, query, 2u, sizeof(ticks), ticks.data(),
                                   sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             fg_gpu_us_sum_ += static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) * native_gpu_ns_per_tick_ / 1000.0;
@@ -466,7 +467,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         }
         vkCmdResetQueryPool(recording_cmd(), fg_queries_, query, 2u);
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query);
-        fg_query_written_ = true;
+        fg_query_written_[native_slot_] = true;
     }
     // Generated frames come in chunks of fg_out_.size(): the first with the real frame, the others after the blits of
     // the chunk before (into the same images), so a long real interval needs no more images.
