@@ -365,15 +365,22 @@ std::uint32_t VkBackend::fg_plan_bundle(std::array<float, kFgBundle> &phases) {
     return count;
 }
 
-void VkBackend::fg_trim_spacing(std::chrono::steady_clock::time_point ready, std::chrono::steady_clock::time_point due,
-                                std::chrono::nanoseconds spacing) {
-    // A bundle's first frame ready after its slot: the display waited, so the frames are spaced too tightly; ready
-    // before it: it waited and added latency, so too loosely. A quarter of the error per bundle, at most a tenth of
-    // the spacing either way.
-    if (native_fg_ < 2 || spacing <= std::chrono::nanoseconds::zero() || fg_real_period_.count() == 0) return;
-    const auto error = std::clamp(std::chrono::duration_cast<std::chrono::nanoseconds>(ready - due), -spacing, spacing);
-    const auto bound = fg_real_period_ / (10 * native_fg_);
-    fg_spacing_trim_ = std::clamp(fg_spacing_trim_ + error / (4 * native_fg_), -bound, bound);
+void VkBackend::fg_note_ready(std::chrono::steady_clock::time_point ready) noexcept {
+    // A real bundle became ready on the GPU. A gap past 100 ms is a pause, not a rate: the window starts again.
+    if (fg_ready_.last.time_since_epoch().count() != 0) {
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(ready - fg_ready_.last).count();
+        if (dt > 100'000'000) fg_ready_.count = 0;
+        else if (dt > 0) fg_ready_.ns[fg_ready_.count++ % fg_ready_.ns.size()] = dt;
+    }
+    fg_ready_.last = ready;
+}
+
+std::chrono::nanoseconds VkBackend::fg_xn_spacing(std::uint32_t frames) const noexcept {
+    // FSR 3.1's frame pacing: the mean real interval split evenly, less a tenth of its deviation and 0.1 ms, so the
+    // display stays just ahead of the real frames. Until ten intervals are known, the smoothed CPU-side period.
+    if (!fg_ready_.full()) return fg_real_period_ / static_cast<std::int64_t>(frames);
+    const double spacing = fg_ready_.mean() / static_cast<double>(frames) - 0.1 * fg_ready_.deviation() - 100'000.0;
+    return std::chrono::nanoseconds(static_cast<std::int64_t>(std::max(spacing, 0.0)));
 }
 
 bool VkBackend::fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing) {
@@ -557,10 +564,9 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     const bool behind = waiting > 2u * count;
     if (behind)
         for (auto &queued : fg_queue_) queued.fg_spacing = std::chrono::nanoseconds::zero();
-    // xN: the measured real interval split evenly, trimmed by how early or late the bundles before this one were ready
-    // for their slot (fg_trim_spacing), so the display neither waits for real frames nor falls behind them (a late
-    // bundle restarts the grid). Auto: one refresh each; under FIFO the display spaces them.
-    auto spacing = native_fg_ >= 2 ? fg_real_period_ / static_cast<std::int64_t>(count) + fg_spacing_trim_
+    // xN: a little under the real interval split evenly (fg_xn_spacing), so a late bundle, not the display, is what
+    // waits (it restarts the grid). Auto: one refresh each; under FIFO the display spaces them.
+    auto spacing = native_fg_ >= 2 ? fg_xn_spacing(count)
                  : fg_display_paced() ? std::chrono::nanoseconds::zero()
                                       : std::chrono::nanoseconds(fg_refresh_ns());
     const auto submitted = std::chrono::steady_clock::now();
@@ -605,7 +611,7 @@ void VkBackend::reset_frame_gen() noexcept {
     fg_cur_valid_ = fg_pair_valid_ = fg_pre_captured_ = false;
     fg_last_real_ = {};
     fg_last_sample_ns_ = fg_auto_content_ns_ = 0;
-    fg_spacing_trim_ = {};
+    fg_ready_ = {};
 }
 
 } // namespace mhf::psp::vkimpl

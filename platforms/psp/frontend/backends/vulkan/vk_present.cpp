@@ -555,10 +555,10 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
     auto image = pending;
     submitted_image_.reset();
     if (image.fg_due.time_since_epoch().count() != 0) {
-        // A timed frame generation present: the GPU's lateness trims the spacing, and a present well past its slot
-        // (the GPU was late) restarts the grid from where it went out.
+        // A timed frame generation present: a real bundle's GPU completion paces the spacing, and a present well past
+        // its slot (the GPU was late) restarts the grid from where it went out.
         if (image.fg_render_start_ns) {
-            fg_trim_spacing(completion.ready_at, image.fg_due, image.fg_spacing);
+            fg_note_ready(completion.ready_at);
             const auto cost = std::chrono::nanoseconds(steady_ns(completion.ready_at) - image.fg_render_start_ns);
             if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
                 fg_render_cost_ = (fg_render_cost_ * 7 + cost) / 8;

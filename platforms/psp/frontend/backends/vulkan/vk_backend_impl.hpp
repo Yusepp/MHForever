@@ -955,7 +955,26 @@ private:
     std::chrono::nanoseconds fg_real_period_{};              // smoothed interval between real frames
     std::chrono::steady_clock::time_point fg_present_at_{};  // the previous frame generation present on its grid
     std::int64_t native_rate_last_ns_ = 0, native_rate_period_ns_ = 0; // real native frame interval (menu)
-    std::chrono::nanoseconds fg_spacing_trim_{};              // xN: correction of the even spacing (fg_trim_spacing)
+    // xN pacing as in FSR 3.1's swapchain: the last intervals between real bundles becoming ready on the GPU. Frames
+    // are spaced a little under their mean (fg_xn_spacing), so the display drains the queue slightly faster than real
+    // frames arrive and never holds them back: the GPU sets the real rate, not the spacing derived from it.
+    struct FgReadyIntervals {
+        std::array<std::int64_t, 10> ns{};
+        std::uint32_t count = 0;
+        std::chrono::steady_clock::time_point last{};
+        [[nodiscard]] bool full() const noexcept { return count >= ns.size(); }
+        [[nodiscard]] double mean() const noexcept {
+            double sum = 0.0;
+            for (const auto v : ns) sum += static_cast<double>(v);
+            return sum / static_cast<double>(ns.size());
+        }
+        [[nodiscard]] double deviation() const noexcept {
+            const double m = mean();
+            double sum = 0.0;
+            for (const auto v : ns) sum += (static_cast<double>(v) - m) * (static_cast<double>(v) - m);
+            return std::sqrt(sum / static_cast<double>(ns.size()));
+        }
+    } fg_ready_{};
     std::int64_t fg_last_sample_ns_ = 0;   // content time of the newest real frame
     std::chrono::nanoseconds fg_render_cost_{8'000'000}; // smoothed real frame start -> its bundle done on the GPU
     std::int64_t fg_auto_content_ns_ = 0;  // Auto: content time of the last frame queued
@@ -998,8 +1017,8 @@ private:
     [[nodiscard]] std::int64_t fg_refresh_ns() const noexcept;
     bool fg_present_bundle(std::uint64_t scene);
     bool fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing);
-    void fg_trim_spacing(std::chrono::steady_clock::time_point ready, std::chrono::steady_clock::time_point due,
-                         std::chrono::nanoseconds spacing);
+    void fg_note_ready(std::chrono::steady_clock::time_point ready) noexcept;
+    [[nodiscard]] std::chrono::nanoseconds fg_xn_spacing(std::uint32_t frames) const noexcept;
     // xN frames are timed by the present worker, so a busy render lock (GE flip, staging) cannot delay them.
     [[nodiscard]] bool fg_timed(const SubmittedImage &image) const noexcept {
         return native_fg_ >= 2 && image.fg_spacing.count() >= 0 && present_worker_.joinable();
