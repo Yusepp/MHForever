@@ -1289,6 +1289,18 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
         }
     }
 
+    // Thicker, whiter-grey fog: a little denser everywhere and less tinted; fog that is already light is lifted
+    // toward white, while dark night and cave fog keep their colour.
+    {
+        const float luma = m.fog_rgb[0] * 0.2126f + m.fog_rgb[1] * 0.7152f + m.fog_rgb[2] * 0.0722f;
+        const float lift = std::clamp((luma - 0.30f) / 0.40f, 0.0f, 1.0f) * 0.25f;
+        for (float &c : m.fog_rgb) {
+            c += (luma - c) * 0.40f;
+            c += (0.92f - c) * lift;
+        }
+        m.fog_dens *= 1.20f;
+    }
+
     // Smooth temporal mood blending (~0.3s transition on outdoor <-> cave / biome changes,
     // advancing once per 30 Hz game frame so every native frame of a tick uses the same one).
     const float tgt_shadow[4]{m.shadow_rgb[0], m.shadow_rgb[1], m.shadow_rgb[2], m.ao_str};
