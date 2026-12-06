@@ -2270,7 +2270,7 @@ int main(int argc, char **argv) {
                         last_frame = 0;
                         return;
                     }
-                    // SetFrameBuf counts game frames. Interpolated frames reuse the last painted bar.
+                    // SetFrameBuf counts game frames. Native frames between them reuse the last painted bar.
                     const std::uint64_t frame = mhf::psp::display_state(runtime).frames;
                     if (frame == last_frame) return;
                     last_frame = frame;

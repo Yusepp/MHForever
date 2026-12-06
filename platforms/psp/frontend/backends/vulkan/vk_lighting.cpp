@@ -1275,7 +1275,7 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
     }
 
     // Smooth temporal mood blending (~0.3s transition on outdoor <-> cave / biome changes,
-    // advancing once per 30 Hz game frame so all 120/180 Hz subframes stay 100% identical).
+    // advancing once per 30 Hz game frame so every native frame of a tick uses the same one).
     const float tgt_shadow[4]{m.shadow_rgb[0], m.shadow_rgb[1], m.shadow_rgb[2], m.ao_str};
     const float tgt_fog[4]{m.fog_rgb[0], m.fog_rgb[1], m.fog_rgb[2], m.fog_dens};
     const float tgt_scat[4]{m.scat_rgb[0], m.scat_rgb[1], m.scat_rgb[2], m.scat_str};
@@ -1492,7 +1492,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (aa == AaPass::Smaa && !ensure_smaa_targets(cmd, ctx, desc, scene_w, scene_h)) return false;
     const std::uint32_t src_color_slot = use_hdr_src ? hdr_input_slot : scene_color_slot;
 
-    // Update analytic interactive water ripple ring buffer from area-space wake actors (0 VRAM, continuous at 120/180 Hz).
+    // Update analytic interactive water ripple ring buffer from area-space wake actors (0 VRAM, continuous on native frames).
     if (in.fog_camera.ground_area != ripple_area_) {
         ripple_area_ = in.fog_camera.ground_area;
         for (auto &r : ripples_) r.birth_sec = -100.0f;
@@ -1712,7 +1712,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         queue_to_general(ssgi_blur_tex_.image);
     }
     if (want_aa) queue_to_general(lit_tmp_tex_.image);
-    // Step adaptive eye exposure once per 30 Hz game frame (framerate-consistent adaptation speed at 30/60/120/180 Hz!).
+    // Step adaptive eye exposure once per 30 Hz game frame (the same adaptation speed at any native frame rate).
     const bool run_exposure = !exposure_initialized_ || exposure_reset_ || (in.frame_index != exposure_last_frame_);
     if (run_exposure) {
         push_barrier(exposure_tex_.image,
@@ -1756,7 +1756,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             wake_buf[wake_count++] = FogActor{feet[0], feet[1], feet[2], 68.0f};
         }
         const bool use_host_actors = (wake_count > 0u);
-        // Step the 160x90x64 3D froxel volume at 60 Hz (even subframes) and sample at full 120 Hz:
+        // Step the 160x90x64 3D froxel volume on every other native frame and sample it on every one:
         // froxel_inject.comp already temporally reprojects across 7 frames -> 2x lower 3D compute cost, zero visual loss!
         const bool step_froxel = !froxel_has_valid_ || ((froxel_subframe_idx_ & 1u) == 0u);
         ++froxel_subframe_idx_;

@@ -328,7 +328,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                     have_static = true;
                 }
             } else if (active_static_slot_ >= 0 && static_blas_[active_static_slot_].as != VK_NULL_HANDLE) {
-                // All slots in-flight this subframe: safely reuse previous static BLAS for 1 subframe.
+                // All slots in flight this frame: safely reuse the previous static BLAS for one frame.
                 static_blas_[active_static_slot_].last_used_seq = use_seq_;
                 static_addr = static_blas_[active_static_slot_].device_addr;
                 have_static = true;

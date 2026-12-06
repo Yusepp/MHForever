@@ -676,8 +676,8 @@ void Ge::draw_primitive(std::uint32_t data) {
     vp_setup_.fog2 = float24(regs_[kFog2]);
     unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), vp_setup_.mat_ambient);
 
-    // Timing the drawing commands costs a clock read each; only when the interpolation log is on.
-    static const bool timed = std::getenv("MHF_INTERP_LOG") != nullptr;
+    // Timing the drawing commands costs a clock read each; only with MHF_GE_TIMING=1 (the [perf] display list line).
+    static const bool timed = std::getenv("MHF_GE_TIMING") != nullptr;
     const auto t_start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Check for a native worker request at bounded intervals between draws.
     constexpr unsigned kYieldVertexBudget = 256u;

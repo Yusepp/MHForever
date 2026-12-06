@@ -7,7 +7,7 @@
 // - Full-res unified composite (AO, hemisphere bounce, specular/rim, fog, bloom, vignette, debanding)
 // - Full-res pre-HUD FXAA 3.11 edge anti-aliasing (fxaa_prehud.comp)
 //
-// Runs strictly after 3D draws and BEFORE 2D HUD draws (both on 30 Hz frames and 120/180 Hz subframes),
+// Runs strictly after 3D draws and BEFORE 2D HUD draws (both on the game's 30 Hz frames and native frames),
 // so HUD/UI/menus stay crisp and the 4x HUD-free killcam captures the enhanced lighting too.
 
 #include "vk_context.hpp"
@@ -445,7 +445,7 @@ private:
     std::size_t mat_set_cursor_ = 0;
     Image fallback_mat_tex_;
     bool fallback_mat_cleared_ = false;
-    // Analytic interactive water ripple ring buffer (continuous at 120/180 Hz, 0 VRAM).
+    // Analytic interactive water ripple ring buffer (continuous on native frames, 0 VRAM).
     struct RippleRing {
         float x = 0.0f;
         float z = 0.0f;

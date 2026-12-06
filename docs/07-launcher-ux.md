@@ -202,7 +202,7 @@ mode, where no second window can be shown.
   display refreshes with nothing new: it shrinks each picture to a small target, blurs it (three Gaussian passes, wider each time), and draws it over the whole window darkened, with the
   menu image (letterboxed to 16:9) on top. Changes from the menu reach the drawing thread through `LiveSettings`: the
   **internal resolution** redraws every render target at the new size when the next picture starts (what was on them is
-  scaled, not lost) and the **frame rate** changes the number of in-between pictures from the next flip.
+  scaled, not lost) and the **frame rate limit** applies from the next frame.
 - `core/link` (the local link between the game and the launcher: loopback, per-launch token, lines of text) is built
   and tested but nothing uses it yet. Friends, rooms and invites will: the launcher owns the identity and the
   connections (`08-multiplayer.md` §1.1), the game's menu shows their state (an Online tab) and sends actions (invite,

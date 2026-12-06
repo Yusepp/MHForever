@@ -2,7 +2,7 @@
 
 // Next-Gen GPU Compute Frame Interpolation (place_v2.comp) + Matcher integration.
 // Re-projects raw 3D world-space vertices directly into a device-local GpuVertex buffer on the GPU for every
-// intermediate 60/120/180 Hz subframe — supporting dual-stream per-vertex skinned/deforming interpolation,
+// native frame between two game ticks — supporting dual-stream per-vertex skinned/deforming interpolation,
 // UV/color/fog blending, and deterministic Sutherland-Hodgman near-plane clipping (2 output tris per input tri).
 
 #include "vk_buffers.hpp"
@@ -93,7 +93,7 @@ private:
     VkPipeline pipe_ = VK_NULL_HANDLE;
     VkPipelineLayout plane_layout_ = VK_NULL_HANDLE;
     VkPipeline plane_pipe_ = VK_NULL_HANDLE;
-    // One per frame in flight, so consecutive subframes never overwrite a stream the GPU still reads.
+    // One per frame in flight, so consecutive native frames never overwrite a stream the GPU still reads.
     Buffer out_buf_[kOutSlots];
     Buffer motion_buf_[kOutSlots];
     std::uint32_t max_in_vertices_ = 262144u; // 256K input verts -> 512K output verts (~18.8 MB device-local per slot)

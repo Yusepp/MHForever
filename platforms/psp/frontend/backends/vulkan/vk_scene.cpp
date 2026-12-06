@@ -886,11 +886,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph);
 
     // Update Partitioned RT BVH (static BLAS cached once per zone; dynamic character BLAS smoothly interpolated
-    // every subframe at 120/180 Hz so hunter/monster shadows glide with zero 30 Hz vibration!), OR render the
+    // every native frame so hunter/monster shadows glide with zero 30 Hz vibration!), OR render the
     // 2048x2048 Sun Shadow Map once per 30 Hz game frame (phase <= 0).
     // IMPORTANT: Use the EXACT interpolated terrain `world->eye` matrix & projection captured from the
     // `place_v2.comp` transform loop above so RT world-position reconstruction matches `interp_rt_.depth`
-    // identically on every single subframe (0.00 / 0.25 / 0.50 / 0.75) — zero 30 Hz shadow oscillation!
+    // identically on every native frame of a tick, whatever its phase — zero 30 Hz shadow oscillation!
     const interpolation::Matrix interp_view = has_exact_terrain_view ? exact_terrain_view : native.sampled_view;
     vk::LightingFrameInput interp_light_in = blend_older_.light_in;
     if (interp_light_in.fog_camera.valid) {
@@ -1070,7 +1070,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     sync_rendering_attachments(recording_cmd());
     vkCmdBeginRendering(recording_cmd(), &ri);
 
-    // Upload 2D/flat vertices once for this subframe.
+    // Upload 2D/flat vertices once for this native frame.
     VkDeviceSize flat_base_off = 0;
     bool flat_uploaded = false;
     if (!blend_older_.flat_verts.empty()) {
@@ -1500,7 +1500,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             }
         }
 
-        // Run enhanced lighting & AA strictly after 3D draws and before 2D HUD draws on 120/180 Hz subframes too!
+        // Run enhanced lighting & AA strictly after 3D draws and before 2D HUD draws on native frames too!
         if (!clear) {
             if (!rb.setup.through) {
                 interp_saw_3d = true;

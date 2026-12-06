@@ -2,7 +2,7 @@
 
 // Game-agnostic, sceCtrl-poll-synced input recorder and deterministic replayer (developer/testing aid).
 // Synced strictly to the emulation thread's exact sceCtrl poll counter so replay timing is 100% deterministic
-// with zero host-vs-emulation thread drift across save loads, area transitions, and 30/60/120 Hz pacing.
+// with zero host-vs-emulation thread drift across save loads, area transitions, and any native frame rate.
 //
 // Environment variables:
 //   MHF_RECORD_INPUT=<path>       Record ControllerState keyframes + F10 SNAP bookmarks to <path>

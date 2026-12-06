@@ -42,8 +42,8 @@ bool GpuInterpolator::init(const Context &ctx) {
         if (plane_mod) vkDestroyShaderModule(ctx.device, plane_mod, nullptr);
     }
 
-    // Double-buffered 2x output vertex capacity (one per frame-in-flight) so consecutive 120/180 Hz
-    // subframes never overwrite each other's vertex stream and can overlap asynchronously on the GPU.
+    // Double-buffered 2x output vertex capacity (one per frame-in-flight) so consecutive native frames never
+    // overwrite each other's vertex stream and can overlap asynchronously on the GPU.
     const VkDeviceSize out_bytes = VkDeviceSize{max_in_vertices_} * 2u * sizeof(gpu_common::GpuVertex);
     const VkDeviceSize motion_bytes = VkDeviceSize{max_in_vertices_} * 2u * 2u * sizeof(std::uint32_t);
     for (int i = 0; i < kOutSlots; ++i) {
