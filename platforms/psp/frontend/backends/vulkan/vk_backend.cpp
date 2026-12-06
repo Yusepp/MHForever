@@ -1190,6 +1190,10 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     }
 
     pkey.mat_write = write_mat ? 1u : 0u;
+    // Frame generation pairs object motion with depth: a surface that writes no depth (swamp puddle film) must
+    // not replace the motion of the ground under it.
+    const bool write_motion = write_mat && z_write;
+    pkey.motion_write = write_motion ? 1u : 0u;
     pkey.is_water = use_forward_water ? 1u : 0u;
     pkey.spec_proc_mat = (!use_forward_water && !clear && !setup.through && textured && want_pbr_mat &&
                           (mat_cls == MaterialClass::Ice ||
@@ -1270,9 +1274,10 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     if (ctx_.caps.extended_dynamic_state3) {
         const std::uint32_t att_n = hdr_3d ? (pkey.obj_motion ? 3u : 2u) : 1u;
         const bool mrt_changed = !cache.has_eds3 || att_n != cache.eds3_attachments;
-        const bool mat_changed = hdr_3d && mat_write_mask != cache.mat_write_mask;
-        // Attachment 2: surfaces write motion + reactive; overlays (no material) only raise reactive (.w, MAX).
-        const VkBool32 motion_blend = mat_write_mask == 0u ? VK_TRUE : VK_FALSE;
+        const bool mat_changed =
+            hdr_3d && (mat_write_mask != cache.mat_write_mask || write_motion != cache.motion_write);
+        // Attachment 2: depth-writing surfaces write motion + reactive; others only raise reactive (.w, MAX).
+        const VkBool32 motion_blend = write_motion ? VK_FALSE : VK_TRUE;
         if (mrt_changed || mat_changed || blend_en != cache.blend_en) {
             const VkBool32 bens[3] = {blend_en, VK_FALSE, motion_blend};
             vkCmdSetColorBlendEnableEXT(cmd, 0, att_n, bens);
@@ -1288,12 +1293,13 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
             cache.blend_eq = blend_eq;
         }
         if (mrt_changed || write_mask != cache.write_mask || mat_changed) {
-            const VkColorComponentFlags motion_mask = mat_write_mask != 0u ? (VK_COLOR_COMPONENT_R_BIT |
+            const VkColorComponentFlags motion_mask = write_motion ? (VK_COLOR_COMPONENT_R_BIT |
                 VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT) : VK_COLOR_COMPONENT_A_BIT;
             const VkColorComponentFlags masks[3] = {write_mask, mat_write_mask, motion_mask};
             vkCmdSetColorWriteMaskEXT(cmd, 0, att_n, masks);
             cache.write_mask = write_mask;
             cache.mat_write_mask = mat_write_mask;
+            cache.motion_write = write_motion;
         }
         cache.eds3_attachments = att_n;
         cache.has_eds3 = true;

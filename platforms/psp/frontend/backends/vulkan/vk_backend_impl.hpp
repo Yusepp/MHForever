@@ -529,6 +529,7 @@ private:
         VkColorBlendEquationEXT blend_eq{};
         VkColorComponentFlags write_mask = 0;
         VkColorComponentFlags mat_write_mask = 0;
+        bool motion_write = false;
         bool has_native_sun_dir = false;
         std::array<float, 4> native_sun_dir{};
         void reset() noexcept { *this = PassStateCache{}; }

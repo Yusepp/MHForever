@@ -138,8 +138,10 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
         key.dst_factor = 0;
         key.color_mask = 0xFu;
         key.mat_write = 1;
+        key.motion_write = 1;
     } else if (!key.hdr_3d) {
         key.mat_write = 1;
+        key.motion_write = 1;
     }
     const std::uint64_t h = key.hash();
     if (const auto it = ge_pipes.find(h); it != ge_pipes.end()) return it->second;
@@ -211,13 +213,13 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     atts[1].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     atts[1].alphaBlendOp = VK_BLEND_OP_ADD;
     atts[1].colorWriteMask = key.mat_write ? VK_COLOR_COMPONENT_R_BIT : 0u;
-    // Attachment 2 (obj_motion): eye-space object motion for FSR, written by the same surfaces as the material.
-    // Its .w is the upscaler's reactive mask: overlays that write no material raise only that, by MAX.
+    // Attachment 2 (obj_motion): eye-space object motion for FSR and frame generation, written by the surfaces
+    // whose depth it is paired with. Its .w is the upscaler's reactive mask: overlays raise only that, by MAX.
     atts[2] = atts[1];
-    atts[2].colorWriteMask = key.mat_write ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
-                                           : VK_COLOR_COMPONENT_A_BIT;
-    if (!key.mat_write) {
+    atts[2].colorWriteMask = key.motion_write ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
+                                              : VK_COLOR_COMPONENT_A_BIT;
+    if (!key.motion_write) {
         atts[2].blendEnable = VK_TRUE;
         atts[2].dstColorBlendFactor = atts[2].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         atts[2].colorBlendOp = atts[2].alphaBlendOp = VK_BLEND_OP_MAX;

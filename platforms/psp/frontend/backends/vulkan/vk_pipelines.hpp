@@ -92,6 +92,7 @@ struct GePipelineKey {
     std::uint8_t hdr_3d{0};
     std::uint8_t obj_motion{0}; // hdr_3d pass with a third (object motion) attachment
     std::uint8_t mat_write{1};
+    std::uint8_t motion_write{1}; // object motion RGB: only surfaces that also write depth
     std::uint8_t is_water{0};
     std::uint8_t spec_proc_mat{0};
     std::uint8_t blend_enable{0};
@@ -113,7 +114,8 @@ struct GePipelineKey {
         return spec_bits | (static_cast<std::uint64_t>(blend_enable) << 8u) |
                (static_cast<std::uint64_t>(color_op) << 16u) | (static_cast<std::uint64_t>(src_factor) << 24u) |
                (static_cast<std::uint64_t>(dst_factor) << 32u) | (static_cast<std::uint64_t>(color_mask) << 40u) |
-               (static_cast<std::uint64_t>(spec_proc_mat & 1u) << 48u);
+               (static_cast<std::uint64_t>(spec_proc_mat & 1u) << 48u) |
+               (static_cast<std::uint64_t>(motion_write & 1u) << 49u);
     }
 };
 
