@@ -39,31 +39,22 @@ void invert_rigid_col(const float v[16], float out[16]) noexcept {
 
 } // namespace
 
-void RayTracedShadows::GpuBuf::destroy(const Context &ctx) noexcept {
-    if (buf != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx.allocator, buf, alloc);
-        buf = VK_NULL_HANDLE;
-        alloc = VK_NULL_HANDLE;
-        addr = 0;
-        mapped = nullptr;
-        size = 0;
-    }
-}
-
-void RayTracedShadows::BlasSlot::destroy(const Context &ctx) noexcept {
+void RayTracedShadows::BlasSlot::destroy_now(const Context &ctx) noexcept {
     if (as != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR) {
         vkDestroyAccelerationStructureKHR(ctx.device, as, nullptr);
         as = VK_NULL_HANDLE;
     }
-    as_buf.destroy(ctx);
-    vtx_buf.destroy(ctx);
+    as_buf.destroy_now(ctx);
+    vtx_buf.destroy_now(ctx);
     device_addr = 0;
     cached_gen = 0;
     last_used_seq = 0;
     cached_tris = 0;
 }
 
-bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, int static_slots) {
+bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, Retirer &retirer,
+                            int static_slots) {
+    retirer_ = &retirer;
     static_slots_ = std::clamp(static_slots, 1, kRingSlots);
     if (!ctx.caps.ray_query || !vkCreateAccelerationStructureKHR || !vkCmdBuildAccelerationStructuresKHR ||
         !vkGetAccelerationStructureBuildSizesKHR || !vkGetAccelerationStructureDeviceAddressKHR) {
@@ -125,8 +116,6 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 }
 
 void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
-    for (auto &entry : retired_scratch_) entry.buffer.destroy(ctx);
-    retired_scratch_.clear();
     if (pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
     if (pipe_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(ctx.device, pipe_layout_, nullptr); pipe_layout_ = VK_NULL_HANDLE; }
     if (rt_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, rt_pool_, nullptr); rt_pool_ = VK_NULL_HANDLE; }
@@ -136,80 +125,48 @@ void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
             vkDestroyAccelerationStructureKHR(ctx.device, tlas_[i], nullptr);
             tlas_[i] = VK_NULL_HANDLE;
         }
-        tlas_buf_[i].destroy(ctx);
-        inst_buf_[i].destroy(ctx);
-        scratch_buf_[i].destroy(ctx);
-        static_blas_[i].destroy(ctx);
-        dyn_blas_[i].destroy(ctx);
+        tlas_buf_[i].destroy_now(ctx);
+        inst_buf_[i].destroy_now(ctx);
+        scratch_buf_[i].destroy_now(ctx);
+        static_blas_[i].destroy_now(ctx);
+        dyn_blas_[i].destroy_now(ctx);
         tlas_valid_[i] = false;
         rt_desc_dirty_[i] = true;
     }
     if (rt_set_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(ctx.device, rt_set_layout_, nullptr); rt_set_layout_ = VK_NULL_HANDLE; }
     active_static_slot_ = -1;
     reset_zone_cache();
-    if (out_slot_ != 0u) { desc.free_texture(out_slot_, 0u); out_slot_ = 0u; }
-    if (out_view_ != VK_NULL_HANDLE) { vkDestroyImageView(ctx.device, out_view_, nullptr); out_view_ = VK_NULL_HANDLE; }
-    if (out_img_ != VK_NULL_HANDLE) { vmaDestroyImage(ctx.allocator, out_img_, out_alloc_); out_img_ = VK_NULL_HANDLE; out_alloc_ = VK_NULL_HANDLE; }
-    out_w_ = out_h_ = 0u;
-    out_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    out_.destroy_now(ctx, &desc);
 }
 
-bool RayTracedShadows::ensure_buf(const Context &ctx, GpuBuf &b, VkDeviceSize needed,
+bool RayTracedShadows::ensure_buf(const Context &ctx, Buffer &b, const char *name, VkDeviceSize needed,
                                   VkBufferUsageFlags usage, bool host_visible, VkDeviceSize min_alloc) {
     if (needed < min_alloc) needed = min_alloc;
-    if (b.buf != VK_NULL_HANDLE && b.size >= needed) return true;
-    if (b.buf != VK_NULL_HANDLE) {
-        ctx.wait_idle();
-        b.destroy(ctx);
-    }
+    if (!b.empty() && b.size >= needed) return true;
+    retirer_->retire(b, after_recording(ctx));
     const VkDeviceSize alloc_sz = std::max<VkDeviceSize>(needed, (needed * 3u) / 2u);
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, alloc_sz,
-                           usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = host_visible ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (host_visible) {
-        vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-        vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    }
-    VmaAllocationInfo info{};
-    if (vmaCreateBuffer(ctx.allocator, &bci, &vaci, &b.buf, &b.alloc, &info) != VK_SUCCESS) return false;
-    b.size = alloc_sz;
-    b.mapped = info.pMappedData;
-    VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, b.buf};
-    b.addr = vkGetBufferDeviceAddress(ctx.device, &bdai);
-    return b.addr != 0;
-}
-
-bool RayTracedShadows::ensure_scratch(const Context &ctx, GpuBuf &scratch, VkDeviceSize bytes) {
-    if (scratch.buf != VK_NULL_HANDLE && scratch.size >= bytes) return true;
-    GpuBuf replacement{};
-    if (!ensure_buf(ctx, replacement, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)) {
-        replacement.destroy(ctx);
+    if (!b.create(ctx, name, alloc_sz, usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                  host_visible ? upload_memory() : device_memory())) {
         return false;
     }
-    // Earlier builds in this command buffer may still reference the old allocation.
-    if (scratch.buf != VK_NULL_HANDLE) {
-        retired_scratch_.push_back({scratch, ctx.graphics_timeline_value + 1u});
-    }
-    scratch = replacement;
-    return true;
+    return b.address != 0;
 }
 
-bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, GpuBuf &scratch,
+bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, Buffer &scratch,
                                   const std::vector<RtVertex> &verts, VkBuildAccelerationStructureFlagsKHR flags,
                                   VkDeviceSize min_vtx_alloc, VkDeviceSize min_as_alloc) {
     const std::uint32_t tri_count = static_cast<std::uint32_t>(verts.size() / 3u);
     if (tri_count == 0u) return false;
     const VkDeviceSize vbytes = static_cast<VkDeviceSize>(tri_count) * 3u * sizeof(RtVertex);
-    if (!ensure_buf(ctx, slot.vtx_buf, vbytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-                    true, min_vtx_alloc)) {
+    if (!ensure_buf(ctx, slot.vtx_buf, "rt blas vertices", vbytes,
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true, min_vtx_alloc)) {
         return false;
     }
     std::memcpy(slot.vtx_buf.mapped, verts.data(), vbytes);
 
     VkAccelerationStructureGeometryTrianglesDataKHR tris{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, nullptr};
     tris.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-    tris.vertexData.deviceAddress = slot.vtx_buf.addr;
+    tris.vertexData.deviceAddress = slot.vtx_buf.address;
     tris.vertexStride = sizeof(RtVertex);
     tris.maxVertex = tri_count * 3u - 1u;
     tris.indexType = VK_INDEX_TYPE_NONE_KHR;
@@ -231,18 +188,15 @@ bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasS
                                             &bgi, &tri_count, &sizes);
 
     if (slot.as == VK_NULL_HANDLE || slot.as_buf.size < sizes.accelerationStructureSize) {
-        if (slot.as != VK_NULL_HANDLE) {
-            ctx.wait_idle();
-            vkDestroyAccelerationStructureKHR(ctx.device, slot.as, nullptr);
-            slot.as = VK_NULL_HANDLE;
-        }
+        // Earlier submissions may still trace the old structure; this slot is idle, so it is unused after this one.
+        retirer_->retire(slot.as, slot.as_buf, after_recording(ctx));
         const VkDeviceSize as_alloc = std::max(sizes.accelerationStructureSize, min_as_alloc);
-        if (!ensure_buf(ctx, slot.as_buf, as_alloc,
+        if (!ensure_buf(ctx, slot.as_buf, "rt blas storage", as_alloc,
                         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false, as_alloc)) {
             return false;
         }
         VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, nullptr};
-        asci.buffer = slot.as_buf.buf;
+        asci.buffer = slot.as_buf.buffer;
         asci.size = slot.as_buf.size;
         asci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
         if (vkCreateAccelerationStructureKHR(ctx.device, &asci, nullptr, &slot.as) != VK_SUCCESS) return false;
@@ -250,10 +204,12 @@ bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasS
         slot.device_addr = vkGetAccelerationStructureDeviceAddressKHR(ctx.device, &adai);
     }
 
-    if (!ensure_scratch(ctx, scratch, std::max<VkDeviceSize>(sizes.buildScratchSize + scratch_alignment_ - 1u, 4u * 1024u * 1024u))) {
+    if (!ensure_buf(ctx, scratch, "rt scratch",
+                    std::max<VkDeviceSize>(sizes.buildScratchSize + scratch_alignment_ - 1u, 4u * 1024u * 1024u),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)) {
         return false;
     }
-    const VkDeviceAddress aligned_scratch = (scratch.addr + scratch_alignment_ - 1u) & ~(scratch_alignment_ - 1u);
+    const VkDeviceAddress aligned_scratch = (scratch.address + scratch_alignment_ - 1u) & ~(scratch_alignment_ - 1u);
     bgi.dstAccelerationStructure = slot.as;
     bgi.scratchData.deviceAddress = aligned_scratch;
 
@@ -279,14 +235,6 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                                   bool check_static) {
     if (!ready()) return false;
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
-    if (!retired_scratch_.empty()) {
-        const auto completed = ctx.query_timeline(ctx.graphics_timeline);
-        std::erase_if(retired_scratch_, [&](RetiredScratch &entry) {
-            if (entry.timeline > completed) return false;
-            entry.buffer.destroy(ctx);
-            return true;
-        });
-    }
     tlas_valid_[fs] = false;
     last_slot_ = fs;
     ++use_seq_;
@@ -417,7 +365,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
     if (have_static) push_inst(static_addr, 0u);
     if (have_dyn) push_inst(dyn_blas_[fs].device_addr, 1u);
 
-    if (!ensure_buf(ctx, inst_buf_[fs], sizeof(insts),
+    if (!ensure_buf(ctx, inst_buf_[fs], "rt instances", sizeof(insts),
                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true)) {
         return false;
     }
@@ -425,7 +373,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
 
     VkAccelerationStructureGeometryInstancesDataKHR idata{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR, nullptr};
     idata.arrayOfPointers = VK_FALSE;
-    idata.data.deviceAddress = inst_buf_[fs].addr;
+    idata.data.deviceAddress = inst_buf_[fs].address;
 
     VkAccelerationStructureGeometryKHR tgeom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR, nullptr};
     tgeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -443,28 +391,25 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                                             &tbgi, &icount, &tsizes);
 
     if (tlas_[fs] == VK_NULL_HANDLE || tlas_buf_[fs].size < tsizes.accelerationStructureSize) {
-        if (tlas_[fs] != VK_NULL_HANDLE) {
-            ctx.wait_idle();
-            vkDestroyAccelerationStructureKHR(ctx.device, tlas_[fs], nullptr);
-            tlas_[fs] = VK_NULL_HANDLE;
-        }
-        if (!ensure_buf(ctx, tlas_buf_[fs], tsizes.accelerationStructureSize,
+        retirer_->retire(tlas_[fs], tlas_buf_[fs], after_recording(ctx));
+        if (!ensure_buf(ctx, tlas_buf_[fs], "rt tlas storage", tsizes.accelerationStructureSize,
                         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false)) {
             return false;
         }
         VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, nullptr};
-        asci.buffer = tlas_buf_[fs].buf;
+        asci.buffer = tlas_buf_[fs].buffer;
         asci.size = tlas_buf_[fs].size;
         asci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         if (vkCreateAccelerationStructureKHR(ctx.device, &asci, nullptr, &tlas_[fs]) != VK_SUCCESS) return false;
         rt_desc_dirty_[fs] = true;
     }
 
-    if (!ensure_scratch(ctx, scratch_buf_[fs], tsizes.buildScratchSize + scratch_alignment_ - 1u)) {
+    if (!ensure_buf(ctx, scratch_buf_[fs], "rt scratch", tsizes.buildScratchSize + scratch_alignment_ - 1u,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)) {
         return false;
     }
     tbgi.dstAccelerationStructure = tlas_[fs];
-    tbgi.scratchData.deviceAddress = (scratch_buf_[fs].addr + scratch_alignment_ - 1u) & ~(scratch_alignment_ - 1u);
+    tbgi.scratchData.deviceAddress = (scratch_buf_[fs].address + scratch_alignment_ - 1u) & ~(scratch_alignment_ - 1u);
 
     VkAccelerationStructureBuildRangeInfoKHR trange{icount, 0u, 0u, 0u};
     const VkAccelerationStructureBuildRangeInfoKHR *ptrange = &trange;
@@ -480,44 +425,17 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
 }
 
 bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh) {
-    if (out_slot_ != 0u && out_w_ == hw && out_h_ == hh) return true;
-    if (out_img_ != VK_NULL_HANDLE) ctx.wait_idle();
-    if (out_slot_ != 0u) { desc.free_texture(out_slot_, 0u); out_slot_ = 0u; }
-    if (out_view_ != VK_NULL_HANDLE) { vkDestroyImageView(ctx.device, out_view_, nullptr); out_view_ = VK_NULL_HANDLE; }
-    if (out_img_ != VK_NULL_HANDLE) { vmaDestroyImage(ctx.allocator, out_img_, out_alloc_); out_img_ = VK_NULL_HANDLE; out_alloc_ = VK_NULL_HANDLE; }
-
-    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr};
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ici.extent = {hw, hh, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &out_img_, &out_alloc_, nullptr) != VK_SUCCESS) return false;
-
-    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr};
-    ivci.image = out_img_;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &out_view_) == VK_SUCCESS) {
-        out_slot_ = desc.allocate_texture(ctx, out_view_);
-    }
-    if (out_slot_ == 0u) {
-        if (out_view_ != VK_NULL_HANDLE) vkDestroyImageView(ctx.device, out_view_, nullptr);
-        vmaDestroyImage(ctx.allocator, out_img_, out_alloc_);
-        out_view_ = VK_NULL_HANDLE;
-        out_img_ = VK_NULL_HANDLE;
-        out_alloc_ = VK_NULL_HANDLE;
+    if (out_.bindless_slot != 0u && out_.width == hw && out_.height == hh) return true;
+    // Lighting samples the slot, and a retained scene may still record it.
+    retirer_->retire(out_, &desc, after_retained_scenes(ctx));
+    if (!out_.create(ctx, &desc, "rt shadow output", hw, hh, VK_FORMAT_R8G8B8A8_UNORM,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
         return false;
     }
-    out_w_ = hw;
-    out_h_ = hh;
-    out_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (out_.bindless_slot == 0u) {
+        out_.destroy_now(ctx, &desc);
+        return false;
+    }
     for (int i = 0; i < kRingSlots; ++i) rt_desc_dirty_[i] = true;
     return true;
 }
@@ -539,7 +457,7 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     if (rt_desc_dirty_[fs]) {
         VkWriteDescriptorSetAccelerationStructureKHR asw{
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_[fs]};
-        VkDescriptorImageInfo dii{VK_NULL_HANDLE, out_view_, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo dii{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet writes[2]{};
         writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[0].pNext = &asw;
@@ -557,12 +475,12 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
         rt_desc_dirty_[fs] = false;
     }
 
-    Context::cmd_transition_image(cmd, out_img_, VK_IMAGE_ASPECT_COLOR_BIT, out_layout_, VK_IMAGE_LAYOUT_GENERAL,
-                                  out_layout_ == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
-                                                                           : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                  out_layout_ == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+    const bool fresh = out_.layout == VK_IMAGE_LAYOUT_UNDEFINED;
+    Context::cmd_transition_image(cmd, out_.image, VK_IMAGE_ASPECT_COLOR_BIT, out_.layout, VK_IMAGE_LAYOUT_GENERAL,
+                                  fresh ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                  fresh ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    out_layout_ = VK_IMAGE_LAYOUT_GENERAL;
+    out_.layout = VK_IMAGE_LAYOUT_GENERAL;
 
     RtShadowParams rp{};
     invert_rigid_col(view_mat, rp.inv_view);
@@ -595,11 +513,11 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params_bda), &params_bda);
     vkCmdDispatch(cmd, (hw + 7u) / 8u, (hh + 7u) / 8u, 1u);
 
-    Context::cmd_transition_image(cmd, out_img_, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+    Context::cmd_transition_image(cmd, out_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    out_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     return true;
 }
 

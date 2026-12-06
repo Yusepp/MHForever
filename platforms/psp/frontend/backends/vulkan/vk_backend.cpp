@@ -33,7 +33,7 @@ bool VkBackend::init() {
                         live_->builtin_textures_folder, live_->texture_pack_mipmaps.load());
     lighting_.init(ctx_, descriptors_.layout(), live_);
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
-    rt_shadows_.init(ctx_, descriptors_.layout());
+    rt_shadows_.init(ctx_, descriptors_.layout(), retirer_);
     interpolator_.init(ctx_);
     // The upscaler (FSR4) from LiveSettings (env vars MHF_FSR / MHF_FSR_QUALITY override).
     upscaler_.set_mode(static_cast<vk::UpscalerMode>(
@@ -105,7 +105,7 @@ bool VkBackend::init() {
             if (sun_shadows_.ready() && !native_shadows_.sun.init(ctx_, descriptors_.layout(), descriptors_))
                 native_shadows_.sun.shutdown(ctx_, descriptors_);
             // One native command slice: its previous frame has retired before the next records, so one static BLAS.
-            if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout(), 1))
+            if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout(), retirer_, 1))
                 native_shadows_.rt.shutdown(ctx_, descriptors_);
         }
     }

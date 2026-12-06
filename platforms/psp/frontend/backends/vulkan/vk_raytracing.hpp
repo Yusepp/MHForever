@@ -10,6 +10,7 @@
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
 #include "vk_lighting.hpp"
+#include "vk_resources.hpp"
 
 #include <cstdint>
 #include <unordered_set>
@@ -44,13 +45,15 @@ public:
     static constexpr int kRingSlots = 2; // matches VkBackend::kFramesInFlight
 
     // `static_slots`: static BLAS copies kept so a rebuild never touches one an in-flight frame uses (1 when the
-    // caller's previous frame has always retired before the next records).
-    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, int static_slots = kRingSlots);
+    // caller's previous frame has always retired before the next records). Grown or resized buffers, structures and
+    // the output image go to `retirer`, which must outlive this object.
+    bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, Retirer &retirer,
+              int static_slots = kRingSlots);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
     [[nodiscard]] bool ready() const noexcept { return pipe_ != VK_NULL_HANDLE; }
-    [[nodiscard]] bool valid() const noexcept { return tlas_valid_[last_slot_] && out_slot_ != 0u; }
-    [[nodiscard]] std::uint32_t shadow_slot() const noexcept { return valid() ? out_slot_ : 0u; }
+    [[nodiscard]] bool valid() const noexcept { return tlas_valid_[last_slot_] && out_.bindless_slot != 0u; }
+    [[nodiscard]] std::uint32_t shadow_slot() const noexcept { return valid() ? out_.bindless_slot : 0u; }
 
     void invalidate() noexcept {
         for (int i = 0; i < kRingSlots; ++i) tlas_valid_[i] = false;
@@ -82,29 +85,22 @@ public:
                void *params_cpu, VkDeviceAddress params_bda);
 
 private:
-    struct GpuBuf {
-        VkBuffer buf = VK_NULL_HANDLE;
-        VmaAllocation alloc = VK_NULL_HANDLE;
-        VkDeviceAddress addr = 0;
-        void *mapped = nullptr;
-        VkDeviceSize size = 0;
-        void destroy(const Context &ctx) noexcept;
-    };
-
     struct BlasSlot {
         VkAccelerationStructureKHR as = VK_NULL_HANDLE;
-        GpuBuf as_buf;
-        GpuBuf vtx_buf;
+        Buffer as_buf; // stores `as`
+        Buffer vtx_buf;
         VkDeviceAddress device_addr = 0;
         std::uint64_t cached_gen = 0;
         std::uint64_t last_used_seq = 0;
         std::uint32_t cached_tris = 0;
-        void destroy(const Context &ctx) noexcept;
+        void destroy_now(const Context &ctx) noexcept;
     };
 
-    bool ensure_buf(const Context &ctx, GpuBuf &b, VkDeviceSize needed, VkBufferUsageFlags usage, bool host_visible,
-                    VkDeviceSize min_alloc = 256u);
-    bool build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, GpuBuf &scratch,
+    // Keeps `b` at least `needed` bytes (and `min_alloc`); a buffer that is too small is retired, since the recording
+    // may already use it, and replaced with one 1.5x the size.
+    bool ensure_buf(const Context &ctx, Buffer &b, const char *name, VkDeviceSize needed, VkBufferUsageFlags usage,
+                    bool host_visible, VkDeviceSize min_alloc = 256u);
+    bool build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, Buffer &scratch,
                     const std::vector<RtVertex> &verts, VkBuildAccelerationStructureFlagsKHR flags,
                     VkDeviceSize min_vtx_alloc, VkDeviceSize min_as_alloc);
     bool ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh);
@@ -130,27 +126,16 @@ private:
 
     BlasSlot dyn_blas_[kRingSlots]{};
     VkAccelerationStructureKHR tlas_[kRingSlots]{};
-    GpuBuf tlas_buf_[kRingSlots]{};
-    GpuBuf inst_buf_[kRingSlots]{};
-    bool ensure_scratch(const Context &ctx, GpuBuf &scratch, VkDeviceSize bytes);
-    struct RetiredScratch {
-        GpuBuf buffer;
-        std::uint64_t timeline;
-    };
-    std::vector<RetiredScratch> retired_scratch_;
+    Buffer tlas_buf_[kRingSlots]{};
+    Buffer inst_buf_[kRingSlots]{};
     VkDeviceSize scratch_alignment_ = 1;
-    GpuBuf scratch_buf_[kRingSlots]{};
+    Buffer scratch_buf_[kRingSlots]{}; // shared by the BLAS and TLAS builds of one slot, with barriers between
     bool tlas_valid_[kRingSlots]{};
     bool rt_desc_dirty_[kRingSlots]{true, true};
     int last_slot_ = 0;
 
-    VkImage out_img_ = VK_NULL_HANDLE;
-    VmaAllocation out_alloc_ = VK_NULL_HANDLE;
-    VkImageView out_view_ = VK_NULL_HANDLE;
-    std::uint32_t out_slot_ = 0u;
-    std::uint32_t out_w_ = 0u;
-    std::uint32_t out_h_ = 0u;
-    VkImageLayout out_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    Retirer *retirer_ = nullptr;
+    Image out_; // half-res RGBA8 result, shared by both slots; lighting samples its bindless slot
 };
 
 } // namespace mhf::psp::vk
