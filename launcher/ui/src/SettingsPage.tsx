@@ -7,7 +7,7 @@ import { FucOptions } from './FucOptions';
 import { OnlineSettings } from './OnlineSettings';
 import { TexturePackSection } from './TexturePack';
 import { HelixSrInstall, shownUpscaler, upscalerHelp, upscalers } from './Upscaling';
-import { anisotropyLevels, frameGenModes, frameRates, hudSizes, resolutions, songPlaces } from './format';
+import { anisotropyLevels, frameGenModes, frameRates, hudSizes, perfLevels, perfPositions, perfSizes, resolutions, songPlaces } from './format';
 import { setNavigationPaused } from './gamepad';
 import { keyGroups, keyLabel, reservedKeys } from './keys';
 import { anySourcePressed, assignSource, padGroups, padLabel, pressedSource, stickChoices } from './pad';
@@ -789,6 +789,47 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
               on={s.fullscreen} onToggle={() => onChange({ fullscreen: !s.fullscreen })} />
             {enhanced && <ToggleRow label="Widescreen" help="Fills wide windows and screens with a wider view."
               on={!!s.widescreen} onToggle={() => onChange({ widescreen: !s.widescreen })} />}
+            <div className="srow">
+              <div className="slabel">
+                <b>Performance overlay</b>
+                <span>Frame rates, frame times and hardware use, shown while playing (not over the in-game menu).</span>
+              </div>
+              <Segmented
+                label="Performance overlay"
+                value={s.perfOverlay ?? 0}
+                options={perfLevels.map((label, value) => ({ value, label }))}
+                onSelect={(perfOverlay) => onChange({ perfOverlay })}
+              />
+            </div>
+            {(s.perfOverlay ?? 0) > 0 && <>
+              <div className="srow">
+                <div className="slabel"><b>Overlay layout</b><span>A column, or a row across the screen.</span></div>
+                <Segmented
+                  label="Overlay layout"
+                  value={s.perfOverlayLayout ?? 0}
+                  options={[{ value: 0, label: 'Vertical' }, { value: 1, label: 'Horizontal' }]}
+                  onSelect={(perfOverlayLayout) => onChange({ perfOverlayLayout })}
+                />
+              </div>
+              <div className="srow">
+                <div className="slabel"><b>Overlay position</b></div>
+                <Segmented
+                  label="Overlay position"
+                  value={s.perfOverlayPosition ?? 0}
+                  options={perfPositions.map((label, value) => ({ value, label }))}
+                  onSelect={(perfOverlayPosition) => onChange({ perfOverlayPosition })}
+                />
+              </div>
+              <div className="srow">
+                <div className="slabel"><b>Overlay size</b></div>
+                <Segmented
+                  label="Overlay size"
+                  value={s.perfOverlaySize ?? 100}
+                  options={perfSizes.map((n) => ({ value: n, label: `${n}%` }))}
+                  onSelect={(perfOverlaySize) => onChange({ perfOverlaySize })}
+                />
+              </div>
+            </>}
           </motion.div>
 
           <motion.div className="glass section" {...rise(0.06)}>

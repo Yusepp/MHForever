@@ -199,6 +199,29 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
         vkCmdDraw(cmd, 3, 1, 0, 0);
     }
 
+    // The performance overlay's panel, pixel for pixel in a corner or at the middle of an edge.
+    if (perf_visible_ && perf_tex_.bindless_slot != 0) {
+        const auto pw = static_cast<float>(perf_tex_.width), ph = static_cast<float>(perf_tex_.height);
+        const int position = live_->perf.position.load(std::memory_order_relaxed);
+        const float margin = std::round(win_h * 0.012f);
+        const float px = std::max(0.0f, position % 3 == 0 ? margin
+                                        : position % 3 == 1 ? std::round((win_w - pw) * 0.5f)
+                                                            : win_w - pw - margin);
+        const float py = std::max(0.0f, position < 3 ? margin : win_h - ph - margin);
+        const VkViewport pvp{px, py, pw, ph, 0.0f, 1.0f};
+        const VkRect2D psc{{static_cast<std::int32_t>(px), static_cast<std::int32_t>(py)},
+                           {static_cast<std::uint32_t>(std::min(pw, win_w - px)),
+                            static_cast<std::uint32_t>(std::min(ph, win_h - py))}};
+        vkCmdSetViewport(cmd, 0, 1, &pvp);
+        vkCmdSetScissor(cmd, 0, 1, &psc);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.overlay_pipe);
+        vk::PresentPush pp_perf{{1.0f, 1.0f}, perf_tex_.bindless_slot,
+                                vk::BindlessDescriptors::sampler_index(false, false, true, true, 1), 1.0f};
+        vkCmdPushConstants(cmd, pipelines_.present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(pp_perf), &pp_perf);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+    }
+
     vkCmdEndRendering(cmd);
 
     vk::Context::cmd_transition_image(cmd, swap_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -386,6 +409,36 @@ bool VkBackend::may_queue_native_present_early() const noexcept {
            submitted_image_ && submitted_image_->source.kind == SampleKind::NativeCamera;
 }
 
+// The performance overlay: every present, by kind; once a second, what only the backend measures.
+void VkBackend::record_perf_present(SampleKind kind, std::chrono::steady_clock::time_point at) {
+    auto &perf = live_->perf;
+    if (!perf.on.load(std::memory_order_relaxed)) return;
+    const auto frame = kind == SampleKind::Interpolated                          ? perf::FrameKind::Generated
+                       : kind == SampleKind::Repeat || kind == SampleKind::Overlay ? perf::FrameKind::Repeated
+                                                                                  : perf::FrameKind::Real;
+    perf.frames.push({steady_ns(at), frame});
+    if (at - perf_published_ < std::chrono::seconds(1)) return;
+    perf_published_ = at;
+    perf.latency_us.store(native_display_latency_ns_ > 0 ? static_cast<int>(native_display_latency_ns_ / 1000) : -1,
+                          std::memory_order_relaxed);
+    perf.refresh_us.store(static_cast<int>(native_refresh_ns_ / 1000), std::memory_order_relaxed);
+    perf.output_pixels.store(PerfOverlay::pack(swapchain_.extent.width, swapchain_.extent.height),
+                             std::memory_order_relaxed);
+    if (!ctx_.caps.memory_budget) return;
+    VmaBudget heaps[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(ctx_.allocator, heaps);
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(ctx_.physical_device, &memory);
+    std::uint64_t used = 0, budget = 0;
+    for (std::uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        if ((memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0u) continue;
+        used += heaps[i].usage;
+        budget += heaps[i].budget;
+    }
+    perf.vram_used.store(used, std::memory_order_relaxed);
+    perf.vram_budget.store(budget, std::memory_order_relaxed);
+}
+
 void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
     if (!submitted_image_ && !fg_queue_.empty()) {
         submitted_image_ = fg_queue_.front();
@@ -505,6 +558,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
                      static_cast<unsigned long long>(swapchain_.timing.refresh_ns));
     }
     if (completion.scanout_count != 0u) record_scanouts(completion);
+    record_perf_present(image.source.kind, completion.returned_at);
     last_present_wall_ = completion.returned_at;
     if (image.source.kind == SampleKind::NativeCamera) {
         const bool first = image.source.scene != last_native_queued_scene_;

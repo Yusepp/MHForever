@@ -1603,6 +1603,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             fsr_need_reset_ = false;
         }
     }
+    live_->perf.render_pixels.store(PerfOverlay::pack(interp_rt_.color.width, interp_rt_.color.height),
+                                    std::memory_order_relaxed);
+    if (interp_upscaled) live_->perf.upscaled_ns.store(steady_ns(std::chrono::steady_clock::now()), std::memory_order_relaxed);
     if (time_gpu)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, kGpuFrameEnd);
     const PresentSource source{SampleKind::NativeCamera, blend_older_.scene, 0u};

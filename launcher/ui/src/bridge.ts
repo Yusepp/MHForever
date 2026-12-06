@@ -102,6 +102,12 @@ export interface Settings {
   texturePackSummary?: string;
   aaMode?: number;
   frameGen?: number; // 0 = Off, 1 = Auto, 2..4 = x2..x4
+  // The performance overlay: 0 Off, 1 FPS only, 2 Medium, 3 Full; 0 a column, 1 a row; 0..5 top left, top centre,
+  // top right, then bottom; 75..150 percent.
+  perfOverlay?: number;
+  perfOverlayLayout?: number;
+  perfOverlayPosition?: number;
+  perfOverlaySize?: number;
   nativeRender?: boolean; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
   projectedShadows?: boolean;
   wholeMapShadows?: boolean;

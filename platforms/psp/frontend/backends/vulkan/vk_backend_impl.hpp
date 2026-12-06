@@ -304,6 +304,7 @@ private:
     void trace_stalled_target_use(const char *kind, std::uint32_t source, std::uint32_t destination);
     bool upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
     void upload_overlay_if_needed();
+    void upload_perf_panel_if_needed();
     void submit_recorded_without_present();
     void maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std::uint32_t vis_h);
     enum class SampleKind : std::uint8_t { Guest, Native, NativeCamera, Interpolated, Repeat, Overlay, Count };
@@ -655,6 +656,7 @@ private:
             return;
         }
     }
+    void record_perf_present(SampleKind kind, std::chrono::steady_clock::time_point at);
     // Scanout intervals feed the pace summary; MHF_PACE_TRACE=2 also logs each report.
     void record_scanouts(const PresentCompletion &completion) {
         for (std::uint32_t i = 0; i < std::min<std::uint32_t>(completion.scanout_count, completion.scanouts.size()); ++i) {
@@ -679,6 +681,7 @@ private:
                 }
                 native_vblank_ns_ = shown_ns;
                 record_native_display(report, shown_ns);
+                if (live_->perf.on.load(std::memory_order_relaxed)) live_->perf.frames.push({shown_ns, perf::FrameKind::Shown});
             }
             if (pace_trace_ && pace_last_scanout_ns_ != 0u && report.time_ns > pace_last_scanout_ns_)
                 pace_scanout_gaps_us_.push_back(static_cast<std::uint32_t>(
@@ -1009,6 +1012,11 @@ private:
     std::uint32_t main_backdrop_target_ = UINT32_MAX;
     bool main_3d_finished_ = false;
     std::uint64_t overlay_gen_ = 0;
+    // The performance overlay's panel (LiveSettings::perf).
+    vk::Image perf_tex_;
+    std::uint64_t perf_gen_ = 0;
+    bool perf_visible_ = false;
+    std::chrono::steady_clock::time_point perf_published_{};
     std::uint64_t overlay_shown_at_ms_ = 0;
     bool overlay_visible_ = false;
     bool overlay_continuous_ = false;

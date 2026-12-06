@@ -6,6 +6,7 @@
 #include "../semantic_scene.hpp"
 #include "../vulkan_effects.hpp"
 
+#include "perf/frame_stats.hpp"
 #include "psprecomp/guest_memory.hpp"
 
 #include <array>
@@ -33,6 +34,26 @@ struct OverlayImage {
     // hunting horn's songs, which sit by the quest HUD).
     float aspect = 0.0f;
     std::uint64_t generation = 0;
+};
+
+// The performance overlay (frontend/perf_monitor.hpp). The frontend turns it on and draws `panel`; the Vulkan backend
+// records frames into `frames` while it is on, publishes what only it can measure, and shows `panel` over everything.
+// Sizes are packed as width:height, like LiveSettings::window_pixels; -1 or 0 means not measured.
+struct PerfOverlay {
+    std::atomic<bool> on{false};
+    std::atomic<int> position{0}; // 0..5: top left, top centre, top right, bottom left, bottom centre, bottom right
+    perf::FrameRing frames;
+    std::atomic<std::int64_t> upscaled_ns{0};  // steady clock of the last frame FSR upscaled
+    std::atomic<std::uint64_t> render_pixels{0u}, output_pixels{0u};
+    std::atomic<int> gpu_frame_us{-1};          // GPU time of the last real frame
+    std::atomic<int> latency_us{-1};            // real frame's render start to display
+    std::atomic<int> refresh_us{0};
+    std::atomic<std::uint64_t> vram_used{0u}, vram_budget{0u};
+    std::atomic<bool> integrated_gpu{false};
+    OverlayImage panel;
+    static constexpr std::uint64_t pack(std::uint32_t width, std::uint32_t height) noexcept {
+        return (static_cast<std::uint64_t>(width) << 32u) | height;
+    }
 };
 
 // What the player can change while the game runs (read by the drawing thread).
@@ -93,6 +114,7 @@ struct LiveSettings {
     // Written by the drawing thread at every flip: that flip drew the quest HUD (its clock). The hunting horn's song
     // panel is only shown over it.
     std::atomic<bool> quest_hud{false};
+    PerfOverlay perf;
     // Next-gen Vulkan lighting & atmosphere (multi-bounce GTAO, contact & projected sun shadows,
     // zone-aware volumetric fog/sun shafts, selective emissive bloom, SSGI bounce/flash, specular sheen,
     // soft 3D particles, pre-HUD FXAA, moody vignette, and 4x killcam bokeh).

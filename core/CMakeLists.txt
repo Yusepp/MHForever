@@ -15,10 +15,19 @@ add_library(mhf_net STATIC
 target_include_directories(mhf_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 mhf_target_warnings(mhf_net)
 
-# Overlays drawn over a game: text and shapes (Painter) and the in-game menu (docs/07-launcher-ux.md section 3c).
-add_library(mhf_overlay STATIC overlay/painter.cpp overlay/menu.cpp overlay/icon.cpp)
+# Performance overlay measurements: frame statistics, this process's CPU and memory, hardware sensors.
+add_library(mhf_perf STATIC perf/frame_stats.cpp perf/process_usage.cpp perf/sensors.cpp)
+target_include_directories(mhf_perf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(WIN32)
+    target_link_libraries(mhf_perf PRIVATE pdh)
+endif()
+mhf_target_warnings(mhf_perf)
+
+# Overlays drawn over a game: text and shapes (Painter), the in-game menu (docs/07-launcher-ux.md section 3c) and the
+# performance overlay's panel.
+add_library(mhf_overlay STATIC overlay/painter.cpp overlay/menu.cpp overlay/icon.cpp overlay/perf_panel.cpp)
 target_include_directories(mhf_overlay PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(mhf_overlay PRIVATE mhf_stb_truetype)
+target_link_libraries(mhf_overlay PUBLIC mhf_perf PRIVATE mhf_stb_truetype)
 mhf_target_warnings(mhf_overlay)
 
 # The local link between the game program and the launcher (docs/07-launcher-ux.md section 3c).
@@ -43,6 +52,13 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_menu PRIVATE mhf_overlay)
     mhf_target_warnings(test_menu)
     add_test(NAME overlay_menu COMMAND test_menu)
+
+    add_executable(test_perf tests/test_perf.cpp)
+    target_include_directories(test_perf PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_compile_definitions(test_perf PRIVATE MHF_FONT_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts/liberation-sans")
+    target_link_libraries(test_perf PRIVATE mhf_overlay)
+    mhf_target_warnings(test_perf)
+    add_test(NAME overlay_perf COMMAND test_perf)
 
     add_executable(test_link_protocol tests/test_link_protocol.cpp)
     target_include_directories(test_link_protocol PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)

@@ -1199,10 +1199,15 @@ int main(int argc, char **argv) {
         Json patch;
         patch["frameGen"] = 1e100;
         patch["upscaler"] = 1; // legacy DLSS selection
+        patch["perfOverlay"] = 9;
+        patch["perfOverlayPosition"] = -3;
+        patch["perfOverlaySize"] = 112; // the in-game menu's steps of 25
         launcher.set_settings(patch);
         const Json current = launcher.state()["settings"];
         CHECK(current["frameGen"].as_number() == 4);
         CHECK(current["upscaler"].as_number() == 2);
+        CHECK(current["perfOverlay"].as_number() == 3 && current["perfOverlayLayout"].as_number() == 0);
+        CHECK(current["perfOverlayPosition"].as_number() == 0 && current["perfOverlaySize"].as_number() == 100);
         Launcher restarted(dir, data);
         CHECK(restarted.state()["settings"].dump() == current.dump());
     }

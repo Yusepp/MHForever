@@ -28,6 +28,10 @@ export const frameGenModes = [0, 1, 2, 3, 4] as const; // 1 = Auto
 export const frameRates = [0, 30, 60, 90, 120, 144, 165, 240] as const;
 // HUD size in percent, as the in-game menu offers it (platforms/psp/frontend/psp_frontend.cpp, kHudSizes).
 export const hudSizes = [100, 90, 80, 70, 60, 50];
+// The performance overlay's choices, as the in-game menu offers them (psp_frontend.cpp, kPerfSizes and the Display tab).
+export const perfLevels = ['Off', 'FPS only', 'Medium', 'Full'];
+export const perfPositions = ['Top left', 'Top center', 'Top right', 'Bottom left', 'Bottom center', 'Bottom right'];
+export const perfSizes = [75, 100, 125, 150];
 // Anisotropic filtering of texture packs, 1 being off (the launcher's anisotropy setting, the game's --anisotropy).
 export const anisotropyLevels = [1, 2, 4, 8, 16];
 // Where the hunting horn's songs can go (the game's names: core/overlay/song_panel.hpp, kSongPlaceNames).

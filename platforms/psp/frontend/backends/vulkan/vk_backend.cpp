@@ -132,7 +132,8 @@ bool VkBackend::init() {
         native_pass_timing_ = trace_enabled("passes");
         native_lighting_timing_ = trace_enabled("lighting");
         native_pass_timing_ |= native_lighting_timing_;
-        if (frame_trace_ || native_pass_timing_) {
+        // GPU timestamps: the performance overlay's GPU time, and the frame and pass traces.
+        {
             std::uint32_t count = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
             std::vector<VkQueueFamilyProperties> families(count);
@@ -141,6 +142,7 @@ bool VkBackend::init() {
                 const auto bits = families[ctx_.families.graphics].timestampValidBits;
                 VkPhysicalDeviceProperties props{};
                 vkGetPhysicalDeviceProperties(ctx_.physical_device, &props);
+                live_->perf.integrated_gpu.store(props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
                 if (bits != 0 && props.limits.timestampComputeAndGraphics) {
                     const VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
                                                      VK_QUERY_TYPE_TIMESTAMP, native_gpu_query_count(), 0};
@@ -223,7 +225,7 @@ void VkBackend::destroy_device_objects() {
     for (auto &[hash, tex] : textures_) tex.image.destroy_now(ctx_, &descriptors_);
     textures_.clear();
 
-    for (vk::Image *image : {&cpu_display_tex_, &copy_tex_, &overlay_tex_, &blur_a_, &blur_b_, &killcam_clean_,
+    for (vk::Image *image : {&cpu_display_tex_, &copy_tex_, &overlay_tex_, &perf_tex_, &blur_a_, &blur_b_, &killcam_clean_,
                              &killcam_staging_, &killcam_pinned_.image, &interp_rt_.color, &interp_rt_.depth,
                              &fsr_out_color_, &fsr_out_depth_, &vram_rb_img_})
         image->destroy_now(ctx_, &descriptors_);
@@ -2569,6 +2571,7 @@ void VkBackend::read_back() {
 }
 
 void VkBackend::upload_overlay_if_needed() {
+    upload_perf_panel_if_needed();
     if (!overlay_) return;
     std::vector<std::uint32_t> pixels;
     int w = 0, h = 0;
@@ -2593,6 +2596,24 @@ void VkBackend::upload_overlay_if_needed() {
         upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pixels.data())) {
         overlay_gen_ = generation;
     }
+}
+
+void VkBackend::upload_perf_panel_if_needed() {
+    OverlayImage &panel = live_->perf.panel;
+    std::vector<std::uint32_t> pixels;
+    int w = 0, h = 0;
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard lock(panel.mutex);
+        perf_visible_ = panel.visible && panel.width > 0 && panel.height > 0;
+        if (!perf_visible_ || panel.generation == perf_gen_) return;
+        pixels = panel.pixels;
+        w = panel.width;
+        h = panel.height;
+        generation = panel.generation;
+    }
+    if (upload_texture_2d(perf_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pixels.data()))
+        perf_gen_ = generation;
 }
 
 void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv_max_y) {
@@ -2962,6 +2983,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     const bool vote_before_native = native_lighting_ && native_camera_capture_;
     if (vote_before_native) lighting_.end_frame_zone_vote();
     pacer_.on_sim_tick(now, false);
+    if (live_->perf.on.load(std::memory_order_relaxed)) live_->perf.frames.push({steady_ns(now), perf::FrameKind::Tick});
     ++pace_sim_ticks_;
     if (native_camera_capture_ && have_gpu_frame && frame_had_3d_) {
         publish_native_scene(guest_flip, now);

@@ -90,6 +90,9 @@ public:
     void set_vulkan_effects_mask(std::uint32_t mask);
     void set_upscaler(int mode, int quality); // mode: LiveSettings::upscaler_mode
     void set_frame_gen(int mode); // 0 = Off, 2..4 = x2..x4
+    // The performance overlay: level 0..3 (Off, FPS only, Medium, Full), a row instead of a column, position 0..5 (top
+    // left, top centre, top right, then bottom), size 75..150 percent. The Display tab changes them while playing.
+    void set_perf_overlay(int level, bool horizontal, int position, int size);
     void set_aa_mode(int mode);
     // Publishes game-semantic world-space dynamic lights (e.g., elemental hit flashes, monster auras)
     // for the Vulkan renderer; safe to call from the host poll thread.

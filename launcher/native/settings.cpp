@@ -41,6 +41,12 @@ Json make_default_settings() {
     s["frameGen"] = 0; // frame generation: 0 = Off, 1 = Auto (one frame per refresh), 2..4 = x2..x4 frames per real frame
     s["nativeRender"] = true; // with Frame Gen Off, real 3D frames above 30 FPS (the native render clock)
     s["hudSize"] = 100; // the quest HUD's size in percent, 50..100 in steps of 10
+    // The performance overlay: 0 Off, 1 FPS only, 2 Medium, 3 Full; a column (0) or a row (1); 0..5 top left, top
+    // centre, top right, then bottom; 75..150 percent in steps of 25. The in-game menu changes it too.
+    s["perfOverlay"] = 0;
+    s["perfOverlayLayout"] = 0;
+    s["perfOverlayPosition"] = 0;
+    s["perfOverlaySize"] = 100;
     s["widescreen"] = false; // the 3D fills a window wider than the PSP's screen (the in-game menu changes it too)
     s["trueWeaponValues"] = false; // menus show attack and element without the game's display multipliers
     s["fastSupplyBox"] = false; // the supply box takes the next button soon after a take-out
@@ -273,6 +279,12 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     num("shadowQuality", 0, 2);
     num("shadowDarkness", 0, 100);
     num("aaMode", 0, 2);
+    num("perfOverlay", 0, 3);
+    num("perfOverlayLayout", 0, 1);
+    num("perfOverlayPosition", 0, 5);
+    if (partial["perfOverlaySize"].is_number()) { // the in-game menu's steps: 75, 100, 125, 150
+        s["perfOverlaySize"] = std::clamp(std::round(partial["perfOverlaySize"].as_number() / 25.0), 3.0, 6.0) * 25.0;
+    }
     if (partial["hudSize"].is_number()) { // the in-game menu's steps: 50, 60, ... 100
         s["hudSize"] = std::clamp(std::round(partial["hudSize"].as_number() / 10.0), 5.0, 10.0) * 10.0;
     }

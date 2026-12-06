@@ -896,6 +896,7 @@ void Launcher::import_game_controls() {
                                                                     "mouseCamera", "mouseCameraSpeed", "packMipmaps", "anisotropy",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality", "aaMode", "enhancedLighting",
                                                                     "frameGen", "fps",
+                                                                    "perfOverlay", "perfOverlayLayout", "perfOverlayPosition", "perfOverlaySize",
                                                                     "upscaler", "fsrQuality",
                                                                     "shadowDarkness", "widescreen"};
                 const std::string setting = name == "horn-songs" ? "hornSongs" : name == "hud-size" ? "hudSize" : name.substr(7);
@@ -1392,6 +1393,13 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
     if (s["frameGen"].is_number()) {
         plan.args.push_back("--frame-gen");
         plan.args.push_back(num("frameGen"));
+    }
+    for (const auto &[key, arg] : {std::pair{"perfOverlay", "--perf-overlay"}, std::pair{"perfOverlayLayout", "--perf-overlay-layout"},
+                                   std::pair{"perfOverlayPosition", "--perf-overlay-position"},
+                                   std::pair{"perfOverlaySize", "--perf-overlay-size"}}) {
+        if (!s[key].is_number()) continue;
+        plan.args.push_back(arg);
+        plan.args.push_back(num(key));
     }
     // Always sent, so the game cannot fall back to defaults that differ from what the launcher shows.
     plan.args.push_back("--keymap");
