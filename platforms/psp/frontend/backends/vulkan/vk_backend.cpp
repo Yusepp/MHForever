@@ -2029,10 +2029,12 @@ void VkBackend::trace_stalled_target_use(const char *kind, std::uint32_t source,
 }
 
 void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
-    if (rt.color.image == VK_NULL_HANDLE || rt.width < 480u || rt.height < 272u) return;
-    const std::uint32_t cw = 480u * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t ch = 272u * static_cast<std::uint32_t>(scale_);
-    if (cw == 0 || ch == 0 || cw > rt.color.width || ch > rt.color.height) return;
+    if (!killcam_wanted() || rt.color.image == VK_NULL_HANDLE || rt.width < 480u || rt.height < 272u) return;
+    const std::uint32_t sw = 480u * static_cast<std::uint32_t>(scale_);
+    const std::uint32_t sh = 272u * static_cast<std::uint32_t>(scale_);
+    if (sw > rt.color.width || sh > rt.color.height) return;
+    const std::uint32_t cw = 480u * killcam_scale();
+    const std::uint32_t ch = 272u * killcam_scale();
 
     ensure_recording();
     end_render_pass();
@@ -2052,12 +2054,13 @@ void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
     transition_resource(killcam_clean_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
-    VkImageCopy cp{};
-    cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    cp.extent = {cw, ch, 1};
-    vkCmdCopyImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   killcam_clean_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<std::int32_t>(sw), static_cast<std::int32_t>(sh), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<std::int32_t>(cw), static_cast<std::int32_t>(ch), 1};
+    vkCmdBlitImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, killcam_clean_.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     killcam_clean_target_ = rt.address;
     killcam_clean_valid_ = true;
     killcam_clean_native_ = false;
@@ -2245,13 +2248,15 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     ensure_recording();
     end_render_pass();
 
-    // If this is a full-screen or top-left strip killcam readback, pin the full internal-res viewport snapshot
+    // If this is a full-screen or top-left strip killcam readback, pin the viewport snapshot at the killcam scale
     // in a dedicated slot that the rolling VRAM readback ring can never evict during long post-quest countdowns.
     bool pinned_killcam = false;
-    const std::uint32_t pin_w = use_clean ? killcam_clean_.width : (480u * static_cast<std::uint32_t>(scale_));
-    const std::uint32_t pin_h = use_clean ? killcam_clean_.height : (272u * static_cast<std::uint32_t>(scale_));
-    if (is_shown_target(from.address) && fx == 0u && fy == 0u && (width >= 480u || height >= 256u) &&
-        pin_w <= src_img.width && pin_h <= src_img.height) {
+    // The clean snapshot is already at the killcam scale; a guest target is scaled down to it.
+    const std::uint32_t src_scale = use_clean ? killcam_clean_.width / 480u : static_cast<std::uint32_t>(scale_);
+    const std::uint32_t pin_w = 480u * killcam_scale();
+    const std::uint32_t pin_h = 272u * killcam_scale();
+    if (killcam_wanted() && is_shown_target(from.address) && fx == 0u && fy == 0u && (width >= 480u || height >= 256u) &&
+        480u * src_scale <= src_img.width && 272u * src_scale <= src_img.height) {
         auto &ks = killcam_pinned_;
         if (ks.image.image == VK_NULL_HANDLE || ks.image.width != pin_w || ks.image.height != pin_h) {
             retire_image(ks.image);
@@ -2264,12 +2269,13 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
             transition_resource(ks.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            VkImageCopy cp{};
-            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            cp.extent = {pin_w, pin_h, 1};
-            vkCmdCopyImage(recording_cmd(), src_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           ks.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+            VkImageBlit pin{};
+            pin.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            pin.srcOffsets[1] = {static_cast<std::int32_t>(480u * src_scale), static_cast<std::int32_t>(272u * src_scale), 1};
+            pin.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            pin.dstOffsets[1] = {static_cast<std::int32_t>(pin_w), static_cast<std::int32_t>(pin_h), 1};
+            vkCmdBlitImage(recording_cmd(), src_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ks.image.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &pin, VK_FILTER_LINEAR);
             transition_resource(ks.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             killcam_ram_stride_ = dst_stride >= 480u ? dst_stride : 512u;
@@ -2287,8 +2293,9 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[0] = {static_cast<std::int32_t>(fx) * scale_, static_cast<std::int32_t>(fy) * scale_, 0};
-    blit.srcOffsets[1] = {static_cast<std::int32_t>(fx + width) * scale_, static_cast<std::int32_t>(fy + height) * scale_, 1};
+    const auto ss = static_cast<std::int32_t>(src_scale);
+    blit.srcOffsets[0] = {static_cast<std::int32_t>(fx) * ss, static_cast<std::int32_t>(fy) * ss, 0};
+    blit.srcOffsets[1] = {static_cast<std::int32_t>(fx + width) * ss, static_cast<std::int32_t>(fy + height) * ss, 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[0] = {0, 0, 0};
     blit.dstOffsets[1] = {static_cast<std::int32_t>(width), static_cast<std::int32_t>(height), 1};
@@ -2775,21 +2782,25 @@ void VkBackend::apply_live_scale() {
         retire_image(copy_tex_);
         for (auto *image : guest_scratch_.images()) retire_image(*image);
         for (auto *image : native_scratch_.images()) retire_image(*image);
-        retire_image(killcam_clean_);
-        retire_image(killcam_staging_);
-        retire_image(killcam_pinned_.image);
-        killcam_pinned_.valid = false;
-        killcam_pinned_.thumb.clear();
-        for (auto &ks : killcam_slots_) {
-            retire_image(ks.image);
-            ks.valid = false;
-            ks.thumb.clear();
-        }
+        release_killcam();
         lighting_.reset_exposure();
         if (native_lighting_) native_lighting_->reset_display_history();
-        killcam_clean_valid_ = false;
-        killcam_clean_target_ = UINT32_MAX;
     }
+}
+
+void VkBackend::release_killcam() {
+    retire_image(killcam_clean_);
+    retire_image(killcam_staging_);
+    retire_image(killcam_pinned_.image);
+    killcam_pinned_.valid = false;
+    killcam_pinned_.thumb.clear();
+    for (auto &ks : killcam_slots_) {
+        retire_image(ks.image);
+        ks.valid = false;
+        ks.thumb.clear();
+    }
+    killcam_clean_valid_ = false;
+    killcam_clean_target_ = UINT32_MAX;
 }
 
 void VkBackend::apply_live_fps() {
@@ -2842,6 +2853,13 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
 
     // Publish quest HUD detection for Better Sharpness, Gathering Assistance, and Hunting Horn Songs.
     live_->quest_hud.store(quest_hud_this_flip_, std::memory_order_relaxed);
+    if (quest_hud_this_flip_) {
+        killcam_quest_frame_ = frame_number_;
+    } else if (killcam_quest_frame_ != 0u && !killcam_wanted()) {
+        release_killcam();
+        killcam_quest_frame_ = 0u;
+        if (pace_trace_) std::fprintf(stderr, "[vk][killcam] released frame=%llu\n", static_cast<unsigned long long>(frame_number_));
+    }
     quest_hud_this_flip_ = false;
     hud_layer_ = gpu::DrawInfo::kNoLayer;
     const float wide = live_->wide_aspect.load(std::memory_order_relaxed);

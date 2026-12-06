@@ -1058,6 +1058,19 @@ private:
     std::uint32_t killcam_ram_bpp_ = 4;
     std::uint32_t killcam_ram_stride_ = 512;
     std::uint64_t killcam_ram_verified_frame_ = 0;
+    // The killcam images exist only around quests: from a quest HUD until a minute of guest frames after the last
+    // one. The post-quest countdown shows the HUD; the slow-motion kill replay, a few seconds long, may not.
+    static constexpr std::uint64_t kKillcamQuestGraceFrames = 30u * 60u;
+    std::uint64_t killcam_quest_frame_ = 0; // frame_number_ of the latest quest HUD; 0 = none since the release
+    [[nodiscard]] bool killcam_wanted() const noexcept {
+        return killcam_quest_frame_ != 0u && frame_number_ - killcam_quest_frame_ <= kKillcamQuestGraceFrames;
+    }
+    // Captured at half the internal scale (at least the PSP's own): a quarter of the memory for a picture the game
+    // shows small, at the cost of some sharpness.
+    [[nodiscard]] std::uint32_t killcam_scale() const noexcept {
+        return std::max(1u, static_cast<std::uint32_t>(scale_) / 2u);
+    }
+    void release_killcam();
     bool frame_had_3d_ = false;
     bool captured_clean_3d_ = false;
     bool lit_3d_this_frame_ = false;
