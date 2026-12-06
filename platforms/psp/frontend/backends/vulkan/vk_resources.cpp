@@ -245,6 +245,17 @@ void print_memory_by_name(const Context &ctx) {
     }
     VmaTotalStatistics stats{};
     vmaCalculateStatistics(ctx.allocator, &stats);
+    // Unused block space shows per memory type: device-local slack and host-visible slack have different causes.
+    const VkPhysicalDeviceMemoryProperties *props = nullptr;
+    vmaGetMemoryProperties(ctx.allocator, &props);
+    for (std::uint32_t type = 0; type < props->memoryTypeCount; ++type) {
+        const VmaStatistics &s = stats.memoryType[type].statistics;
+        if (s.blockCount == 0) continue;
+        std::fprintf(stderr, "[vk][memory] type=%u flags=0x%x allocations=%u allocated_mb=%.1f blocks=%u blocks_mb=%.1f\n",
+                     type, props->memoryTypes[type].propertyFlags, s.allocationCount,
+                     static_cast<double>(s.allocationBytes) / (1024.0 * 1024.0), s.blockCount,
+                     static_cast<double>(s.blockBytes) / (1024.0 * 1024.0));
+    }
     std::fprintf(stderr, "[vk][memory] total allocated_mb=%.1f blocks_mb=%.1f blocks=%u\n",
                  static_cast<double>(stats.total.statistics.allocationBytes) / (1024.0 * 1024.0),
                  static_cast<double>(stats.total.statistics.blockBytes) / (1024.0 * 1024.0),
