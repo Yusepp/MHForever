@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+// Quarter-res scene color for ssgi_bounce.comp: one filtered tap at the centre of each 4x4 block (the 2x2 there), the
+// same weighting as a bilinear tap of the full-res picture. SSGI's scattered taps then hit this small image instead of
+// the full one, whose cache misses were most of the bounce pass's cost.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_textures[];
+layout(set = 0, binding = 1) uniform sampler u_samplers[];
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D u_source_out;
+
+struct LightingParams {
+    vec4 proj_info;
+    vec4 vz_and_size;
+    vec4 sun_dir_view;
+    vec4 sun_screen;
+    vec4 shadow_tint;
+    vec4 fog_color;
+    vec4 scatter_color;
+    vec4 bloom_rim;
+    vec4 world_up_view;
+    vec4 ground_bounce;
+    vec4 spec_contact;
+    uvec4 tex_slots;    // x = color_slot
+    uvec4 aux_slots;    // y = linear_sampler, z = out_w, w = out_h
+    uvec4 ext_slots;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
+    LightingParams p;
+};
+
+layout(push_constant) uniform LightingPush {
+    LightingParamsBuf buf;
+} pc;
+
+void main() {
+    LightingParams p = pc.buf.p;
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(p.aux_slots.z) || gid.y >= int(p.aux_slots.w)) return;
+    vec2 uv = (vec2(gid) + 0.5) / vec2(p.aux_slots.zw);
+    vec3 c = textureLod(sampler2D(u_textures[p.tex_slots.x], u_samplers[p.aux_slots.y]), uv, 0.0).rgb;
+    imageStore(u_source_out, gid, vec4(c, 1.0));
+}
