@@ -3,7 +3,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 
-// Quarter-resolution selective emissive bloom extract + 13-tap Kawase blur.
+// Quarter-resolution selective emissive bloom extract (a Karis-weighted 4x4 box per texel; glow_blur.comp spreads it).
 // Only high-luminance emissives (campfires, fireballs, lightning, magma, snow highlights) glow.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -69,39 +69,22 @@ void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= int(p.aux_slots.z) || gid.y >= int(p.aux_slots.w)) return;
 
-    vec2 uv = (vec2(gid) + 0.5) / vec2(p.aux_slots.zw);
-    vec2 tx = 2.0 / p.vz_and_size.zw;
+    // The thread's own 4x4 block of the full-res picture, read once: 4 bilinear taps at the centres of its 2x2
+    // quads, Karis-weighted against single bright pixels (torches, embers, sparks). The read of the full-res HDR
+    // picture is this pass's whole cost, and a wider pattern read it about 2.5 times over; the blur after this
+    // pass gives the spread.
+    vec2 px = 1.0 / p.vz_and_size.zw;
+    vec2 o = vec2(gid * 4) * px;
     float th = p.bloom_rim.x;
-
-    // 13-tap Karis-averaged downsample (anti-flicker on small torches, embers, and hit sparks).
-    vec3 c0 = soft_threshold(sample_scene(p, uv), th);
-    vec3 c1 = soft_threshold(sample_scene(p, uv + vec2(-tx.x, -tx.y)), th);
-    vec3 c2 = soft_threshold(sample_scene(p, uv + vec2( tx.x, -tx.y)), th);
-    vec3 c3 = soft_threshold(sample_scene(p, uv + vec2(-tx.x,  tx.y)), th);
-    vec3 c4 = soft_threshold(sample_scene(p, uv + vec2( tx.x,  tx.y)), th);
-
-    vec3 e1 = soft_threshold(sample_scene(p, uv + vec2(-2.0 * tx.x, 0.0)), th);
-    vec3 e2 = soft_threshold(sample_scene(p, uv + vec2( 2.0 * tx.x, 0.0)), th);
-    vec3 e3 = soft_threshold(sample_scene(p, uv + vec2(0.0, -2.0 * tx.y)), th);
-    vec3 e4 = soft_threshold(sample_scene(p, uv + vec2(0.0,  2.0 * tx.y)), th);
-
-    vec3 d1 = soft_threshold(sample_scene(p, uv + vec2(-2.0 * tx.x, -2.0 * tx.y)), th);
-    vec3 d2 = soft_threshold(sample_scene(p, uv + vec2( 2.0 * tx.x, -2.0 * tx.y)), th);
-    vec3 d3 = soft_threshold(sample_scene(p, uv + vec2(-2.0 * tx.x,  2.0 * tx.y)), th);
-    vec3 d4 = soft_threshold(sample_scene(p, uv + vec2( 2.0 * tx.x,  2.0 * tx.y)), th);
-
-    vec3 g0 = (c1 + c2 + c3 + c4) * 0.25;
-    vec3 g1 = (d1 + e3 + e1 + c0) * 0.25;
-    vec3 g2 = (e3 + d2 + c0 + e2) * 0.25;
-    vec3 g3 = (e1 + c0 + d3 + e4) * 0.25;
-    vec3 g4 = (c0 + e2 + e4 + d4) * 0.25;
-
-    float w0 = karis_weight(g0) * 0.50;
-    float w1 = karis_weight(g1) * 0.125;
-    float w2 = karis_weight(g2) * 0.125;
-    float w3 = karis_weight(g3) * 0.125;
-    float w4 = karis_weight(g4) * 0.125;
-    vec3 sum = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-4);
+    vec3 q0 = soft_threshold(sample_scene(p, o + vec2(1.0, 1.0) * px), th);
+    vec3 q1 = soft_threshold(sample_scene(p, o + vec2(3.0, 1.0) * px), th);
+    vec3 q2 = soft_threshold(sample_scene(p, o + vec2(1.0, 3.0) * px), th);
+    vec3 q3 = soft_threshold(sample_scene(p, o + vec2(3.0, 3.0) * px), th);
+    float w0 = karis_weight(q0);
+    float w1 = karis_weight(q1);
+    float w2 = karis_weight(q2);
+    float w3 = karis_weight(q3);
+    vec3 sum = (q0 * w0 + q1 * w1 + q2 * w2 + q3 * w3) / max(w0 + w1 + w2 + w3, 1e-4);
 
     imageStore(u_bloom_out, gid, vec4(sum, 1.0));
 }

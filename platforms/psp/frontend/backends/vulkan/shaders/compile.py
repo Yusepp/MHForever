@@ -39,6 +39,8 @@ SHADERS = [
     ("kFluidProjectCompSpv", "fluid_project.comp"),
     ("kBloomExtractCompSpv", "bloom_extract.comp"),
     ("kSsgiBounceCompSpv", "ssgi_bounce.comp"),
+    ("kSsgiSourceCompSpv", "ssgi_source.comp"),
+    ("kGroundMistCompSpv", "ground_mist.comp"),
     ("kGlowBlurCompSpv", "glow_blur.comp"),
     ("kLightingCompositeCompSpv", "lighting_composite.comp"),
     ("kExposureCompSpv", "exposure.comp"),

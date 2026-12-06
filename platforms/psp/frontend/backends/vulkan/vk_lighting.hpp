@@ -79,7 +79,7 @@ struct alignas(16) LightingComputeParams {
     float mist_tint[4]{};           // rgb = multiplicative mist tint, w = mist_enabled (1.0 or 0.0)
     float ground_hf_info[4]{};      // x = hf_origin_x, y = hf_origin_z, z = hf_cell_size, w = hf_grid_n (64.0 or 0.0)
     float snow_grid_info[4]{};      // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
-    float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, yzw unused
+    float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot
 };
 static_assert(sizeof(LightingComputeParams) == 512);
 
@@ -216,7 +216,8 @@ public:
     [[nodiscard]] bool ready() const noexcept {
         return gtao_pipe_ != VK_NULL_HANDLE && gtao_denoise_pipe_ != VK_NULL_HANDLE &&
                vol_pipe_ != VK_NULL_HANDLE && bloom_pipe_ != VK_NULL_HANDLE &&
-               ssgi_pipe_ != VK_NULL_HANDLE && glow_blur_pipe_ != VK_NULL_HANDLE &&
+               ssgi_pipe_ != VK_NULL_HANDLE && ssgi_source_pipe_ != VK_NULL_HANDLE && mist_pipe_ != VK_NULL_HANDLE &&
+               glow_blur_pipe_ != VK_NULL_HANDLE &&
                comp_pipe_ != VK_NULL_HANDLE &&
                comp_inplace_pipe_ != VK_NULL_HANDLE && exposure_pipe_ != VK_NULL_HANDLE &&
                fxaa_pipe_ != VK_NULL_HANDLE && smaa_edges_pipe_ != VK_NULL_HANDLE &&
@@ -290,8 +291,9 @@ public:
     }
 
     // Number of LightingComputeParams structs needed per dispatch
-    // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire).
-    static constexpr std::size_t kParamSlotsPerDispatch = 22;
+    // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire
+    // + 1 SSGI source).
+    static constexpr std::size_t kParamSlotsPerDispatch = 23;
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
@@ -327,6 +329,8 @@ private:
     VkDescriptorSet bloom_blur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_blur_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet ssgi_source_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet mist_set_ = VK_NULL_HANDLE;
     VkDescriptorSet lit_tmp_set_ = VK_NULL_HANDLE;
     VkDescriptorSet exposure_set_ = VK_NULL_HANDLE;
     VkDescriptorSet smaa_edges_set_ = VK_NULL_HANDLE;
@@ -349,6 +353,8 @@ private:
     VkPipeline vol_pipe_ = VK_NULL_HANDLE;
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
+    VkPipeline ssgi_source_pipe_ = VK_NULL_HANDLE;
+    VkPipeline mist_pipe_ = VK_NULL_HANDLE; // composite layout
     VkPipeline glow_blur_pipe_ = VK_NULL_HANDLE;
     VkPipeline comp_pipe_ = VK_NULL_HANDLE;
     VkPipeline comp_inplace_pipe_ = VK_NULL_HANDLE;
@@ -383,6 +389,8 @@ private:
     Image bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
     Image ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
     Image ssgi_blur_tex_;  // quarter-res RGBA16F (Kawase-smoothed indirect bounce.rgb)
+    Image ssgi_source_tex_; // quarter-res RGBA16F (scene color.rgb, linear eye depth.a: what the bounce taps read)
+    Image mist_tex_;       // half-res RGBA16F (ground mist scatter.rgb, transmittance.a; the composite upsamples it)
     Image lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
     Image exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
     Image noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)

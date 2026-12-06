@@ -19,8 +19,8 @@ namespace mhf::overlay {
 enum class PerfLevel {
     single,  // FPS Single Value
     details, // FPS Details: the upscaler, frame generation, frame rates and the frame time
-    summary, // FPS Details, CPU & GPU Utilization
-    full,    // FPS, CPU, GPU & RAM Full Details
+    summary, // FPS Details, CPU & GPU Utilization, and the battery on a laptop or handheld
+    full,    // FPS, CPU, GPU & RAM Full Details: temperatures, power, clocks, memory, the battery's draw
 };
 
 struct PerfStyle {

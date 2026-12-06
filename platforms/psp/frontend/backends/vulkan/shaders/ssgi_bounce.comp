@@ -27,7 +27,7 @@ struct LightingParams {
     vec4 world_up_view; // xyz = world-up in view space, w = ssgi_strength
     vec4 ground_bounce;
     vec4 spec_contact;
-    uvec4 tex_slots;    // x = color_slot, y = depth_slot, z = gtao_slot, w = vol_slot
+    uvec4 tex_slots;    // x = ssgi_source.comp's quarter-res color + depth, y = depth_slot, z = gtao_slot, w = vol_slot
     uvec4 aux_slots;    // x = bloom_slot, y = linear_sampler, z = out_w, w = out_h
     uvec4 ext_slots;    // x = ssgi_slot, y = gtao_raw_slot, z = biome_id, w = flags
 };
@@ -65,7 +65,7 @@ void main() {
     ivec2 ip = clamp(gid * 4 + ivec2(2), ivec2(0), full_max);
     uint dslot = p.tex_slots.y;
     uint cslot = p.tex_slots.x;
-    uint lsamp = p.aux_slots.y;
+    ivec2 quarter_max = ivec2(p.aux_slots.zw) - ivec2(1);
 
     float d0 = texelFetch(u_textures[dslot], ip, 0).r;
     if (d0 >= 0.99992 || d0 <= 0.00001) {
@@ -89,18 +89,17 @@ void main() {
         float ang = base_ang + float(i) * 0.78539816; // 45 deg
         float rad = max_rad * (0.28 + 0.72 * (float(i & 3) + 0.5) * 0.25);
         vec2 suv = clamp(uv0 + vec2(cos(ang), sin(ang) * 1.77) * rad, vec2(0.002), vec2(0.998));
-        ivec2 sip = clamp(ivec2(suv * p.vz_and_size.zw), ivec2(0), full_max);
-        float sd = texelFetch(u_textures[dslot], sip, 0).r;
-        if (sd >= 0.99992 || sd <= 0.00001) continue;
+        // The 4x4 block's colour and depth (ssgi_source.comp), from one small image.
+        vec4 src = texelFetch(u_textures[cslot], clamp(ivec2(suv * vec2(p.aux_slots.zw)), ivec2(0), quarter_max), 0);
+        if (src.a < 0.0) continue;
 
-        float zs = linear_eye_z(p, sd);
+        float zs = src.a;
         // Only bounce light between surfaces that are actually close in 3D space (prevents sky/distant bleed).
         float z_diff = abs(zs - z0) / max(z0, 4.0);
         float depth_w = exp(-z_diff * 4.2);
         if (depth_w < 0.03) continue;
 
-        vec3 sc = texture(sampler2D(u_textures[cslot],
-                                    u_samplers[lsamp]), suv).rgb;
+        vec3 sc = src.rgb;
         float luma = dot(sc, vec3(0.2126, 0.7152, 0.0722));
         // Strongly favor saturated emissive sources (fireplaces, torches, lava, fireballs, lightning)
         // while keeping matte white snow clean.

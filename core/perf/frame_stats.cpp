@@ -21,8 +21,8 @@ void FrameStats::push_interval(std::deque<Interval> &series, std::int64_t &last_
 }
 
 void FrameStats::add(FrameEvent event) {
-    if (event.kind == FrameKind::Real) push_interval(real_, last_real_, event.ns);
-    else last_generated_ = event.ns;
+    if (event.kind != FrameKind::Generated) push_interval(real_, last_real_, event.ns);
+    if (event.kind != FrameKind::Real) last_generated_ = event.ns;
     push_interval(presented_, last_presented_, event.ns);
     drop_before(real_, event.ns - kHistoryNs);
     drop_before(presented_, event.ns - kSecondNs);

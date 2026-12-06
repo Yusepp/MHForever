@@ -9,6 +9,10 @@
 //   Adapter Memory" counters and D3DKMT adapter performance data, of the adapter with the given LUID.
 // - The CPU temperature. Linux: k10temp, coretemp, zenpower. Windows: only through a kernel driver, so only when the
 //   player opted in and MHForever's sensor service is installed (perf/cpu_sensor.hpp).
+// - CPU and GPU power (Linux): an AMD APU's CPU cores and graphics from amdgpu's gpu_metrics, a discrete AMD GPU's
+//   board power, zenpower's core power. None on Windows, which reports it to no unprivileged program.
+// - The system battery, which only laptops and handhelds have: charge, charging, power drawn and time left. Linux:
+//   /sys/class/power_supply (device batteries, a mouse's or a pad's, are not it); Windows: GetSystemPowerStatus.
 
 #include <cstdint>
 #include <memory>
@@ -23,6 +27,16 @@ struct SystemReadings {
     std::optional<std::uint64_t> ram_used, ram_total;
     std::optional<double> gpu_percent, gpu_celsius;
     std::optional<std::uint64_t> vram_used, vram_total;
+    std::optional<double> cpu_watts, gpu_watts;
+
+    struct Battery {
+        double percent = 0.0;
+        bool plugged = false;            // on the charger (charging, full, or held at a charge limit)
+        bool charging = false;
+        std::optional<double> watts;     // drawn from the battery, or put into it while charging
+        std::optional<double> minutes;   // to empty on battery, to full while charging
+    };
+    std::optional<Battery> battery; // none: a desktop
 };
 
 class Sensors {
