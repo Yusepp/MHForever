@@ -39,8 +39,14 @@ constexpr std::uint32_t kOpenExclusive = 0x0800u;
 constexpr int kFirstFd = 3;
 constexpr int kMaxFds = 64;
 
+struct CloseFile {
+    void operator()(std::FILE *f) const noexcept { std::fclose(f); }
+};
+using HostFile = std::unique_ptr<std::FILE, CloseFile>;
+
+// The fd table owns each entry; erasing it closes the host file.
 struct OpenFile {
-    std::FILE *file{};       // host file, or null for a file inside the disc image
+    HostFile file;           // host file, or null for a file inside the disc image
     std::string psp_path;
     std::int64_t async_result{};
     bool async_pending{};
@@ -188,15 +194,12 @@ std::uint32_t do_open(Runtime &rt, const std::string &path, std::uint32_t flags)
         else if ((flags & kOpenTruncate) != 0 || !exists) mode = (flags & kOpenRead) != 0 ? "w+b" : "wb";
         else mode = "r+b";
     }
-    std::FILE *f = std::fopen(host->string().c_str(), mode);
+    HostFile f(std::fopen(host->string().c_str(), mode));
     if (f == nullptr) return error::kIoFileNotFound;
     auto &s = state(rt);
     const int fd = allocate_fd(s);
-    if (fd < 0) {
-        std::fclose(f);
-        return error::kIoTooManyOpen;
-    }
-    s.files[fd] = OpenFile{f, path, 0, false};
+    if (fd < 0) return error::kIoTooManyOpen;
+    s.files[fd] = OpenFile{std::move(f), path, 0, false};
     return static_cast<std::uint32_t>(fd);
 }
 
@@ -236,13 +239,13 @@ std::int64_t do_read(Runtime &rt, int fd, std::uint32_t address, std::uint32_t s
         return n;
     }
     if (std::uint8_t *dst = rt.memory().raw_pointer(address, size)) {
-        return static_cast<std::int64_t>(std::fread(dst, 1, size, f->file));
+        return static_cast<std::int64_t>(std::fread(dst, 1, size, f->file.get()));
     }
     std::vector<std::uint8_t> buffer(std::min(size, kIoChunk));
     std::uint32_t total = 0;
     while (total < size) {
         const std::uint32_t want = std::min<std::uint32_t>(kIoChunk, size - total);
-        const std::size_t n = std::fread(buffer.data(), 1, want, f->file);
+        const std::size_t n = std::fread(buffer.data(), 1, want, f->file.get());
         if (n == 0) break;
         rt.memory().copy_in(address + total, std::span(buffer.data(), n));
         total += static_cast<std::uint32_t>(n);
@@ -260,7 +263,7 @@ std::int64_t do_write(Runtime &rt, int fd, std::uint32_t address, std::uint32_t 
         f = file(rt, fd);
         if (f == nullptr) return static_cast<std::int32_t>(error::kIoBadFile);
         if (f->file == nullptr) return static_cast<std::int32_t>(0x8001001Eu);
-        out = f->file;
+        out = f->file.get();
     }
     if (size == 0) return 0;
     if (!rt.memory().contains(address, size)) {
@@ -296,11 +299,11 @@ std::int64_t do_seek(Runtime &rt, int fd, std::int64_t offset, int whence) {
     }
     const int origin = whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : SEEK_END;
 #if defined(_WIN32)
-    if (_fseeki64(f->file, offset, origin) != 0) return static_cast<std::int32_t>(error::kIoInvalidArgument);
-    return _ftelli64(f->file);
+    if (_fseeki64(f->file.get(), offset, origin) != 0) return static_cast<std::int32_t>(error::kIoInvalidArgument);
+    return _ftelli64(f->file.get());
 #else
-    if (fseeko(f->file, offset, origin) != 0) return static_cast<std::int32_t>(error::kIoInvalidArgument);
-    return ftello(f->file);
+    if (fseeko(f->file.get(), offset, origin) != 0) return static_cast<std::int32_t>(error::kIoInvalidArgument);
+    return ftello(f->file.get());
 #endif
 }
 
@@ -362,7 +365,6 @@ void IoClose(Runtime &rt, Context &ctx) {
         ret(ctx, error::kIoBadFile);
         return;
     }
-    if (it->second.file != nullptr) std::fclose(it->second.file);
     s.files.erase(it);
     ret(ctx, 0);
 }
@@ -374,7 +376,7 @@ void IoCloseAsync(Runtime &rt, Context &ctx) {
         ret(ctx, error::kIoBadFile);
         return;
     }
-    if (f->file != nullptr) std::fflush(f->file);
+    if (f->file != nullptr) std::fflush(f->file.get());
     f->async_result = 0;
     f->async_pending = true;
     f->psp_path = "\x01close";
@@ -459,10 +461,7 @@ void finish_async(Runtime &rt, Context &ctx, bool poll) {
     rt.memory().store32(out, static_cast<std::uint32_t>(f->async_result));
     rt.memory().store32(out + 4, static_cast<std::uint32_t>(static_cast<std::uint64_t>(f->async_result) >> 32u));
     f->async_pending = false;
-    if (f->psp_path == "\x01close") {
-        if (f->file != nullptr) std::fclose(f->file);
-        state(rt).files.erase(fd);
-    }
+    if (f->psp_path == "\x01close") state(rt).files.erase(fd);
     ret(ctx, 0);
 }
 
@@ -759,10 +758,7 @@ std::string working_directory(Runtime &rt) { return state(rt).cwd; }
 void io_release(Runtime &rt) {
     const auto it = g_states.find(&rt);
     if (it == g_states.end()) return;
-    for (auto &[fd, f] : it->second.files) {
-        if (f.file != nullptr) std::fclose(f.file);
-    }
-    g_states.erase(it);
+    g_states.erase(it); // closes the host files
 }
 
 } // namespace mhf::psp::hle
