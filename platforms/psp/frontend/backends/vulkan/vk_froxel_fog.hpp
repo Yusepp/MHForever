@@ -13,6 +13,7 @@
 
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
+#include "vk_resources.hpp"
 #include "semantic_scene.hpp"
 
 #include <cstdint>
@@ -125,19 +126,6 @@ public:
                   float out_ground_info[4], float out_hf_info[4]);
 
 private:
-    struct VolTex {
-        VkImage image = VK_NULL_HANDLE;
-        VmaAllocation alloc = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
-        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        void destroy(const Context &ctx) noexcept;
-    };
-
-    bool create_vol3d(const Context &ctx, VolTex &v, std::uint32_t w, std::uint32_t h, std::uint32_t d,
-                      VkImageUsageFlags usage);
-    bool create_tex2d(const Context &ctx, VolTex &v, std::uint32_t w, std::uint32_t h,
-                      VkFormat fmt, VkImageUsageFlags usage);
-
     VkSampler sampler3d_ = VK_NULL_HANDLE;
     VkSampler sampler2d_ = VK_NULL_HANDLE;
     VkSampler sampler_nearest_ = VK_NULL_HANDLE;
@@ -170,17 +158,15 @@ private:
     VkPipeline jacobi_pipe_ = VK_NULL_HANDLE;
     VkPipeline project_pipe_ = VK_NULL_HANDLE;
 
-    VolTex scatter_vol_[2]{};
-    VolTex integ_vol_{};
-    VolTex fallback_vol_{};
-    VolTex fluid_state_[2]{}; // 256x256 RGBA16F: RG=vel, B=smoke density, A=|vorticity|
-    VolTex fluid_press_[2]{}; // 256x256 RG16F:   R=pressure, G=divergence
-    VolTex fallback_fluid_{};
-    VolTex heightfield_tex_{}; // 64x64 R32F world-locked terrain collision heightfield
-    VolTex fallback_hf_{};
-    VkBuffer hf_stage_buf_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VmaAllocation hf_stage_alloc_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-    void *hf_stage_mapped_[2]{nullptr, nullptr};
+    Image scatter_vol_[2]{};
+    Image integ_vol_{};
+    Image fallback_vol_{};
+    Image fluid_state_[2]{}; // 256x256 RGBA16F: RG=vel, B=smoke density, A=|vorticity|
+    Image fluid_press_[2]{}; // 256x256 RG16F:   R=pressure, G=divergence
+    Image fallback_fluid_{};
+    Image heightfield_tex_{}; // 64x64 R32F world-locked terrain collision heightfield
+    Image fallback_hf_{};
+    Buffer hf_stage_[2]; // one per frame in flight, so an upload never overwrites a copy still in flight
     std::uint32_t hf_stage_idx_ = 0u;
     std::uint32_t uploaded_hf_rev_ = 0u;
     std::uint16_t uploaded_hf_area_ = 0u;

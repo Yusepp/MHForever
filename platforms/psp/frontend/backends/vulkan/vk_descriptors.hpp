@@ -5,6 +5,7 @@
 //   binding 1: Immutable VkSampler array covering all (linear, mipmap, clamp_s, clamp_t, aniso) combinations
 
 #include "vk_context.hpp"
+#include "vk_resources.hpp"
 
 #include <bitset>
 #include <cstdint>
@@ -42,9 +43,7 @@ private:
     VkDescriptorSet set_ = VK_NULL_HANDLE;
     std::vector<VkSampler> samplers_;
 
-    VkImage fallback_image_ = VK_NULL_HANDLE;
-    VmaAllocation fallback_alloc_ = VK_NULL_HANDLE;
-    VkImageView fallback_view_ = VK_NULL_HANDLE;
+    Image fallback_; // 1x1 white, slot 0
 
     std::uint32_t next_slot_ = 1u; // slot 0 reserved for fallback 1x1 white
     std::vector<std::uint32_t> free_slots_;

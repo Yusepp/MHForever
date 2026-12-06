@@ -157,9 +157,9 @@ struct FrameSlice {
         if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return false;
         for (auto &sem : fg_image_available)
             if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &sem) != VK_SUCCESS) return false;
-        return vertices.create(ctx, kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) &&
-               params.create(ctx, kParamsRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
-               staging.create(ctx, kStagingRingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        return vertices.create(ctx, "frame vertex ring", kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) &&
+               params.create(ctx, "frame params ring", kParamsRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
+               staging.create(ctx, "frame staging ring", kStagingRingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     }
 
     VkResult begin(const vk::Context &ctx) {
@@ -185,7 +185,17 @@ struct FrameSlice {
         for (auto sem : fg_image_available)
             if (sem) vkDestroySemaphore(ctx.device, sem, nullptr);
         if (pool) vkDestroyCommandPool(ctx.device, pool, nullptr);
-        *this = {};
+        // The rings stay in place (slices point at them); everything else returns to its initial value.
+        pool = VK_NULL_HANDLE;
+        cmd = VK_NULL_HANDLE;
+        image_available = VK_NULL_HANDLE;
+        fg_image_available.fill(VK_NULL_HANDLE);
+        timeline_value = 0;
+        placement_output = -1;
+        recording = false;
+        in_render_pass = false;
+        pass_hdr = false;
+        target_addr = UINT32_MAX;
     }
 };
 

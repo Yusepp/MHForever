@@ -101,19 +101,8 @@ bool BindlessDescriptors::init(const Context &ctx) {
     }
 
     // 4. Create 1x1 fallback white image at slot 0, cleared & transitioned to SHADER_READ_ONLY_OPTIMAL.
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ici.extent = {1, 1, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &fallback_image_, &fallback_alloc_, nullptr) != VK_SUCCESS) {
+    if (!fallback_.create(ctx, nullptr, "bindless fallback", 1, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
         shutdown(ctx);
         return false;
     }
@@ -130,14 +119,14 @@ bool BindlessDescriptors::init(const Context &ctx) {
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
             vkBeginCommandBuffer(tmp_cmd, &bi);
-            Context::cmd_transition_image(tmp_cmd, fallback_image_, VK_IMAGE_ASPECT_COLOR_BIT,
+            Context::cmd_transition_image(tmp_cmd, fallback_.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
             VkClearColorValue white{{1.0f, 1.0f, 1.0f, 1.0f}};
             VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            vkCmdClearColorImage(tmp_cmd, fallback_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
-            Context::cmd_transition_image(tmp_cmd, fallback_image_, VK_IMAGE_ASPECT_COLOR_BIT,
+            vkCmdClearColorImage(tmp_cmd, fallback_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
+            Context::cmd_transition_image(tmp_cmd, fallback_.image, VK_IMAGE_ASPECT_COLOR_BIT,
                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -160,30 +149,12 @@ bool BindlessDescriptors::init(const Context &ctx) {
         vkDestroyCommandPool(ctx.device, tmp_pool, nullptr);
     }
 
-    VkImageViewCreateInfo ivci{};
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = fallback_image_;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &fallback_view_) != VK_SUCCESS) {
-        shutdown(ctx);
-        return false;
-    }
-    update_texture(ctx, 0u, fallback_view_);
+    update_texture(ctx, 0u, fallback_.view);
     return true;
 }
 
 void BindlessDescriptors::shutdown(const Context &ctx) {
-    if (fallback_view_ != VK_NULL_HANDLE) {
-        vkDestroyImageView(ctx.device, fallback_view_, nullptr);
-        fallback_view_ = VK_NULL_HANDLE;
-    }
-    if (fallback_image_ != VK_NULL_HANDLE) {
-        vmaDestroyImage(ctx.allocator, fallback_image_, fallback_alloc_);
-        fallback_image_ = VK_NULL_HANDLE;
-        fallback_alloc_ = VK_NULL_HANDLE;
-    }
+    fallback_.destroy_now(ctx, nullptr);
     if (pool_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(ctx.device, pool_, nullptr);
         pool_ = VK_NULL_HANDLE;

@@ -19,7 +19,13 @@ struct MappedRingBuffer {
     std::size_t peak = 0;
     std::uint32_t failures = 0;
 
-    bool create(const Context &ctx, std::size_t bytes, VkBufferUsageFlags usage);
+    MappedRingBuffer() = default;
+    // Slices and RingRefs point at this object, so it never copies or moves.
+    MappedRingBuffer(const MappedRingBuffer &) = delete;
+    MappedRingBuffer &operator=(const MappedRingBuffer &) = delete;
+
+    // `name` labels the allocation in VMA statistics (MHF_TRACE=memory).
+    bool create(const Context &ctx, const char *name, std::size_t bytes, VkBufferUsageFlags usage);
     void destroy(const Context &ctx);
     // Each reset starts a generation: data allocated before it may already be overwritten.
     std::uint64_t generation = 0;

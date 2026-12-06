@@ -47,38 +47,15 @@ void invert_rigid_col(const float v[16], float out[16]) noexcept {
 
 bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, BindlessDescriptors &desc) {
     // 1. 2048x2048 D16_UNORM depth-only shadow map (8 MB VRAM, ultra-fast ROP/cache on iGPU).
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_D16_UNORM;
-    ici.extent = {kMapSize, kMapSize, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &depth_img_, &depth_alloc_, nullptr) != VK_SUCCESS) {
+    if (!depth_.create(ctx, &desc, "sun shadow map", kMapSize, kMapSize, VK_FORMAT_D16_UNORM,
+                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                       VK_IMAGE_ASPECT_DEPTH_BIT)) {
         return false;
     }
-
-    VkImageViewCreateInfo ivci{};
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = depth_img_;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_D16_UNORM;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &depth_view_) != VK_SUCCESS) {
+    if (depth_.bindless_slot == 0u) {
         shutdown(ctx, desc);
         return false;
     }
-    depth_slot_ = desc.allocate_texture(ctx, depth_view_);
-    if (depth_slot_ == 0u) {
-        shutdown(ctx, desc);
-        return false;
-    }
-    depth_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 
     // 2. Depth-only graphics pipeline (push constant = 8-byte BDA to ShadowDrawParams).
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkDeviceAddress)};
@@ -168,20 +145,7 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         vkDestroyPipelineLayout(ctx.device, layout_, nullptr);
         layout_ = VK_NULL_HANDLE;
     }
-    if (depth_slot_ != 0u) {
-        desc.free_texture(depth_slot_, 0u);
-        depth_slot_ = 0u;
-    }
-    if (depth_view_ != VK_NULL_HANDLE) {
-        vkDestroyImageView(ctx.device, depth_view_, nullptr);
-        depth_view_ = VK_NULL_HANDLE;
-    }
-    if (depth_img_ != VK_NULL_HANDLE) {
-        vmaDestroyImage(ctx.allocator, depth_img_, depth_alloc_);
-        depth_img_ = VK_NULL_HANDLE;
-        depth_alloc_ = VK_NULL_HANDLE;
-    }
-    depth_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    depth_.destroy_now(ctx, &desc);
     valid_ = false;
 }
 
@@ -304,17 +268,17 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
 
     // 5. Transition shadow map -> DEPTH_ATTACHMENT_OPTIMAL and clear to 1.0.
     Context::cmd_transition_image(
-        cmd, depth_img_, VK_IMAGE_ASPECT_DEPTH_BIT, depth_layout_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-        depth_layout_ == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+        cmd, depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, depth_.layout, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        depth_.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
                                                    : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        depth_layout_ == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        depth_.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-    depth_layout_ = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    depth_.layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
 
     VkRenderingAttachmentInfo depth_att{};
     depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    depth_att.imageView = depth_view_;
+    depth_att.imageView = depth_.view;
     depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -339,11 +303,11 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
 
     // 6. Transition shadow map -> SHADER_READ_ONLY_OPTIMAL for sampling in lighting_composite.
     Context::cmd_transition_image(
-        cmd, depth_img_, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        cmd, depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    depth_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    depth_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     valid_ = true;
     return true;
 }

@@ -4,7 +4,7 @@
 
 namespace mhf::psp::vk {
 
-bool MappedRingBuffer::create(const Context &ctx, std::size_t bytes, VkBufferUsageFlags usage) {
+bool MappedRingBuffer::create(const Context &ctx, const char *name, std::size_t bytes, VkBufferUsageFlags usage) {
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = bytes;
@@ -21,6 +21,7 @@ bool MappedRingBuffer::create(const Context &ctx, std::size_t bytes, VkBufferUsa
         std::fprintf(stderr, "[vk] vmaCreateBuffer (%zu bytes) failed (%d)\n", bytes, static_cast<int>(r));
         return false;
     }
+    vmaSetAllocationName(ctx.allocator, allocation, name);
     mapped = static_cast<std::uint8_t *>(info.pMappedData);
     capacity = bytes;
     offset = 0;

@@ -319,79 +319,33 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
 }
 
 void VkUpscaler::destroy_mv_image(const Context &ctx) {
-    if (mv_view_ != VK_NULL_HANDLE) {
-        vkDestroyImageView(ctx.device, mv_view_, nullptr);
-        mv_view_ = VK_NULL_HANDLE;
-    }
-    if (mv_image_ != VK_NULL_HANDLE) {
-        vmaDestroyImage(ctx.allocator, mv_image_, mv_alloc_);
-        mv_image_ = VK_NULL_HANDLE;
-        mv_alloc_ = VK_NULL_HANDLE;
-    }
-    if (reactive_view_ != VK_NULL_HANDLE) {
-        vkDestroyImageView(ctx.device, reactive_view_, nullptr);
-        reactive_view_ = VK_NULL_HANDLE;
-    }
-    if (reactive_image_ != VK_NULL_HANDLE) {
-        vmaDestroyImage(ctx.allocator, reactive_image_, reactive_alloc_);
-        reactive_image_ = VK_NULL_HANDLE;
-        reactive_alloc_ = VK_NULL_HANDLE;
-    }
-    mv_w_ = mv_h_ = 0;
+    mv_image_.destroy_now(ctx, nullptr);
+    reactive_image_.destroy_now(ctx, nullptr);
     mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
 bool VkUpscaler::ensure_mv_image(const Context &ctx, std::uint32_t w, std::uint32_t h) {
-    if (mv_image_ != VK_NULL_HANDLE && mv_w_ == w && mv_h_ == h) return true;
-    ctx.wait_idle();
+    if (!mv_image_.empty() && mv_image_.width == w && mv_image_.height == h) return true;
+    // mv_set_ is rewritten in place (resolution change only), so no submitted frame may still use it.
+    if (!mv_image_.empty()) ctx.wait_idle();
     destroy_mv_image(ctx);
-
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R16G16_SFLOAT;
-    ici.extent = {w, h, 1};
-    ici.mipLevels = 1;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &mv_image_, &mv_alloc_, nullptr) != VK_SUCCESS) return false;
-
-    VkImageViewCreateInfo ivci{};
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = mv_image_;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R16G16_SFLOAT;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &mv_view_) != VK_SUCCESS) {
-        destroy_mv_image(ctx);
-        return false;
-    }
-    ici.format = ivci.format = VK_FORMAT_R8_UNORM;
-    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &reactive_image_, &reactive_alloc_, nullptr) != VK_SUCCESS) {
-        destroy_mv_image(ctx);
-        return false;
-    }
-    ivci.image = reactive_image_;
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &reactive_view_) != VK_SUCCESS) {
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!mv_image_.create(ctx, nullptr, "upscaler motion vectors", w, h, VK_FORMAT_R16G16_SFLOAT, usage,
+                          VK_IMAGE_ASPECT_COLOR_BIT) ||
+        !reactive_image_.create(ctx, nullptr, "upscaler reactive mask", w, h, VK_FORMAT_R8_UNORM, usage,
+                                VK_IMAGE_ASPECT_COLOR_BIT)) {
         destroy_mv_image(ctx);
         return false;
     }
 
-    const VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, mv_view_, VK_IMAGE_LAYOUT_GENERAL},
-                                         {VK_NULL_HANDLE, reactive_view_, VK_IMAGE_LAYOUT_GENERAL}};
+    const VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, mv_image_.view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, reactive_image_.view, VK_IMAGE_LAYOUT_GENERAL}};
     const VkWriteDescriptorSet wds[2] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_set_, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[0],
          nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_set_, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[1],
          nullptr, nullptr}};
     vkUpdateDescriptorSets(ctx.device, 2, wds, 0, nullptr);
-    mv_w_ = w;
-    mv_h_ = h;
-    mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }
 
@@ -405,7 +359,7 @@ bool VkUpscaler::dispatch_motion_vectors(VkCommandBuffer cmd, const Context &ctx
 
     std::memcpy(params_cpu_ptr, &params, sizeof(params));
 
-    for (VkImage image : {mv_image_, reactive_image_}) {
+    for (VkImage image : {mv_image_.image, reactive_image_.image}) {
         Context::cmd_transition_image(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
                                       mv_layout_, VK_IMAGE_LAYOUT_GENERAL,
                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
@@ -416,7 +370,7 @@ bool VkUpscaler::dispatch_motion_vectors(VkCommandBuffer cmd, const Context &ctx
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_pipe_layout_, 0, 2, sets, 0, nullptr);
     vkCmdPushConstants(cmd, mv_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress), &params_bda);
     vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
-    for (VkImage image : {mv_image_, reactive_image_}) {
+    for (VkImage image : {mv_image_.image, reactive_image_.image}) {
         Context::cmd_transition_image(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
                                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,

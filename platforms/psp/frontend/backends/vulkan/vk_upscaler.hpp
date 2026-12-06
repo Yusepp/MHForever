@@ -9,6 +9,7 @@
 // degrades gracefully so MHForever falls back cleanly to its native Vulkan renderer + FXAA.
 
 #include "vk_context.hpp"
+#include "vk_resources.hpp"
 
 #include <cstdint>
 #include <string>
@@ -96,8 +97,8 @@ public:
     [[nodiscard]] bool available(UpscalerMode m) const noexcept;
     // bit n set: UpscalerMode n available
     [[nodiscard]] std::uint32_t available_mask() const noexcept;
-    [[nodiscard]] VkImage mv_image() const noexcept { return mv_image_; }
-    [[nodiscard]] VkImage reactive_image() const noexcept { return reactive_image_; }
+    [[nodiscard]] VkImage mv_image() const noexcept { return mv_image_.image; }
+    [[nodiscard]] VkImage reactive_image() const noexcept { return reactive_image_.image; }
     [[nodiscard]] UpscalerMode mode() const noexcept { return mode_; }
     [[nodiscard]] UpscalerQuality quality() const noexcept { return quality_; }
     [[nodiscard]] float sharpness() const noexcept { return sharpness_; }
@@ -151,14 +152,8 @@ private:
     VkPipeline mv_pipe_ = VK_NULL_HANDLE;
     VkDescriptorPool mv_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet mv_set_ = VK_NULL_HANDLE;
-    VkImage mv_image_ = VK_NULL_HANDLE;
-    VmaAllocation mv_alloc_ = VK_NULL_HANDLE;
-    VkImageView mv_view_ = VK_NULL_HANDLE;
-    VkImage reactive_image_ = VK_NULL_HANDLE; // R8_UNORM, same size, written beside the motion vectors
-    VmaAllocation reactive_alloc_ = VK_NULL_HANDLE;
-    VkImageView reactive_view_ = VK_NULL_HANDLE;
-    std::uint32_t mv_w_ = 0;
-    std::uint32_t mv_h_ = 0;
+    Image mv_image_;       // RG16F
+    Image reactive_image_; // R8_UNORM, same size, written beside the motion vectors
     VkImageLayout mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 
     // Dynamically resolved FFX API entry points (C ABI).

@@ -7,6 +7,7 @@
 
 #include "vk_buffers.hpp"
 #include "vk_context.hpp"
+#include "vk_resources.hpp"
 #include "frame_matching.hpp"
 
 #include <cstdint>
@@ -80,9 +81,9 @@ public:
     bool dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDeviceAddress ranges_bda, std::uint32_t range_count,
                               VkDeviceAddress mirror_bda, float target_w, float target_h);
 
-    [[nodiscard]] VkBuffer out_vertex_buffer(int slot) const noexcept { return out_buf_[slot & 1]; }
+    [[nodiscard]] VkBuffer out_vertex_buffer(int slot) const noexcept { return out_buf_[slot & 1].buffer; }
     // Per output vertex object motion (two packed half-float words), written when dispatched with motion.
-    [[nodiscard]] VkDeviceAddress out_motion_address(int slot) const noexcept { return motion_addr_[slot & 1]; }
+    [[nodiscard]] VkDeviceAddress out_motion_address(int slot) const noexcept { return motion_buf_[slot & 1].address; }
     [[nodiscard]] std::uint32_t max_in_vertices() const noexcept { return max_in_vertices_; }
 
 private:
@@ -92,12 +93,9 @@ private:
     VkPipeline pipe_ = VK_NULL_HANDLE;
     VkPipelineLayout plane_layout_ = VK_NULL_HANDLE;
     VkPipeline plane_pipe_ = VK_NULL_HANDLE;
-    VkBuffer out_buf_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VmaAllocation out_alloc_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDeviceAddress out_addr_[kOutSlots]{0, 0};
-    VkBuffer motion_buf_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VmaAllocation motion_alloc_[kOutSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDeviceAddress motion_addr_[kOutSlots]{0, 0};
+    // One per frame in flight, so consecutive subframes never overwrite a stream the GPU still reads.
+    Buffer out_buf_[kOutSlots];
+    Buffer motion_buf_[kOutSlots];
     std::uint32_t max_in_vertices_ = 262144u; // 256K input verts -> 512K output verts (~18.8 MB device-local per slot)
 };
 

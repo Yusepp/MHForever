@@ -7,6 +7,7 @@
 
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
+#include "vk_resources.hpp"
 
 #include <array>
 #include <cstdint>
@@ -45,9 +46,9 @@ public:
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
     [[nodiscard]] bool ready() const noexcept {
-        return pipe_ != VK_NULL_HANDLE && depth_img_ != VK_NULL_HANDLE && depth_slot_ != 0u;
+        return pipe_ != VK_NULL_HANDLE && depth_.image != VK_NULL_HANDLE && depth_.bindless_slot != 0u;
     }
-    [[nodiscard]] std::uint32_t map_slot() const noexcept { return valid_ ? depth_slot_ : 0u; }
+    [[nodiscard]] std::uint32_t map_slot() const noexcept { return valid_ ? depth_.bindless_slot : 0u; }
     [[nodiscard]] bool valid() const noexcept { return valid_; }
     [[nodiscard]] const float *shadow_vp() const noexcept { return shadow_vp_; }
 
@@ -73,11 +74,7 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
 
-    VkImage depth_img_ = VK_NULL_HANDLE;
-    VmaAllocation depth_alloc_ = VK_NULL_HANDLE;
-    VkImageView depth_view_ = VK_NULL_HANDLE;
-    std::uint32_t depth_slot_ = 0u;
-    VkImageLayout depth_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    Image depth_; // 2048x2048 D16 sun shadow map
 
     float shadow_vp_[16]{};
     bool valid_ = false;
