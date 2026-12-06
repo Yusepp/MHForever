@@ -409,7 +409,13 @@ private:
     [[nodiscard]] std::uint64_t guest_slot_signal() const noexcept {
         return frames_[frame_slot_].timeline_value;
     }
+    // A native frame with its own slots and effect resources stays out of the guest's slots: stamped into them, it
+    // made the next guest recording wait (under the render lock) for native frames and their frame generation.
+    [[nodiscard]] bool native_has_own_slots() const noexcept {
+        return recording_native_ && !native_shares_guest_slot();
+    }
     void advance_submission_slots() noexcept {
+        if (native_has_own_slots()) return;
         effect_slot_ = (effect_slot_ + 1) % kFramesInFlight;
         frame_slot_ = (frame_slot_ + 1) % kFramesInFlight;
     }

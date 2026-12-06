@@ -387,9 +387,10 @@ void VkBackend::ensure_recording(std::source_location from) {
 
     f.begin(ctx_);
     f.recording = true;
-    if (recording_native_) {
-        // The previous native frame may still be on the GPU, and the two share their images (targets, history,
-        // frame generation outputs): this frame's work starts after all of it. The GPU only drains at the boundary.
+    {
+        // Native and guest frames no longer wait for each other on the CPU (only for their own slot), and native
+        // frames share their images (targets, history, frame generation outputs): each command buffer starts after
+        // all work before it. The GPU only drains at the boundary.
         const VkMemoryBarrier2 all{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
                                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -2725,7 +2726,7 @@ bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal,
     frame.timeline_value = signal;
     const int placement_output = std::exchange(frame.placement_output, -1);
     if (placement_output >= 0) placement_output_until_[placement_output] = signal;
-    frames_[frame_slot_].timeline_value = signal;
+    if (!native_has_own_slots()) frames_[frame_slot_].timeline_value = signal;
     return true;
 }
 
