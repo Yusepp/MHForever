@@ -63,51 +63,48 @@ bool VkBackend::init() {
     if (const char *stall_env = std::getenv("MHF_TEST_GPU_STALL_MS")) {
         test_gpu_stall_ms_ = std::clamp(std::atoi(stall_env), 0, 2000);
     }
-    // Native render clock: on unless MHF_NATIVE_RENDER=0. Frame generation works on its real frames.
-    if (const char *v = std::getenv("MHF_NATIVE_RENDER")) native_camera_probe_ = v[0] != '0';
+    // The native render clock: real frames between game ticks; frame generation works on them.
     if (init_fg != -2) set_frame_gen_mode(init_fg);
     pacer_.set_fps_limit(target_fps_);
-    if (native_camera_probe_) {
-        native_actor_motion_trace_ = trace_enabled("motion");
-        if (const char *v = std::getenv("MHF_TEST_NATIVE_FPS")) {
-            const int fps = std::atoi(v);
-            if (fps >= 31 && fps <= 240) {
-                native_test_period_ = std::chrono::microseconds(1'000'000 / fps);
-                std::fprintf(stderr, "[vk][native-deadline] control_fps=%d period_us=%lld\n",
-                             fps, static_cast<long long>(native_test_period_.count()));
-            }
+    native_actor_motion_trace_ = trace_enabled("motion");
+    if (const char *v = std::getenv("MHF_TEST_NATIVE_FPS")) {
+        const int fps = std::atoi(v);
+        if (fps >= 31 && fps <= 240) {
+            native_test_period_ = std::chrono::microseconds(1'000'000 / fps);
+            std::fprintf(stderr, "[vk][native-deadline] control_fps=%d period_us=%lld\n",
+                         fps, static_cast<long long>(native_test_period_.count()));
         }
-        if (const char *v = std::getenv("MHF_TEST_PACK_TRIM")) test_pack_trim_pending_ = v[0] == '1';
-        if (const char *v = std::getenv("MHF_TEST_TEXTURE_CACHE_LIMIT")) {
-            const int limit = std::atoi(v);
-            if (limit >= 128 && static_cast<std::size_t>(limit) < kMaxCachedTextures) {
-                game_texture_cache_limit_ = static_cast<std::size_t>(limit);
-                test_texture_trim_pending_ = true;
-                std::fprintf(stderr, "[vk][scene-texture-test] guest_limit=%zu pack_bypassed=1\n",
-                             game_texture_cache_limit_);
-            }
+    }
+    if (const char *v = std::getenv("MHF_TEST_PACK_TRIM")) test_pack_trim_pending_ = v[0] == '1';
+    if (const char *v = std::getenv("MHF_TEST_TEXTURE_CACHE_LIMIT")) {
+        const int limit = std::atoi(v);
+        if (limit >= 128 && static_cast<std::size_t>(limit) < kMaxCachedTextures) {
+            game_texture_cache_limit_ = static_cast<std::size_t>(limit);
+            test_texture_trim_pending_ = true;
+            std::fprintf(stderr, "[vk][scene-texture-test] guest_limit=%zu pack_bypassed=1\n",
+                         game_texture_cache_limit_);
         }
-        native_retain_scene_ = true;
-        if (!native_frame_.init(ctx_)) {
-            native_frame_.destroy(ctx_);
-            std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
-        } else if (active_lighting().ready()) {
-            native_lighting_ = std::make_unique<vk::LightingPipeline>();
-            if (!native_lighting_->init(ctx_, descriptors_.layout(), retirer_, live_, false)) {
-                native_lighting_->shutdown(ctx_, descriptors_);
-                native_lighting_.reset();
-                std::fprintf(stderr, "[vk] native lighting allocation failed, using shared lighting history\n");
-            } else {
-                native_lighting_->set_ssgi_alternate(true);
-            }
+    }
+    native_retain_scene_ = true;
+    if (!native_frame_.init(ctx_)) {
+        native_frame_.destroy(ctx_);
+        std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
+    } else if (active_lighting().ready()) {
+        native_lighting_ = std::make_unique<vk::LightingPipeline>();
+        if (!native_lighting_->init(ctx_, descriptors_.layout(), retirer_, live_, false)) {
+            native_lighting_->shutdown(ctx_, descriptors_);
+            native_lighting_.reset();
+            std::fprintf(stderr, "[vk] native lighting allocation failed, using shared lighting history\n");
+        } else {
+            native_lighting_->set_ssgi_alternate(true);
         }
-        if (native_frame_.cmd) {
-            if (sun_shadows_.ready() && !native_shadows_.sun.init(ctx_, descriptors_.layout(), descriptors_))
-                native_shadows_.sun.shutdown(ctx_, descriptors_);
-            // One native command slice: its previous frame has retired before the next records, so one static BLAS.
-            if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout(), retirer_, 1))
-                native_shadows_.rt.shutdown(ctx_, descriptors_);
-        }
+    }
+    if (native_frame_.cmd) {
+        if (sun_shadows_.ready() && !native_shadows_.sun.init(ctx_, descriptors_.layout(), descriptors_))
+            native_shadows_.sun.shutdown(ctx_, descriptors_);
+        // One native command slice: its previous frame has retired before the next records, so one static BLAS.
+        if (rt_shadows_.ready() && !native_shadows_.rt.init(ctx_, descriptors_.layout(), retirer_, 1))
+            native_shadows_.rt.shutdown(ctx_, descriptors_);
     }
     if (const char *pt = std::getenv("MHF_PACE_TRACE")) {
         pace_trace_ = pt[0] == '1' || pt[0] == '2';
@@ -330,7 +327,7 @@ void VkBackend::trim_game_texture_cache(bool force_test) {
     }
     frame_tex_cache_.clear();
     if (force_test) test_texture_trim_pending_ = false;
-    if (pace_trace_ && native_camera_probe_)
+    if (pace_trace_)
         std::fprintf(stderr, "[vk][scene-texture-trim] scene=%llu evicted=%zu leased=%zu exhausted=%d "
                              "test=%d native_signal=%llu\n",
                      static_cast<unsigned long long>(frame_number_), evict_count, protected_count, exhausted,
@@ -3048,8 +3045,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     }
     apply_live_scale();
     apply_live_fps();
-    native_camera_capture_ = native_camera_probe_ &&
-                             (native_retain_scene_ || pacer_.fps_limit() == 0);
+    native_camera_capture_ = native_retain_scene_ || pacer_.fps_limit() == 0;
 
     if (pace_trace_ && pace_sim_ticks_ >= 30u) {
         const auto pnow = std::chrono::steady_clock::now();

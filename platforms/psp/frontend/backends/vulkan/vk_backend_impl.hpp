@@ -808,7 +808,7 @@ private:
     // Last observed readiness for the pending scene and its required signal.
     mutable std::uint64_t admission_trace_scene_{}, admission_trace_signal_{};
     mutable bool admission_trace_ready_{};
-    bool native_camera_probe_ = true, native_camera_capture_{}, native_retain_scene_{};
+    bool native_camera_capture_{}, native_retain_scene_{};
     bool native_actor_motion_trace_{};
     std::chrono::microseconds native_test_period_{};
     std::chrono::steady_clock::time_point native_test_deadline_{};

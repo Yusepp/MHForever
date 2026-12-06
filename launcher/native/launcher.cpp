@@ -1235,7 +1235,6 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back(language);
     }
     if (s["widescreen"].as_bool()) plan.args.push_back("--widescreen");
-    if (!s["nativeRender"].as_bool(true)) plan.args.push_back("--no-native-render");
     if (s["hudSize"].is_number() && s["hudSize"].as_number() < 100) {
         plan.args.push_back("--hud-size");
         plan.args.push_back(num("hudSize"));

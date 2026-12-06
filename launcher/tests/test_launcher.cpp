@@ -1172,7 +1172,7 @@ int main(int argc, char **argv) {
         const std::string seed(64, 'a');
         std::ofstream(mig_data / "launcher.json")
             << R"({"identitySeed":")" << seed
-            << R"(","pseudonym":"Veteran","savesFolder":"/custom/saves","settings":{"scale":6,"widescreen":true,"keys":{"south":"KeyZ"}}})";
+            << R"(","pseudonym":"Veteran","savesFolder":"/custom/saves","settings":{"scale":6,"widescreen":true,"nativeRender":false,"keys":{"south":"KeyZ"}}})";
         Launcher migrated(dir, mig_data);
         const Json st = migrated.state();
         CHECK(st["pseudonym"].as_string() == "Veteran");
@@ -1180,6 +1180,7 @@ int main(int argc, char **argv) {
         CHECK(st["settings"]["scale"].as_number() == 6);
         CHECK(st["settings"]["widescreen"].as_bool() == true);
         CHECK(st["settings"]["keys"]["south"].as_string() == "KeyZ");
+        CHECK(!st["settings"].has("nativeRender")); // the removed native render switch
         // Newly added defaults are populated without clobbering existing user values.
         CHECK(st["settings"]["checkUpdates"].as_bool() == true);
         CHECK(st["settings"]["itemPouchLoadouts"].is_bool());
@@ -1349,15 +1350,6 @@ int main(int argc, char **argv) {
             CHECK(has(l.plan_launch("mhfu").args, "--widescreen"));
             wide["widescreen"] = false;
             l.set_settings(wide);
-
-            // The native render clock is on by default; turning it off reaches the game as a switch.
-            CHECK(!has(l.plan_launch("mhfu").args, "--no-native-render"));
-            Json native;
-            native["nativeRender"] = false;
-            l.set_settings(native);
-            CHECK(has(l.plan_launch("mhfu").args, "--no-native-render"));
-            native["nativeRender"] = true;
-            l.set_settings(native);
         }
         // Executable preparation: the encrypted executable on the disc must pass the identity gate of the catalog.
         // Without a decryptor in this build the only acceptable outcome is "unavailable", never "another release".

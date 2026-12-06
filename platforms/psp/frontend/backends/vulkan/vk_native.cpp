@@ -182,7 +182,7 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
             native_camera_window_->expires = std::min(native_camera_window_->expires,
                                                       std::max(native_camera_window_->end, now));
         if (reason && pace_trace_) count_pace_fallback(reason);
-        if (reason && native_camera_probe_ && pace_trace_ && guest_flip % 30u == 0u) {
+        if (reason && pace_trace_ && guest_flip % 30u == 0u) {
             std::fprintf(stderr, "[vk][native-camera-check] flip=%llu world_list=%llu skipped=%s\n",
                          static_cast<unsigned long long>(guest_flip),
                          static_cast<unsigned long long>(world_list_flip_), reason);

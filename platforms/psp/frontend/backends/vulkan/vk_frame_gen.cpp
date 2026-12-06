@@ -575,7 +575,7 @@ void VkBackend::set_frame_gen_mode(int mode) {
     reset_frame_gen();
     // x2..x4 present without vsync so they can run past the refresh; Auto fills each refresh exactly, so it presents
     // with FIFO (always supported) and holds the backlog at two.
-    native_fg_ = native_camera_probe_ && mode >= 1 ? std::min(mode, 4) : 0;
+    native_fg_ = mode >= 1 ? std::min(mode, 4) : 0;
     // Off keeps no frame generation memory (about 130 MB at 1080p); the next real frame with it on makes it again.
     if (native_fg_ == 0) release_frame_gen_images();
     // Two bundles in flight (one presenting, one on the GPU) need about 2N - 1 images beyond the usual count; an Auto

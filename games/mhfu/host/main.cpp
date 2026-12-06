@@ -106,15 +106,6 @@ using mhf::psp::Context;
 using mhf::psp::Runtime;
 namespace region = mhf::psp::generated::mhfu_region_data;
 
-// The native render clock draws between game ticks at the GPU's own rate; MHF_NATIVE_RENDER=0 turns it off.
-bool native_render_enabled() {
-    static const bool enabled = [] {
-        const char *value = std::getenv("MHF_NATIVE_RENDER");
-        return !value || value[0] != '0';
-    }();
-    return enabled;
-}
-
 mhf::mhfu::Gathering g_gathering;
 void on_gathering_update(Runtime &rt, Context &ctx) {
     static const bool trace = std::getenv("MHF_PACE_TRACE") != nullptr;
@@ -1808,14 +1799,6 @@ int main(int argc, char **argv) {
         }
         else if (a == "--hud-size" && i + 1 < argc) hud_size = std::clamp(std::stoi(argv[++i]), 50, 100); // enhancement
         else if (a == "--widescreen") widescreen = true; // enhancement, off by default
-        else if (a == "--no-native-render") {
-            // The launcher's switch; the renderer, the GE and this host all read MHF_NATIVE_RENDER.
-#ifdef _WIN32
-            _putenv_s("MHF_NATIVE_RENDER", "0");
-#else
-            setenv("MHF_NATIVE_RENDER", "0", 1);
-#endif
-        }
         else if (a == "--projected-shadows") projected_shadows = true; // enhancement, off by default
         else if (a == "--enhanced-lighting") enhanced_lighting = true;
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;
@@ -2619,7 +2602,7 @@ int main(int argc, char **argv) {
                 if (previous) previous();
             };
             if constexpr (kFucomplete) {
-                if (!software && native_render_enabled() && region::mh_render_camera_ptr) {
+                if (!software && region::mh_render_camera_ptr) {
                     g_render_camera_frontend = &frontend;
                     runtime.register_hook("mh_render_camera_inputs", &capture_render_camera_inputs);
                     runtime.register_hook("mh_render_camera_scene", &publish_render_camera_inputs);
