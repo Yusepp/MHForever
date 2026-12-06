@@ -179,7 +179,8 @@ void main() {
     eye_old[2] = mul_3x4(tr.mv_old, rvs[2].world_pos);
 
     ClipVert cv[3];
-    bool has_pair = (tr.pair_info.z & 1u) != 0u && pc.phase > 0.0;
+    // At phase 0 the pair still gives the motion from the frame before; positions stay at the old vertex.
+    bool has_pair = (tr.pair_info.z & 1u) != 0u && (pc.phase > 0.0 || (has_motion() && pc.motion_dphase > 0.0));
     bool use_deform = false;
     RawGpuVertex nvs[3];
     vec3 eye_new[3];
