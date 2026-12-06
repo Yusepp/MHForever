@@ -582,6 +582,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         image.content_ns = real ? fg_last_sample_ns_ : content_a + static_cast<std::int64_t>(phases[k] * span);
         fg_queue_.push_back(image);
     }
+    hand_timed_presents(); // xN frames go to the present worker now, which times them
     return true;
 }
 

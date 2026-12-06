@@ -734,7 +734,7 @@ bool VkBackend::try_yield_vertex_decode() {
     if (submitted_image_) {
         if (!submitted_image_->queued_to_worker) return false;
         std::lock_guard lock(present_worker_mutex_);
-        if (!present_completion_ || present_completion_->result != VK_SUCCESS) return false;
+        if (present_completions_.empty() || present_completions_.front().result != VK_SUCCESS) return false;
     }
 
     native_ge_yield_due_.reset();

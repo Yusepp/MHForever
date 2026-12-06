@@ -164,6 +164,13 @@ bool VkBackend::init() {
         } catch (const std::system_error &) {
             std::fprintf(stderr, "[vk] presentation worker failed to start, using inline presentation\n");
         }
+        if (present_worker_.joinable()) {
+            try {
+                present_watch_ = std::jthread([this](std::stop_token stop) { present_watch_main(stop); });
+            } catch (const std::system_error &) {
+                std::fprintf(stderr, "[vk] present watch failed to start, the presentation worker times the GPU\n");
+            }
+        }
         try {
             native_render_worker_ = std::jthread([this](std::stop_token stop) { native_render_worker_main(stop); });
         } catch (const std::system_error &) {
@@ -214,6 +221,10 @@ void VkBackend::shutdown() {
         native_render_worker_.join();
     }
     if (test_gpu_release_.joinable()) test_gpu_release_.join();
+    if (present_watch_.joinable()) {
+        present_watch_.request_stop();
+        present_watch_.join();
+    }
     if (present_worker_.joinable()) {
         present_worker_.request_stop();
         present_worker_.join();

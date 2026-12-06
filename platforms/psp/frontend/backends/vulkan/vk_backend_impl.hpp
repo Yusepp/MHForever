@@ -323,6 +323,7 @@ private:
     void present_ready_image(std::chrono::steady_clock::time_point now);
     [[nodiscard]] bool may_queue_native_present_early() const noexcept;
     void present_worker_main(std::stop_token stop);
+    void present_watch_main(std::stop_token stop);
     void gpu_watch_main(std::stop_token stop);
     void wake_native_worker();
     [[nodiscard]] std::uint64_t native_gpu_wait_value() const;
@@ -626,7 +627,7 @@ private:
         NativeFrameTiming native_timing{};   // render start and content time (native frames)
         std::chrono::nanoseconds fg_spacing{-1}; // frame generation: time after the previous present (< 0: none)
         std::int64_t fg_render_start_ns = 0;      // frame generation, a bundle's first image: its real frame's start
-        std::chrono::steady_clock::time_point fg_due{}; // xN: the present worker shows it at this time (fg_timed)
+        std::uint64_t present_id = 0;             // its VK_KHR_present_id, given when handed to a present
         std::int64_t content_ns = 0;                    // frame generation: the content time it shows (traces)
     };
     std::optional<SubmittedImage> submitted_image_;
@@ -637,9 +638,11 @@ private:
         std::uint32_t image;
         std::uint64_t id;
         vk::Swapchain::Timing timing;
-        // Frame generation xN: presented at not_before, once the GPU reached ready_timeline (0: at once).
-        std::chrono::steady_clock::time_point not_before{};
+        // Frame generation xN: presented one spacing after the timed present before it, once the GPU reached
+        // ready_timeline (0: untimed, at once).
+        std::chrono::nanoseconds spacing{};
         std::uint64_t ready_timeline = 0;
+        std::chrono::steady_clock::time_point ready_at{}; // when the GPU reached it (present_watch_main), if watched
     };
     // A completed VK_EXT_present_timing report: when an earlier present reached the display.
     struct ScanoutReport {
@@ -658,7 +661,8 @@ private:
         std::optional<std::uint64_t> refresh_ns{};        // the swapchain's refresh, when its timing changed
     };
     PresentCompletion queue_present(const PresentJob &job);
-    std::chrono::steady_clock::time_point wait_present_time(const PresentJob &job);
+    std::chrono::steady_clock::time_point wait_present_gpu(const PresentJob &job);
+    void hand_timed_presents();
     void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
     std::uint64_t present_timing_counter_ = 0; // present worker: the swapchain timing-properties counter last read
     // Display feedback from present-timing reports (real display stages only): render start -> display latency and
@@ -725,9 +729,13 @@ private:
     }
     mutable std::mutex present_worker_mutex_;
     std::condition_variable_any present_worker_wake_;
-    std::optional<PresentJob> present_job_;
-    std::optional<PresentCompletion> present_completion_;
+    std::deque<PresentJob> present_jobs_;               // in present order
+    std::deque<PresentCompletion> present_completions_; // in the same order, taken by present_ready_image
     std::jthread present_worker_;
+    // xN frames first wait here for the GPU (present_watch_main), then go to present_jobs_.
+    std::condition_variable_any present_watch_wake_;
+    std::deque<PresentJob> present_watch_jobs_;
+    std::jthread present_watch_;
     mutable std::mutex render_access_mutex_;
     std::condition_variable_any native_render_wake_;
     // Wakes the render worker when what it waits for is done (a present returned, the GPU reached a value), rather
