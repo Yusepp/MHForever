@@ -270,7 +270,7 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
     if (source.kind == SampleKind::NativeCamera) {
         if (test_texture_trim_pending_) trim_game_texture_cache(true);
         if (test_pack_trim_pending_ && frame_number_ % 30u == 0u &&
-            pack_streamer_.trim_vram(ctx_, descriptors_, sig + 7u, frame_number_, leased_scene_textures(), true)) {
+            pack_streamer_.trim_vram(ctx_, descriptors_, frame_number_, leased_scene_textures(), true)) {
             pack_cache_.clear();
             frame_tex_cache_.clear();
             test_pack_trim_pending_ = false;

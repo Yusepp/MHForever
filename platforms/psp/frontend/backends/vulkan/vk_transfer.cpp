@@ -7,8 +7,9 @@
 
 namespace mhf::psp::vk {
 
-bool PackStreamer::init(const Context &ctx, const std::string &pack_folder, const std::string &game_id,
-                        const std::string &builtin_folder, bool generate_mips) {
+bool PackStreamer::init(const Context &ctx, Retirer &retirer, const std::string &pack_folder,
+                        const std::string &game_id, const std::string &builtin_folder, bool generate_mips) {
+    retirer_ = &retirer;
     generate_mips_ = generate_mips;
     std::string err;
     if (!pack_folder.empty()) {
@@ -40,24 +41,10 @@ void PackStreamer::touch(std::uint32_t bindless_slot, std::uint64_t frame_num,
     if (const auto it = slot_map_.find(bindless_slot); it != slot_map_.end() && it->second != nullptr) {
         it->second->last_used = frame_num;
         if (pbr_out) {
-            pbr_out->normal_slot = it->second->pbr[0].bindless_slot;
-            pbr_out->rough_metal_slot = it->second->pbr[1].bindless_slot;
-            pbr_out->emissive_slot = it->second->pbr[2].bindless_slot;
+            pbr_out->normal_slot = it->second->pbr[0].image.bindless_slot;
+            pbr_out->rough_metal_slot = it->second->pbr[1].image.bindless_slot;
+            pbr_out->emissive_slot = it->second->pbr[2].image.bindless_slot;
         }
-    }
-}
-
-void PackStreamer::collect_staging(const Context &ctx, std::uint64_t completed_timeline) {
-    while (!retired_staging_.empty() && retired_staging_.front().retire_value <= completed_timeline) {
-        const auto &s = retired_staging_.front();
-        if (s.buffer != VK_NULL_HANDLE) vmaDestroyBuffer(ctx.allocator, s.buffer, s.alloc);
-        retired_staging_.pop_front();
-    }
-    while (!retired_images_.empty() && retired_images_.front().retire_value <= completed_timeline) {
-        const auto &r = retired_images_.front();
-        if (r.view != VK_NULL_HANDLE) vkDestroyImageView(ctx.device, r.view, nullptr);
-        if (r.image != VK_NULL_HANDLE) vmaDestroyImage(ctx.allocator, r.image, r.alloc);
-        retired_images_.pop_front();
     }
 }
 
@@ -65,24 +52,17 @@ void PackStreamer::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     loader_.reset();
     pack_.reset();
     builtin_pack_.reset();
-    collect_staging(ctx, UINT64_MAX);
     slot_map_.clear();
-    for (auto &[id, img] : uploaded_) {
-        if (img.bindless_slot != 0) desc.free_texture(img.bindless_slot, 0);
-        if (img.view != VK_NULL_HANDLE) vkDestroyImageView(ctx.device, img.view, nullptr);
-        if (img.image != VK_NULL_HANDLE) vmaDestroyImage(ctx.allocator, img.image, img.alloc);
-        for (auto &comp : img.pbr) {
-            if (comp.bindless_slot != 0) desc.free_texture(comp.bindless_slot, 0);
-            if (comp.view != VK_NULL_HANDLE) vkDestroyImageView(ctx.device, comp.view, nullptr);
-            if (comp.image != VK_NULL_HANDLE) vmaDestroyImage(ctx.allocator, comp.image, comp.alloc);
-        }
+    for (auto &[id, entry] : uploaded_) {
+        entry.image.destroy_now(ctx, &desc);
+        for (auto &comp : entry.pbr) comp.image.destroy_now(ctx, &desc);
     }
     uploaded_.clear();
     total_vram_bytes_ = 0;
 }
 
 bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &desc, VkCommandBuffer cmd,
-                                      std::uint64_t retire_timeline, const textures::Image &img, PackGpuImage &out) {
+                                      const textures::Image &img, Image &out, std::size_t &vram_bytes) {
     if (cmd == VK_NULL_HANDLE || img.width == 0 || img.height == 0 || img.levels.empty()) return false;
 
     const bool is_bc7 = (img.format == textures::Image::Format::Bc7 && ctx.caps.bc_compression);
@@ -93,64 +73,23 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
         ? (static_cast<std::uint32_t>(std::floor(std::log2(static_cast<double>(std::max(img.width, img.height))))) + 1u)
         : file_mips;
 
-    VkImageCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = vk_fmt;
-    ici.extent = {img.width, img.height, 1};
-    ici.mipLevels = mip_levels;
-    ici.arrayLayers = 1;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                (gen_mips ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
-
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(ctx.allocator, &ici, &vaci, &out.image, &out.alloc, nullptr) != VK_SUCCESS) return false;
-
-    // Create view and allocate bindless slot BEFORE recording anything onto `cmd`, so error paths
-    // can cleanly destroy `out` without leaving dangling references in the active command buffer.
-    VkImageViewCreateInfo ivci{};
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = out.image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = vk_fmt;
-    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mip_levels, 0, 1};
-    if (vkCreateImageView(ctx.device, &ivci, nullptr, &out.view) != VK_SUCCESS) {
-        vmaDestroyImage(ctx.allocator, out.image, out.alloc);
-        out = PackGpuImage{};
-        return false;
-    }
-    out.bindless_slot = desc.allocate_texture(ctx, out.view);
-    if (out.bindless_slot == 0) {
-        vkDestroyImageView(ctx.device, out.view, nullptr);
-        vmaDestroyImage(ctx.allocator, out.image, out.alloc);
-        out = PackGpuImage{};
-        return false;
-    }
-
     std::size_t staging_bytes = 0;
     for (const auto &lvl : img.levels) staging_bytes += lvl.size();
 
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, staging_bytes,
-                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
-    VmaAllocationCreateInfo sb_aci{};
-    sb_aci.usage = VMA_MEMORY_USAGE_AUTO;
-    sb_aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    sb_aci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkBuffer staging = VK_NULL_HANDLE;
-    VmaAllocation staging_alloc = VK_NULL_HANDLE;
-    VmaAllocationInfo sinfo{};
-    if (vmaCreateBuffer(ctx.allocator, &bci, &sb_aci, &staging, &staging_alloc, &sinfo) != VK_SUCCESS) {
-        desc.free_texture(out.bindless_slot, retire_timeline);
-        vkDestroyImageView(ctx.device, out.view, nullptr);
-        vmaDestroyImage(ctx.allocator, out.image, out.alloc);
-        out = PackGpuImage{};
+    // Everything is created before anything is recorded into `cmd`, so a failure here destroys at once.
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                    (gen_mips ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
+    Buffer staging;
+    if (!out.create(ctx, &desc, "texture pack", img.width, img.height, vk_fmt, usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_levels) ||
+        out.bindless_slot == 0 ||
+        !staging.create(ctx, "texture pack staging", staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        upload_memory())) {
+        out.destroy_now(ctx, &desc);
         return false;
     }
 
-    auto *dst = static_cast<std::uint8_t *>(sinfo.pMappedData);
+    auto *dst = static_cast<std::uint8_t *>(staging.mapped);
     std::vector<VkBufferImageCopy> copies;
     copies.reserve(file_mips);
     std::size_t off = 0;
@@ -172,7 +111,7 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
                                   VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                   0, mip_levels);
-    vkCmdCopyBufferToImage(cmd, staging, out.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    vkCmdCopyBufferToImage(cmd, staging.buffer, out.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            static_cast<std::uint32_t>(copies.size()), copies.data());
 
     if (gen_mips) {
@@ -214,17 +153,15 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
                                       0, mip_levels);
     }
 
-    // Retire staging buffer asynchronously once this frame's GPU submission completes.
-    retired_staging_.push_back({staging, staging_alloc, retire_timeline});
-    out.mip_levels = mip_levels;
-    out.vram_bytes = gen_mips ? (static_cast<std::size_t>(img.width) * img.height * 4u * 4u / 3u) : staging_bytes;
+    retirer_->retire(staging, after_recording(ctx));
+    vram_bytes = gen_mips ? (static_cast<std::size_t>(img.width) * img.height * 4u * 4u / 3u) : staging_bytes;
     return true;
 }
 
 void PackStreamer::probe_and_stream_pbr(const Context &ctx, BindlessDescriptors &desc,
                                         const std::string &base_id, const std::filesystem::path &base_file,
                                         const std::function<VkCommandBuffer()> &begin_upload_cmd,
-                                        std::uint64_t retire_timeline, PackGpuImage &entry) {
+                                        PackGpuImage &entry) {
     if (!loader_) return;
     static constexpr const char *kSuffixes[3] = {"_n", "_r", "_e"};
     static constexpr const char *kExts[2] = {".ktx2", ".png"};
@@ -232,7 +169,7 @@ void PackStreamer::probe_and_stream_pbr(const Context &ctx, BindlessDescriptors 
 
     for (int i = 0; i < 3; ++i) {
         PackCompanionGpu &comp = entry.pbr[i];
-        if (comp.bindless_slot != 0) continue;
+        if (comp.image.bindless_slot != 0) continue;
         if (!comp.probed) {
             comp.probed = true;
             if (!base_file.empty()) {
@@ -258,15 +195,8 @@ void PackStreamer::probe_and_stream_pbr(const Context &ctx, BindlessDescriptors 
             if (uploads_this_frame_ >= kMaxUploadsPerFrame) continue;
             ++uploads_this_frame_;
             const VkCommandBuffer cmd = begin_upload_cmd ? begin_upload_cmd() : VK_NULL_HANDLE;
-            PackGpuImage tmp{};
-            if (upload_image_async(ctx, desc, cmd, retire_timeline, *decoded, tmp)) {
-                comp.image = tmp.image;
-                comp.alloc = tmp.alloc;
-                comp.view = tmp.view;
-                comp.bindless_slot = tmp.bindless_slot;
-                comp.vram_bytes = tmp.vram_bytes;
+            if (upload_image_async(ctx, desc, cmd, *decoded, comp.image, comp.vram_bytes))
                 total_vram_bytes_ += comp.vram_bytes;
-            }
             loader_->forget(cid);
         } else if (st == textures::Loader::State::Failed) {
             comp.file_path.clear();
@@ -279,7 +209,6 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
                                             const textures::TextureFacts &facts,
                                             const textures::MemoryReader &reader,
                                             const std::function<VkCommandBuffer()> &begin_upload_cmd,
-                                            std::uint64_t retire_timeline,
                                             std::uint64_t frame_num, bool &has_mips,
                                             textures::Filter &filter_out,
                                             bool &pending_out,
@@ -311,12 +240,12 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
 
     if (auto it = uploaded_.find(id); it != uploaded_.end()) {
         it->second.last_used = frame_num;
-        has_mips = it->second.mip_levels > 1u;
+        has_mips = it->second.image.mip_levels > 1u;
         // Stream optional PBR companion maps (_n, _r, _e) only if any slot still needs probing or upload.
         bool pbr_pending = false;
         for (int ci = 0; ci < 3; ++ci) {
             const auto &c = it->second.pbr[ci];
-            if (c.bindless_slot == 0u && (!c.probed || !c.file_path.empty())) {
+            if (c.image.bindless_slot == 0u && (!c.probed || !c.file_path.empty())) {
                 pbr_pending = true;
                 break;
             }
@@ -324,14 +253,14 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
         if (pbr_pending) {
             const auto base_file = match.entry->levels.empty() ? std::filesystem::path{}
                                                                : chosen->path_of(match.entry->levels.begin()->second);
-            probe_and_stream_pbr(ctx, desc, id, base_file, begin_upload_cmd, retire_timeline, it->second);
+            probe_and_stream_pbr(ctx, desc, id, base_file, begin_upload_cmd, it->second);
         }
         if (pbr_out) {
-            pbr_out->normal_slot = it->second.pbr[0].bindless_slot;
-            pbr_out->rough_metal_slot = it->second.pbr[1].bindless_slot;
-            pbr_out->emissive_slot = it->second.pbr[2].bindless_slot;
+            pbr_out->normal_slot = it->second.pbr[0].image.bindless_slot;
+            pbr_out->rough_metal_slot = it->second.pbr[1].image.bindless_slot;
+            pbr_out->emissive_slot = it->second.pbr[2].image.bindless_slot;
         }
-        return it->second.bindless_slot;
+        return it->second.image.bindless_slot;
     }
 
     std::vector<std::filesystem::path> files;
@@ -351,20 +280,20 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
         ++uploads_this_frame_;
         const VkCommandBuffer cmd = begin_upload_cmd ? begin_upload_cmd() : VK_NULL_HANDLE;
         PackGpuImage gpu_img{};
-        if (upload_image_async(ctx, desc, cmd, retire_timeline, *decoded, gpu_img)) {
+        if (upload_image_async(ctx, desc, cmd, *decoded, gpu_img.image, gpu_img.vram_bytes)) {
             gpu_img.last_used = frame_num;
             total_vram_bytes_ += gpu_img.vram_bytes;
-            has_mips = gpu_img.mip_levels > 1u;
-            const std::uint32_t slot = gpu_img.bindless_slot;
-            auto [it, inserted] = uploaded_.emplace(id, gpu_img);
+            has_mips = gpu_img.image.mip_levels > 1u;
+            const std::uint32_t slot = gpu_img.image.bindless_slot;
+            auto [it, inserted] = uploaded_.emplace(id, std::move(gpu_img));
             if (inserted) {
                 slot_map_[slot] = &it->second;
                 const auto base_file = files.empty() ? std::filesystem::path{} : files.front();
-                probe_and_stream_pbr(ctx, desc, id, base_file, begin_upload_cmd, retire_timeline, it->second);
+                probe_and_stream_pbr(ctx, desc, id, base_file, begin_upload_cmd, it->second);
                 if (pbr_out) {
-                    pbr_out->normal_slot = it->second.pbr[0].bindless_slot;
-                    pbr_out->rough_metal_slot = it->second.pbr[1].bindless_slot;
-                    pbr_out->emissive_slot = it->second.pbr[2].bindless_slot;
+                    pbr_out->normal_slot = it->second.pbr[0].image.bindless_slot;
+                    pbr_out->rough_metal_slot = it->second.pbr[1].image.bindless_slot;
+                    pbr_out->emissive_slot = it->second.pbr[2].image.bindless_slot;
                 }
             }
             loader_->forget(id);
@@ -377,8 +306,7 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
     return 0;
 }
 
-bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std::uint64_t retire_timeline,
-                             std::uint64_t current_frame, const BindlessDescriptors::TextureSlots &leased_slots,
+bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std::uint64_t current_frame, const BindlessDescriptors::TextureSlots &leased_slots,
                              bool force_test) {
     if (uploaded_.empty() || total_vram_bytes_ == 0) return false;
     // The test asks the regular eviction path to free one entry, irrespective of VRAM size.
@@ -404,9 +332,9 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
     for (const auto &[id, img] : uploaded_) {
         const bool recent = img.last_used + 2u >= current_frame;
         if (recent && !force_test) continue;
-        if (leased_slots[img.bindless_slot] ||
+        if (leased_slots[img.image.bindless_slot] ||
             std::ranges::any_of(img.pbr, [&](const auto &companion) {
-                return leased_slots[companion.bindless_slot];
+                return leased_slots[companion.image.bindless_slot];
             })) {
             ++protected_count;
             continue;
@@ -417,24 +345,17 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
     }
     if (force_test && (protected_count == 0 || order.empty())) return false;
     std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    const std::uint64_t retire_after = after_retained_scenes(ctx);
     bool evicted = false;
     for (const auto &[used, id] : order) {
         if (total_vram_bytes_ <= budget) break;
         const auto it = uploaded_.find(id);
         if (it == uploaded_.end()) continue;
-        if (it->second.bindless_slot != 0) {
-            slot_map_.erase(it->second.bindless_slot);
-            desc.free_texture(it->second.bindless_slot, retire_timeline);
-        }
-        if (it->second.image != VK_NULL_HANDLE || it->second.view != VK_NULL_HANDLE) {
-            retired_images_.push_back({it->second.image, it->second.alloc, it->second.view, retire_timeline});
-        }
+        slot_map_.erase(it->second.image.bindless_slot);
+        retirer_->retire(it->second.image, &desc, retire_after);
         total_vram_bytes_ = total_vram_bytes_ > it->second.vram_bytes ? (total_vram_bytes_ - it->second.vram_bytes) : 0;
         for (auto &comp : it->second.pbr) {
-            if (comp.bindless_slot != 0) desc.free_texture(comp.bindless_slot, retire_timeline);
-            if (comp.image != VK_NULL_HANDLE || comp.view != VK_NULL_HANDLE) {
-                retired_images_.push_back({comp.image, comp.alloc, comp.view, retire_timeline});
-            }
+            retirer_->retire(comp.image, &desc, retire_after);
             total_vram_bytes_ = total_vram_bytes_ > comp.vram_bytes ? (total_vram_bytes_ - comp.vram_bytes) : 0;
         }
         uploaded_.erase(it);
@@ -443,7 +364,7 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
     if (force_test && evicted)
         std::fprintf(stderr, "[vk][scene-pack-trim] frame=%llu leased=%zu retired_at=%llu\n",
                      static_cast<unsigned long long>(current_frame), protected_count,
-                     static_cast<unsigned long long>(retire_timeline));
+                     static_cast<unsigned long long>(retire_after));
     return evicted;
 }
 

@@ -5,11 +5,11 @@
 
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
+#include "vk_resources.hpp"
 #include "texture_images.hpp"
 #include "texture_pack.hpp"
 
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -25,21 +25,15 @@ struct PackPbrSlots {
 };
 
 struct PackCompanionGpu {
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation alloc = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    std::uint32_t bindless_slot = 0;
+    Image image;
     std::size_t vram_bytes = 0;
     std::string file_path; // empty if absent on disk
     bool probed = false;
 };
 
+// Entries live in an unordered_map whose nodes never move, so slot_map_ can point at them.
 struct PackGpuImage {
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation alloc = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-    std::uint32_t bindless_slot = 0;
-    std::uint32_t mip_levels = 1;
+    Image image;
     std::size_t vram_bytes = 0;
     std::uint64_t last_used = 0;
     PackCompanionGpu pbr[3]{}; // 0 = _n, 1 = _r, 2 = _e
@@ -47,7 +41,8 @@ struct PackGpuImage {
 
 class PackStreamer {
 public:
-    bool init(const Context &ctx, const std::string &pack_folder, const std::string &game_id,
+    // Evicted images and upload staging go to `retirer`, which must outlive this object.
+    bool init(const Context &ctx, Retirer &retirer, const std::string &pack_folder, const std::string &game_id,
               const std::string &builtin_folder, bool generate_mips);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
@@ -61,7 +56,6 @@ public:
                                                 const textures::TextureFacts &facts,
                                                 const textures::MemoryReader &reader,
                                                 const std::function<VkCommandBuffer()> &begin_upload_cmd,
-                                                std::uint64_t retire_timeline,
                                                 std::uint64_t frame_num, bool &has_mips,
                                                 textures::Filter &filter_out,
                                                 bool &pending_out,
@@ -72,34 +66,19 @@ public:
     void touch(std::uint32_t bindless_slot, std::uint64_t frame_num,
                PackPbrSlots *pbr_out = nullptr) noexcept;
 
-    // Frees staging buffers and evicted pack images whose GPU submissions have completed.
-    void collect_staging(const Context &ctx, std::uint64_t completed_timeline);
-
     // Checks VMA heap budgets (VK_EXT_memory_budget when available) and evicts LRU pack images under pressure.
-    // Returns true if any pack textures were evicted (so callers can invalidate cached slot lookups).
-    bool trim_vram(const Context &ctx, BindlessDescriptors &desc, std::uint64_t retire_timeline,
-                   std::uint64_t current_frame, const BindlessDescriptors::TextureSlots &leased_slots,
+    // Returns true if any pack textures were evicted (so callers can invalidate cached slot lookups). Evicted images
+    // are retired after the retained-scene margin: a retained scene may still record their slots.
+    bool trim_vram(const Context &ctx, BindlessDescriptors &desc, std::uint64_t current_frame, const BindlessDescriptors::TextureSlots &leased_slots,
                    bool force_test = false);
 
 private:
-    struct RetiredStaging {
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VmaAllocation alloc = VK_NULL_HANDLE;
-        std::uint64_t retire_value = 0;
-    };
-    struct RetiredImage {
-        VkImage image = VK_NULL_HANDLE;
-        VmaAllocation alloc = VK_NULL_HANDLE;
-        VkImageView view = VK_NULL_HANDLE;
-        std::uint64_t retire_value = 0;
-    };
-
+    // Creates `out` and records the upload into `cmd`; the staging buffer is retired after that recording.
     bool upload_image_async(const Context &ctx, BindlessDescriptors &desc, VkCommandBuffer cmd,
-                            std::uint64_t retire_timeline, const textures::Image &img, PackGpuImage &out);
+                            const textures::Image &img, Image &out, std::size_t &vram_bytes);
     void probe_and_stream_pbr(const Context &ctx, BindlessDescriptors &desc,
                               const std::string &base_id, const std::filesystem::path &base_file,
-                              const std::function<VkCommandBuffer()> &begin_upload_cmd,
-                              std::uint64_t retire_timeline, PackGpuImage &entry);
+                              const std::function<VkCommandBuffer()> &begin_upload_cmd, PackGpuImage &entry);
 
     std::unique_ptr<textures::Pack> pack_;
     std::unique_ptr<textures::Pack> builtin_pack_;
@@ -108,8 +87,7 @@ private:
 
     std::uint64_t last_upload_frame_ = UINT64_MAX;
     std::uint32_t uploads_this_frame_ = 0;
-    std::deque<RetiredStaging> retired_staging_;
-    std::deque<RetiredImage> retired_images_;
+    Retirer *retirer_ = nullptr;
 
     std::unordered_map<std::string, PackGpuImage> uploaded_;
     std::unordered_map<std::uint32_t, PackGpuImage *> slot_map_;

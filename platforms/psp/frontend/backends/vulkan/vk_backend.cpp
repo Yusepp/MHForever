@@ -29,7 +29,7 @@ bool VkBackend::init() {
     if (!swapchain_.create(ctx_, pw, ph)) return false;
     if (!descriptors_.init(ctx_)) return false;
     if (!pipelines_.init(ctx_, descriptors_.layout(), swapchain_.format)) return false;
-    pack_streamer_.init(ctx_, live_->texture_pack_folder, live_->texture_pack_game,
+    pack_streamer_.init(ctx_, retirer_, live_->texture_pack_folder, live_->texture_pack_game,
                         live_->builtin_textures_folder, live_->texture_pack_mipmaps.load());
     lighting_.init(ctx_, descriptors_.layout(), retirer_, live_);
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
@@ -278,7 +278,6 @@ void VkBackend::collect_retired(std::uint64_t completed) {
         native_texture_timeline_ = 0u;
     }
     descriptors_.collect_retired(completed);
-    pack_streamer_.collect_staging(ctx_, completed);
     retirer_.collect(ctx_, completed);
 }
 
@@ -852,7 +851,6 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                                 end_render_pass();
                                 return recording_cmd();
                             },
-                            ctx_.graphics_timeline_value + 1u,
                             frame_number_, has_mips, pfilter, pending, &pbr_slots);
                         PackCacheEntry entry{};
                         entry.slot = slot;
@@ -2997,7 +2995,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     cur_light_in_ = vk::LightingFrameInput{};
     frame_tex_cache_.clear();
     if ((frame_number_ % 60u) == 0u) {
-        if (pack_streamer_.trim_vram(ctx_, descriptors_, ctx_.graphics_timeline_value + 7u, frame_number_,
+        if (pack_streamer_.trim_vram(ctx_, descriptors_, frame_number_,
                                      leased_scene_textures())) {
             pack_cache_.clear();
         }
