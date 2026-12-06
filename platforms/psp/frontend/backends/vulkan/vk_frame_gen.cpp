@@ -576,6 +576,8 @@ void VkBackend::set_frame_gen_mode(int mode) {
     // x2..x4 present without vsync so they can run past the refresh; Auto fills each refresh exactly, so it presents
     // with FIFO (always supported) and holds the backlog at two.
     native_fg_ = native_camera_probe_ && mode >= 1 ? std::min(mode, 4) : 0;
+    // Off keeps no frame generation memory (about 130 MB at 1080p); the next real frame with it on makes it again.
+    if (native_fg_ == 0) release_frame_gen_images();
     if (swapchain_.prefer_fifo != (native_fg_ == 1)) {
         swapchain_.prefer_fifo = native_fg_ == 1;
         swapchain_dirty_ = true;
