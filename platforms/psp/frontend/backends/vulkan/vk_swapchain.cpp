@@ -63,9 +63,7 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
         return false;
     }
 
-    // Seven more than usual: frame generation x4 keeps two bundles of four images in flight (one presenting, one on
-    // the GPU).
-    std::uint32_t img_count = std::max(caps.minImageCount + 1u, 3u) + 7u;
+    std::uint32_t img_count = std::max(caps.minImageCount + 1u, 3u) + frame_gen_images;
     if (caps.maxImageCount > 0 && img_count > caps.maxImageCount) img_count = caps.maxImageCount;
 
     // Ask the surface whether it can report when images reach the display.

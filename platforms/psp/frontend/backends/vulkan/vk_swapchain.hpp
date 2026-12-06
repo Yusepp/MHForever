@@ -15,6 +15,7 @@ struct Swapchain {
     VkExtent2D extent{0, 0};
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
     bool prefer_fifo = false; // frame generation Auto: every image shown for one refresh, none replaced
+    std::uint32_t frame_gen_images = 0; // images frame generation keeps in flight beyond the usual count
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
     std::vector<VkSemaphore> render_finished; // per swapchain image for safe vkQueuePresentKHR
