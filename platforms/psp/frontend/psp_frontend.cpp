@@ -145,7 +145,7 @@ struct Frontend::Impl {
     GraphicsBackend backend{GraphicsBackend::Vulkan};
     int render_scale{4};
     bool smooth_textures{};
-    int target_fps{30};
+    int target_fps{0};
     int frame_gen{0}; // 0 = Off, 2..4 = x2..x4
     bool frame_gen_known{};
     // The performance overlay: where (LiveSettings::perf.corner, 0 while off) and how it shows. Runs while on and the
@@ -1061,7 +1061,7 @@ constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
 constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
 
 constexpr int kUpscalerChoices[] = {0, LiveSettings::kUpscalerFsr4}; // the menu's upscaler_mode values: Off, FSR4
-constexpr int kFpsChoices[] = {0, 30, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or host FPS cap
+constexpr int kFpsChoices[] = {0, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or a cap on native frames
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
 

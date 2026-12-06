@@ -3,7 +3,7 @@
 // usage: mhfu --iso <image.iso> --exe <decrypted executable> [--trace] [--memstick <dir>]
 //             [--window] [--auto-dialogs] [--dump-frames <dir> [--dump-every N] [--dump-from S]] [--seconds S] [--quiet-overlays]
 //             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--backend vulkan|software] [--scale N] [--fullscreen]
-//             [--smooth-textures] [--texture-pack <folder> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--quest-autoclear]
+//             [--smooth-textures] [--texture-pack <folder> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 0|60..360] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--quest-autoclear]
 //             [--smithy-browse [--smithy-layout]]
 //             [--perf-overlay 0-6 [--perf-overlay-level 0-3]
 //              [--perf-overlay-size 20-140] [--perf-overlay-saturation 0-100] [--perf-overlay-opacity 0-100]
@@ -1725,7 +1725,7 @@ int main(int argc, char **argv) {
     int render_scale = 4;  // --scale N: internal resolution = N x 480x272 (GPU renderer)
     bool fullscreen = false;
     bool smooth_textures = false;
-    int target_fps = 30; // --fps N: 0 = Uncapped/VRR, or 30..360 fps host presentation cap
+    int target_fps = 0; // --fps N: 0 = Uncapped/VRR, or a 60..360 fps cap on native frames
     int frame_gen = -2;  // --frame-gen M: 0 = Off, 2..4 = x2..x4 (-2 = the saved setting)
     int hud_size = 100; // --hud-size N: the quest HUD's size in percent (enhancement)
     mhf::psp::PerfOverlaySettings perf; // --perf-overlay*: Frontend::set_perf_overlay
@@ -1781,7 +1781,7 @@ int main(int argc, char **argv) {
         else if (a == "--smooth-textures") smooth_textures = true; // enhancement, off by default
         else if (a == "--fps" && i + 1 < argc) {
             const int v = std::stoi(argv[++i]);
-            target_fps = (v <= 0) ? 0 : std::clamp(v, 30, 360);
+            target_fps = (v <= 0) ? 0 : std::clamp(v, 60, 360);
         }
         else if (a == "--frame-gen" && i + 1 < argc) {
             const int v = std::stoi(argv[++i]);

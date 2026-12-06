@@ -18,6 +18,6 @@ namespace mhf::psp {
 // unavailable on the host system, allowing the frontend to fall back cleanly.
 std::unique_ptr<gpu::Backend> make_vk_backend(SDL_Window *window, int scale, psprecomp::GuestMemory &memory,
                                               bool smooth_textures = false, OverlayImage *overlay = nullptr,
-                                              int target_fps = 30, LiveSettings *live = nullptr);
+                                              int target_fps = 0, LiveSettings *live = nullptr);
 
 } // namespace mhf::psp

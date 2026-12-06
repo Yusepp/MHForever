@@ -182,7 +182,7 @@ int main(int argc, char **argv) {
         partial["scale"] = 11;
         partial["musicVolume"] = -5;
         partial["fullscreen"] = true;
-        partial["fps"] = 100; // arbitrary decoupled target fps (30..360, or 0 for Uncapped)
+        partial["fps"] = 100; // any cap from 60 to 360, or 0 for Uncapped
         l.set_settings(partial);
         const std::string prefix(45, 'a');
         l.set_pseudonym(prefix + "🐈");
@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
         Json slow;
         slow["fps"] = 5;
         l.set_settings(slow);
-        CHECK(l.state()["settings"]["fps"].as_number() == 30);
+        CHECK(l.state()["settings"]["fps"].as_number() == 60);
         Json back;
         back["fps"] = 90;
         l.set_settings(back);
@@ -1172,7 +1172,7 @@ int main(int argc, char **argv) {
         const std::string seed(64, 'a');
         std::ofstream(mig_data / "launcher.json")
             << R"({"identitySeed":")" << seed
-            << R"(","pseudonym":"Veteran","savesFolder":"/custom/saves","settings":{"scale":6,"widescreen":true,"nativeRender":false,"keys":{"south":"KeyZ"}}})";
+            << R"(","pseudonym":"Veteran","savesFolder":"/custom/saves","settings":{"scale":6,"widescreen":true,"nativeRender":false,"fps":30,"keys":{"south":"KeyZ"}}})";
         Launcher migrated(dir, mig_data);
         const Json st = migrated.state();
         CHECK(st["pseudonym"].as_string() == "Veteran");
@@ -1181,6 +1181,7 @@ int main(int argc, char **argv) {
         CHECK(st["settings"]["widescreen"].as_bool() == true);
         CHECK(st["settings"]["keys"]["south"].as_string() == "KeyZ");
         CHECK(!st["settings"].has("nativeRender")); // the removed native render switch
+        CHECK(st["settings"]["fps"].as_number() == 0); // the old 30 fps default becomes Uncapped
         // Newly added defaults are populated without clobbering existing user values.
         CHECK(st["settings"]["checkUpdates"].as_bool() == true);
         CHECK(st["settings"]["itemPouchLoadouts"].is_bool());

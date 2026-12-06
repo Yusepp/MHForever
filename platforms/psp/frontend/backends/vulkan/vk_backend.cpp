@@ -2830,7 +2830,7 @@ void VkBackend::apply_live_fps() {
         changed = true;
     }
     const int fps_req = live_->fps.exchange(-1, std::memory_order_relaxed);
-    if (fps_req == 0 || (fps_req >= 30 && fps_req <= 360)) {
+    if (fps_req == 0 || (fps_req >= FramePacer::kMinFpsLimit && fps_req <= FramePacer::kMaxFpsLimit)) {
         target_fps_ = fps_req;
         pacer_.set_fps_limit(fps_req);
         changed = true;

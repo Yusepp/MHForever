@@ -1395,7 +1395,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--shadow-darkness");
         plan.args.push_back(num("shadowDarkness"));
     }
-    if (s["fps"].as_number() == 0.0 || s["fps"].as_number() > 30.0) {
+    if (s["fps"].is_number() && s["fps"].as_number() > 0.0) {
         plan.args.push_back("--fps");
         plan.args.push_back(num("fps"));
     }

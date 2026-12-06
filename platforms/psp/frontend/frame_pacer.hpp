@@ -1,7 +1,7 @@
 #pragma once
 
 // The host's frame clocks: the game's own 30 Hz tick (`sim_tick_id`, with its measured period), a counter of
-// presented frames (`render_seq_id`) and the host FPS limit (0 = uncapped, 30..360 = cap). Native frames take their
+// presented frames (`render_seq_id`) and the host FPS limit (0 = uncapped, 60..360 = cap). Native frames take their
 // position between two ticks from the render worker's camera window, not from here. `on_sim_tick()` never blocks on
 // presentation, so gameplay keeps 29.97 Hz through GPU stalls.
 
@@ -19,19 +19,20 @@ public:
 
     static constexpr int kNativeFps = 30;
     static constexpr int kUncappedFps = 0;
+    static constexpr int kMinFpsLimit = 60, kMaxFpsLimit = 360;
     static constexpr long long kDefaultTickUs = 33367; // 29.97 Hz (2 PSP VBlanks)
     static constexpr long long kMinTickUs = 16000;
     static constexpr long long kMaxTickUs = 50000;
 
-    explicit FramePacer(int fps_limit = kNativeFps) noexcept { set_fps_limit(fps_limit); }
+    explicit FramePacer(int fps_limit = kUncappedFps) noexcept { set_fps_limit(fps_limit); }
 
-    // Independent host FPS cap: 0 = Uncapped (VRR / full speed), 30..360 = host presentation cap.
+    // The FPS limit on native frames: 0 = Uncapped (VRR / full speed), 60..360 = cap.
     void set_fps_limit(int fps) noexcept {
         if (fps <= 0) {
             fps_limit_ = kUncappedFps;
             limit_period_ = Duration::zero();
         } else {
-            fps_limit_ = std::clamp(fps, kNativeFps, 360);
+            fps_limit_ = std::clamp(fps, kMinFpsLimit, kMaxFpsLimit);
             limit_period_ = std::chrono::microseconds(1'000'000LL / fps_limit_);
         }
     }
@@ -71,7 +72,7 @@ public:
     void reset() noexcept { has_tick_time_ = false; }
 
 private:
-    int fps_limit_{kNativeFps};
+    int fps_limit_{kUncappedFps};
     Duration limit_period_{Duration::zero()};
     TimePoint tick_time_{};
     TimePoint last_present_at_{};

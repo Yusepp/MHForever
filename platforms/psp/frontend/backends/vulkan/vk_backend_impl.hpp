@@ -572,8 +572,8 @@ private:
     int scale_ = 4;
     psprecomp::GuestMemory &memory_;
     OverlayImage *overlay_ = nullptr;
-    int target_fps_ = 30;
-    FramePacer pacer_{30};
+    int target_fps_ = 0;
+    FramePacer pacer_;
     struct PendingPresent { std::uint32_t slot; float uv_x, uv_y; bool linear; PresentSource source; };
     std::optional<PendingPresent> pending_present_;
     struct NativeFrameTiming {
