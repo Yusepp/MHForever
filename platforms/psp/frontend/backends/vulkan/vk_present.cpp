@@ -386,7 +386,47 @@ void VkBackend::present_worker_main(std::stop_token stop) {
         completion.ready_at = ready_at;
         lock.lock();
         present_completion_ = completion;
+        lock.unlock();
+        wake_native_worker(); // it hands over the next frame and may render once this one has returned
+        lock.lock();
     }
+}
+
+void VkBackend::wake_native_worker() {
+    native_wake_pending_.store(true, std::memory_order_release);
+    // Taking the render lock orders this after a worker that is about to sleep. Held, the worker is busy and reads
+    // the flag before it sleeps; only one between reading it and sleeping misses this and falls back to its poll.
+    { std::unique_lock render(render_access_mutex_, std::try_to_lock); }
+    native_render_wake_.notify_all();
+}
+
+void VkBackend::gpu_watch_main(std::stop_token stop) {
+    std::unique_lock lock(gpu_watch_mutex_);
+    while (gpu_watch_wake_.wait(lock, stop, [this] { return gpu_watch_value_ != 0u; })) {
+        const std::uint64_t value = std::exchange(gpu_watch_value_, 0u);
+        lock.unlock();
+        // Bounded, so a lost device or a stop request cannot hold the thread.
+        const VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &ctx_.graphics_timeline,
+                                       &value};
+        if (vkWaitSemaphores(ctx_.device, &wait, 20'000'000ull) == VK_SUCCESS) wake_native_worker();
+        lock.lock();
+    }
+}
+
+std::uint64_t VkBackend::native_gpu_wait_value() const {
+    // The earliest GPU event the worker can act on: its submitted image becoming ready to present, or every
+    // submission a new native frame waits for (gpu_frame_slot_ready) being done.
+    const std::uint64_t completed = ctx_.query_timeline(ctx_.graphics_timeline);
+    std::uint64_t value = 0u;
+    if (submitted_image_ && !submitted_image_->ready && !submitted_image_->queued_to_worker &&
+        submitted_image_->timeline > completed)
+        value = submitted_image_->timeline;
+    if (native_worker_has_scene()) {
+        const std::uint64_t slot = std::max({guest_slot_signal(), native_frame_signal(), optional_submission_,
+                                             placement_output_until_[static_cast<std::size_t>(effect_slot_ & 1)]});
+        if (slot > completed) value = value == 0u ? slot : std::min(value, slot);
+    }
+    return value;
 }
 
 std::chrono::steady_clock::time_point VkBackend::wait_present_time(const PresentJob &job) {

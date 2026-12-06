@@ -323,6 +323,9 @@ private:
     void present_ready_image(std::chrono::steady_clock::time_point now);
     [[nodiscard]] bool may_queue_native_present_early() const noexcept;
     void present_worker_main(std::stop_token stop);
+    void gpu_watch_main(std::stop_token stop);
+    void wake_native_worker();
+    [[nodiscard]] std::uint64_t native_gpu_wait_value() const;
     void native_render_worker_main(std::stop_token stop);
     [[nodiscard]] bool stage_native_vertices(std::unique_lock<std::mutex> &lock);
     [[nodiscard]] bool native_worker_has_scene() const noexcept;
@@ -698,6 +701,14 @@ private:
     std::jthread present_worker_;
     mutable std::mutex render_access_mutex_;
     std::condition_variable_any native_render_wake_;
+    // Wakes the render worker when what it waits for is done (a present returned, the GPU reached a value), rather
+    // than on its next poll; the poll stays as the fallback. Set before notifying, read by the worker's wait.
+    std::atomic<bool> native_wake_pending_{false};
+    // The GPU timeline value the render worker waits for next (0: none), watched by gpu_watch_.
+    std::mutex gpu_watch_mutex_;
+    std::condition_variable_any gpu_watch_wake_;
+    std::uint64_t gpu_watch_value_{};
+    std::jthread gpu_watch_;
     std::condition_variable native_ge_handoff_done_;
     std::optional<std::chrono::steady_clock::time_point> native_ge_yield_due_;
     bool native_ge_handoff_{};

@@ -168,6 +168,13 @@ bool VkBackend::init() {
         } catch (const std::system_error &) {
             std::fprintf(stderr, "[vk] native render worker failed to start, using GE recording\n");
         }
+        if (native_render_worker_.joinable()) {
+            try {
+                gpu_watch_ = std::jthread([this](std::stop_token stop) { gpu_watch_main(stop); });
+            } catch (const std::system_error &) {
+                std::fprintf(stderr, "[vk] GPU watch failed to start, the render worker polls\n");
+            }
+        }
     }
     if (pace_trace_) {
         std::uint32_t count = 0;
@@ -197,6 +204,10 @@ bool VkBackend::init() {
 // retirer drains, then device-lifetime objects, the swapchain and the context (VMA, device, surface, instance).
 // Safe after a partial init and on a second call: the context releases whatever handles it holds.
 void VkBackend::shutdown() {
+    if (gpu_watch_.joinable()) {
+        gpu_watch_.request_stop();
+        gpu_watch_.join();
+    }
     if (native_render_worker_.joinable()) {
         native_render_worker_.request_stop();
         native_render_worker_.join();

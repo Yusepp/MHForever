@@ -810,7 +810,10 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
     auto acquired = requested;
     while (!stop.stop_requested()) {
         const auto generation = display_work_generation_;
-        const auto changed = [this, generation] { return generation != display_work_generation_; };
+        const auto changed = [this, generation] {
+            return generation != display_work_generation_ ||
+                   native_wake_pending_.exchange(false, std::memory_order_acq_rel);
+        };
         // The GE lets one ready native service pass before reclaiming priority.
         const bool handoff = std::exchange(native_ge_handoff_, false);
         if (handoff) native_ge_handoff_done_.notify_one();
@@ -841,6 +844,15 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
                         native_frame_signal(), optional_submission_};
             }
             if (!measure) trace_wait();
+            if (due) {
+                if (const std::uint64_t value = native_gpu_wait_value(); value != 0u) {
+                    {
+                        std::lock_guard watch(gpu_watch_mutex_);
+                        gpu_watch_value_ = value;
+                    }
+                    gpu_watch_wake_.notify_one();
+                }
+            }
             const bool updated = due ? native_render_wake_.wait_until(lock, stop, *due, changed)
                                      : native_render_wake_.wait(lock, stop, changed);
             if (native_lock_trace_) {
