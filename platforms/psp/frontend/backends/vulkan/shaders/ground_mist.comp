@@ -162,6 +162,8 @@ void main() {
             float t_wind = p.env_time.x * 0.020;
 
             vec3 fog_lin = srgb_to_linear_hdr(p.fog_color.rgb) * p.mist_tint.rgb;
+            // Grey-white mist: half way from the (often blue) fog colour to its own grey.
+            fog_lin = mix(fog_lin, vec3(dot(fog_lin, vec3(0.2126, 0.7152, 0.0722))), 0.5);
             vec3 scat_lin = srgb_to_linear_hdr(p.scatter_color.rgb) * p.mist_tint.rgb;
             // Close to the fog colour: in rain the fog is already pale, and anything brighter reads as snow.
             vec3 mist_shadow = fog_lin * 0.70;
@@ -276,7 +278,7 @@ void main() {
                               + scat_lin * (rt_sun * lf * p.scatter_color.a * 0.35);
                     g_scatter += g_trans * lcol * alpha;
                     g_trans *= (1.0 - alpha);
-                    if (g_trans < 0.55) break; // a veil: the ground always shows through
+                    if (g_trans < 0.40) break; // a veil: the ground always shows through
                 }
             }
             }
