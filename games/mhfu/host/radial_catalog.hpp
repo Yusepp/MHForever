@@ -23,6 +23,9 @@ inline constexpr std::uint16_t kRadialItemIdLimit = 1261; // the game's own limi
 // The most of an item the pouch holds in one slot (byte 3 of its entry); 0 when unknown.
 [[nodiscard]] std::uint8_t item_stack_limit(const psprecomp::GuestMemory &memory, std::uint32_t item_table,
                                             std::uint16_t id) noexcept;
+// Whether the item exists only in quests and is taken away at the end (bit 4 of byte 4 of its entry): the supply
+// items, throwing knives, the Anti-Dragon Bomb. It is never in the box, so a set offers it without the hunter holding it.
+[[nodiscard]] bool item_quest_only(const psprecomp::GuestMemory &memory, std::uint32_t item_table, std::uint16_t id) noexcept;
 // Whether a set of that kind takes the item.
 [[nodiscard]] bool radial_takes_item(RadialKind kind, ItemUse use) noexcept;
 

@@ -357,6 +357,13 @@ void test_radial_catalog() {
     MHF_CHECK(item_use(mem, kItems, 10) == ItemUse::usable && item_stack_limit(mem, kItems, 10) == 10u);
     MHF_CHECK(item_use(mem, kItems, 96) == ItemUse::ammo && item_use(mem, kItems, 128) == ItemUse::coating);
     MHF_CHECK(item_use(mem, kItems, 200) == ItemUse::none && item_use(mem, kItems, 0) == ItemUse::none);
+    item(864, 0, 1, 10); // First-Aid Med: quest-only (bit 4); Ration has 5
+    mem.store8(kItems + 864u * 24u + 4u, 4u);
+    item(865, 0, 1, 10);
+    mem.store8(kItems + 865u * 24u + 4u, 5u);
+    mem.store8(kItems + 10u * 24u + 4u, 1u); // other flags are not quest-only
+    MHF_CHECK(item_quest_only(mem, kItems, 864) && item_quest_only(mem, kItems, 865));
+    MHF_CHECK(!item_quest_only(mem, kItems, 10) && !item_quest_only(mem, kItems, 0));
     MHF_CHECK(radial_takes_item(RadialKind::item, ItemUse::usable) && !radial_takes_item(RadialKind::item, ItemUse::ammo));
     MHF_CHECK(radial_takes_item(RadialKind::ammo, ItemUse::coating) && !radial_takes_item(RadialKind::ammo, ItemUse::none));
     MHF_CHECK(radial_kind_of_set(1) == RadialKind::combine && radial_kind_of_set(4) == RadialKind::empty);

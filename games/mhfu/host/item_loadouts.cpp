@@ -1141,8 +1141,17 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
                     picker_held_.push_back(true);
                 }
             } else if (symbols_.item_table) {
+                const std::uint32_t table = *symbols_.item_table;
                 for (const std::uint16_t id : held) {
-                    if (!radial_takes_item(kind, item_use(memory, *symbols_.item_table, id))) continue;
+                    if (!radial_takes_item(kind, item_use(memory, table, id))) continue;
+                    picker_ids_.push_back(id);
+                    picker_held_.push_back(true);
+                }
+                // Then what only quests hand out (First-Aid Med, Mini Whetstone, ...), which the box never holds.
+                for (std::uint16_t id = 1; id < kRadialItemIdLimit; ++id) {
+                    if (holds(id) || !item_quest_only(memory, table, id) ||
+                        !radial_takes_item(kind, item_use(memory, table, id)))
+                        continue;
                     picker_ids_.push_back(id);
                     picker_held_.push_back(true);
                 }

@@ -22,6 +22,12 @@ std::uint8_t item_stack_limit(const psprecomp::GuestMemory &memory, std::uint32_
     return memory.load8(entry + 3u);
 }
 
+bool item_quest_only(const psprecomp::GuestMemory &memory, std::uint32_t item_table, std::uint16_t id) noexcept {
+    const std::uint32_t entry = item_table + static_cast<std::uint32_t>(id) * kItemStride;
+    if (id == 0u || id >= kRadialItemIdLimit || !memory.contains(entry, 5u)) return false;
+    return (memory.load8(entry + 4u) & 0x04u) != 0u;
+}
+
 bool radial_takes_item(RadialKind kind, ItemUse use) noexcept {
     switch (kind) {
     case RadialKind::item: return use == ItemUse::usable;
