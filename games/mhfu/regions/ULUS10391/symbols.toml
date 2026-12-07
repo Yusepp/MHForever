@@ -102,6 +102,15 @@ mh_draw_done             = 0x08A62D65 # u8: set when the game's drawing for the 
 mh_enemy_species_table   = 0x09BB8AB0 # EnemySpecies[N] in game_task.ovl (stride 0x1D0, s8 scale_group at +0x14F)
 mh_enemy_manager         = 0x09C122B0 # EnemyManager* in game_task.ovl (Enemy*[20] at +0x1220)
 
+# Combinations from the radial menu (host/gathering.cpp, radial_catalog.cpp; found 2026-12-07 from the combine menu,
+# the recipe tables checked in all four executables: 172 recipes, 10 bytes each).
+mh_combine_system  = 0x08A62D70 # u32: the combine routines' first argument
+mh_combine_pair_rate = 0x0885BDAC # (system, u16 a, u16 b, mode=0) -> success % (books and skills in), -1 with no recipe
+mh_combine_items   = 0x0885B82C # (system, u8* count out, Player*, a, b, mode=0) -> result id or -1 failed; takes a and b
+mh_pouch_add       = 0x088D72A4 # (Player*, u16 id, s16 delta, 0): adds to (or takes from) the pouch
+mh_combine_index   = 0x089A4FA8 # u8[2] per lower item id: recipe count, first recipe
+mh_combine_recipes = 0x089A48F0 # 10 bytes: s16 other item, s16 result, u8 rate class, u8 count class, u8 index, u8 flags
+
 [offsets]
 system_active_overlays  = 0x00F7A580 # u16[6] inside System, active DATA.BIN file id per group (0xFFFF = none); built by the same instructions as in EU
 
