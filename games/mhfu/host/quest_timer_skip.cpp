@@ -21,9 +21,6 @@ constexpr std::int8_t kQuestStateClear = 1;
 constexpr std::uint32_t kGameSysQuestPhase = 0x2Eu;
 constexpr std::uint8_t kQuestPhasePostClear = 3u;
 
-constexpr mhf::overlay::Color kBtnCapBg{0.110f, 0.110f, 0.110f};
-constexpr mhf::overlay::Color kBtnCapBorder{0.620f, 0.610f, 0.560f};
-
 std::uint32_t premul_rgba(float r, float g, float b, float a) noexcept {
     a = std::clamp(a, 0.0f, 1.0f);
     const auto to_u8 = [&](float c) -> std::uint32_t {
