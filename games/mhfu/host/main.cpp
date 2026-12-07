@@ -472,7 +472,8 @@ bool g_smithy_browse = false;
 std::atomic<bool> g_smithy_trees{false};
 mhf::mhfu::SmithyTree g_smithy_tree{
     {region::mh_game_sys, region::mh_weapon_forge_recipes, region::mh_blademaster_upgrades, region::mh_gunner_upgrades,
-     region::mh_blademaster_weapons, region::mh_gunner_weapons, region::mh_weapon_model_classes},
+     region::mh_blademaster_weapons, region::mh_gunner_weapons, region::mh_weapon_model_classes,
+     region::mh_weapon_attack_multipliers, region::mh_sharpness_class_rows, region::mh_sharpness_rows},
     region::mh_resource_manager};
 
 // The hooked smithy functions start functions in other overlays too: only the village overlay's are the smithy's.
@@ -625,7 +626,12 @@ void on_smithy_improve_list_update(Runtime &rt, Context &ctx) {
 
 // Hook on mh_smithy_model_update(Model*): the left stick turns Info's pages while the layout is on, so the hidden weapon
 // model must not turn with it (it would come back turned): the stick reads as centred for the model.
-void on_smithy_model_update(Runtime &rt, Context &) {
+void on_smithy_model_update(Runtime &rt, Context &ctx) {
+    if constexpr (kSmithyBrowseMapped && region::mh_pad_input) {
+        if (g_smithy_trees.load(std::memory_order_relaxed)) {
+            g_smithy_tree.drive_model(rt.memory(), ctx.gpr[4], rt.memory().load32(*region::mh_pad_input));
+        }
+    }
     if constexpr (kSmithyLayoutMapped) {
         if (!g_smithy_layout_state.applied || !village_overlay_at(rt, *region::mh_smithy_panel_layout)) return;
         psprecomp::GuestMemory &memory = rt.memory();
@@ -2040,6 +2046,7 @@ int main(int argc, char **argv) {
         if (kSmithyBrowseMapped) { // the weapon tree can be switched on while playing, so the hooks are always on
             runtime.register_hook("mh_smithy_create_list_update", &on_smithy_create_list_update);
             runtime.register_hook("mh_smithy_improve_list_update", &on_smithy_improve_list_update);
+            runtime.register_hook("mh_smithy_model_update", &on_smithy_model_update);
         }
         if (smithy_browse && kSmithyBrowseMapped) {
             for (const char *patch : kSmithyBrowsePatches) runtime.enable_patch(patch);
@@ -2047,7 +2054,6 @@ int main(int argc, char **argv) {
             if (smithy_layout && kSmithyLayoutMapped) {
                 for (const char *patch : kSmithyLayoutPatches) runtime.enable_patch(patch);
                 runtime.register_hook("mh_smithy_panel_draw", &on_smithy_panel_draw);
-                runtime.register_hook("mh_smithy_model_update", &on_smithy_model_update);
                 g_smithy_layout = true;
             } else if (smithy_layout) {
                 std::fprintf(stderr, "[mhfu] --smithy-layout: not mapped for this release, ignored\n");
@@ -2079,6 +2085,7 @@ int main(int argc, char **argv) {
             g_item_loadouts.set_storage_path((std::filesystem::path(options.memstick_root) / "item_loadouts.txt").string());
         }
         if (auto text_arc = mhf::mhfu::load_game_text_archive(options.disc_image, exe); !text_arc.empty()) {
+            g_smithy_tree.set_text_archive(text_arc);
             g_item_loadouts.set_text_archive(std::move(text_arc));
         g_item_loadouts.set_radial_live({
             [](std::uint16_t id) { return g_gathering.pouch_count(id); },
@@ -2313,7 +2320,7 @@ int main(int argc, char **argv) {
                                 else if (ev.kind == G::Escape) g_item_loadouts.handle_text_cancel();
                             }
                         }
-                        g_smithy_tree.poll(rt->memory(), raw.buttons, now, g_smithy_trees.load(std::memory_order_relaxed));
+                        g_smithy_tree.poll(rt->memory(), raw, now, g_smithy_trees.load(std::memory_order_relaxed));
                         frontend.set_game_input_suppressed(g_item_loadouts.suppress_game_input() ||
                                                            g_smithy_tree.suppress_game_input());
                         frontend.set_game_button_overrides(
@@ -2678,7 +2685,7 @@ int main(int argc, char **argv) {
                                       [](int v) { g_item_pouch_loadouts = v != 0; }, "Items & Crafting"});
             if (kSmithyBrowseMapped) {
                 frontend.add_game_option({"smithyTrees", "Smithy weapon trees",
-                                          "Hold Select on a smithy weapon list to see its upgrade lines; Circle moves the list to a weapon.",
+                                          "Hold Select on a smithy weapon list to see its upgrade lines, stats and 3D model; Circle moves the list to a weapon.",
                                           false, g_smithy_trees.load() ? 1 : 0, 0, 1, 1, "",
                                           [](int v) { g_smithy_trees = v != 0; }, "Items & Crafting"});
             }
