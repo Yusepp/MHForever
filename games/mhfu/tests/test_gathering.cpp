@@ -85,5 +85,12 @@ int main() {
     box.has_deliverable = true;
     auto del_ok = decide_gathering(box);
     MHF_CHECK(del_ok.kind == GatheringKind::delivery_box && del_ok.available);
+    // Gestures from the wheel: the menu's 1 to 12, only on foot and free, never over a request still waiting.
+    using mhf::mhfu::gesture_request_allowed;
+    MHF_CHECK(gesture_request_allowed(1, 0, 0, 0) && gesture_request_allowed(12, 0, 1, 0) && gesture_request_allowed(5, 0, 0x1f, 0));
+    MHF_CHECK(!gesture_request_allowed(0, 0, 0, 0) && !gesture_request_allowed(13, 0, 0, 0));
+    MHF_CHECK(!gesture_request_allowed(3, 6, 2, 0));  // already gesturing
+    MHF_CHECK(!gesture_request_allowed(3, 0, 0x47, 0)); // gathering
+    MHF_CHECK(!gesture_request_allowed(3, 0, 0, 2));  // the menu's own request not yet started
     return mhf::test::finish("test_gathering");
 }

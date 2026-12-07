@@ -593,5 +593,20 @@ int main() {
         fs::remove_all(fonts, ec);
     }
 
+    // An image drawn at its own size blends each pixel over what is there (premultiplied), clipped at the edges.
+    {
+        Painter painter(MHF_FONT_DIR);
+        std::vector<std::uint32_t> px;
+        painter.begin(px, 4, 2, 1.0f);
+        px.assign(px.size(), 0xFF000040u); // opaque dark blue
+        const std::uint32_t sprite[4] = {0xFFFFFFFFu, 0u, 0x80404040u, 0xFF0000FFu};
+        painter.image(-1, 0, 2, sprite, 2, 1.0f); // the left column falls off the edge
+        painter.image(2, 0, 2, sprite, 2, 1.0f);
+        painter.end();
+        MHF_CHECK(px[0] == 0xFF000040u && px[4] == 0xFF0000FFu);             // clipped column: only the right one lands
+        MHF_CHECK(px[2] == 0xFFFFFFFFu && px[3] == 0xFF000040u);             // opaque white; transparent leaves it
+        MHF_CHECK(px[6] == 0xFF404060u && px[7] == 0xFF0000FFu);             // half over blue; opaque red
+    }
+
     return mhf::test::finish("test_menu");
 }

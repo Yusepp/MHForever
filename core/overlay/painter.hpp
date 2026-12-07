@@ -45,6 +45,8 @@ public:
     Painter &operator=(const Painter &) = delete;
 
     [[nodiscard]] bool font_ok() const { return font_ok_; }
+    // Pixels per logical unit since the last begin().
+    [[nodiscard]] float scale() const { return scale_; }
 
     // Starts drawing into `pixels` (cleared): premultiplied RGBA, R in the low byte, `width` x `height` pixels, where
     // one logical unit is `scale` pixels.

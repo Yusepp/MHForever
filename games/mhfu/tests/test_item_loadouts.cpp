@@ -1,4 +1,5 @@
 #include "item_loadouts.hpp"
+#include "radial_wheel_art.hpp"
 #include "check.hpp"
 
 #include <cstdint>
@@ -150,6 +151,56 @@ void test_select_tap_sorts_and_hold_opens() {
     MHF_CHECK(loadouts.game_button_force_mask() == 0u);
 }
 
+// The open panel lives through a slow frame (the first draw of the Radial tab builds its art), and on the Radial tab a
+// stick points at a slot instead of stepping to the next one with the d-pad taps the right stick makes.
+void test_panel_slow_frame_and_radial_stick() {
+    using namespace mhf::psp::buttons;
+    psprecomp::GuestMemory mem;
+    mem.store32(kGameSysPtrAddr, kGameSysAddr);
+    mem.store8(kGameSysAddr + 0x2Eu, 0u);
+    mhf::mhfu::ItemLoadouts loadouts({kGameSysPtrAddr, std::nullopt, std::nullopt, std::nullopt, std::nullopt});
+    std::uint64_t t = 100'000u;
+    const auto poll = [&](std::uint32_t buttons, mhf::mhfu::LoadoutStick stick = {}, bool heartbeat = true) {
+        t += 20'000u;
+        if (heartbeat) loadouts.mark_box_open(t);
+        loadouts.poll_box_ui(mem, buttons, t, true, stick);
+    };
+    poll(kSelect);
+    t += 400'000u;
+    poll(kSelect);
+    MHF_CHECK(loadouts.panel_open());
+    poll(0u);
+    poll(kRTrigger);
+    poll(0u);
+    poll(kRTrigger); // to the Radial tab
+    poll(0u);
+    t += 200'000u; // a slow first draw: no heartbeat for 220 ms
+    poll(0u, {}, false);
+    MHF_CHECK(loadouts.panel_open());
+    poll(kCircle); // into the ring
+    poll(0u);
+    // Nothing pressed: the look holds still, so the overlay is not drawn again; a press changes it.
+    const auto idle_key = loadouts.box_ui_key(t);
+    poll(0u);
+    MHF_CHECK(loadouts.box_ui_key(t) == idle_key);
+    poll(kRight);
+    MHF_CHECK(loadouts.box_ui_key(t) != idle_key);
+    poll(0u);
+    poll(kLeft);
+    poll(0u);
+    poll(kRight, {1.0f, 0.0f, kRight}); // the right stick held right: slot 2, not one step on
+    MHF_CHECK(loadouts.radial_slot() == 2u);
+    poll(kDown | kLeft, {-0.7f, 0.7f, kDown | kLeft});
+    MHF_CHECK(loadouts.radial_slot() == 5u);
+    poll(0u);
+    poll(kRight); // the d-pad itself still steps
+    MHF_CHECK(loadouts.radial_slot() == 6u);
+    // The box really closing under the panel still closes it.
+    t += 600'000u;
+    poll(0u, {}, false);
+    MHF_CHECK(!loadouts.panel_open());
+}
+
 void test_rename_loadout_and_osk() {
     using namespace mhf::psp::buttons;
     psprecomp::GuestMemory mem;
@@ -214,6 +265,137 @@ void test_damaged_armor_file_loads() {
     std::filesystem::remove_all(dir, ec); // a leftover temp folder is no failure
 }
 
+// Radial sets: what is saved comes back, damaged lines are skipped, and the stick picks the slot it points at.
+void test_radial_sets() {
+    using mhf::mhfu::RadialKind;
+    const auto dir = std::filesystem::temp_directory_path() / "mhf_test_radial_sets";
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "loadouts.txt.radial").string();
+    mhf::mhfu::RadialSets sets{};
+    sets[0][0] = {RadialKind::item, 13};
+    sets[3][7] = {RadialKind::gesture, 2};
+    mhf::mhfu::save_radial_sets(path, sets);
+    MHF_CHECK(mhf::mhfu::load_radial_sets(path) == sets);
+    MHF_CHECK(mhf::mhfu::filled_slots(sets[0]) == 1u && mhf::mhfu::filled_slots(sets[1]) == 0u);
+    {
+        std::ofstream out(path, std::ios::trunc);
+        out << "0 1 item 20\n9 0 item 1\n0 9 item 1\n1 2 wand 5\n1 3 item\n2 4 ammo 70000\n";
+    }
+    const auto damaged = mhf::mhfu::load_radial_sets(path);
+    MHF_CHECK(damaged[0][1] == (mhf::mhfu::RadialSlot{RadialKind::item, 20}));
+    MHF_CHECK(mhf::mhfu::filled_slots(damaged[0]) + mhf::mhfu::filled_slots(damaged[1]) +
+                  mhf::mhfu::filled_slots(damaged[2]) + mhf::mhfu::filled_slots(damaged[3]) == 1u);
+    MHF_CHECK(mhf::mhfu::filled_slots(mhf::mhfu::load_radial_sets((dir / "missing").string())[0]) == 0u);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+
+    using mhf::mhfu::radial_slot_at;
+    MHF_CHECK(!radial_slot_at(0.1f, 0.1f, 0.5f));
+    MHF_CHECK(radial_slot_at(0.0f, -1.0f, 0.5f) == 0u); // up
+    MHF_CHECK(radial_slot_at(0.7f, -0.7f, 0.5f) == 1u); // up-right
+    MHF_CHECK(radial_slot_at(1.0f, 0.0f, 0.5f) == 2u);  // right
+    MHF_CHECK(radial_slot_at(0.0f, 1.0f, 0.5f) == 4u);  // down
+    MHF_CHECK(radial_slot_at(-1.0f, 0.0f, 0.5f) == 6u); // left
+    MHF_CHECK(radial_slot_at(-0.3f, -1.0f, 0.5f) == 0u); // a little left of up is still the top
+}
+
+// The in-quest wheel: a quick L tap uses nothing, holding shows it, the stick chooses, letting go of L uses.
+void test_radial_wheel() {
+    using W = mhf::mhfu::RadialWheel;
+    W w;
+    auto in = [](bool l, std::uint64_t t, float x = 0.0f, float y = 0.0f) {
+        W::Input i;
+        i.allowed = true;
+        i.l_held = l;
+        i.x = x;
+        i.y = y;
+        i.now_us = t;
+        return i;
+    };
+    MHF_CHECK(!w.step(in(true, 0)) && !w.visible());
+    MHF_CHECK(!w.step(in(false, 50'000)) && !w.visible()); // a tap
+    MHF_CHECK(!w.step(in(true, 100'000)) && !w.visible());
+    MHF_CHECK(!w.step(in(true, 310'000)) && w.visible()); // held long enough
+    MHF_CHECK(!w.step(in(true, 320'000, 1.0f, 0.0f)) && w.chosen() == 2u);
+    MHF_CHECK(!w.step(in(true, 330'000, 0.4f, 0.0f)) && w.chosen() == 2u); // between: kept
+    MHF_CHECK(w.step(in(false, 340'000, 1.0f, 0.0f)) == 2u && !w.visible());
+    // Coming back to the centre gives up the choice; a flick opens it at once.
+    w.step(in(true, 400'000));
+    w.step(in(true, 405'000, 0.0f, -1.0f));
+    MHF_CHECK(w.visible() && w.chosen() == 0u);
+    w.step(in(true, 410'000));
+    MHF_CHECK(!w.step(in(false, 420'000)));
+    // A stick pushed for the camera when L goes down counts only after it comes back.
+    MHF_CHECK(!w.step(in(true, 500'000, 1.0f, 0.0f)) && !w.visible());
+    MHF_CHECK(!w.step(in(false, 520'000, 1.0f, 0.0f)));
+    // R3 cycles the sets while it is up; a menu shuts it.
+    w.step(in(true, 1'000'000));
+    w.step(in(true, 1'005'000, 0.0f, -1.0f));
+    auto r3 = in(true, 1'010'000);
+    r3.r3_pressed = true;
+    w.step(r3);
+    MHF_CHECK(w.set() == 1u);
+    auto menu = in(true, 1'020'000, 0.0f, -1.0f);
+    menu.allowed = false;
+    MHF_CHECK(!w.step(menu) && !w.visible());
+    MHF_CHECK(!w.step(in(false, 1'030'000)));
+}
+
+// What each set may hold, from the item table's use bytes, and the recipes read through their per-item index.
+void test_radial_catalog() {
+    using namespace mhf::mhfu;
+    psprecomp::GuestMemory mem;
+    constexpr std::uint32_t kItems = 0x08A00000u, kIndex = 0x08B00000u, kRecipes = 0x08B10000u;
+    const auto item = [&](std::uint16_t id, std::uint8_t group, std::uint8_t use, std::uint8_t stack) {
+        const std::uint32_t e = kItems + id * 24u;
+        mem.store8(e, group);
+        mem.store8(e + 1u, use);
+        mem.store8(e + 3u, stack);
+    };
+    item(10, 0, 1, 10);  // a potion
+    item(96, 2, 2, 99);  // ammo
+    item(128, 3, 0, 20); // a coating
+    item(200, 0, 0, 99); // a material
+    MHF_CHECK(item_use(mem, kItems, 10) == ItemUse::usable && item_stack_limit(mem, kItems, 10) == 10u);
+    MHF_CHECK(item_use(mem, kItems, 96) == ItemUse::ammo && item_use(mem, kItems, 128) == ItemUse::coating);
+    MHF_CHECK(item_use(mem, kItems, 200) == ItemUse::none && item_use(mem, kItems, 0) == ItemUse::none);
+    item(864, 0, 1, 10); // First-Aid Med: quest-only (bit 4); Ration has 5
+    mem.store8(kItems + 864u * 24u + 4u, 4u);
+    item(865, 0, 1, 10);
+    mem.store8(kItems + 865u * 24u + 4u, 5u);
+    mem.store8(kItems + 10u * 24u + 4u, 1u); // other flags are not quest-only
+    MHF_CHECK(item_quest_only(mem, kItems, 864) && item_quest_only(mem, kItems, 865));
+    MHF_CHECK(!item_quest_only(mem, kItems, 10) && !item_quest_only(mem, kItems, 0));
+    MHF_CHECK(radial_takes_item(RadialKind::item, ItemUse::usable) && !radial_takes_item(RadialKind::item, ItemUse::ammo));
+    MHF_CHECK(radial_takes_item(RadialKind::ammo, ItemUse::coating) && !radial_takes_item(RadialKind::ammo, ItemUse::none));
+    MHF_CHECK(radial_kind_of_set(1) == RadialKind::combine && radial_kind_of_set(4) == RadialKind::empty);
+
+    // Item 10 has recipe 0 (with 11, makes 12); item 20 points at recipe 1, whose other item is lower: left out.
+    mem.store8(kIndex + 2u * 10u, 1);
+    mem.store8(kIndex + 2u * 10u + 1u, 0);
+    mem.store8(kIndex + 2u * 20u, 1);
+    mem.store8(kIndex + 2u * 20u + 1u, 1);
+    mem.store16(kRecipes, 11);
+    mem.store16(kRecipes + 2u, 12);
+    mem.store16(kRecipes + 10u, 5);
+    mem.store16(kRecipes + 12u, 13);
+    const auto recipes = read_combine_recipes(mem, kIndex, kRecipes);
+    MHF_CHECK(recipes.size() == kCombineRecipeCount);
+    MHF_CHECK(recipes[0].a == 10u && recipes[0].b == 11u && recipes[0].result == 12u);
+    MHF_CHECK(recipes[1].result == 0u);
+}
+
+// The wheel's pieces: square, the right size for the scale, see-through outside their shapes.
+void test_radial_wheel_art() {
+    using namespace mhf::mhfu;
+    const RadialWheelArt &art = radial_wheel_art(2.0f);
+    MHF_CHECK(art.slot_filled.valid() && art.slot_filled.size == static_cast<int>(kWheelSlot * 2.0f));
+    const auto alpha = [](const WheelSprite &s, int x, int y) { return s.pixels[static_cast<std::size_t>(y) * s.size + x] >> 24u; };
+    MHF_CHECK(alpha(art.slot_filled, art.slot_filled.size / 2, art.slot_filled.size / 2) > 200u && alpha(art.slot_filled, 0, 0) == 0u);
+    MHF_CHECK(art.hub[0].pixels != art.hub[1].pixels && art.hub[1].pixels != art.hub[2].pixels);
+    MHF_CHECK(radial_wheel_art(3.0f).slot_filled.size == static_cast<int>(kWheelSlot * 3.0f));
+}
+
 } // namespace
 
 int main() {
@@ -221,7 +403,12 @@ int main() {
     test_blocked_during_quest();
     test_armor_set_save_and_equip_after_box_sort();
     test_select_tap_sorts_and_hold_opens();
+    test_panel_slow_frame_and_radial_stick();
     test_rename_loadout_and_osk();
     test_damaged_armor_file_loads();
-    return 0;
+    test_radial_sets();
+    test_radial_wheel();
+    test_radial_catalog();
+    test_radial_wheel_art();
+    return mhf::test::finish("mhfu_item_loadouts");
 }

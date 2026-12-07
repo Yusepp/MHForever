@@ -96,6 +96,19 @@ mh_draw_done             = 0x08A62C45 # u8: set when the game's drawing for the 
 mh_enemy_species_table   = 0x09BB89B0 # EnemySpecies[N] in game_task.ovl (stride 0x1D0, s8 scale_group at +0x14F)
 mh_enemy_manager         = 0x09C121B0 # EnemyManager* in game_task.ovl (Enemy*[20] at +0x1220)
 
+# Combinations from the radial menu (host/gathering.cpp, radial_catalog.cpp; found 2026-12-07 from the combine menu,
+# the recipe tables checked in all four executables: 172 recipes, 10 bytes each).
+mh_combine_system  = 0x08A62C50 # u32: the combine routines' first argument
+mh_combine_pair_rate = 0x0885BDAC # (system, u16 a, u16 b, mode=0) -> success % (books and skills in), -1 with no recipe
+mh_combine_items   = 0x0885B82C # (system, u8* count out, Player*, a, b, mode=0) -> result id or -1 failed; takes a and b
+mh_pouch_add       = 0x088D72A4 # (Player*, u16 id, s16 delta, 0): adds to (or takes from) the pouch
+mh_combine_index   = 0x089A4E88 # u8[2] per lower item id: recipe count, first recipe
+mh_combine_recipes = 0x089A47D0 # 10 bytes: s16 other item, s16 result, u8 rate class, u8 count class, u8 index, u8 flags
+
+# Climb prompts (host/gathering.cpp; found 2026-12-07 in game_task.ovl from the routine Circle runs while walking).
+mh_climb_wall_check = 0x09AA89C8 # (Player*) -> 1 touching ivy or a net (writes the facing to +500 and +800), else 0/2
+mh_climb_ledge_probe = 0x09AA8CB0 # (Player*, float* out; f12 f13 f14 probe offsets) -> 1 when a ledge is in reach
+
 [offsets]
 system_active_overlays  = 0x00F7A580 # u16[6] inside System, active DATA.BIN file id per group (0xFFFF = none)
 

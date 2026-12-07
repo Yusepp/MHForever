@@ -202,6 +202,31 @@ void Painter::image(float x, float y, float size, const std::uint32_t *source, i
     if (!source || source_size <= 0 || fade == 0) return;
     const int dest = std::max(1, static_cast<int>(std::lround(size * scale_)));
     const int x0 = static_cast<int>(std::lround(x * scale_)), y0 = static_cast<int>(std::lround(y * scale_));
+    if (dest == source_size) {
+        // One source pixel to one: the same blend without the averaging (sprites made at the painter's scale).
+        for (int dy = 0; dy < dest; ++dy) {
+            const int py = y0 + dy;
+            if (py < clip_y0_ || py >= clip_y1_) continue;
+            const std::uint32_t *row = source + static_cast<std::size_t>(dy) * static_cast<std::size_t>(source_size);
+            std::uint32_t *line = px_->data() + static_cast<std::size_t>(py) * static_cast<std::size_t>(width_);
+            for (int dx = std::max(0, -x0); dx < dest && x0 + dx < width_; ++dx) {
+                const std::uint32_t p = row[dx];
+                if ((p >> 24u) == 0u) continue;
+                const std::uint32_t a = ((p >> 24u) * fade + 127u) / 255u;
+                if (a == 0) continue;
+                std::uint32_t &d = line[x0 + dx];
+                const std::uint32_t inv = 255u - a;
+                std::uint32_t out = 0;
+                for (int c = 0; c < 4; ++c) {
+                    const std::uint32_t v = (((p >> (8 * c)) & 0xFFu) * fade + 127u) / 255u +
+                                            (((d >> (8 * c)) & 0xFFu) * inv + 127u) / 255u;
+                    out |= std::min(v, 255u) << (8 * c);
+                }
+                d = out;
+            }
+        }
+        return;
+    }
     const float ratio = static_cast<float>(source_size) / static_cast<float>(dest);
     for (int dy = 0; dy < dest; ++dy) {
         const int py = y0 + dy;

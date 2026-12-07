@@ -2,11 +2,16 @@
 #include "gathering_logic.hpp"
 #include "mhf/psp/dialog.hpp"
 #include "mhf/psp/host.hpp"
+#include "mhf/psp/trace.hpp"
 #include "mhfu_region_data.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 #include <string_view>
+#include <utility>
 
 namespace mhf::mhfu {
 namespace region = psp::generated::mhfu_region_data;
@@ -16,6 +21,9 @@ constexpr std::uint32_t kGameSysPlayerSlot = 0x28, kGameSysMenu = 0x10;
 constexpr std::uint32_t kPlayerManagerPlayers = 0x0C, kPlayerSlots = 6;
 constexpr std::uint32_t kCockpitMenu = 0x604, kCockpitWindow = 0x52F;
 constexpr std::uint32_t kPlayerPosition = 0x200, kPlayerArea = 0x29A, kPlayerReady = 0x325;
+constexpr std::uint32_t kPlayerGroup = 0x298, kPlayerFacing = 0x1F4, kPlayerTurn = 0x320, kPlayerMoveFlags = 0x410;
+// The gesture the Start menu asks for (1 to 12), read by the movement routine (all four releases).
+constexpr std::uint32_t kPlayerGestureRequest = 0x565;
 constexpr std::uint32_t kPlayerAction = 0x299, kPlayerTransportFlags = 0x614, kPlayerSelectedItem = 0x648;
 constexpr std::uint32_t kQuestObjectives = 0x728, kObjectiveStride = 8, kMaxObjectives = 2;
 constexpr std::uint32_t kObjectiveDelivery = 0x02, kObjectiveActive = 0x10, kObjectiveCleared = 0x20;
@@ -27,15 +35,16 @@ constexpr std::uint16_t kFishingSpotKind = 23, kSupplyBoxKind = 24, kDeliveryBox
 constexpr std::uint64_t kHintLifetimeUs = 150'000;
 
 struct HintText {
-    const char *mine, *bugs, *fish, *gather, *carve, *supply_box, *delivery_box, *depleted, *no_tool, *no_deliverable;
+    const char *mine, *bugs, *fish, *gather, *carve, *supply_box, *delivery_box, *depleted, *no_tool, *no_deliverable,
+        *climb, *climb_up;
 };
 constexpr std::array<HintText, 6> kHints{{
-    {"採掘", "虫捕り", "釣り", "採集", "剥ぎ取り", "支給品BOX", "納品BOX", "採集済み", "道具なし", "納品物なし"},
-    {"Mine", "Catch bugs", "Fish", "Gather", "Carve", "Supply Box", "Delivery Box", "Depleted", "No tool", "Nothing to deliver"},
-    {"Miner", "Attraper des insectes", "Pêcher", "Ramasser", "Dépecer", "Boîte de fournitures", "Boîte de livraison", "Épuisé", "Sans outil", "Rien à livrer"},
-    {"Minar", "Atrapar insectos", "Pescar", "Recoger", "Tallar", "Caja de suministros", "Caja de entregas", "Agotado", "Sin herramienta", "Nada que entregar"},
-    {"Abbauen", "Käfer fangen", "Angeln", "Sammeln", "Ausweiden", "Vorratsbox", "Lieferbox", "Erschöpft", "Kein Werkzeug", "Nichts abzugeben"},
-    {"Estrai", "Cattura insetti", "Pesca", "Raccogli", "Scuoia", "Cassa scorte", "Cassa consegne", "Esaurito", "Nessun attrezzo", "Nulla da consegnare"},
+    {"採掘", "虫捕り", "釣り", "採集", "剥ぎ取り", "支給品BOX", "納品BOX", "採集済み", "道具なし", "納品物なし", "つかまる", "よじ登る"},
+    {"Mine", "Catch bugs", "Fish", "Gather", "Carve", "Supply Box", "Delivery Box", "Depleted", "No tool", "Nothing to deliver", "Climb", "Climb up"},
+    {"Miner", "Attraper des insectes", "Pêcher", "Ramasser", "Dépecer", "Boîte de fournitures", "Boîte de livraison", "Épuisé", "Sans outil", "Rien à livrer", "Grimper", "Escalader"},
+    {"Minar", "Atrapar insectos", "Pescar", "Recoger", "Tallar", "Caja de suministros", "Caja de entregas", "Agotado", "Sin herramienta", "Nada que entregar", "Trepar", "Escalar"},
+    {"Abbauen", "Käfer fangen", "Angeln", "Sammeln", "Ausweiden", "Vorratsbox", "Lieferbox", "Erschöpft", "Kein Werkzeug", "Nichts abzugeben", "Klettern", "Hochklettern"},
+    {"Estrai", "Cattura insetti", "Pesca", "Raccogli", "Scuoia", "Cassa scorte", "Cassa consegne", "Esaurito", "Nessun attrezzo", "Nulla da consegnare", "Arrampicati", "Scala"},
 }};
 
 struct Target {
@@ -165,6 +174,42 @@ std::optional<Target> read_target(psp::Runtime &rt, const psp::Context &ctx, std
     return Target{index, type, remaining, dynamic && type == 2, false, false, false};
 }
 
+// Whether the game's own Circle climb (the movement routine runs it on Circle) would start here: ivy or a net the
+// hunter touches, or a ledge whose top is 60 to 300 units over the feet just ahead. Read-only: the wall check turns
+// the hunter to face the wall it finds, which is put back.
+enum class Climb { none, wall, ledge };
+// Unused where the caller's region has no climb routines mapped.
+[[maybe_unused]] Climb read_climb(psp::Runtime &rt, const psp::Context &ctx, std::uint32_t player, std::uint32_t scratch) {
+    if constexpr (region::mh_climb_wall_check && region::mh_climb_ledge_probe) {
+        auto &m = rt.memory();
+        const auto facing = m.load32(player + kPlayerFacing);
+        const auto turn = m.load16(player + kPlayerTurn);
+        auto wall = ctx;
+        wall.gpr[4] = player;
+        rt.call(wall, *region::mh_climb_wall_check);
+        m.store32(player + kPlayerFacing, facing);
+        m.store16(player + kPlayerTurn, turn);
+        if ((wall.gpr[2] & 0xffu) == 1u) return Climb::wall;
+        // The game skips the ledges while this flag is up.
+        if ((m.load32(player + kPlayerMoveFlags) & 4u) != 0u) return Climb::none;
+        // The routine's three probes, as (reach ahead, lowest top, band height). It also answers yes when its ray
+        // finds nothing, so only a top it wrote out counts.
+        constexpr std::array<std::array<float, 3>, 3> kProbes{{{55, 60, 120}, {55, 180, 30}, {55, 210, 90}}};
+        for (const auto &probe : kProbes) {
+            m.store32(scratch + 24, std::bit_cast<std::uint32_t>(std::numeric_limits<float>::quiet_NaN()));
+            auto ledge = ctx;
+            ledge.gpr[4] = player;
+            ledge.gpr[5] = scratch + 24;
+            ledge.fpr[12] = probe[0];
+            ledge.fpr[13] = probe[1];
+            ledge.fpr[14] = probe[2];
+            rt.call(ledge, *region::mh_climb_ledge_probe);
+            if (ledge.gpr[2] != 0u && std::isfinite(std::bit_cast<float>(m.load32(scratch + 24)))) return Climb::ledge;
+        }
+    }
+    return Climb::none;
+}
+
 } // namespace
 
 void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
@@ -232,6 +277,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
             tool_repeat_ = {};
             return;
         }
+        trace_action(rt, player);
         // Keep the tool selected (and any temporary virtual tool present) until the action finishes.
         // Never undo a later selection or write to a player that has left.
         if (selection_) {
@@ -243,6 +289,8 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
                 clear_selection();
             }
         }
+        update_radial(rt, ctx, sys, player, std::exchange(radial_item, std::uint16_t{0}),
+                      std::exchange(radial_combine, std::uint16_t{0}), std::exchange(radial_gesture, std::uint8_t{0}));
         if (!modern_carving || !circle) {
             repeat_ = {};
             tool_repeat_ = {};
@@ -310,6 +358,19 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         }
         if (!target) {
             tool_repeat_ = {};
+            // Free on foot (idle, walking or running) with nothing to gather: show where Circle climbs.
+            const bool on_foot = hunter_free_on_foot(m.load8(player + kPlayerGroup), action);
+            if (indicators && on_foot && (m.load32(player + kPlayerMoveFlags) & 8u) == 0u) {
+                if (const auto climb = read_climb(rt, ctx, player, scratch_); climb != Climb::none) {
+                    const auto &text = kHints[language >= 0 && static_cast<std::size_t>(language) < kHints.size()
+                                                 ? static_cast<std::size_t>(language) : 1u];
+                    visual_active_ = true;
+                    kind_ = GatheringKind::climb;
+                    unavailable_ = false;
+                    button_ = true;
+                    hint_ = std::string{"○  "} + (climb == Climb::wall ? text.climb : text.climb_up);
+                }
+            }
             return;
         }
         const auto [index, type, remaining, carving, fishing, supply_box, delivery_box] = *target;
@@ -439,6 +500,200 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
             if (modern_carving && repeatable_tool)
                 tool_repeat_ = ToolRepeat{player, index, type, area, expected_action, true};
         }
+    }
+}
+
+unsigned Gathering::pouch_count(std::uint16_t id) const noexcept {
+    unsigned n = 0;
+    for (const GatheringItem &item : radial_pouch_)
+        if (item.id == id) n += item.count;
+    return id == 0u ? 0u : n;
+}
+
+// MHF_TRACE=actions: each change of the hunter's action (group at +0x298, action at +0x299), with the player bytes
+// that changed since the last one, for mapping the game's actions.
+void Gathering::trace_action(psp::Runtime &rt, std::uint32_t player) {
+    static const bool enabled = psp::trace_enabled("actions");
+    if (!enabled) return;
+    auto &m = rt.memory();
+    constexpr std::uint32_t kFirst = 0x180, kLast = 0x780;
+    const std::uint8_t group = m.load8(player + kPlayerGroup), action = m.load8(player + kPlayerAction);
+    if (player == traced_player_ && group == traced_group_ && action == traced_action_) return;
+    std::string changed;
+    if (player == traced_player_ && traced_bytes_.size() == kLast - kFirst) {
+        for (std::uint32_t o = kFirst; o < kLast && changed.size() < 900; ++o) {
+            const std::uint8_t now = m.load8(player + o);
+            if (now != traced_bytes_[o - kFirst]) {
+                char item[24];
+                std::snprintf(item, sizeof item, " %x:%02x>%02x", o, traced_bytes_[o - kFirst], now);
+                changed += item;
+            }
+        }
+    }
+    std::fprintf(stderr, "[mhfu][actions] t=%llu group=%u action=%u (was %u/%u) area=%u buttons=%05x%s\n",
+                 static_cast<unsigned long long>(rt.now_us() / 1000u), group, action, traced_group_, traced_action_,
+                 m.load16(player + kPlayerArea), psp::controller_state(rt).buttons, changed.c_str());
+    traced_player_ = player;
+    traced_group_ = group;
+    traced_action_ = action;
+    traced_bytes_.resize(kLast - kFirst);
+    for (std::uint32_t o = kFirst; o < kLast; ++o) traced_bytes_[o - kFirst] = m.load8(player + o);
+}
+
+std::optional<int> Gathering::combine_rate(std::size_t recipe) const noexcept {
+    if (!rates_known_ || recipe >= rates_.size()) return std::nullopt;
+    return rates_[recipe];
+}
+
+void Gathering::refresh_combine_rates(psp::Runtime &rt, psp::Context &ctx) {
+    if constexpr (region::mh_combine_system && region::mh_combine_pair_rate && region::mh_combine_index &&
+                  region::mh_combine_recipes) {
+        auto &m = rt.memory();
+        if (recipes_.empty()) recipes_ = read_combine_recipes(m, *region::mh_combine_index, *region::mh_combine_recipes);
+        const auto system = m.load32(*region::mh_combine_system);
+        if (recipes_.empty() || system == 0u) return;
+        // The game's own rate for each pair; the combo books option hooks its end (mh_combine_rate_done).
+        std::array<std::int8_t, kCombineRecipeCount> rates{};
+        for (std::size_t i = 0; i < recipes_.size(); ++i) {
+            if (recipes_[i].result == 0u) {
+                rates[i] = -1;
+                continue;
+            }
+            auto call = ctx;
+            call.gpr[4] = system;
+            call.gpr[5] = recipes_[i].a;
+            call.gpr[6] = recipes_[i].b;
+            call.gpr[7] = 0;
+            rt.call(call, *region::mh_combine_pair_rate);
+            const auto rate = static_cast<std::int32_t>(call.gpr[2]);
+            rates[i] = static_cast<std::int8_t>(rate < 0 ? -1 : std::min(rate, 100));
+        }
+        if (!rates_known_ || rates != rates_) ++radial_version_;
+        rates_ = rates;
+        rates_known_ = true;
+    }
+}
+
+void Gathering::make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint32_t player, std::size_t recipe) {
+    if constexpr (region::mh_combine_system && region::mh_combine_items && region::mh_pouch_add && region::mh_item_table) {
+        auto &m = rt.memory();
+        if (recipe >= recipes_.size() || recipes_[recipe].result == 0u) return;
+        const CombineRecipe r = recipes_[recipe];
+        if (pouch_count(r.a) == 0u || pouch_count(r.b) == 0u) return;
+        // Only when the result has somewhere to go: a stack of it with room, an empty slot, or a slot an ingredient
+        // frees. The game's own menu checks the same before it combines.
+        const unsigned limit = item_stack_limit(m, *region::mh_item_table, r.result);
+        const bool room = pouch_count(r.a) == 1u || pouch_count(r.b) == 1u ||
+                          std::ranges::any_of(radial_pouch_, [&](const GatheringItem &i) {
+                              return i.id == 0u || i.count == 0u || (i.id == r.result && i.count < limit);
+                          });
+        if (!room) {
+            combine_outcome_ = {r.result, false, rt.now_us()};
+            ++radial_version_;
+            return;
+        }
+        if (!scratch_) {
+            const auto block = rt.allocate_kernel_block("gathering-query", 32);
+            if (!block) return;
+            scratch_ = *block;
+        }
+        m.store8(scratch_, 0);
+        auto call = ctx;
+        call.gpr[4] = m.load32(*region::mh_combine_system);
+        call.gpr[5] = scratch_;
+        call.gpr[6] = player;
+        call.gpr[7] = r.a;
+        call.gpr[8] = r.b;
+        call.gpr[9] = 0;
+        rt.call(call, *region::mh_combine_items); // rolls the rate and takes both ingredients
+        const auto result = static_cast<std::int32_t>(call.gpr[2]);
+        const auto count = m.load8(scratch_);
+        const bool made = result > 0 && count != 0u;
+        // The game's menu adds the result itself; here it goes straight to the pouch.
+        if (made) {
+            auto add = ctx;
+            add.gpr[4] = player;
+            add.gpr[5] = static_cast<std::uint32_t>(result);
+            add.gpr[6] = count;
+            add.gpr[7] = 0;
+            rt.call(add, *region::mh_pouch_add);
+        }
+        combine_outcome_ = {made ? static_cast<std::uint16_t>(result) : r.result, made, rt.now_us()};
+        ++radial_version_;
+    }
+}
+
+void Gathering::update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t sys, std::uint32_t player,
+                              std::uint16_t use, std::uint16_t combine, std::uint8_t gesture) {
+    auto &m = rt.memory();
+    const auto cockpit = m.load32(*region::mh_cockpit);
+    // Not the cockpit window: holding L opens the item bar, which sets it.
+    const bool has_cockpit = m.contains(cockpit, 0x605);
+    const std::uint32_t not_ready = (input_blocked && input_blocked() ? 1u : 0u) |
+                                    (psp::current_dialog(rt).kind != psp::DialogView::Kind::None ? 2u : 0u) |
+                                    (!has_cockpit ? 4u : 0u) | (m.load8(sys + kGameSysMenu) != 0 ? 8u : 0u) |
+                                    (has_cockpit && m.load8(cockpit + kCockpitMenu) != 0 ? 16u : 0u) |
+                                    (m.load8(player + kPlayerReady) > 1 ? 32u : 0u);
+    radial_ready_ = not_ready == 0u;
+    static const bool trace = psp::trace_enabled("actions");
+    if (trace && not_ready != traced_not_ready_) {
+        std::fprintf(stderr,
+                     "[mhfu][actions] t=%llu radial not_ready=%02x (1 input 2 dialog 4 cockpit 8 game menu 16 cockpit "
+                     "menu 32 busy) game=%u cockpit=%u window=%u ready=%u buttons=%05x\n",
+                     static_cast<unsigned long long>(rt.now_us() / 1000u), not_ready, m.load8(sys + kGameSysMenu),
+                     has_cockpit ? m.load8(cockpit + kCockpitMenu) : 0u, has_cockpit ? m.load8(cockpit + kCockpitWindow) : 0u,
+                     m.load8(player + kPlayerReady), psp::controller_state(rt).buttons);
+        traced_not_ready_ = not_ready;
+    }
+    radial_ready_at_ = rt.now_us();
+    // The game's combination rates (one call per recipe): once, for the loadout tab, then only while the wheel is up,
+    // at once when it opens and each second after (skills and books can change them mid-quest).
+    const bool opened = radial_open && !rates_open_;
+    rates_open_ = radial_open;
+    const bool second = radial_ready_at_ - rates_at_ >= 1'000'000u;
+    if (radial_ready_ && (opened || ((!rates_known_ || radial_open) && second))) {
+        rates_at_ = radial_ready_at_;
+        refresh_combine_rates(rt, ctx);
+    }
+    if (!radial_ready_ || (!radial_open && use == 0u && combine == 0u && gesture == 0u)) return;
+    if (gesture_request_allowed(gesture, m.load8(player + kPlayerGroup), m.load8(player + kPlayerAction),
+                                m.load8(player + kPlayerGestureRequest)))
+        m.store8(player + kPlayerGestureRequest, gesture);
+    auto bag_call = ctx; // a copy: the interrupted game's registers stay as they were
+    bag_call.gpr[4] = sys;
+    bag_call.gpr[5] = 0;
+    rt.call(bag_call, *region::mh_inventory_slot);
+    const auto bag = bag_call.gpr[2];
+    if (!m.contains(bag, kInventorySlots * 4)) return;
+    for (std::uint32_t i = 0; i < kInventorySlots; ++i) {
+        const GatheringItem item{m.load16(bag + 4u * i), m.load16(bag + 4u * i + 2)};
+        if (item.id != radial_pouch_[i].id || item.count != radial_pouch_[i].count) ++radial_version_;
+        radial_pouch_[i] = item;
+    }
+    if (combine != 0u) make_combination(rt, ctx, player, combine - 1u);
+    // Not while a gathering tool is still selected for its action.
+    if (use == 0u || selection_) return;
+    const auto slot = std::ranges::find_if(radial_pouch_, [&](const GatheringItem &i) { return i.id == use && i.count != 0; });
+    if (slot == radial_pouch_.end()) return;
+    if constexpr (region::mh_item_use) {
+        const auto use_slot = static_cast<std::uint16_t>(slot - radial_pouch_.begin());
+        const auto previous = m.load16(player + kPlayerSelectedItem);
+        const auto before = m.load8(player + kPlayerAction);
+        m.store16(player + kPlayerSelectedItem, use_slot);
+        try {
+            auto call = ctx;
+            call.gpr[4] = player;
+            call.gpr[5] = 0;
+            rt.call(call, *region::mh_item_use);
+        } catch (...) {
+            m.store16(player + kPlayerSelectedItem, previous);
+            throw;
+        }
+        // The game turned it down (a weapon out, mid-attack): as it was. Taken: the item bar is put back afterwards.
+        if (const auto after = m.load8(player + kPlayerAction); after == before)
+            m.store16(player + kPlayerSelectedItem, previous);
+        else
+            selection_ = Selection{player, previous, use_slot, after, std::nullopt};
     }
 }
 
