@@ -214,6 +214,40 @@ void test_damaged_armor_file_loads() {
     std::filesystem::remove_all(dir, ec); // a leftover temp folder is no failure
 }
 
+// Radial sets: what is saved comes back, damaged lines are skipped, and the stick picks the slot it points at.
+void test_radial_sets() {
+    using mhf::mhfu::RadialKind;
+    const auto dir = std::filesystem::temp_directory_path() / "mhf_test_radial_sets";
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "loadouts.txt.radial").string();
+    mhf::mhfu::RadialSets sets{};
+    sets[0][0] = {RadialKind::item, 13};
+    sets[3][7] = {RadialKind::gesture, 2};
+    mhf::mhfu::save_radial_sets(path, sets);
+    MHF_CHECK(mhf::mhfu::load_radial_sets(path) == sets);
+    MHF_CHECK(mhf::mhfu::filled_slots(sets[0]) == 1u && mhf::mhfu::filled_slots(sets[1]) == 0u);
+    {
+        std::ofstream out(path, std::ios::trunc);
+        out << "0 1 item 20\n9 0 item 1\n0 9 item 1\n1 2 wand 5\n1 3 item\n2 4 ammo 70000\n";
+    }
+    const auto damaged = mhf::mhfu::load_radial_sets(path);
+    MHF_CHECK(damaged[0][1] == (mhf::mhfu::RadialSlot{RadialKind::item, 20}));
+    MHF_CHECK(mhf::mhfu::filled_slots(damaged[0]) + mhf::mhfu::filled_slots(damaged[1]) +
+                  mhf::mhfu::filled_slots(damaged[2]) + mhf::mhfu::filled_slots(damaged[3]) == 1u);
+    MHF_CHECK(mhf::mhfu::filled_slots(mhf::mhfu::load_radial_sets((dir / "missing").string())[0]) == 0u);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+
+    using mhf::mhfu::radial_slot_at;
+    MHF_CHECK(!radial_slot_at(0.1f, 0.1f, 0.5f));
+    MHF_CHECK(radial_slot_at(0.0f, -1.0f, 0.5f) == 0u); // up
+    MHF_CHECK(radial_slot_at(0.7f, -0.7f, 0.5f) == 1u); // up-right
+    MHF_CHECK(radial_slot_at(1.0f, 0.0f, 0.5f) == 2u);  // right
+    MHF_CHECK(radial_slot_at(0.0f, 1.0f, 0.5f) == 4u);  // down
+    MHF_CHECK(radial_slot_at(-1.0f, 0.0f, 0.5f) == 6u); // left
+    MHF_CHECK(radial_slot_at(-0.3f, -1.0f, 0.5f) == 0u); // a little left of up is still the top
+}
+
 } // namespace
 
 int main() {
@@ -223,5 +257,6 @@ int main() {
     test_select_tap_sorts_and_hold_opens();
     test_rename_loadout_and_osk();
     test_damaged_armor_file_loads();
+    test_radial_sets();
     return 0;
 }

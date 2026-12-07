@@ -4,6 +4,7 @@
 #include "mhf/psp/host.hpp"
 #include "overlay/painter.hpp"
 #include "psprecomp/guest_memory.hpp"
+#include "radial_sets.hpp"
 
 #include <array>
 #include <cstddef>
@@ -60,11 +61,12 @@ struct LoadoutResult {
     std::string message;
 };
 
-// Manages Hunter Loadouts (5 Item Pouch Sets + 5 Armor/Equipment Sets) in Village / Gathering Hall.
+// Manages Hunter Loadouts (5 Item Pouch Sets + 5 Armor/Equipment Sets) in Village / Gathering Hall, and the radial
+// menu's 4 sets of 8 slots (radial_sets.hpp) the in-quest radial menu uses.
 // Integrated directly into the House & Guild Hall Item Box with an MH-styled TrueType overlay UI.
 class ItemLoadouts {
 public:
-    enum class Tab { Items = 0, Armor = 1 };
+    enum class Tab { Items = 0, Armor = 1, Radial = 2 };
 
     explicit ItemLoadouts(ItemLoadoutsSymbols symbols = {}, std::string storage_path = {}) noexcept;
 
@@ -91,6 +93,10 @@ public:
     LoadoutResult rename_armor_preset(std::size_t index, std::string name);
     LoadoutResult clear_armor_preset(std::size_t index);
 
+    // Radial menu sets (0..3, 8 slots each), saved at once on every change.
+    [[nodiscard]] const RadialSets &radial_sets() const noexcept { return radial_sets_; }
+    void set_radial_slot(std::size_t set, std::size_t slot, RadialSlot value);
+
     // House & Guild Hall Item Box integration (driven by mh_item_box_update hook).
     void mark_box_open(std::uint64_t now_us) noexcept;
     [[nodiscard]] bool box_open(std::uint64_t now_us) const noexcept;
@@ -110,6 +116,10 @@ public:
 
 private:
     [[nodiscard]] std::string armor_storage_path() const;
+    [[nodiscard]] std::string radial_storage_path() const;
+    void poll_radial_tab(const psprecomp::GuestMemory &memory, std::uint32_t pressed);
+    void render_radial_tab(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint32_t text_res,
+                           float x, float y, float w, float h) const;
 
     void set_toast(const LoadoutResult &res, std::uint64_t now_us);
     void commit_rename(std::uint64_t now_us);
@@ -120,6 +130,15 @@ private:
     LoadoutIcons icons_{};
     std::array<ItemLoadoutPreset, kItemLoadoutCount> presets_{};
     std::array<ArmorLoadoutPreset, kItemLoadoutCount> armor_presets_{};
+    RadialSets radial_sets_{};
+    // The Radial tab: browsing the sets, then editing one's ring, then picking what a slot holds (the item ids found
+    // in the pouch and the box when the picker opened).
+    enum class RadialMode { sets, ring, picker };
+    RadialMode radial_mode_{RadialMode::sets};
+    std::size_t radial_set_{0};
+    std::size_t radial_slot_{0};
+    std::vector<std::uint16_t> picker_ids_;
+    std::size_t picker_pos_{0};
     std::uint64_t box_seen_us_{0};
     std::uint32_t prev_buttons_{0};
     std::size_t selected_{0};
