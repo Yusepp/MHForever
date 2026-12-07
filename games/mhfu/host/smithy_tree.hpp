@@ -137,6 +137,7 @@ private:
     std::atomic<bool> model_control_{false}; // START: the stick moves the model
     std::atomic<std::int32_t> model_pan_x_{0}, model_pan_y_{0}; // -127..127, as the game's stick
     std::atomic<std::int32_t> model_turn_{0};                  // turn not applied yet (65536 = a full turn)
+    std::uint32_t model_turn_written_{0};                      // game thread: the turn as drive_model left it
     std::atomic<bool> model_zoom_{false};
     std::atomic<bool> model_reset_{false};
 
@@ -160,7 +161,8 @@ private:
     bool open_pending_{false}; // the menu took the choice: open on the list once it is up
     bool buying_{false};       // the game's question is up (or about to be): the tree comes back after it
     bool buy_left_list_{false};
-    std::uint32_t buy_list_state_{0};
+    std::uint32_t buy_last_state_{0};
+    bool reopen_back_{false};  // the pending open is the tree coming back after a buy
     std::uint64_t buy_since_us_{0};
     std::int16_t buy_node_{kNoNode}; // the tree's cursor when Circle bought, and its view
     int buy_scroll_col_{0}, buy_scroll_row_{0};

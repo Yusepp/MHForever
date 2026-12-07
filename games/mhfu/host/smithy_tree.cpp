@@ -47,7 +47,7 @@ constexpr std::uint64_t kOpenHeartbeatUs = 500'000u; // a slow first draw is not
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u;
 constexpr std::uint64_t kOpenPendingUs = 5'000'000u;
 // The smithy's states (List* +33): its menus, then the lists the player browses.
-constexpr std::uint32_t kStateWeaponType = 3u, kStateCreateList = 6u, kStateImproveList = 7u;
+constexpr std::uint32_t kStateWeaponChoice = 2u, kStateWeaponType = 3u, kStateCreateList = 6u, kStateImproveList = 7u;
 constexpr std::uint64_t kBuyAnswerUs = 1'500'000u;   // the game took no decide: it said no at once
 constexpr std::uint64_t kBuyGiveUpUs = 120'000'000u;  // the game's way from its menu into the list
 constexpr std::uint64_t kRepeatDelayUs = 300'000u, kRepeatUs = 80'000u;
@@ -134,14 +134,22 @@ void SmithyTree::mark_list(std::uint32_t list, bool improve, std::uint64_t now_u
 void SmithyTree::drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept {
     if (!model_open_.load(std::memory_order_acquire) || !memory.contains(model, kModelSize)) return;
     const bool control = model_control_.load(std::memory_order_relaxed);
+    const std::uint32_t was = memory.load32(model + kModelTurn);
     if (model_reset_.exchange(false, std::memory_order_relaxed)) {
         memory.store32(model + kModelPanX, std::bit_cast<std::uint32_t>(0.0f));
         memory.store32(model + kModelPanY, std::bit_cast<std::uint32_t>(0.0f));
+        model_turn_written_ = was + 1u; // not ours yet: no spin added this frame
     }
     memory.store8(model + kModelZoom, model_zoom_.load(std::memory_order_relaxed) ? 1u : 0u);
-    // The game spins the model on its own; the player's turn replaces that spin on the frames it comes in.
+    // The model spins on its own: the game's spin when it turns it, else ours. The player's turn replaces the spin on
+    // the frames it comes in.
     const auto turn = static_cast<std::uint32_t>(model_turn_.exchange(0, std::memory_order_relaxed));
-    if (turn != 0u) memory.store32(model + kModelTurn, memory.load32(model + kModelTurn) + turn - kModelSpin);
+    const bool game_spun = was != model_turn_written_;
+    std::uint32_t now = was;
+    if (turn != 0u) now = (game_spun ? was - kModelSpin : was) + turn;
+    else if (!game_spun) now = was + kModelSpin;
+    memory.store32(model + kModelTurn, now);
+    model_turn_written_ = now;
     if (memory.contains(pad, kPadStickY + 1u)) {
         memory.store8(pad + kPadStickX, static_cast<std::uint8_t>(control ? model_pan_x_.load(std::memory_order_relaxed) : 0));
         memory.store8(pad + kPadStickY, static_cast<std::uint8_t>(control ? model_pan_y_.load(std::memory_order_relaxed) : 0));
@@ -300,7 +308,7 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     prev_buttons_ = buttons;
     if (release_guard_ && input.buttons == 0u) release_guard_ = false;
     if (open_pending_ && (!enabled || now_us >= open_pending_until_us_)) {
-        open_pending_ = false;
+        open_pending_ = reopen_back_ = false;
         std::fprintf(stderr, "[smithy-tree] no weapon list came up from the menu\n");
     }
     if (!open_pending_) menu_through_.store(false, std::memory_order_release);
@@ -325,7 +333,8 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
         if (weapon_list_ && (open_pending_ || (!release_guard_ && (pressed & kSelect) != 0u))) {
             open_pending_ = false;
             menu_through_.store(false, std::memory_order_release);
-            open_ = open(memory);
+            open_ = open(memory, reopen_back_);
+            reopen_back_ = false;
             std::fprintf(stderr, "[smithy-tree] %s\n", open_ ? "opened" : "could not open (game tables not read)");
             last_poll_us_ = now_us;
         }
@@ -604,7 +613,7 @@ void SmithyTree::buy(psprecomp::GuestMemory &memory, const WeaponNode &row, std:
     buy_scroll_col_ = scroll_col_;
     buy_scroll_row_ = scroll_row_;
     buy_zenny_ = zenny(memory);
-    buy_list_state_ = improve_.load(std::memory_order_relaxed) ? kStateImproveList : kStateCreateList;
+    buy_last_state_ = improve_.load(std::memory_order_relaxed) ? kStateImproveList : kStateCreateList;
     buy_since_us_ = now_us;
     close(memory, true);
 }
@@ -613,25 +622,37 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
     const std::uint32_t state = menu_state_.load(std::memory_order_relaxed);
     const std::uint64_t seen = menu_state_us_.load(std::memory_order_acquire);
     const bool fresh = seen >= buy_since_us_;
-    if (fresh && state != buy_list_state_) buy_left_list_ = true;
-    const bool back = fresh && state == buy_list_state_ && list_live(now_us) &&
-                      (buy_left_list_ || now_us - buy_since_us_ >= kBuyAnswerUs);
-    // Out to the smithy's menus, or nothing for too long: the player went elsewhere.
-    if ((fresh && state <= kStateWeaponType) || now_us - buy_since_us_ >= kBuyGiveUpUs) {
+    if (!fresh) return;
+    if (state != buy_last_state_) {
+        std::fprintf(stderr, "[smithy-tree] buying: smithy state %u -> %u\n", buy_last_state_, state);
+        buy_last_state_ = state;
+    }
+    const bool on_list = state == kStateCreateList || state == kStateImproveList;
+    if (!on_list) buy_left_list_ = true;
+    const auto stop = [&] {
         buying_ = false;
         buy_want_.store(0u, std::memory_order_release);
+    };
+    // Out of the weapon smith, or nothing for too long: the player went elsewhere.
+    if (state < kStateWeaponChoice || now_us - buy_since_us_ >= kBuyGiveUpUs) return stop();
+    // The game went back to its menus after the buy: go through them again, as a SELECT hold does.
+    if (buy_left_list_ && (state == kStateWeaponChoice || state == kStateWeaponType)) {
+        stop();
+        open_pending_ = reopen_back_ = true;
+        open_pending_until_us_ = now_us + kOpenPendingUs;
+        menu_through_.store(true, std::memory_order_release);
+        menu_decide_.store(true, std::memory_order_release);
         return;
     }
-    if (!back) return;
-    buying_ = false;
-    buy_want_.store(0u, std::memory_order_release);
-    if (selected_row(memory)) {
-        const bool had = progress_.owns(static_cast<std::size_t>(buy_node_));
-        open_ = open(memory, true);
-        last_poll_us_ = now_us;
-        std::fprintf(stderr, "[smithy-tree] back from the smithy: zenny %u -> %u, weapon owned %s -> %s\n", buy_zenny_,
-                     zenny(memory), had ? "yes" : "no", progress_.owns(static_cast<std::size_t>(buy_node_)) ? "yes" : "no");
-    }
+    // Back on a list once the game's question is done (or it refused at once).
+    if (!on_list || !list_live(now_us) || !(buy_left_list_ || now_us - buy_since_us_ >= kBuyAnswerUs)) return;
+    if (!selected_row(memory)) return; // the list is being rebuilt
+    stop();
+    const bool had = progress_.owns(static_cast<std::size_t>(buy_node_));
+    open_ = open(memory, true);
+    last_poll_us_ = now_us;
+    std::fprintf(stderr, "[smithy-tree] back from the smithy: zenny %u -> %u, weapon owned %s -> %s\n", buy_zenny_,
+                 zenny(memory), had ? "yes" : "no", progress_.owns(static_cast<std::size_t>(buy_node_)) ? "yes" : "no");
 }
 
 // Discovered weapons only, on the forge list, and the G rank ones from G rank on.
