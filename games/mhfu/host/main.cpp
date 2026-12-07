@@ -116,29 +116,6 @@ mhf::mhfu::LoadoutStick box_stick(const mhf::psp::ControllerState &pad) {
             pad.buttons & ~pad.dpad_buttons & (kUp | kDown | kLeft | kRight)};
 }
 
-// MHF_TRACE=actions: a new group/action for a player-sized object, with the caller and the code addresses found in the
-// caller's stack frame (a likely call chain), to find which routine starts an action.
-void on_trace_set_action(Runtime &rt, Context &ctx) {
-    static const bool enabled = mhf::psp::trace_enabled("actions");
-    if (!enabled) return;
-    auto &m = rt.memory();
-    const auto object = ctx.gpr[4], sp = ctx.gpr[29];
-    if (!m.contains(object, 0x2a0) || !m.contains(sp, 96)) return;
-    const auto group = static_cast<std::uint8_t>(ctx.gpr[5]), action = static_cast<std::uint8_t>(ctx.gpr[6]);
-    if (m.load8(object + 0x298) == group && m.load8(object + 0x299) == action) return;
-    std::string chain;
-    for (std::uint32_t o = 0; o < 96; o += 4) {
-        const auto word = m.load32(sp + o);
-        if (word >= 0x08804000u && word < 0x09e00000u && (word & 3u) == 0u) {
-            char item[16];
-            std::snprintf(item, sizeof item, " %08X", word);
-            chain += item;
-        }
-    }
-    std::fprintf(stderr, "[mhfu][actions] t=%llu set object=%08X group=%u action=%u ra=%08X stack:%s\n",
-                 static_cast<unsigned long long>(rt.now_us() / 1000u), object, group, action, ctx.gpr[31], chain.c_str());
-}
-
 void on_gathering_update(Runtime &rt, Context &ctx) {
     static const bool trace = std::getenv("MHF_PACE_TRACE") != nullptr;
     static std::uint64_t count = 0;
@@ -2027,8 +2004,6 @@ int main(int argc, char **argv) {
             g_gathering.quest_box_icons)
             load_gathering_icons();
         runtime.register_hook("mh_gathering_prompt_update", &on_gathering_update);
-        runtime.register_hook("mh_trace_set_action", &on_trace_set_action);
-        runtime.register_hook("mh_trace_set_action_direct", &on_trace_set_action);
         g_guild_quest_scaling = guild_quest_scaling && kGuildScalingMapped;
         if constexpr (kGuildScalingMapped) {
             runtime.register_hook("mh_enemy_hp_begin", &on_enemy_hp_begin);

@@ -139,10 +139,6 @@ void check_release(const std::string &disc_id, const std::vector<std::string> &o
         } else if (p.patch.name == "mh_stage_fog_draw" || p.patch.name == "mh_stage_flash_draw") {
             MHF_CHECK(p.module == "executable" && p.patch.kind == mhf::psp::recomp::InstructionPatch::Kind::Call);
             stage_weather_patches.insert(p.patch.name);
-        } else if (p.patch.name.starts_with("mh_trace_set_action")) {
-            // Dev trace hooks (MHF_TRACE=actions), Japanese releases only.
-            MHF_CHECK(disc_id.starts_with("ULJM05500") && p.module == "game_task.ovl");
-            MHF_CHECK(p.patch.kind == mhf::psp::recomp::InstructionPatch::Kind::Call);
         } else if (p.patch.name == "mh_minimap_enemy_color") {
             MHF_CHECK(p.module == "executable" && p.patch.kind == mhf::psp::recomp::InstructionPatch::Kind::Call);
         } else if (p.patch.name == "mh_world_draw_begin" || p.patch.name == "mh_world_draw_end" ||

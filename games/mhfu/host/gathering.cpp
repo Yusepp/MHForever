@@ -276,7 +276,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
             tool_repeat_ = {};
             return;
         }
-        trace_action(rt, sys, player);
+        trace_action(rt, player);
         // Keep the tool selected (and any temporary virtual tool present) until the action finishes.
         // Never undo a later selection or write to a player that has left.
         if (selection_) {
@@ -511,25 +511,12 @@ unsigned Gathering::pouch_count(std::uint16_t id) const noexcept {
 
 // MHF_TRACE=actions: each change of the hunter's action (group at +0x298, action at +0x299), with the player bytes
 // that changed since the last one, for mapping the game's actions.
-void Gathering::trace_action(psp::Runtime &rt, std::uint32_t sys, std::uint32_t player) {
+void Gathering::trace_action(psp::Runtime &rt, std::uint32_t player) {
     static const bool enabled = psp::trace_enabled("actions");
     if (!enabled) return;
     auto &m = rt.memory();
-    // The game and cockpit menu bytes too, so an action picked from the Start menu shows which menu led to it.
-    if constexpr (region::mh_cockpit) {
-        const auto cockpit = m.load32(*region::mh_cockpit);
-        const bool open = m.contains(cockpit, 0x605);
-        const std::uint32_t menus = m.load8(sys + kGameSysMenu) | (open ? m.load8(cockpit + kCockpitMenu) << 8u : 0u) |
-                                    (open ? m.load8(cockpit + kCockpitWindow) << 16u : 0u);
-        if (menus != traced_menus_) {
-            std::fprintf(stderr, "[mhfu][actions] t=%llu menu game=%u cockpit=%u window=%u buttons=%05x\n",
-                         static_cast<unsigned long long>(rt.now_us() / 1000u), menus & 0xffu, (menus >> 8u) & 0xffu,
-                         menus >> 16u, psp::controller_state(rt).buttons);
-            traced_menus_ = menus;
-        }
-    }
     constexpr std::uint32_t kFirst = 0x180, kLast = 0x780;
-    const std::uint8_t group = m.load8(player + 0x298), action = m.load8(player + kPlayerAction);
+    const std::uint8_t group = m.load8(player + kPlayerGroup), action = m.load8(player + kPlayerAction);
     if (player == traced_player_ && group == traced_group_ && action == traced_action_) return;
     std::string changed;
     if (player == traced_player_ && traced_bytes_.size() == kLast - kFirst) {
