@@ -61,4 +61,52 @@ std::optional<std::size_t> radial_slot_at(float x, float y, float deadzone) noex
     return static_cast<std::size_t>(std::floor(angle / kSector + 0.5f)) % kRadialSlots;
 }
 
+void RadialWheel::close() noexcept {
+    visible_ = waiting_ = false;
+    chosen_.reset();
+}
+
+std::optional<std::size_t> RadialWheel::step(const Input &in) noexcept {
+    if (!in.allowed) {
+        close();
+        blocked_ = in.l_held; // a menu closed under a held L: wait for it to be let go
+        return std::nullopt;
+    }
+    if (!in.l_held) {
+        const std::optional<std::size_t> use = visible_ ? chosen_ : std::nullopt;
+        close();
+        blocked_ = false;
+        return use;
+    }
+    if (blocked_) return std::nullopt;
+    const float push = std::isfinite(in.x) && std::isfinite(in.y) ? std::hypot(in.x, in.y) : 0.0f;
+    if (!waiting_ && !visible_) {
+        waiting_ = true;
+        since_ = in.now_us;
+        stick_armed_ = push < kCentre;
+    }
+    if (push < kCentre) stick_armed_ = true;
+    const std::optional<std::size_t> pointed = stick_armed_ ? radial_slot_at(in.x, in.y, kPointAt) : std::nullopt;
+    if (!visible_) {
+        if (in.face_pressed) {
+            close();
+            blocked_ = true;
+            return std::nullopt;
+        }
+        if (!pointed && in.now_us - since_ < kOpenDelayUs) return std::nullopt;
+        visible_ = true;
+        opened_at_ = in.now_us;
+    }
+    if (in.r3_pressed) set_ = (set_ + 1u) % sets_;
+    if (pointed) chosen_ = pointed;
+    else if (push < kCentre) chosen_.reset();
+    return std::nullopt;
+}
+
+float RadialWheel::open_progress(std::uint64_t now_us) const noexcept {
+    if (!visible_ || now_us - opened_at_ >= kOpenAnimUs) return visible_ ? 1.0f : 0.0f;
+    const float t = static_cast<float>(now_us - opened_at_) / static_cast<float>(kOpenAnimUs);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 } // namespace mhf::mhfu

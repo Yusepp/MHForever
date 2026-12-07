@@ -3,10 +3,12 @@
 #include "mhf/psp/dialog.hpp"
 #include "mhf/psp/host.hpp"
 #include "mhfu_region_data.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <string_view>
+#include <utility>
 
 namespace mhf::mhfu {
 namespace region = psp::generated::mhfu_region_data;
@@ -243,6 +245,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
                 clear_selection();
             }
         }
+        update_radial(rt, ctx, sys, player, std::exchange(radial_item, std::uint16_t{0}));
         if (!modern_carving || !circle) {
             repeat_ = {};
             tool_repeat_ = {};
@@ -439,6 +442,56 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
             if (modern_carving && repeatable_tool)
                 tool_repeat_ = ToolRepeat{player, index, type, area, expected_action, true};
         }
+    }
+}
+
+unsigned Gathering::pouch_count(std::uint16_t id) const noexcept {
+    unsigned n = 0;
+    for (const GatheringItem &item : radial_pouch_)
+        if (item.id == id) n += item.count;
+    return id == 0u ? 0u : n;
+}
+
+void Gathering::update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t sys, std::uint32_t player,
+                              std::uint16_t use) {
+    auto &m = rt.memory();
+    const auto cockpit = m.load32(*region::mh_cockpit);
+    radial_ready_ = !(input_blocked && input_blocked()) && psp::current_dialog(rt).kind == psp::DialogView::Kind::None &&
+                    m.contains(cockpit, 0x605) && m.load8(sys + kGameSysMenu) == 0 &&
+                    m.load8(cockpit + kCockpitMenu) == 0 && m.load8(cockpit + kCockpitWindow) == 0 &&
+                    m.load8(player + kPlayerReady) <= 1;
+    radial_ready_at_ = rt.now_us();
+    if (!radial_ready_ || (!radial_open && use == 0u)) return;
+    auto bag_call = ctx; // a copy: the interrupted game's registers stay as they were
+    bag_call.gpr[4] = sys;
+    bag_call.gpr[5] = 0;
+    rt.call(bag_call, *region::mh_inventory_slot);
+    const auto bag = bag_call.gpr[2];
+    if (!m.contains(bag, kInventorySlots * 4)) return;
+    for (std::uint32_t i = 0; i < kInventorySlots; ++i) radial_pouch_[i] = {m.load16(bag + 4u * i), m.load16(bag + 4u * i + 2)};
+    // Not while a gathering tool is still selected for its action.
+    if (use == 0u || selection_) return;
+    const auto slot = std::ranges::find_if(radial_pouch_, [&](const GatheringItem &i) { return i.id == use && i.count != 0; });
+    if (slot == radial_pouch_.end()) return;
+    if constexpr (region::mh_item_use) {
+        const auto use_slot = static_cast<std::uint16_t>(slot - radial_pouch_.begin());
+        const auto previous = m.load16(player + kPlayerSelectedItem);
+        const auto before = m.load8(player + kPlayerAction);
+        m.store16(player + kPlayerSelectedItem, use_slot);
+        try {
+            auto call = ctx;
+            call.gpr[4] = player;
+            call.gpr[5] = 0;
+            rt.call(call, *region::mh_item_use);
+        } catch (...) {
+            m.store16(player + kPlayerSelectedItem, previous);
+            throw;
+        }
+        // The game turned it down (a weapon out, mid-attack): as it was. Taken: the item bar is put back afterwards.
+        if (const auto after = m.load8(player + kPlayerAction); after == before)
+            m.store16(player + kPlayerSelectedItem, previous);
+        else
+            selection_ = Selection{player, previous, use_slot, after, std::nullopt};
     }
 }
 

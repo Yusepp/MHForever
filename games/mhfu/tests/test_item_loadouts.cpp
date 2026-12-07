@@ -248,6 +248,55 @@ void test_radial_sets() {
     MHF_CHECK(radial_slot_at(-0.3f, -1.0f, 0.5f) == 0u); // a little left of up is still the top
 }
 
+// The in-quest wheel: a quick L tap uses nothing, holding shows it, the stick chooses, letting go of L uses.
+void test_radial_wheel() {
+    using W = mhf::mhfu::RadialWheel;
+    W w;
+    auto in = [](bool l, std::uint64_t t, float x = 0.0f, float y = 0.0f) {
+        W::Input i;
+        i.allowed = true;
+        i.l_held = l;
+        i.x = x;
+        i.y = y;
+        i.now_us = t;
+        return i;
+    };
+    MHF_CHECK(!w.step(in(true, 0)) && !w.visible());
+    MHF_CHECK(!w.step(in(false, 50'000)) && !w.visible()); // a tap
+    MHF_CHECK(!w.step(in(true, 100'000)) && !w.visible());
+    MHF_CHECK(!w.step(in(true, 310'000)) && w.visible()); // held long enough
+    MHF_CHECK(!w.step(in(true, 320'000, 1.0f, 0.0f)) && w.chosen() == 2u);
+    MHF_CHECK(!w.step(in(true, 330'000, 0.4f, 0.0f)) && w.chosen() == 2u); // between: kept
+    MHF_CHECK(w.step(in(false, 340'000, 1.0f, 0.0f)) == 2u && !w.visible());
+    // Coming back to the centre gives up the choice; a flick opens it at once.
+    w.step(in(true, 400'000));
+    w.step(in(true, 405'000, 0.0f, -1.0f));
+    MHF_CHECK(w.visible() && w.chosen() == 0u);
+    w.step(in(true, 410'000));
+    MHF_CHECK(!w.step(in(false, 420'000)));
+    // A stick pushed for the camera when L goes down counts only after it comes back.
+    MHF_CHECK(!w.step(in(true, 500'000, 1.0f, 0.0f)) && !w.visible());
+    MHF_CHECK(!w.step(in(false, 520'000, 1.0f, 0.0f)));
+    // L with Square first: the wheel stays shut until L is let go.
+    auto face = in(true, 600'000);
+    face.face_pressed = true;
+    w.step(in(true, 590'000));
+    w.step(face);
+    MHF_CHECK(!w.step(in(true, 900'000, 0.0f, -1.0f)) && !w.visible());
+    w.step(in(false, 910'000));
+    // R3 cycles the sets while it is up; a menu shuts it.
+    w.step(in(true, 1'000'000));
+    w.step(in(true, 1'005'000, 0.0f, -1.0f));
+    auto r3 = in(true, 1'010'000);
+    r3.r3_pressed = true;
+    w.step(r3);
+    MHF_CHECK(w.set() == 1u);
+    auto menu = in(true, 1'020'000, 0.0f, -1.0f);
+    menu.allowed = false;
+    MHF_CHECK(!w.step(menu) && !w.visible());
+    MHF_CHECK(!w.step(in(false, 1'030'000)));
+}
+
 } // namespace
 
 int main() {
@@ -258,5 +307,6 @@ int main() {
     test_rename_loadout_and_osk();
     test_damaged_armor_file_loads();
     test_radial_sets();
-    return 0;
+    test_radial_wheel();
+    return mhf::test::finish("mhfu_item_loadouts");
 }

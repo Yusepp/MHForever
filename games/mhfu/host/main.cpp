@@ -671,6 +671,11 @@ mhf::mhfu::MonsterTracker g_monster_tracker{
     {region::mh_game_sys, region::mh_player_manager, region::mh_enemy_manager, region::mh_enemy_species_table,
      region::mh_quest_manager}};
 mhf::mhfu::DamageNumbers g_damage_numbers;
+// The in-quest radial menu (radial_sets.hpp): its sets are kept by g_item_loadouts, its items used by g_gathering.
+// While it is up the right stick points at its slots, so the camera hooks leave the stick alone.
+std::atomic<bool> g_radial_menu{true};
+mhf::mhfu::RadialWheel g_radial_wheel;
+bool g_radial_steering = false;
 
 struct SemanticHitFlash {
     std::array<float, 3> world_pos{};
@@ -1495,7 +1500,7 @@ void on_camera_turn_buttons_test(Runtime &rt, Context &ctx) {
         g_camera_yaw.store(rt.memory().load16(cam_ctrl + kCameraYaw), std::memory_order_relaxed);
         g_camera_yaw_valid.store(true, std::memory_order_relaxed);
     }
-    float x = mhf::psp::controller_state(rt).right_stick_x;
+    float x = g_radial_steering ? 0.0f : mhf::psp::controller_state(rt).right_stick_x;
     g_turn_push = g_camera_has_pad ? stick_push(x) * g_turn_speed : 0.0f;
     if (g_turn_push == 0.0f && g_mouse_dx != 0.0f) {
         x = g_mouse_dx;
@@ -1595,7 +1600,7 @@ void on_camera_tilt_preset_chosen(Runtime &rt, Context &ctx) {
         g_stick_tilted = false;
         g_tilt_pitch = levels[level].pitch();
     }
-    float y = mhf::psp::controller_state(rt).right_stick_y;
+    float y = g_radial_steering ? 0.0f : mhf::psp::controller_state(rt).right_stick_y;
     float push = g_camera_has_pad ? stick_push(y) * g_tilt_speed : 0.0f;
     if (push == 0.0f && g_mouse_dy != 0.0f) { // the mouse, when the stick is not tilting: up looks up, as the stick
         y = g_mouse_dy;
@@ -2185,7 +2190,8 @@ int main(int argc, char **argv) {
             runtime.register_call_filter("mh_modern_carving_animation_update", &modern_carving_animation_update);
             frontend.offer_songs(horn_songs, mhf::overlay::parse_song_spot(horn_songs_place).value_or(mhf::overlay::SongSpot{}));
             extra = [&frontend, rt = &runtime, songs = mhf::mhfu::HornSongs{}, read_at = std::uint64_t{0},
-                     poll_at = std::uint64_t{0}, previous = std::move(extra)]() mutable {
+                     poll_at = std::uint64_t{0}, radial_held = std::uint32_t{0}, radial_r3 = false,
+                     previous = std::move(extra)]() mutable {
                 const std::uint64_t now = rt->now_us();
                 if (now - poll_at >= 8'000u) {
                     poll_at = now;
@@ -2200,10 +2206,32 @@ int main(int argc, char **argv) {
                         g_monster_tracker.poll(rt->memory(),
                                                g_quest_start_tracker.load(std::memory_order_relaxed),
                                                g_capturable_indicator.load(std::memory_order_relaxed));
+                        // The radial menu. While it is up the d-pad (the right stick's camera presses among it) is
+                        // kept from the game; L itself still reaches it, so L with Square or Circle works as ever.
+                        using namespace mhf::psp::buttons;
+                        const auto &sets = g_item_loadouts.radial_sets();
+                        mhf::mhfu::RadialWheel::Input wheel_in;
+                        wheel_in.allowed = g_radial_menu.load(std::memory_order_relaxed) && g_gathering.radial_ready(now) &&
+                                           std::ranges::any_of(sets, [](const auto &s) { return mhf::mhfu::filled_slots(s) != 0u; });
+                        wheel_in.l_held = (pad.buttons & kLTrigger) != 0u;
+                        wheel_in.face_pressed = (pad.buttons & ~radial_held & (kSquare | kCircle | kTriangle | kCross)) != 0u;
+                        wheel_in.r3_pressed = pad.right_stick_click && !radial_r3;
+                        wheel_in.x = pad.right_stick_x;
+                        wheel_in.y = pad.right_stick_y;
+                        wheel_in.now_us = now;
+                        radial_held = pad.buttons;
+                        radial_r3 = pad.right_stick_click;
+                        if (const auto use = g_radial_wheel.step(wheel_in)) {
+                            if (const auto &slot = sets[g_radial_wheel.set()][*use]; slot.kind == mhf::mhfu::RadialKind::item)
+                                g_gathering.radial_item = slot.id;
+                        }
+                        g_gathering.radial_open = g_radial_steering = g_radial_wheel.visible();
                         frontend.set_game_input_suppressed(false);
-                        frontend.set_game_button_overrides(0u, 0u);
+                        frontend.set_game_button_overrides(g_radial_steering ? kUp | kDown | kLeft | kRight : 0u, 0u);
                         frontend.set_game_text_input(false);
                     } else {
+                        g_radial_wheel.step({});
+                        g_gathering.radial_open = g_radial_steering = false;
                         g_quest_timer_skip.clear();
                         g_infinite_consumables.clear(&rt->memory());
                         g_monster_tracker.clear();
@@ -2253,6 +2281,11 @@ int main(int argc, char **argv) {
                                               g_damage_numbers_enabled = v != 0;
                                               if (v == 0) g_damage_numbers.clear();
                                           }, "Combat & HUD"});
+                frontend.add_game_option({"radialMenu", "Radial item menu",
+                                          "Hold L in a quest for a wheel of items: point with the right stick, let go of L "
+                                          "to use, R3 for the next set. Set it up at the item box (Loadouts, Radial tab).",
+                                          false, g_radial_menu.load() ? 1 : 0, 0, 1, 1, "",
+                                          [](int v) { g_radial_menu = v != 0; }, "Combat & HUD"});
                 frontend.add_game_option({"capturableIndicator", "Capturable monster indicator",
                                           "Turns a capturable large monster's minimap dot cyan instead of pink.",
                                           false, g_capturable_indicator.load() ? 1 : 0, 0, 1, 1, "",
@@ -2423,21 +2456,26 @@ int main(int argc, char **argv) {
                     }
                 }
                 const bool show_skip = g_skip_quest_clear_timer.load(std::memory_order_relaxed) && g_quest_timer_skip.can_skip();
-                if (g_monster_tracker.in_active_quest() || show_skip) {
+                const bool show_radial = g_radial_wheel.visible();
+                if (g_monster_tracker.in_active_quest() || show_skip || show_radial) {
                     const bool show_dmg = g_damage_numbers_enabled.load(std::memory_order_relaxed) && g_damage_numbers.active_count() > 0u;
-                    if (!show_dmg && !show_skip) {
+                    if (!show_dmg && !show_skip && !show_radial) {
                         if (qol_overlay_active || image) {
                             qol_overlay_active = false;
                             image.reset();
                             frontend.set_game_overlay(nullptr);
                         }
-                    } else if (now - hud_drawn_at >= 33'000u) {
+                    } else if (now - hud_drawn_at >= (show_radial ? 16'000u : 33'000u)) {
                         hud_drawn_at = now;
-                        if (show_skip && !show_dmg) {
+                        // The radial menu draws sharp, at the window's size; damage numbers wait while it is up.
+                        if (show_radial || (show_skip && !show_dmg)) {
                             const auto [ow, oh] = frontend.overlay_size();
                             auto buf = acquire_buf(static_cast<std::size_t>(ow) * static_cast<std::size_t>(oh), false);
                             qol_painter->begin(*buf, ow, oh, static_cast<float>(ow) / 480.0f);
-                            g_quest_timer_skip.render_card(*qol_painter, g_gathering.language);
+                            if (show_skip) g_quest_timer_skip.render_card(*qol_painter, g_gathering.language);
+                            if (show_radial)
+                                g_item_loadouts.render_radial_wheel(*qol_painter, rt->memory(), g_radial_wheel,
+                                                                    [](std::uint16_t id) { return g_gathering.pouch_count(id); }, now);
                             qol_painter->end();
                             image = buf;
                             qol_overlay_active = true;

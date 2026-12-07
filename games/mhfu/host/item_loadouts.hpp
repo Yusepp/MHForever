@@ -7,6 +7,7 @@
 #include "radial_sets.hpp"
 
 #include <array>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -113,6 +114,10 @@ public:
     void handle_text_cancel();
     // Draws the MH-styled [SELECT] Loadouts pill or full two-column Item & Armor Sets visualizer using TrueType Painter.
     bool render_box_ui(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint64_t now_us) const;
+    // The in-quest radial menu over the middle of the screen, with the pouch's count of each item (`count`).
+    void render_radial_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
+                             const RadialWheel &wheel, const std::function<unsigned(std::uint16_t)> &count,
+                             std::uint64_t now_us) const;
 
 private:
     [[nodiscard]] std::string armor_storage_path() const;
