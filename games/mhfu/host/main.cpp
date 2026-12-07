@@ -107,6 +107,15 @@ using mhf::psp::Runtime;
 namespace region = mhf::psp::generated::mhfu_region_data;
 
 mhf::mhfu::Gathering g_gathering;
+// The stick that points at the loadout panel's radial slots: whichever of the host's two is pushed further.
+mhf::mhfu::LoadoutStick box_stick(const mhf::psp::ControllerState &pad) {
+    using namespace mhf::psp::buttons;
+    const float lx = (static_cast<float>(pad.lx) - 128.0f) / 127.0f, ly = (static_cast<float>(pad.ly) - 128.0f) / 127.0f;
+    const bool left = std::hypot(lx, ly) > std::hypot(pad.right_stick_x, pad.right_stick_y);
+    return {left ? lx : pad.right_stick_x, left ? ly : pad.right_stick_y,
+            pad.buttons & ~pad.dpad_buttons & (kUp | kDown | kLeft | kRight)};
+}
+
 // MHF_TRACE=actions: a new group/action for a player-sized object, with the caller and the code addresses found in the
 // caller's stack frame (a likely call chain), to find which routine starts an action.
 void on_trace_set_action(Runtime &rt, Context &ctx) {
@@ -2240,6 +2249,9 @@ int main(int argc, char **argv) {
                 if (now - poll_at >= 8'000u) {
                     poll_at = now;
                     const auto &pad = mhf::psp::controller_state(*rt);
+                    // The host pad before the overrides below: L is kept from the game while the wheel is up, and the
+                    // whole pad while the loadout panel is.
+                    const auto raw = frontend.game_input_blocked() ? mhf::psp::ControllerState{} : frontend.raw_controller();
                     const bool in_quest_ovl = quest_overlay_at(*rt, region::mh_horn_songs.value_or(0));
                     if (in_quest_ovl) {
                         g_quest_timer_skip.poll(rt->memory(), pad.buttons, now,
@@ -2257,14 +2269,14 @@ int main(int argc, char **argv) {
                         mhf::mhfu::RadialWheel::Input wheel_in;
                         // Empty sets open too, so the menu shows where to fill them instead of doing nothing.
                         wheel_in.allowed = g_radial_menu.load(std::memory_order_relaxed) && g_gathering.radial_ready(now);
-                        wheel_in.l_held = (pad.buttons & kLTrigger) != 0u;
-                        wheel_in.face_pressed = (pad.buttons & ~radial_held & (kSquare | kCircle | kTriangle | kCross)) != 0u;
-                        wheel_in.r3_pressed = pad.right_stick_click && !radial_r3;
-                        wheel_in.x = pad.right_stick_x;
-                        wheel_in.y = pad.right_stick_y;
+                        wheel_in.l_held = (raw.buttons & kLTrigger) != 0u;
+                        wheel_in.face_pressed = (raw.buttons & ~radial_held & (kSquare | kCircle | kTriangle | kCross)) != 0u;
+                        wheel_in.r3_pressed = raw.right_stick_click && !radial_r3;
+                        wheel_in.x = raw.right_stick_x;
+                        wheel_in.y = raw.right_stick_y;
                         wheel_in.now_us = now;
-                        radial_held = pad.buttons;
-                        radial_r3 = pad.right_stick_click;
+                        radial_held = raw.buttons;
+                        radial_r3 = raw.right_stick_click;
                         if (const auto use = g_radial_wheel.step(wheel_in)) {
                             using mhf::mhfu::RadialKind;
                             const auto &slot = sets[g_radial_wheel.set()][*use];
@@ -2287,9 +2299,9 @@ int main(int argc, char **argv) {
                         g_infinite_consumables.clear(&rt->memory());
                         g_monster_tracker.clear();
                         g_damage_numbers.clear();
-                        const std::uint32_t raw_btns = frontend.game_input_blocked() ? 0u : frontend.raw_buttons();
-                        g_item_loadouts.poll_box_ui(rt->memory(), raw_btns, now,
-                                                    g_item_pouch_loadouts.load(std::memory_order_relaxed));
+                        g_item_loadouts.poll_box_ui(rt->memory(), raw.buttons, now,
+                                                    g_item_pouch_loadouts.load(std::memory_order_relaxed),
+                                                    box_stick(raw));
                         if (g_item_loadouts.renaming()) {
                             using G = mhf::psp::Frontend::GameTextEvent::Kind;
                             for (const auto &ev : frontend.take_game_key_events()) {

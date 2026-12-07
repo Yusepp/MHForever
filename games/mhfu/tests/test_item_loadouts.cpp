@@ -151,6 +151,47 @@ void test_select_tap_sorts_and_hold_opens() {
     MHF_CHECK(loadouts.game_button_force_mask() == 0u);
 }
 
+// The open panel lives through a slow frame (the first draw of the Radial tab builds its art), and on the Radial tab a
+// stick points at a slot instead of stepping to the next one with the d-pad taps the right stick makes.
+void test_panel_slow_frame_and_radial_stick() {
+    using namespace mhf::psp::buttons;
+    psprecomp::GuestMemory mem;
+    mem.store32(kGameSysPtrAddr, kGameSysAddr);
+    mem.store8(kGameSysAddr + 0x2Eu, 0u);
+    mhf::mhfu::ItemLoadouts loadouts({kGameSysPtrAddr, std::nullopt, std::nullopt, std::nullopt, std::nullopt});
+    std::uint64_t t = 100'000u;
+    const auto poll = [&](std::uint32_t buttons, mhf::mhfu::LoadoutStick stick = {}, bool heartbeat = true) {
+        t += 20'000u;
+        if (heartbeat) loadouts.mark_box_open(t);
+        loadouts.poll_box_ui(mem, buttons, t, true, stick);
+    };
+    poll(kSelect);
+    t += 400'000u;
+    poll(kSelect);
+    MHF_CHECK(loadouts.panel_open());
+    poll(0u);
+    poll(kRTrigger);
+    poll(0u);
+    poll(kRTrigger); // to the Radial tab
+    poll(0u);
+    t += 200'000u; // a slow first draw: no heartbeat for 220 ms
+    poll(0u, {}, false);
+    MHF_CHECK(loadouts.panel_open());
+    poll(kCircle); // into the ring
+    poll(0u);
+    poll(kRight, {1.0f, 0.0f, kRight}); // the right stick held right: slot 2, not one step on
+    MHF_CHECK(loadouts.radial_slot() == 2u);
+    poll(kDown | kLeft, {-0.7f, 0.7f, kDown | kLeft});
+    MHF_CHECK(loadouts.radial_slot() == 5u);
+    poll(0u);
+    poll(kRight); // the d-pad itself still steps
+    MHF_CHECK(loadouts.radial_slot() == 6u);
+    // The box really closing under the panel still closes it.
+    t += 600'000u;
+    poll(0u, {}, false);
+    MHF_CHECK(!loadouts.panel_open());
+}
+
 void test_rename_loadout_and_osk() {
     using namespace mhf::psp::buttons;
     psprecomp::GuestMemory mem;
@@ -353,6 +394,7 @@ int main() {
     test_blocked_during_quest();
     test_armor_set_save_and_equip_after_box_sort();
     test_select_tap_sorts_and_hold_opens();
+    test_panel_slow_frame_and_radial_stick();
     test_rename_loadout_and_osk();
     test_damaged_armor_file_loads();
     test_radial_sets();

@@ -1,6 +1,7 @@
 #include "radial_wheel_art.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <numbers>
@@ -118,18 +119,28 @@ Rgba hub_shade(float x, float y, std::size_t chosen) noexcept {
         if (r > 7.0f) return {0.93f, 0.93f, 0.95f, 1};
         return mix(Rgba{0.36f, 0.37f, 0.40f, 0.95f}, Rgba{0.16f, 0.17f, 0.20f, 0.95f}, std::clamp((y + 7.0f) / 14.0f, 0.0f, 1.0f));
     }
-    for (std::size_t k = 0; k < kRadialSlots; ++k) {
-        const float a = static_cast<float>(k) * 2.0f * std::numbers::pi_v<float> / static_cast<float>(kRadialSlots);
-        const float ux = std::sin(a), uy = -std::cos(a);
-        const float u = x * ux + y * uy, v = -x * uy + y * ux;
-        const bool lit = k == chosen;
-        const float centre = lit ? 16.0f : 15.0f, half_len = lit ? 4.6f : 3.8f, half_wide = lit ? 2.3f : 1.7f;
-        const float q = std::abs(u - centre) / half_len + std::abs(v) / half_wide;
-        if (q > 1.0f) continue;
-        if (q > 0.66f) return lit ? Rgba{1.0f, 0.95f, 0.75f, 1} : Rgba{0.80f, 0.82f, 0.85f, 0.92f};
-        return lit ? Rgba{1.0f, 0.78f, 0.28f, 1} : Rgba{0.10f, 0.11f, 0.13f, 0.88f};
-    }
-    return {};
+    if (r > 21.0f) return {}; // past the longest kite's tip
+    // Only the kite of the slot in this direction can hold the point: the kites sit apart, one per sector.
+    static const auto units = [] {
+        std::array<std::pair<float, float>, kRadialSlots> u{};
+        for (std::size_t k = 0; k < kRadialSlots; ++k) {
+            const float a = static_cast<float>(k) * 2.0f * std::numbers::pi_v<float> / static_cast<float>(kRadialSlots);
+            u[k] = {std::sin(a), -std::cos(a)};
+        }
+        return u;
+    }();
+    float angle = std::atan2(x, -y);
+    if (angle < 0.0f) angle += 2.0f * std::numbers::pi_v<float>;
+    const auto k = static_cast<std::size_t>(std::lround(angle * static_cast<float>(kRadialSlots) /
+                                                        (2.0f * std::numbers::pi_v<float>))) % kRadialSlots;
+    const auto [ux, uy] = units[k];
+    const float u = x * ux + y * uy, v = -x * uy + y * ux;
+    const bool lit = k == chosen;
+    const float centre = lit ? 16.0f : 15.0f, half_len = lit ? 4.6f : 3.8f, half_wide = lit ? 2.3f : 1.7f;
+    const float q = std::abs(u - centre) / half_len + std::abs(v) / half_wide;
+    if (q > 1.0f) return {};
+    if (q > 0.66f) return lit ? Rgba{1.0f, 0.95f, 0.75f, 1} : Rgba{0.80f, 0.82f, 0.85f, 0.92f};
+    return lit ? Rgba{1.0f, 0.78f, 0.28f, 1} : Rgba{0.10f, 0.11f, 0.13f, 0.88f};
 }
 
 Rgba cross_shade(float x, float y) noexcept {

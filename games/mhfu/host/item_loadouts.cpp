@@ -30,6 +30,7 @@ constexpr std::uint16_t kEquipIndexNone = 0xFFFFu;
 constexpr std::uint8_t kQuestPhaseActive = 2u;
 constexpr std::uint8_t kQuestPhasePostClear = 3u;
 constexpr std::uint64_t kBoxHeartbeatUs = 80'000u;   // disappears promptly (~2-3 frames) when closing the box
+constexpr std::uint64_t kPanelHeartbeatUs = 500'000u; // with the loadout panel open over it
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u; // hold SELECT 0.35s to open Loadouts; tap SELECT to Sort
 constexpr std::uint64_t kSortPulseUs = 50'000u;       // brief SELECT pulse forwarded to MHFU for native Sort
 
@@ -962,7 +963,8 @@ float ItemLoadouts::select_hold_progress(std::uint64_t now_us) const noexcept {
     return std::clamp(static_cast<float>(now_us - select_hold_start_us_) / static_cast<float>(kSelectHoldOpenUs), 0.0f, 1.0f);
 }
 
-void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t buttons, std::uint64_t now_us, bool enabled) {
+void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t buttons, std::uint64_t now_us, bool enabled,
+                               LoadoutStick stick) {
     const std::uint32_t pressed = buttons & ~prev_buttons_;
     prev_buttons_ = buttons;
 
@@ -971,7 +973,10 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
         release_guard_ = false;
     }
 
-    if (!enabled || !box_open(now_us) || !can_use_loadouts(memory)) {
+    // The open panel holds the game's input, so the box can only close under it by the game's own doing: allow a
+    // slow frame (the first draw of a tab builds its art) before taking a missed heartbeat as the box closing.
+    const bool box_up = box_open(now_us) || (panel_open_ && now_us - box_seen_us_ <= kPanelHeartbeatUs);
+    if (!enabled || !box_up || !can_use_loadouts(memory)) {
         box_active_ = false;
         panel_open_ = false;
         renaming_ = false;
@@ -1051,7 +1056,7 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
 
     // The Radial tab's ring and picker take every button; on its set list, L/R and Cross still work as on the others.
     if (tab_ == Tab::Radial && radial_mode_ != RadialMode::sets) {
-        poll_radial_tab(memory, pressed);
+        poll_radial_tab(memory, pressed, stick);
         return;
     }
     if ((pressed & (kLTrigger | kRTrigger | kLeft | kRight)) != 0u) {
@@ -1082,7 +1087,7 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
     }
 }
 
-void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::uint32_t pressed) {
+void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::uint32_t pressed, LoadoutStick stick) {
     using namespace mhf::psp::buttons;
     switch (radial_mode_) {
     case RadialMode::sets:
@@ -1091,7 +1096,10 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
         else if ((pressed & kCircle) != 0u) radial_mode_ = RadialMode::ring;
         break;
     case RadialMode::ring:
-        // Around the ring: Left/Right step, Up and Down jump to the top and bottom slots.
+        // A stick points at a slot, as on the wheel in quests (the taps the right stick makes on the d-pad are not
+        // steps). On the d-pad, Left/Right step around the ring, Up and Down jump to the top and bottom slots.
+        if (const auto pointed = radial_slot_at(stick.x, stick.y, RadialWheel::kPointAt)) radial_slot_ = *pointed;
+        pressed &= ~stick.dpad_from_stick;
         if ((pressed & kLeft) != 0u) radial_slot_ = (radial_slot_ + kRadialSlots - 1u) % kRadialSlots;
         else if ((pressed & kRight) != 0u) radial_slot_ = (radial_slot_ + 1u) % kRadialSlots;
         else if ((pressed & kUp) != 0u) radial_slot_ = 0u;

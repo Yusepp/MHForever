@@ -67,6 +67,13 @@ struct LoadoutResult {
 // Manages Hunter Loadouts (5 Item Pouch Sets + 5 Armor/Equipment Sets) in Village / Gathering Hall, and the radial
 // menu's 4 sets of 8 slots (radial_sets.hpp) the in-quest radial menu uses.
 // Integrated directly into the House & Guild Hall Item Box with an MH-styled TrueType overlay UI.
+// A stick for pointing at the Radial tab's slots (-1 full left or up, 1 full right or down), and the d-pad directions
+// in the buttons that the host's right stick pressed rather than the d-pad itself.
+struct LoadoutStick {
+    float x = 0.0f, y = 0.0f;
+    std::uint32_t dpad_from_stick = 0;
+};
+
 class ItemLoadouts {
 public:
     enum class Tab { Items = 0, Armor = 1, Radial = 2 };
@@ -113,12 +120,14 @@ public:
     void mark_box_open(std::uint64_t now_us) noexcept;
     [[nodiscard]] bool box_open(std::uint64_t now_us) const noexcept;
     [[nodiscard]] bool panel_open() const noexcept { return panel_open_; }
+    [[nodiscard]] std::size_t radial_slot() const noexcept { return radial_slot_; }
     [[nodiscard]] bool renaming() const noexcept { return renaming_; }
     [[nodiscard]] bool suppress_game_input() const noexcept { return panel_open_ || release_guard_; }
     [[nodiscard]] std::uint32_t game_button_clear_mask() const noexcept;
     [[nodiscard]] std::uint32_t game_button_force_mask() const noexcept;
     [[nodiscard]] float select_hold_progress(std::uint64_t now_us) const noexcept;
-    void poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t buttons, std::uint64_t now_us, bool enabled);
+    void poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t buttons, std::uint64_t now_us, bool enabled,
+                     LoadoutStick stick = {});
     void handle_text_input(std::string_view text);
     void handle_text_backspace();
     void handle_text_confirm(std::uint64_t now_us);
@@ -132,7 +141,7 @@ public:
 private:
     [[nodiscard]] std::string armor_storage_path() const;
     [[nodiscard]] std::string radial_storage_path() const;
-    void poll_radial_tab(const psprecomp::GuestMemory &memory, std::uint32_t pressed);
+    void poll_radial_tab(const psprecomp::GuestMemory &memory, std::uint32_t pressed, LoadoutStick stick = {});
     void render_radial_tab(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint32_t text_res,
                            float x, float y, float w, float h) const;
     // A set's 8 slots around the R stick, centred on (cx, cy); `live` adds the pouch's counts and a cross over what
