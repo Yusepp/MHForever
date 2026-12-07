@@ -146,7 +146,8 @@ private:
                            float x, float y, float w, float h) const;
     // A set's 8 slots around the R stick, centred on (cx, cy); `live` adds the pouch's counts and a cross over what
     // cannot be used now.
-    void draw_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::size_t set, float cx,
+    void draw_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint32_t text_res,
+                    std::size_t set, float cx,
                     float cy, std::optional<std::size_t> chosen, bool live, float opacity) const;
     void draw_slot_icon(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint16_t item, float x,
                         float y, float size, float opacity) const;

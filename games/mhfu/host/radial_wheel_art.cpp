@@ -143,6 +143,25 @@ Rgba hub_shade(float x, float y, std::size_t chosen) noexcept {
     return lit ? Rgba{1.0f, 0.78f, 0.28f, 1} : Rgba{0.10f, 0.11f, 0.13f, 0.88f};
 }
 
+float capsule(float px, float py, float ax, float ay, float bx, float by, float radius) noexcept {
+    return segment_distance(px, py, ax, ay, bx, by) - radius;
+}
+
+// An open hand raised palm out: ivory with a dark edge, like the gathering prompts' icons.
+Rgba gesture_shade(float x, float y) noexcept {
+    // Drawn on a 16-unit grid, fitted into the sprite with a margin and centred.
+    constexpr float kFit = 0.82f;
+    x /= kFit;
+    y = y / kFit - 0.5f;
+    float d = capsule(x, y, -0.6f, 2.4f, 0.6f, 2.4f, 3.6f); // the palm
+    constexpr float kFingers[4][3] = {{-3.0f, -1.0f, -4.2f}, {-1.0f, -1.4f, -6.0f}, {1.0f, -1.4f, -6.2f}, {3.0f, -1.0f, -4.8f}};
+    for (const auto &f : kFingers) d = std::min(d, capsule(x, y, f[0], f[1], f[0] * 1.08f, f[2], 0.85f));
+    d = std::min(d, capsule(x, y, -3.4f, 3.0f, -6.0f, 0.2f, 0.95f)); // the thumb
+    if (d < 0.0f) return {0.97f, 0.93f, 0.82f, 1};
+    if (d < 0.9f) return {0.05f, 0.05f, 0.07f, 0.95f};
+    return {};
+}
+
 Rgba cross_shade(float x, float y) noexcept {
     float d = 1e9f;
     for (const float s : {1.0f, -1.0f}) {
@@ -163,6 +182,7 @@ RadialWheelArt make_art(float scale) {
     art.slot_chosen = paint(kWheelSlot, scale, [](float x, float y) { return slot_shade(x, y, SlotLook::chosen); });
     art.links = paint(kWheelLinks, scale, links_shade);
     art.cross = paint(kWheelSlot, scale, cross_shade);
+    art.gesture = paint(kWheelGesture, scale, gesture_shade);
     for (std::size_t i = 0; i <= kRadialSlots; ++i) {
         const std::size_t chosen = i == 0 ? kRadialSlots : i - 1;
         art.hub[i] = paint(kWheelHub, scale, [chosen](float x, float y) { return hub_shade(x, y, chosen); });

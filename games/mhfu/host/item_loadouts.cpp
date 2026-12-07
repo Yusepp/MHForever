@@ -1704,7 +1704,8 @@ float draw_plate(mhf::overlay::Painter &painter, float cx, float y, float w, flo
 
 } // namespace
 
-void ItemLoadouts::draw_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::size_t set,
+void ItemLoadouts::draw_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint32_t text_res,
+                              std::size_t set,
                               float cx, float cy, std::optional<std::size_t> chosen, bool live, float opacity) const {
     const RadialWheelArt &art = radial_wheel_art(painter.scale());
     const RadialSet &slots = radial_sets_[std::min(set, kRadialSets - 1u)];
@@ -1728,10 +1729,12 @@ void ItemLoadouts::draw_wheel(mhf::overlay::Painter &painter, const psprecomp::G
         std::string corner;
         mhf::overlay::Color corner_color = kMhWhite;
         if (slot.kind == RadialKind::gesture) {
-            // No item art for a gesture: its number, with the name on the plate when chosen.
-            const std::string number = std::to_string(slot.id);
-            const float nw = painter.font_ok() ? painter.measure(number, 9.0f, true) : 6.0f;
-            shadowed_text(painter, sx - nw * 0.5f, sy + 3.4f, number, 9.0f, kMhHeaderYellow, opacity);
+            // A raised hand, and the gesture's name under it.
+            draw_sprite(painter, art.gesture, sx, sy - 4.0f, kWheelGesture * 0.85f, opacity);
+            const std::string name = fit_text(painter, resolve_gesture_name(memory, text_res, text_archive_, slot.id),
+                                              5.4f, kWheelSlot - 6.0f);
+            const float nw = painter.font_ok() ? painter.measure(name, 5.4f, true) : 12.0f;
+            shadowed_text(painter, sx - nw * 0.5f, sy + 9.6f, name, 5.4f, kMhWhite, opacity);
             continue;
         }
         if (slot.kind == RadialKind::combine) {
@@ -1797,9 +1800,7 @@ void ItemLoadouts::render_radial_tab(mhf::overlay::Painter &painter, const pspre
             }
             const float rw = right.empty() ? 0.0f : (painter.font_ok() ? painter.measure(right, 7.6f, false) : 18.0f);
             if (kind == RadialKind::gesture) {
-                const std::string number = std::to_string(item);
-                const float nw = painter.font_ok() ? painter.measure(number, 7.6f, true) : 6.0f;
-                painter.text(x + 11.0f - nw * 0.5f, ry + 12.6f, number, 7.6f, sel ? kMhWhite : kMhHeaderYellow, 0.98f, true);
+                draw_sprite(painter, radial_wheel_art(painter.scale()).gesture, x + 11.0f, ry + 9.25f, 14.0f, 1.0f);
                 painter.text(x + 22.0f, ry + 12.6f,
                              fit_text(painter, resolve_gesture_name(memory, text_res, text_archive_, item), 8.0f, w - 30.0f),
                              8.0f, kMhWhite, 0.98f, sel);
@@ -1832,7 +1833,7 @@ void ItemLoadouts::render_radial_tab(mhf::overlay::Painter &painter, const pspre
 
     const bool editing = radial_mode_ == RadialMode::ring;
     const float cx = x + w * 0.5f, cy = y + 30.0f + kWheelRing + kWheelSlot * 0.5f + 4.0f;
-    draw_wheel(painter, memory, radial_set_, cx, cy, editing ? std::optional<std::size_t>{radial_slot_} : std::nullopt,
+    draw_wheel(painter, memory, text_res, radial_set_, cx, cy, editing ? std::optional<std::size_t>{radial_slot_} : std::nullopt,
                false, 1.0f);
 
     // Under the wheel: the chosen slot's name, and what a combination takes.
@@ -1872,7 +1873,7 @@ void ItemLoadouts::render_radial_wheel(mhf::overlay::Painter &painter, const psp
     const float open = wheel.open_progress(now_us);
     const std::size_t set = std::min(wheel.set(), kRadialSets - 1u);
     const std::optional<std::size_t> chosen = wheel.chosen();
-    draw_wheel(painter, memory, set, kCx, kCy, chosen, true, open);
+    draw_wheel(painter, memory, text_res, set, kCx, kCy, chosen, true, open);
 
     // Which set is up, as four pips over the wheel.
     const float pip_y = kCy - kWheelRing - kWheelSlot * 0.5f - 7.0f;
