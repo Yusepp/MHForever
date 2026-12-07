@@ -138,7 +138,7 @@ private:
         return a.buttons == b.buttons && a.dpad_buttons == b.dpad_buttons &&
                a.lx == b.lx && a.ly == b.ly &&
                std::fabs(a.right_stick_x - b.right_stick_x) < 1e-4f &&
-               std::fabs(a.right_stick_y - b.right_stick_y) < 1e-4f &&
+               std::fabs(a.right_stick_y - b.right_stick_y) < 1e-4f && a.right_stick_click == b.right_stick_click &&
                std::fabs(a.mouse_x - b.mouse_x) < 0.01 &&
                std::fabs(a.mouse_y - b.mouse_y) < 0.01;
     }
@@ -146,10 +146,11 @@ private:
     void emit_if_changed(std::uint64_t poll_idx, const ControllerState &s) {
         if (has_last_written_ && states_equal(last_written_, s)) return;
         char buf[256];
-        std::snprintf(buf, sizeof(buf), "%llu %08x %08x %u %u %.5f %.5f %.2f %.2f\n",
+        // R3 is a tenth column, left out when up so older readers and tapes stay as they were.
+        std::snprintf(buf, sizeof(buf), "%llu %08x %08x %u %u %.5f %.5f %.2f %.2f%s\n",
                       static_cast<unsigned long long>(poll_idx), s.buttons, s.dpad_buttons,
                       static_cast<unsigned>(s.lx), static_cast<unsigned>(s.ly),
-                      s.right_stick_x, s.right_stick_y, s.mouse_x, s.mouse_y);
+                      s.right_stick_x, s.right_stick_y, s.mouse_x, s.mouse_y, s.right_stick_click ? " 1" : "");
         out_ << buf;
         out_.flush();
         last_written_ = s;
@@ -180,8 +181,9 @@ private:
             unsigned buttons = 0, dpad = 0, lx = 128, ly = 128;
             float rx = 0.0f, ry = 0.0f;
             double mx = 0.0, my = 0.0;
-            if (std::sscanf(line.c_str(), "%llu %x %x %u %u %f %f %lf %lf",
-                            &poll, &buttons, &dpad, &lx, &ly, &rx, &ry, &mx, &my) == 9) {
+            unsigned r3 = 0;
+            if (std::sscanf(line.c_str(), "%llu %x %x %u %u %f %f %lf %lf %u",
+                            &poll, &buttons, &dpad, &lx, &ly, &rx, &ry, &mx, &my, &r3) >= 9) {
                 Keyframe k{};
                 k.poll = static_cast<std::uint64_t>(poll);
                 k.state.buttons = buttons;
@@ -192,6 +194,7 @@ private:
                 k.state.right_stick_y = ry;
                 k.state.mouse_x = mx;
                 k.state.mouse_y = my;
+                k.state.right_stick_click = r3 != 0u;
                 keys_.push_back(k);
                 end_poll_ = (std::max)(end_poll_, k.poll);
             }
