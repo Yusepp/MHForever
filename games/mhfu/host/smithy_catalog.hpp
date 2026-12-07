@@ -1,0 +1,116 @@
+#pragma once
+
+// The smithy's weapon trees, read from the game's own forge and upgrade tables (the symbols below), and what the
+// hunter has: owned weapons, item counts, acquired items and G rank. Pure data and logic: no drawing, no input.
+
+#include "psprecomp/guest_memory.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace mhf::mhfu {
+
+struct SmithySymbols {
+    std::optional<std::uint32_t> game_sys;             // GameSys*
+    std::optional<std::uint32_t> weapon_forge_recipes; // 26-byte forge records, ends at type 0xFF
+    std::optional<std::uint32_t> blademaster_upgrades; // 28 bytes per blademaster weapon id
+    std::optional<std::uint32_t> gunner_upgrades;      // 28 bytes per gunner weapon id
+    std::optional<std::uint32_t> blademaster_weapons;  // 24 bytes per blademaster weapon id
+    std::optional<std::uint32_t> gunner_weapons;       // 28 bytes per gunner weapon id
+    std::optional<std::uint32_t> weapon_model_classes; // u8 per weapon model id
+
+    [[nodiscard]] constexpr bool complete() const noexcept {
+        return game_sys && weapon_forge_recipes && blademaster_upgrades && gunner_upgrades && blademaster_weapons &&
+               gunner_weapons && weapon_model_classes;
+    }
+};
+
+inline constexpr std::uint8_t kBlademasterType = 5u, kGunnerType = 6u;
+inline constexpr std::uint16_t kBlademasterWeapons = 1150u, kGunnerWeapons = 354u;
+inline constexpr std::uint8_t kWeaponClasses = 11u;
+inline constexpr std::uint16_t kItemIds = 1261u; // the acquired-items bitfield covers ids below this
+
+struct Material {
+    std::uint16_t item{0};
+    std::uint16_t count{0};
+};
+using Materials = std::array<Material, 4>;
+
+inline constexpr std::int16_t kNoNode = -1;
+
+struct WeaponNode {
+    std::uint8_t type{0}; // kBlademasterType or kGunnerType
+    std::uint16_t id{0};
+    std::uint8_t weapon_class{0xFF};
+    std::uint8_t rarity{0}; // 0-based, as stored
+    std::uint32_t price{0};
+    std::int16_t parent{kNoNode};
+    std::vector<std::int16_t> children;
+    Materials upgrade{}; // cost to upgrade into this weapon from its parent
+    bool forgeable{false};
+    std::uint8_t forge_show{0}; // 0 needs the key materials, 1 always shown, 2 G rank
+    std::uint8_t forge_keys{0}; // bit k: material k is a key material
+    Materials forge{};
+};
+
+// What the hunter has, read once per visit.
+struct HunterProgress {
+    std::vector<std::uint32_t> held;     // per item id: pouch + box
+    std::vector<std::uint32_t> acquired; // bitfield per item id: obtained at least once
+    std::vector<bool> owned;             // per node index: in the equipment box or equipped
+    bool g_rank{false};
+
+    [[nodiscard]] std::uint32_t count(std::uint16_t item) const noexcept {
+        return item < held.size() ? held[item] : 0u;
+    }
+    [[nodiscard]] bool ever_had(std::uint16_t item) const noexcept {
+        return item / 32u < acquired.size() && ((acquired[item / 32u] >> (item % 32u)) & 1u) != 0u;
+    }
+    [[nodiscard]] bool owns(std::size_t node) const noexcept { return node < owned.size() && owned[node]; }
+};
+
+// The game's forge list status for a weapon (the forge list check in the executable): hidden, listed, or every
+// material in hand.
+enum class ForgeStatus : std::uint8_t { kHidden, kListed, kReady };
+
+// One line of a class tree: the node, its column (upgrade depth) and its row.
+struct TreeCell {
+    std::int16_t node{kNoNode};
+    std::uint8_t column{0};
+    std::uint16_t row{0};
+};
+
+class SmithyCatalog {
+public:
+    // Reads every weapon once; the tables are fixed game data, so one catalog lasts the session.
+    [[nodiscard]] static std::optional<SmithyCatalog> read(const psprecomp::GuestMemory &memory,
+                                                           const SmithySymbols &symbols);
+
+    [[nodiscard]] const std::vector<WeaponNode> &weapons() const noexcept { return weapons_; }
+    [[nodiscard]] static std::int16_t node_index(std::uint8_t type, std::uint16_t id) noexcept;
+
+    // Lines of one weapon class: roots in table order (a weapon upgraded from another class is a root too), the
+    // first upgrade on the same row, others below.
+    [[nodiscard]] std::vector<TreeCell> tree(std::uint8_t weapon_class) const;
+
+    [[nodiscard]] ForgeStatus forge_status(const WeaponNode &node, const HunterProgress &progress) const noexcept;
+    [[nodiscard]] static bool materials_in_hand(const Materials &materials, const HunterProgress &progress) noexcept;
+    // Spoiler rule: shown when owned, after an owned weapon, before an owned weapon, or listed by the forge.
+    [[nodiscard]] bool known(std::int16_t node, const HunterProgress &progress) const noexcept;
+
+    // Tests build catalogs by hand.
+    explicit SmithyCatalog(std::vector<WeaponNode> weapons) noexcept : weapons_(std::move(weapons)) {}
+
+private:
+    std::vector<WeaponNode> weapons_; // blademaster ids first, then gunner ids
+};
+
+[[nodiscard]] std::optional<HunterProgress> read_hunter_progress(const psprecomp::GuestMemory &memory,
+                                                                 const SmithySymbols &symbols,
+                                                                 const SmithyCatalog &catalog);
+
+} // namespace mhf::mhfu
