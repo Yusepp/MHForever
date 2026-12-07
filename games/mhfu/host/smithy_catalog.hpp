@@ -44,7 +44,16 @@ struct Material {
 using Materials = std::array<Material, 4>;
 
 inline constexpr std::int16_t kNoNode = -1;
-inline constexpr std::uint8_t kForgeShowGRank = 2u; // WeaponNode::forge_show
+inline constexpr std::uint8_t kForgeShowGRank = 2u; // ForgeRecipe::show
+
+// A forge record (weapons, armor): what the create list needs to show the equipment and make it.
+struct ForgeRecipe {
+    bool exists{false};
+    std::uint8_t show{0};   // 0 needs the key materials, 1 always shown, 2 G rank
+    std::uint8_t keys{0};   // bit k: material k is a key material
+    std::uint16_t index{0}; // the record's index in its table
+    Materials materials{};
+};
 
 // What the game's Info page shows, as displayed. Gunner weapons fill in the attack only.
 struct WeaponStats {
@@ -70,11 +79,7 @@ struct WeaponNode {
     std::int16_t parent{kNoNode};
     std::vector<std::int16_t> children;
     Materials upgrade{}; // cost to upgrade into this weapon from its parent
-    bool forgeable{false};
-    std::uint8_t forge_show{0}; // 0 needs the key materials, 1 always shown, 2 G rank
-    std::uint8_t forge_keys{0}; // bit k: material k is a key material
-    std::uint16_t forge_recipe{0}; // index of the forge record
-    Materials forge{};
+    ForgeRecipe forge;
 };
 
 // What the hunter has, read once per visit.
@@ -117,7 +122,7 @@ public:
     // first upgrade on the same row, others below.
     [[nodiscard]] std::vector<TreeCell> tree(std::uint8_t weapon_class) const;
 
-    [[nodiscard]] ForgeStatus forge_status(const WeaponNode &node, const HunterProgress &progress) const noexcept;
+    [[nodiscard]] static ForgeStatus forge_status(const ForgeRecipe &recipe, const HunterProgress &progress) noexcept;
     [[nodiscard]] static bool materials_in_hand(const Materials &materials, const HunterProgress &progress) noexcept;
     // Spoiler rule: shown when owned, after an owned weapon, before an owned weapon, or listed by the forge.
     [[nodiscard]] bool known(std::int16_t node, const HunterProgress &progress) const noexcept;

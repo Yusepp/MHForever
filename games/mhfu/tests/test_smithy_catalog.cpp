@@ -98,9 +98,9 @@ void test_reads_lines_and_branches() {
     const auto &w = catalog.weapons();
     MHF_CHECK(w[2].parent == 1 && w[3].parent == 2 && w[4].parent == 1 && w[1].parent == mhf::mhfu::kNoNode);
     MHF_CHECK(w[3].upgrade[0].item == kBone && w[3].upgrade[0].count == 5u);
-    MHF_CHECK(w[1].forgeable && w[1].forge[0].item == kOre && w[1].forge_keys == 0u);
-    MHF_CHECK(w[5].forge_keys == 1u && w[7].forge_show == 2u && w[7].weapon_class == kClassB);
-    MHF_CHECK(w[1].forge_recipe == 0u && w[5].forge_recipe == 1u && w[7].forge_recipe == 2u);
+    MHF_CHECK(w[1].forge.exists && w[1].forge.materials[0].item == kOre && w[1].forge.keys == 0u);
+    MHF_CHECK(w[5].forge.keys == 1u && w[7].forge.show == 2u && w[7].weapon_class == kClassB);
+    MHF_CHECK(w[1].forge.index == 0u && w[5].forge.index == 1u && w[7].forge.index == 2u);
     MHF_CHECK(w[4].price == 4000u && w[4].rarity == 3u);
 
     const auto cells = catalog.tree(kClassA);
@@ -134,9 +134,9 @@ void test_progress_and_spoilers() {
 
     auto p = mhf::mhfu::read_hunter_progress(mem, kSymbols, catalog);
     MHF_CHECK(p.has_value());
-    MHF_CHECK(catalog.forge_status(w[1], *p) == ForgeStatus::kListed);
-    MHF_CHECK(catalog.forge_status(w[5], *p) == ForgeStatus::kHidden);
-    MHF_CHECK(catalog.forge_status(w[7], *p) == ForgeStatus::kHidden);
+    MHF_CHECK(catalog.forge_status(w[1].forge, *p) == ForgeStatus::kListed);
+    MHF_CHECK(catalog.forge_status(w[5].forge, *p) == ForgeStatus::kHidden);
+    MHF_CHECK(catalog.forge_status(w[7].forge, *p) == ForgeStatus::kHidden);
     MHF_CHECK(catalog.known(1, *p) && !catalog.known(2, *p) && !catalog.known(5, *p) && !catalog.known(6, *p));
 
     // One ore in the box and one in the pouch; the key scale obtained once; G rank; owning 2 and 6.
@@ -150,9 +150,9 @@ void test_progress_and_spoilers() {
     own(mem, 999, 6);
     p = mhf::mhfu::read_hunter_progress(mem, kSymbols, catalog);
     MHF_CHECK(p.has_value() && p->count(kOre) == 2u);
-    MHF_CHECK(catalog.forge_status(w[1], *p) == ForgeStatus::kReady);
-    MHF_CHECK(catalog.forge_status(w[5], *p) == ForgeStatus::kListed);
-    MHF_CHECK(catalog.forge_status(w[7], *p) == ForgeStatus::kReady);
+    MHF_CHECK(catalog.forge_status(w[1].forge, *p) == ForgeStatus::kReady);
+    MHF_CHECK(catalog.forge_status(w[5].forge, *p) == ForgeStatus::kListed);
+    MHF_CHECK(catalog.forge_status(w[7].forge, *p) == ForgeStatus::kReady);
     MHF_CHECK(catalog.known(2, *p) && catalog.known(3, *p)); // owned, and the upgrade after an owned weapon
     MHF_CHECK(!catalog.known(4, *p)); // the parent 1 is not owned and 4 is not forged
     MHF_CHECK(catalog.known(6, *p));

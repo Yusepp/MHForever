@@ -472,7 +472,7 @@ void SmithyTree::preview(psprecomp::GuestMemory &memory) {
     if (show_list_row(memory, w)) {
         model_shown_ = true;
     } else if (extra_row_allowed(w)) {
-        extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge_recipe,
+        extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge.index,
                           std::memory_order_release);
         model_shown_ = true;
     }
@@ -657,7 +657,7 @@ void SmithyTree::jump(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
         if (w.parent == kNoNode) return toast("Not made by upgrading", now_us);
         if (!list_row_of(memory, node(w.parent))) return toast("Upgrading needs the weapon before it in your box", now_us);
     } else {
-        if (!w.forgeable) return toast("Can't be forged: upgrade it on the improve list", now_us);
+        if (!w.forge.exists) return toast("Can't be forged: upgrade it on the improve list", now_us);
         if (!list_row_of(memory, w) && !extra_row_allowed(w)) return toast("Can be forged in G rank", now_us);
     }
     view_ = View::kConfirm;
@@ -670,7 +670,7 @@ SmithyTree::BuyCheck SmithyTree::buy_check(const psprecomp::GuestMemory &memory,
     if (improve_.load(std::memory_order_relaxed)) {
         c.materials = SmithyCatalog::materials_in_hand(w.upgrade, progress_);
     } else {
-        c.materials = catalog_->forge_status(w, progress_) == ForgeStatus::kReady;
+        c.materials = catalog_->forge_status(w.forge, progress_) == ForgeStatus::kReady;
     }
     return c;
 }
@@ -685,7 +685,7 @@ void SmithyTree::buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
     const bool improve = improve_.load(std::memory_order_relaxed);
     const WeaponNode &box = improve ? node(w.parent) : w;
     if (!improve && !list_row_of(memory, w)) {
-        extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge_recipe,
+        extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge.index,
                           std::memory_order_release);
     }
     buy_seq_ = (buy_seq_ + 1u) & 0x7Fu;
@@ -732,8 +732,8 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
 
 // Discovered weapons only, on the forge list, and the G rank ones from G rank on.
 bool SmithyTree::extra_row_allowed(const WeaponNode &w) const noexcept {
-    return weapon_list_ && !improve_.load(std::memory_order_relaxed) && w.forgeable &&
-           (w.forge_show != kForgeShowGRank || progress_.g_rank);
+    return weapon_list_ && !improve_.load(std::memory_order_relaxed) && w.forge.exists &&
+           (w.forge.show != kForgeShowGRank || progress_.g_rank);
 }
 
 std::string SmithyTree::weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w) const {
@@ -801,7 +801,7 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
         const WeaponNode &n = node(cells_[cursor_].node);
         WeaponNode forge_only = n, upgrade_only = n;
         forge_only.parent = kNoNode;
-        upgrade_only.forgeable = false;
+        upgrade_only.forge.exists = false;
         draw_materials(painter, memory, forge_only, kTreeX, kMatY, 108.0f);
         draw_materials(painter, memory, upgrade_only, kTreeX + 114.0f, kMatY, 110.0f);
     }
@@ -815,7 +815,7 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
         const bool hidden = cells_.empty() || names_[cursor_].empty();
         const char *why = hidden ? "????"
                           : improve_.load(std::memory_order_relaxed) ? "Only weapons in your box have a model here."
-                                                                     : !node(cells_[cursor_].node).forgeable ? "Made by upgrading: no model on this list."
+                                                                     : !node(cells_[cursor_].node).forge.exists ? "Made by upgrading: no model on this list."
                                                                      : "Forged from G rank on.";
         const float tw = painter.measure(why, 6.8f);
         painter.text(kHoleX + (kHoleW - tw) * 0.5f, kHoleY + kHoleH * 0.5f, why, 6.8f, kMhDimText, 0.95f);
@@ -933,7 +933,7 @@ void SmithyTree::draw_tree(mhf::overlay::Painter &painter) {
             painter.text(tx, y + z.cell_h * 0.5f + z.text * 0.36f, label, z.text, tint, known ? 1.0f : 0.8f);
         }
         // Owned: a brass check badge on the right edge; can be made now: a green dot beside it.
-        const bool ready = known && ((w.forgeable && catalog_->forge_status(w, progress_) == ForgeStatus::kReady) ||
+        const bool ready = known && ((w.forge.exists && catalog_->forge_status(w.forge, progress_) == ForgeStatus::kReady) ||
                                      (w.parent != kNoNode && progress_.owns(static_cast<std::size_t>(w.parent)) &&
                                       SmithyCatalog::materials_in_hand(w.upgrade, progress_)));
         if (owned) draw_owned_badge(painter, x + z.cell_w - badge - 1.0f, y + (z.cell_h - badge) * 0.5f, badge);
@@ -1028,7 +1028,7 @@ float SmithyTree::draw_materials(mhf::overlay::Painter &painter, const psprecomp
             painter.text(x + w - cw - 2.0f, y, count, 6.6f, have >= m.count ? kMhOkText : kMhErrText, 1.0f);
         }
     };
-    if (n.forgeable && catalog_->forge_status(n, progress_) != ForgeStatus::kHidden) list("Forge", n.forge);
+    if (n.forge.exists && catalog_->forge_status(n.forge, progress_) != ForgeStatus::kHidden) list("Forge", n.forge.materials);
     if (n.parent != kNoNode) {
         const std::string from = catalog_->known(n.parent, progress_) ? weapon_name(memory, node(n.parent)) : "????";
         list("Upgrade", n.upgrade);

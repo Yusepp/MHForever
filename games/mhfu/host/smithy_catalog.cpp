@@ -102,21 +102,27 @@ void link_upgrades(const psprecomp::GuestMemory &memory, std::uint32_t table, st
     }
 }
 
+// A 26-byte forge record: +0 type, +1 show, +2 id, +4 four materials, +20 key flags.
+ForgeRecipe read_forge_record(const psprecomp::GuestMemory &memory, std::uint32_t at, std::uint32_t index) {
+    ForgeRecipe r;
+    r.exists = true;
+    r.index = static_cast<std::uint16_t>(index);
+    r.show = memory.load8(at + 1u);
+    r.materials = read_materials(memory, at + 4u);
+    for (std::uint32_t k = 0; k < 4u; ++k) {
+        if (memory.load8(at + 20u + k) != 0u) r.keys |= static_cast<std::uint8_t>(1u << k);
+    }
+    return r;
+}
+
 void read_forge(const psprecomp::GuestMemory &memory, std::uint32_t table, std::vector<WeaponNode> &nodes) {
     for (std::uint32_t i = 0; i < kMaxForgeRecords; ++i) {
         const std::uint32_t at = table + i * kForgeStride;
         if (!memory.contains(at, kForgeStride) || memory.load8(at) == kForgeEnd) return;
         const std::int16_t index = SmithyCatalog::node_index(memory.load8(at), memory.load16(at + 2u));
         if (index == kNoNode) continue;
-        WeaponNode &node = nodes[static_cast<std::size_t>(index)];
-        if (node.forgeable) continue; // the first record is the one the forge list uses
-        node.forgeable = true;
-        node.forge_recipe = static_cast<std::uint16_t>(i);
-        node.forge_show = memory.load8(at + 1u);
-        node.forge = read_materials(memory, at + 4u);
-        for (std::uint32_t k = 0; k < 4u; ++k) {
-            if (memory.load8(at + 20u + k) != 0u) node.forge_keys |= static_cast<std::uint8_t>(1u << k);
-        }
+        ForgeRecipe &forge = nodes[static_cast<std::size_t>(index)].forge;
+        if (!forge.exists) forge = read_forge_record(memory, at, i); // the first record is the one the list uses
     }
 }
 
@@ -184,7 +190,7 @@ std::vector<TreeCell> SmithyCatalog::tree(std::uint8_t weapon_class) const {
         // Newer classes branch off older ones (a long sword from a great sword): such a weapon starts its own line.
         const bool root = node.parent == kNoNode ||
                           weapons_[static_cast<std::size_t>(node.parent)].weapon_class != weapon_class;
-        const bool in_tree = node.forgeable || !node.children.empty() || node.parent != kNoNode;
+        const bool in_tree = node.forge.exists || !node.children.empty() || node.parent != kNoNode;
         if (node.id == 0u || node.weapon_class != weapon_class || !root || !in_tree || placed[i]) continue;
         place(static_cast<std::int16_t>(i), 0u, next_row++);
     }
@@ -198,17 +204,17 @@ bool SmithyCatalog::materials_in_hand(const Materials &materials, const HunterPr
     return true;
 }
 
-ForgeStatus SmithyCatalog::forge_status(const WeaponNode &node, const HunterProgress &progress) const noexcept {
-    if (!node.forgeable || (node.forge_show == kForgeShowGRank && !progress.g_rank)) return ForgeStatus::kHidden;
-    if (materials_in_hand(node.forge, progress)) return ForgeStatus::kReady;
+ForgeStatus SmithyCatalog::forge_status(const ForgeRecipe &recipe, const HunterProgress &progress) noexcept {
+    if (!recipe.exists || (recipe.show == kForgeShowGRank && !progress.g_rank)) return ForgeStatus::kHidden;
+    if (materials_in_hand(recipe.materials, progress)) return ForgeStatus::kReady;
     bool keys = false;
-    for (std::size_t k = 0; k < node.forge.size(); ++k) {
-        const Material &m = node.forge[k];
-        if (m.item == 0u || ((node.forge_keys >> k) & 1u) == 0u) continue;
+    for (std::size_t k = 0; k < recipe.materials.size(); ++k) {
+        const Material &m = recipe.materials[k];
+        if (m.item == 0u || ((recipe.keys >> k) & 1u) == 0u) continue;
         keys = true;
         if (!progress.ever_had(m.item)) return ForgeStatus::kHidden;
     }
-    return keys || node.forge_show != 0u ? ForgeStatus::kListed : ForgeStatus::kHidden;
+    return keys || recipe.show != 0u ? ForgeStatus::kListed : ForgeStatus::kHidden;
 }
 
 bool SmithyCatalog::known(std::int16_t index, const HunterProgress &progress) const noexcept {
@@ -216,7 +222,7 @@ bool SmithyCatalog::known(std::int16_t index, const HunterProgress &progress) co
     const WeaponNode &node = weapons_[static_cast<std::size_t>(index)];
     if (progress.owns(static_cast<std::size_t>(index))) return true;
     if (node.parent != kNoNode && progress.owns(static_cast<std::size_t>(node.parent))) return true;
-    if (forge_status(node, progress) != ForgeStatus::kHidden) return true;
+    if (forge_status(node.forge, progress) != ForgeStatus::kHidden) return true;
     // Before an owned weapon: walk down the upgrades (the tables have no cycles; the depth cap guards against one).
     std::vector<std::int16_t> stack(node.children);
     for (std::size_t steps = 0; !stack.empty() && steps < weapons_.size(); ++steps) {
