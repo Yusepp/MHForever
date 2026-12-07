@@ -35,6 +35,8 @@ public:
     std::uint16_t radial_item = 0;
     // A combination to make at the next update: its index in the game's recipe list plus one.
     std::uint16_t radial_combine = 0;
+    // A gesture to start at the next update, numbered as the Start menu lists them (1 to 12).
+    std::uint8_t radial_gesture = 0;
     // The hunter is in a quest and free to act (no menu, dialog or cut-in), as of an update within the last 200 ms.
     [[nodiscard]] bool radial_ready(std::uint64_t now_us) const noexcept {
         return radial_ready_ && now_us - radial_ready_at_ < 200'000u;
@@ -85,7 +87,7 @@ private:
     };
     bool repeat_available(psp::Runtime &rt, psp::Context &ctx, std::uint32_t player);
     void update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t sys, std::uint32_t player, std::uint16_t use,
-                       std::uint16_t combine);
+                       std::uint16_t combine, std::uint8_t gesture);
     void refresh_combine_rates(psp::Runtime &rt, psp::Context &ctx);
     void trace_action(psp::Runtime &rt, std::uint32_t sys, std::uint32_t player);
     std::uint32_t traced_player_ = 0;

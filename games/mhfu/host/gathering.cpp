@@ -22,6 +22,8 @@ constexpr std::uint32_t kPlayerManagerPlayers = 0x0C, kPlayerSlots = 6;
 constexpr std::uint32_t kCockpitMenu = 0x604, kCockpitWindow = 0x52F;
 constexpr std::uint32_t kPlayerPosition = 0x200, kPlayerArea = 0x29A, kPlayerReady = 0x325;
 constexpr std::uint32_t kPlayerGroup = 0x298, kPlayerFacing = 0x1F4, kPlayerTurn = 0x320, kPlayerMoveFlags = 0x410;
+// The gesture the Start menu asks for (1 to 12), read by the movement routine (all four releases).
+constexpr std::uint32_t kPlayerGestureRequest = 0x565;
 constexpr std::uint32_t kPlayerAction = 0x299, kPlayerTransportFlags = 0x614, kPlayerSelectedItem = 0x648;
 constexpr std::uint32_t kQuestObjectives = 0x728, kObjectiveStride = 8, kMaxObjectives = 2;
 constexpr std::uint32_t kObjectiveDelivery = 0x02, kObjectiveActive = 0x10, kObjectiveCleared = 0x20;
@@ -176,7 +178,7 @@ std::optional<Target> read_target(psp::Runtime &rt, const psp::Context &ctx, std
 // hunter touches, or a ledge whose top is 60 to 300 units over the feet just ahead. Read-only: the wall check turns
 // the hunter to face the wall it finds, which is put back.
 enum class Climb { none, wall, ledge };
-Climb read_climb(psp::Runtime &rt, const psp::Context &ctx, std::uint32_t player, std::uint32_t scratch) {
+[[maybe_unused]] Climb read_climb(psp::Runtime &rt, const psp::Context &ctx, std::uint32_t player, std::uint32_t scratch) {
     if constexpr (region::mh_climb_wall_check && region::mh_climb_ledge_probe) {
         auto &m = rt.memory();
         const auto facing = m.load32(player + kPlayerFacing);
@@ -287,7 +289,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
             }
         }
         update_radial(rt, ctx, sys, player, std::exchange(radial_item, std::uint16_t{0}),
-                      std::exchange(radial_combine, std::uint16_t{0}));
+                      std::exchange(radial_combine, std::uint16_t{0}), std::exchange(radial_gesture, std::uint8_t{0}));
         if (!modern_carving || !circle) {
             repeat_ = {};
             tool_repeat_ = {};
@@ -634,7 +636,7 @@ void Gathering::make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint3
 }
 
 void Gathering::update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t sys, std::uint32_t player,
-                              std::uint16_t use, std::uint16_t combine) {
+                              std::uint16_t use, std::uint16_t combine, std::uint8_t gesture) {
     auto &m = rt.memory();
     const auto cockpit = m.load32(*region::mh_cockpit);
     // Not the cockpit window: holding L opens the item bar, which sets it.
@@ -646,7 +648,10 @@ void Gathering::update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t
         rates_at_ = radial_ready_at_;
         refresh_combine_rates(rt, ctx);
     }
-    if (!radial_ready_ || (!radial_open && use == 0u && combine == 0u)) return;
+    if (!radial_ready_ || (!radial_open && use == 0u && combine == 0u && gesture == 0u)) return;
+    if (gesture_request_allowed(gesture, m.load8(player + kPlayerGroup), m.load8(player + kPlayerAction),
+                                m.load8(player + kPlayerGestureRequest)))
+        m.store8(player + kPlayerGestureRequest, gesture);
     auto bag_call = ctx; // a copy: the interrupted game's registers stay as they were
     bag_call.gpr[4] = sys;
     bag_call.gpr[5] = 0;

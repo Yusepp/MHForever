@@ -1,4 +1,5 @@
 #include "item_loadouts.hpp"
+#include "gathering_logic.hpp"
 
 #include "mh_ui_style.hpp"
 #include "quest_player.hpp"
@@ -525,6 +526,18 @@ std::string resolve_item_name(const psprecomp::GuestMemory &memory, std::uint32_
     if (auto live = read_text_entry(memory, text_res, kGroupItems, id)) return *live;
     if (auto disk = read_text_entry_from_bytes(fallback, kGroupItems, id)) return *disk;
     return "Item #" + std::to_string(id);
+}
+
+// The Start menu's name for a gesture (1 to 12): entries 1267 on in the master text's first group, in every release.
+std::string resolve_gesture_name(const psprecomp::GuestMemory &memory, std::uint32_t text_res,
+                                 const std::vector<std::uint8_t> &fallback, std::uint16_t gesture) {
+    constexpr std::uint32_t kGroupMenu = 0u, kFirstGesture = 1267u;
+    if (gesture >= 1u && gesture <= kGestureCount) {
+        const std::uint32_t entry = kFirstGesture + gesture - 1u;
+        if (auto live = read_text_entry(memory, text_res, kGroupMenu, entry)) return *live;
+        if (auto disk = read_text_entry_from_bytes(fallback, kGroupMenu, entry)) return *disk;
+    }
+    return "Gesture " + std::to_string(gesture);
 }
 
 std::string resolve_equip_name(const psprecomp::GuestMemory &memory, std::uint32_t text_res,
@@ -1114,6 +1127,11 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
                         picker_held_.push_back(both);
                     }
                 }
+            } else if (kind == RadialKind::gesture) {
+                for (std::uint16_t g = 1; g <= kGestureCount; ++g) {
+                    picker_ids_.push_back(g);
+                    picker_held_.push_back(true);
+                }
             } else if (symbols_.item_table) {
                 for (const std::uint16_t id : held) {
                     if (!radial_takes_item(kind, item_use(memory, *symbols_.item_table, id))) continue;
@@ -1629,6 +1647,7 @@ std::string ItemLoadouts::radial_slot_name(const psprecomp::GuestMemory &memory,
     case RadialKind::combine:
         if (const CombineRecipe *r = recipe(slot.id)) return resolve_item_name(memory, text_res, text_archive_, r->result);
         return "?";
+    case RadialKind::gesture: return resolve_gesture_name(memory, text_res, text_archive_, slot.id);
     default: return slot.empty() ? std::string{"Empty"} : std::string{"?"};
     }
 }
@@ -1691,6 +1710,13 @@ void ItemLoadouts::draw_wheel(mhf::overlay::Painter &painter, const psprecomp::G
         bool usable = true;
         std::string corner;
         mhf::overlay::Color corner_color = kMhWhite;
+        if (slot.kind == RadialKind::gesture) {
+            // No item art for a gesture: its number, with the name on the plate when chosen.
+            const std::string number = std::to_string(slot.id);
+            const float nw = painter.font_ok() ? painter.measure(number, 9.0f, true) : 6.0f;
+            shadowed_text(painter, sx - nw * 0.5f, sy + 3.4f, number, 9.0f, kMhHeaderYellow, opacity);
+            continue;
+        }
         if (slot.kind == RadialKind::combine) {
             const CombineRecipe *r = recipe(slot.id);
             icon = r ? r->result : 0u;
@@ -1753,6 +1779,15 @@ void ItemLoadouts::render_radial_tab(mhf::overlay::Painter &painter, const pspre
                 right = rate_text(picker_ids_[i]);
             }
             const float rw = right.empty() ? 0.0f : (painter.font_ok() ? painter.measure(right, 7.6f, false) : 18.0f);
+            if (kind == RadialKind::gesture) {
+                const std::string number = std::to_string(item);
+                const float nw = painter.font_ok() ? painter.measure(number, 7.6f, true) : 6.0f;
+                painter.text(x + 11.0f - nw * 0.5f, ry + 12.6f, number, 7.6f, sel ? kMhWhite : kMhHeaderYellow, 0.98f, true);
+                painter.text(x + 22.0f, ry + 12.6f,
+                             fit_text(painter, resolve_gesture_name(memory, text_res, text_archive_, item), 8.0f, w - 30.0f),
+                             8.0f, kMhWhite, 0.98f, sel);
+                continue;
+            }
             if (item != 0u) draw_slot_icon(painter, memory, item, x + 4.0f, ry + 2.5f, 13.5f, held ? 1.0f : 0.5f);
             const ItemMeta meta = resolve_item_meta(memory, symbols_, item);
             const std::string name = fit_text(painter, resolve_item_name(memory, text_res, text_archive_, item), 8.0f,
@@ -1772,8 +1807,7 @@ void ItemLoadouts::render_radial_tab(mhf::overlay::Painter &painter, const pspre
     }
 
     painter.text(x, y + 16.5f, "[" + std::string{kRadialSetNames[radial_set_]} + "]", 8.6f, kMhHeaderYellow, 0.98f, false);
-    const std::string hint = kind == RadialKind::gesture ? "Not available yet"
-                             : radial_mode_ == RadialMode::ring ? "Editing" : "Hold L + right stick in quests";
+    const std::string hint = radial_mode_ == RadialMode::ring ? "Editing" : "Hold L + right stick in quests";
     const float hw = painter.font_ok() ? painter.measure(hint, 7.0f, false) : 60.0f;
     painter.text(x + w - hw, y + 16.5f, hint, 7.0f, radial_mode_ == RadialMode::ring ? kMhArrowGreen : kMhDimText, 0.95f,
                  false);

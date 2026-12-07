@@ -2271,6 +2271,8 @@ int main(int argc, char **argv) {
                             if (slot.kind == RadialKind::item || slot.kind == RadialKind::ammo) g_gathering.radial_item = slot.id;
                             else if (slot.kind == RadialKind::combine)
                                 g_gathering.radial_combine = static_cast<std::uint16_t>(slot.id + 1u);
+                            else if (slot.kind == RadialKind::gesture)
+                                g_gathering.radial_gesture = static_cast<std::uint8_t>(slot.id);
                         }
                         g_gathering.radial_open = g_radial_steering = g_radial_wheel.visible();
                         frontend.set_game_input_suppressed(false);
