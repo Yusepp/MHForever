@@ -2263,7 +2263,7 @@ int main(int argc, char **argv) {
                                                g_quest_start_tracker.load(std::memory_order_relaxed),
                                                g_capturable_indicator.load(std::memory_order_relaxed));
                         // The radial menu. While it is up the d-pad (the right stick's camera presses among it) is
-                        // kept from the game; L itself still reaches it, so L with Square or Circle works as ever.
+                        // kept from the game, and L too unless Square or Circle is held with it.
                         using namespace mhf::psp::buttons;
                         const auto &sets = g_item_loadouts.radial_sets();
                         mhf::mhfu::RadialWheel::Input wheel_in;
@@ -2286,9 +2286,11 @@ int main(int argc, char **argv) {
                         }
                         g_gathering.radial_open = g_radial_steering = g_radial_wheel.visible();
                         frontend.set_game_input_suppressed(false);
-                        // L stays with the game: its item bar is up beside the wheel and L with Square or Circle
-                        // still turns it, as in later games.
-                        frontend.set_game_button_overrides(g_radial_steering ? kUp | kDown | kLeft | kRight : 0u, 0u);
+                        // L reaches the game only with Square or Circle, so L with them still turns the item bar,
+                        // as in later games; held alone, the game would open its own L menu over the wheel.
+                        const bool turning_bar = (raw.buttons & (kSquare | kCircle)) != 0u;
+                        frontend.set_game_button_overrides(
+                            g_radial_steering ? kUp | kDown | kLeft | kRight | (turning_bar ? 0u : kLTrigger) : 0u, 0u);
                         frontend.set_game_text_input(false);
                     } else {
                         g_radial_wheel.step({});
