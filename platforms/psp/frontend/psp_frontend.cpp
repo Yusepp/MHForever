@@ -235,6 +235,8 @@ struct Frontend::Impl {
     std::mutex game_key_mutex;
     std::vector<Frontend::GameTextEvent> game_key_events;
     std::atomic<std::uint32_t> raw_buttons{0};
+    mutable std::mutex raw_state_mutex;
+    ControllerState raw_state;
     using OverlayOwner = mhf::psp::OverlayOwner;
     std::atomic<OverlayOwner> overlay_owner{OverlayOwner::none};
     bool dialog_stop{};
@@ -660,6 +662,11 @@ std::vector<Frontend::GameTextEvent> Frontend::take_game_key_events() {
 
 std::uint32_t Frontend::raw_buttons() const {
     return impl_->raw_buttons.load(std::memory_order_relaxed);
+}
+
+ControllerState Frontend::raw_controller() const {
+    std::lock_guard lock(impl_->raw_state_mutex);
+    return impl_->raw_state;
 }
 
 std::pair<int, int> Frontend::overlay_size() const {
@@ -2627,6 +2634,10 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
             // its difference see no jump when the game has the input again.
             ControllerState idle;
             impl->host.mouse_motion(idle.mouse_x, idle.mouse_y);
+            if (impl->menu_open || impl->song_placing) {
+                std::lock_guard lock(impl->raw_state_mutex);
+                impl->raw_state = idle;
+            }
             if (impl->menu_open) {
                 set_controller_state(*runtime, idle); // the menu has the input, the game runs on without it
                 step_menu(*impl, *runtime);
@@ -2638,6 +2649,10 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
             } else {
                 ControllerState state = map_input(pad);
                 impl->raw_buttons.store(state.buttons, std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(impl->raw_state_mutex);
+                    impl->raw_state = state;
+                }
                 // A held Circle that closed the menu belongs to the menu until released.
                 if (impl->game_hint_input_latched) state.buttons &= ~buttons::kCircle;
                 impl->host.mouse_motion(state.mouse_x, state.mouse_y);

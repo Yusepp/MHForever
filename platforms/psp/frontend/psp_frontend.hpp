@@ -3,6 +3,7 @@
 // Connects a PSP runtime to the desktop host: shows the displayed framebuffer, feeds controller input and plays the
 // mixed audio. Used by the game executables and the homebrew runner when a window is wanted.
 
+#include "mhf/psp/host.hpp"
 #include "mhf/psp/runtime.hpp"
 #include "overlay/hud_bar.hpp"
 #include "overlay/song_panel.hpp"
@@ -162,6 +163,9 @@ public:
     void set_game_text_input(bool active);
     [[nodiscard]] std::vector<GameTextEvent> take_game_key_events();
     [[nodiscard]] std::uint32_t raw_buttons() const;
+    // The whole host pad as last read for the game, before suppression and button overrides (sticks included); idle
+    // while the host menu or song placing has the input.
+    [[nodiscard]] ControllerState raw_controller() const;
     // Native pixel size of the 16:9 overlay canvas (matches window/internal resolution, capped at 1920x1088).
     [[nodiscard]] std::pair<int, int> overlay_size() const;
     // A game's own transparent premultiplied RGBA image (default 480x272, or native HD width x height).
