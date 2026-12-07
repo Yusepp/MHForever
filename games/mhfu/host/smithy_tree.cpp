@@ -45,7 +45,11 @@ constexpr double kTurnPerSecond = 65536.0 / 3.0;          // a full turn in thre
 constexpr std::uint64_t kListHeartbeatUs = 80'000u;
 constexpr std::uint64_t kOpenHeartbeatUs = 500'000u; // a slow first draw is not the list closing
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u;
-constexpr std::uint64_t kOpenPendingUs = 5'000'000u;  // the game's way from its menu into the list
+constexpr std::uint64_t kOpenPendingUs = 5'000'000u;
+// The smithy's states (List* +33): its menus, then the lists the player browses.
+constexpr std::uint32_t kStateWeaponType = 3u, kStateCreateList = 6u, kStateImproveList = 7u;
+constexpr std::uint64_t kBuyAnswerUs = 1'500'000u;   // the game took no decide: it said no at once
+constexpr std::uint64_t kBuyGiveUpUs = 120'000'000u;  // the game's way from its menu into the list
 constexpr std::uint64_t kRepeatDelayUs = 300'000u, kRepeatUs = 80'000u;
 constexpr std::uint64_t kToastUs = 2'000'000u;
 constexpr float kStickDeadzone = 0.5f;
@@ -196,6 +200,24 @@ bool SmithyTree::mark_menu(bool weapon_choice, bool weapon_type, std::uint64_t n
     return menu_decide_.exchange(false, std::memory_order_acquire);
 }
 
+bool SmithyTree::buy_frame(const psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
+                           std::uint64_t now_us) noexcept {
+    menu_state_.store(state, std::memory_order_relaxed);
+    menu_state_us_.store(now_us, std::memory_order_release);
+    const std::uint64_t want = buy_want_.load(std::memory_order_acquire);
+    if (want == 0u || (state != kStateCreateList && state != kStateImproveList)) return false;
+    if (!memory.contains(list, kListSize) || memory.load8(list + kListInfo) != 0u) return false;
+    const std::uint32_t rows = memory.load32(list + kListRows), count = memory.load32(list + kListCount);
+    const std::uint32_t at = memory.load32(list + kListSelected);
+    if (at >= count || count > kMaxRows || !memory.contains(rows, count * kRowSize)) return false;
+    const std::uint32_t row = rows + at * kRowSize;
+    if (memory.load8(row + 10u) != ((want >> 32u) & 0xFFu) || memory.load16(row + 12u) != ((want >> 16u) & 0xFFFFu)) {
+        return false;
+    }
+    buy_want_.store(0u, std::memory_order_release);
+    return true;
+}
+
 bool SmithyTree::menu_live(std::uint64_t now_us) const noexcept {
     const std::uint64_t seen = menu_seen_us_.load(std::memory_order_acquire);
     return seen != 0u && now_us >= seen && now_us - seen <= kListHeartbeatUs;
@@ -267,6 +289,10 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     }
     if (!open_pending_) menu_through_.store(false, std::memory_order_release);
 
+    if (buying_) {
+        if (!enabled) buying_ = false;
+        else return poll_buy(memory, now_us);
+    }
     menu_up_ = enabled && !open_ && menu_live(now_us);
     if (menu_up_) return poll_menu(buttons, now_us);
     select_holding_ = false;
@@ -529,14 +555,48 @@ void SmithyTree::jump(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
     const WeaponNode &target = improve && w.parent != kNoNode && !progress_.owns(static_cast<std::size_t>(at))
                                    ? node(w.parent)
                                    : w;
-    if (show_list_row(memory, target)) return close(memory, true);
+    if (show_list_row(memory, target)) return buy(memory, target, now_us);
     if (improve) return toast("Upgrading needs the weapon before it in your box", now_us);
     if (!w.forgeable) return toast("Can't be forged: upgrade it on the improve list", now_us);
     if (!extra_row_allowed(w)) return toast("Can be forged in G rank", now_us);
     // The extra row is on its way (the game thread adds it); the list highlights it once it is there.
     extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge_recipe,
                       std::memory_order_release);
+    buy(memory, w, now_us);
+}
+
+// The tree steps aside: the list shows the row, the game thread presses decide on it, and the game asks (forge) or
+// lists the upgrades (improve) as usual. poll_buy brings the tree back once the list is browsed again.
+void SmithyTree::buy(psprecomp::GuestMemory &memory, const WeaponNode &row, std::uint64_t now_us) {
+    buy_want_.store(1ull << 48u | std::uint64_t{row.type} << 32u | std::uint64_t{row.id} << 16u,
+                    std::memory_order_release);
+    buying_ = true;
+    buy_left_list_ = false;
+    buy_list_state_ = improve_.load(std::memory_order_relaxed) ? kStateImproveList : kStateCreateList;
+    buy_since_us_ = now_us;
     close(memory, true);
+}
+
+void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
+    const std::uint32_t state = menu_state_.load(std::memory_order_relaxed);
+    const std::uint64_t seen = menu_state_us_.load(std::memory_order_acquire);
+    const bool fresh = seen >= buy_since_us_;
+    if (fresh && state != buy_list_state_) buy_left_list_ = true;
+    const bool back = fresh && state == buy_list_state_ && list_live(now_us) &&
+                      (buy_left_list_ || now_us - buy_since_us_ >= kBuyAnswerUs);
+    // Out to the smithy's menus, or nothing for too long: the player went elsewhere.
+    if ((fresh && state <= kStateWeaponType) || now_us - buy_since_us_ >= kBuyGiveUpUs) {
+        buying_ = false;
+        buy_want_.store(0u, std::memory_order_release);
+        return;
+    }
+    if (!back) return;
+    buying_ = false;
+    buy_want_.store(0u, std::memory_order_release);
+    if (selected_row(memory)) {
+        open_ = open(memory);
+        last_poll_us_ = now_us;
+    }
 }
 
 // Discovered weapons only, on the forge list, and the G rank ones from G rank on.
@@ -660,7 +720,7 @@ void SmithyTree::draw_help(mhf::overlay::Painter &painter, float y) {
         hint("R-Stick", 28.0f, kMhWhite, false, "Turn");
         hint("START", 24.0f, kMhWhite, false, "Move model");
     }
-    hint("O", 10.0f, kBtnCircle, true, improve ? "Go to weapon" : "Forge");
+    hint("O", 10.0f, kBtnCircle, true, improve ? "Upgrade" : "Forge");
     hint("X", 10.0f, kBtnCross, true, "Back");
 }
 

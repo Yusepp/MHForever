@@ -40,6 +40,10 @@ public:
     // caller presses the game's decide button): on the first after a SELECT hold, then on the second, so the game goes
     // on into the list.
     [[nodiscard]] bool mark_menu(bool weapon_choice, bool weapon_type, std::uint64_t now_us) noexcept;
+    // Game thread, every smithy menu frame (List*, its state u8): true when Circle in the tree asked to buy the weapon
+    // the list now shows, so the caller presses the game's decide button and the game asks as usual.
+    [[nodiscard]] bool buy_frame(const psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
+                                 std::uint64_t now_us) noexcept;
     // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the tree is
     // up, its turn and zoom go to the model, and in model control its stick too.
     void drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept;
@@ -83,6 +87,8 @@ private:
     [[nodiscard]] bool list_live(std::uint64_t now_us) const noexcept;
     [[nodiscard]] bool menu_live(std::uint64_t now_us) const noexcept;
     void poll_menu(std::uint32_t buttons, std::uint64_t now_us);
+    void poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us);
+    void buy(psprecomp::GuestMemory &memory, const WeaponNode &row, std::uint64_t now_us);
     [[nodiscard]] std::uint64_t hold_steps(std::uint64_t now_us) const noexcept;
     [[nodiscard]] std::optional<WeaponNode> selected_row(const psprecomp::GuestMemory &memory) const noexcept;
     bool open(const psprecomp::GuestMemory &memory);
@@ -119,6 +125,10 @@ private:
     std::atomic<std::uint64_t> menu_seen_us_{0}; // when Create Weapon / Improve Weapon was last up
     std::atomic<bool> menu_decide_{false};       // the game's menu takes its highlighted choice
     std::atomic<bool> menu_through_{false};      // and the weapon type menu after it too
+    // Circle: buy through the game's own question, then the tree comes back.
+    std::atomic<std::uint64_t> buy_want_{0};       // 1 << 48 | type << 32 | id << 16: decide once the list shows it
+    std::atomic<std::uint32_t> menu_state_{0};     // the smithy's state, as the menu hook last saw it
+    std::atomic<std::uint64_t> menu_state_us_{0};
 
     // The model's requests to the game thread.
     std::atomic<bool> model_open_{false};    // the tree is up
@@ -146,6 +156,10 @@ private:
     bool select_holding_{false};
     std::uint64_t select_hold_start_us_{0};
     bool open_pending_{false}; // the menu took the choice: open on the list once it is up
+    bool buying_{false};       // the game's question is up (or about to be): the tree comes back after it
+    bool buy_left_list_{false};
+    std::uint32_t buy_list_state_{0};
+    std::uint64_t buy_since_us_{0};
     std::uint64_t open_pending_until_us_{0};
     std::uint32_t prev_buttons_{0};
     std::uint64_t repeat_at_us_{0};

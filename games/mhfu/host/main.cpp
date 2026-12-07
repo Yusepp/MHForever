@@ -693,8 +693,9 @@ void on_smithy_menu_update(Runtime &rt, Context &ctx) {
         if (!memory.contains(list, kGoods + 1u)) return;
         const std::uint8_t state = memory.load8(list + kState);
         const bool weapons = memory.load8(list + kGoods) == 0u;
-        if (g_smithy_tree.mark_menu(weapons && state == kWeaponChoiceState, weapons && state == kWeaponTypeState,
-                                    rt.now_us())) {
+        const bool decide = g_smithy_tree.mark_menu(weapons && state == kWeaponChoiceState,
+                                                    weapons && state == kWeaponTypeState, rt.now_us());
+        if (decide | (weapons && g_smithy_tree.buy_frame(memory, list, state, rt.now_us()))) {
             memory.store32(*region::mh_pad_pressed, memory.load32(*region::mh_pad_pressed) | kDecide);
         }
     } else {
