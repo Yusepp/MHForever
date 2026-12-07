@@ -88,11 +88,6 @@ std::optional<std::size_t> RadialWheel::step(const Input &in) noexcept {
     if (push < kCentre) stick_armed_ = true;
     const std::optional<std::size_t> pointed = stick_armed_ ? radial_slot_at(in.x, in.y, kPointAt) : std::nullopt;
     if (!visible_) {
-        if (in.face_pressed) {
-            close();
-            blocked_ = true;
-            return std::nullopt;
-        }
         if (!pointed && in.now_us - since_ < kOpenDelayUs) return std::nullopt;
         visible_ = true;
         opened_at_ = in.now_us;

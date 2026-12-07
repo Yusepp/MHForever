@@ -319,13 +319,6 @@ void test_radial_wheel() {
     // A stick pushed for the camera when L goes down counts only after it comes back.
     MHF_CHECK(!w.step(in(true, 500'000, 1.0f, 0.0f)) && !w.visible());
     MHF_CHECK(!w.step(in(false, 520'000, 1.0f, 0.0f)));
-    // L with Square first: the wheel stays shut until L is let go.
-    auto face = in(true, 600'000);
-    face.face_pressed = true;
-    w.step(in(true, 590'000));
-    w.step(face);
-    MHF_CHECK(!w.step(in(true, 900'000, 0.0f, -1.0f)) && !w.visible());
-    w.step(in(false, 910'000));
     // R3 cycles the sets while it is up; a menu shuts it.
     w.step(in(true, 1'000'000));
     w.step(in(true, 1'005'000, 0.0f, -1.0f));

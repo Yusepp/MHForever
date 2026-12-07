@@ -2243,7 +2243,7 @@ int main(int argc, char **argv) {
             runtime.register_call_filter("mh_modern_carving_animation_update", &modern_carving_animation_update);
             frontend.offer_songs(horn_songs, mhf::overlay::parse_song_spot(horn_songs_place).value_or(mhf::overlay::SongSpot{}));
             extra = [&frontend, rt = &runtime, songs = mhf::mhfu::HornSongs{}, read_at = std::uint64_t{0},
-                     poll_at = std::uint64_t{0}, radial_held = std::uint32_t{0}, radial_r3 = false,
+                     poll_at = std::uint64_t{0}, radial_r3 = false,
                      previous = std::move(extra)]() mutable {
                 const std::uint64_t now = rt->now_us();
                 if (now - poll_at >= 8'000u) {
@@ -2270,12 +2270,10 @@ int main(int argc, char **argv) {
                         // Empty sets open too, so the menu shows where to fill them instead of doing nothing.
                         wheel_in.allowed = g_radial_menu.load(std::memory_order_relaxed) && g_gathering.radial_ready(now);
                         wheel_in.l_held = (raw.buttons & kLTrigger) != 0u;
-                        wheel_in.face_pressed = (raw.buttons & ~radial_held & (kSquare | kCircle | kTriangle | kCross)) != 0u;
                         wheel_in.r3_pressed = raw.right_stick_click && !radial_r3;
                         wheel_in.x = raw.right_stick_x;
                         wheel_in.y = raw.right_stick_y;
                         wheel_in.now_us = now;
-                        radial_held = raw.buttons;
                         radial_r3 = raw.right_stick_click;
                         if (const auto use = g_radial_wheel.step(wheel_in)) {
                             using mhf::mhfu::RadialKind;
@@ -2288,9 +2286,9 @@ int main(int argc, char **argv) {
                         }
                         g_gathering.radial_open = g_radial_steering = g_radial_wheel.visible();
                         frontend.set_game_input_suppressed(false);
-                        // L too, so the item bar it opened folds away under the menu.
-                        frontend.set_game_button_overrides(g_radial_steering ? kUp | kDown | kLeft | kRight | kLTrigger : 0u,
-                                                           0u);
+                        // L stays with the game: its item bar is up beside the wheel and L with Square or Circle
+                        // still turns it, as in later games.
+                        frontend.set_game_button_overrides(g_radial_steering ? kUp | kDown | kLeft | kRight : 0u, 0u);
                         frontend.set_game_text_input(false);
                     } else {
                         g_radial_wheel.step({});
