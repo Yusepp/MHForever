@@ -948,6 +948,10 @@ bool ItemLoadouts::box_open(std::uint64_t now_us) const noexcept {
     return box_seen_us_ != 0u && now_us >= box_seen_us_ && (now_us - box_seen_us_) <= kBoxHeartbeatUs;
 }
 
+bool ItemLoadouts::box_shown(std::uint64_t now_us) const noexcept {
+    return box_open(now_us) || (panel_open_ && now_us >= box_seen_us_ && now_us - box_seen_us_ <= kPanelHeartbeatUs);
+}
+
 std::uint32_t ItemLoadouts::game_button_clear_mask() const noexcept {
     if (!box_active_ || panel_open_ || sort_pulse_active_) return 0u;
     return mhf::psp::buttons::kSelect;
@@ -965,6 +969,7 @@ float ItemLoadouts::select_hold_progress(std::uint64_t now_us) const noexcept {
 
 void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t buttons, std::uint64_t now_us, bool enabled,
                                LoadoutStick stick) {
+    if (buttons != prev_buttons_) ++ui_version_;
     const std::uint32_t pressed = buttons & ~prev_buttons_;
     prev_buttons_ = buttons;
 
@@ -973,10 +978,9 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
         release_guard_ = false;
     }
 
-    // The open panel holds the game's input, so the box can only close under it by the game's own doing: allow a
-    // slow frame (the first draw of a tab builds its art) before taking a missed heartbeat as the box closing.
-    const bool box_up = box_open(now_us) || (panel_open_ && now_us - box_seen_us_ <= kPanelHeartbeatUs);
-    if (!enabled || !box_up || !can_use_loadouts(memory)) {
+    // A missed heartbeat while the panel is up is a slow frame (the first draw of a tab builds its art), not the box
+    // closing: the panel holds the game's input, so only the game itself could close it.
+    if (!enabled || !box_shown(now_us) || !can_use_loadouts(memory)) {
         box_active_ = false;
         panel_open_ = false;
         renaming_ = false;
@@ -1098,7 +1102,10 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
     case RadialMode::ring:
         // A stick points at a slot, as on the wheel in quests (the taps the right stick makes on the d-pad are not
         // steps). On the d-pad, Left/Right step around the ring, Up and Down jump to the top and bottom slots.
-        if (const auto pointed = radial_slot_at(stick.x, stick.y, RadialWheel::kPointAt)) radial_slot_ = *pointed;
+        if (const auto pointed = radial_slot_at(stick.x, stick.y, RadialWheel::kPointAt); pointed && *pointed != radial_slot_) {
+            radial_slot_ = *pointed;
+            ++ui_version_;
+        }
         pressed &= ~stick.dpad_from_stick;
         if ((pressed & kLeft) != 0u) radial_slot_ = (radial_slot_ + kRadialSlots - 1u) % kRadialSlots;
         else if ((pressed & kRight) != 0u) radial_slot_ = (radial_slot_ + 1u) % kRadialSlots;
@@ -1184,7 +1191,16 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
     }
 }
 
+std::uint64_t ItemLoadouts::box_ui_key(std::uint64_t now_us) const noexcept {
+    const bool toast = !toast_.empty() && now_us < toast_until_us_;
+    const auto hold = static_cast<std::uint64_t>(select_hold_progress(now_us) * 24.0f); // 0..24
+    const std::uint64_t blink = renaming_ ? 1u + (now_us / 400'000u) % 2u : 0u;
+    return (ui_version_ << 12u) | (std::uint64_t{panel_open_} << 0u) | (std::uint64_t{toast} << 1u) |
+           (std::uint64_t{box_active_} << 2u) | (blink << 3u) | (hold << 5u);
+}
+
 void ItemLoadouts::set_toast(const LoadoutResult &res, std::uint64_t now_us) {
+    ++ui_version_;
     toast_ = res.message;
     toast_ok_ = res.ok;
     toast_until_us_ = now_us + 2'200'000u;
@@ -1198,6 +1214,7 @@ void ItemLoadouts::commit_rename(std::uint64_t now_us) {
 
 void ItemLoadouts::handle_text_input(std::string_view text) {
     if (!renaming_) return;
+    ++ui_version_;
     for (char ch : text) {
         const auto c = static_cast<unsigned char>(ch);
         if (c >= 0x20u && c <= 0x7Eu && rename_buf_.size() < kMaxLoadoutNameLen) {
@@ -1207,6 +1224,7 @@ void ItemLoadouts::handle_text_input(std::string_view text) {
 }
 
 void ItemLoadouts::handle_text_backspace() {
+    ++ui_version_;
     if (renaming_ && !rename_buf_.empty()) rename_buf_.pop_back();
 }
 
@@ -1216,12 +1234,13 @@ void ItemLoadouts::handle_text_confirm(std::uint64_t now_us) {
 }
 
 void ItemLoadouts::handle_text_cancel() {
+    ++ui_version_;
     renaming_ = false;
 }
 
 bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
                                  std::uint64_t now_us) const {
-    if (!box_open(now_us)) return false;
+    if (!box_shown(now_us)) return false;
 
     if (!panel_open_) {
         // Cohesive continuation of the Item Box's left-side green hint strip directly beneath

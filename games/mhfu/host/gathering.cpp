@@ -644,7 +644,12 @@ void Gathering::update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t
                     m.contains(cockpit, 0x605) && m.load8(sys + kGameSysMenu) == 0 &&
                     m.load8(cockpit + kCockpitMenu) == 0 && m.load8(player + kPlayerReady) <= 1;
     radial_ready_at_ = rt.now_us();
-    if (radial_ready_at_ - rates_at_ >= 1'000'000u) {
+    // The game's combination rates (one call per recipe): once, for the loadout tab, then only while the wheel is up,
+    // at once when it opens and each second after (skills and books can change them mid-quest).
+    const bool opened = radial_open && !rates_open_;
+    rates_open_ = radial_open;
+    const bool second = radial_ready_at_ - rates_at_ >= 1'000'000u;
+    if (radial_ready_ && (opened || ((!rates_known_ || radial_open) && second))) {
         rates_at_ = radial_ready_at_;
         refresh_combine_rates(rt, ctx);
     }

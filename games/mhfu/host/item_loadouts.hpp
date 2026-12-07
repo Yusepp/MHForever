@@ -119,7 +119,12 @@ public:
     // House & Guild Hall Item Box integration (driven by mh_item_box_update hook).
     void mark_box_open(std::uint64_t now_us) noexcept;
     [[nodiscard]] bool box_open(std::uint64_t now_us) const noexcept;
+    // box_open, or the loadout panel still up over a slow frame (it holds the input, so the box cannot have closed).
+    [[nodiscard]] bool box_shown(std::uint64_t now_us) const noexcept;
     [[nodiscard]] bool panel_open() const noexcept { return panel_open_; }
+    // Changes whenever the box overlay's look may have (input, a toast, the hold bar, the rename cursor), so it is drawn
+    // again only then; what it reads from the game is caught by a slow redraw besides.
+    [[nodiscard]] std::uint64_t box_ui_key(std::uint64_t now_us) const noexcept;
     [[nodiscard]] std::size_t radial_slot() const noexcept { return radial_slot_; }
     [[nodiscard]] bool renaming() const noexcept { return renaming_; }
     [[nodiscard]] bool suppress_game_input() const noexcept { return panel_open_ || release_guard_; }
@@ -176,6 +181,7 @@ private:
     std::size_t picker_pos_{0};
     RadialLive live_;
     std::uint64_t box_seen_us_{0};
+    std::uint64_t ui_version_ = 0;
     std::uint32_t prev_buttons_{0};
     std::size_t selected_{0};
     Tab tab_{Tab::Items};

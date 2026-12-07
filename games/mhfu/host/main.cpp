@@ -2415,7 +2415,8 @@ int main(int argc, char **argv) {
                      image = std::shared_ptr<const std::vector<std::uint32_t>>{},
                      qol_pool = std::array<std::shared_ptr<std::vector<std::uint32_t>>, 2>{},
                      qol_overlay_active = false,
-                     hud_drawn_at = std::uint64_t{0}, radial_drawn = std::uint64_t{0}]() mutable {
+                     hud_drawn_at = std::uint64_t{0}, radial_drawn = std::uint64_t{0},
+                     box_drawn = std::uint64_t{0}]() mutable {
                 if (previous) previous();
                 // Acquire a reusable ping-pong overlay buffer (zero steady-state multi-MB heap churn).
                 auto acquire_buf = [&](std::size_t pixels, bool zero_now) {
@@ -2568,9 +2569,12 @@ int main(int argc, char **argv) {
                     shown.reset();
                     return;
                 }
-                if (g_item_pouch_loadouts.load(std::memory_order_relaxed) && g_item_loadouts.box_open(now)) {
-                    if (now - hud_drawn_at >= 33'000u) {
+                if (g_item_pouch_loadouts.load(std::memory_order_relaxed) && g_item_loadouts.box_shown(now)) {
+                    // Drawn again when its look changes, and twice a second for what it reads from the game.
+                    if (const std::uint64_t box_key = g_item_loadouts.box_ui_key(now);
+                        box_key != box_drawn || !qol_overlay_active || now - hud_drawn_at >= 500'000u) {
                         hud_drawn_at = now;
+                        box_drawn = box_key;
                         const auto [ow, oh] = frontend.overlay_size();
                         auto buf = acquire_buf(static_cast<std::size_t>(ow) * static_cast<std::size_t>(oh), false);
                         qol_painter->begin(*buf, ow, oh, static_cast<float>(ow) / 480.0f);

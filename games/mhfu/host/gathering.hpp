@@ -102,6 +102,7 @@ private:
     std::array<std::int8_t, kCombineRecipeCount> rates_{};
     bool rates_known_ = false;
     std::uint64_t rates_at_ = 0;
+    bool rates_open_ = false; // the wheel was up at the last update
     CombineOutcome combine_outcome_{};
     std::uint32_t radial_version_ = 0;
     std::optional<Selection> selection_;

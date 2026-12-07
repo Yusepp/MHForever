@@ -179,6 +179,15 @@ void test_panel_slow_frame_and_radial_stick() {
     MHF_CHECK(loadouts.panel_open());
     poll(kCircle); // into the ring
     poll(0u);
+    // Nothing pressed: the look holds still, so the overlay is not drawn again; a press changes it.
+    const auto idle_key = loadouts.box_ui_key(t);
+    poll(0u);
+    MHF_CHECK(loadouts.box_ui_key(t) == idle_key);
+    poll(kRight);
+    MHF_CHECK(loadouts.box_ui_key(t) != idle_key);
+    poll(0u);
+    poll(kLeft);
+    poll(0u);
     poll(kRight, {1.0f, 0.0f, kRight}); // the right stick held right: slot 2, not one step on
     MHF_CHECK(loadouts.radial_slot() == 2u);
     poll(kDown | kLeft, {-0.7f, 0.7f, kDown | kLeft});
