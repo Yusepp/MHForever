@@ -7,6 +7,9 @@
 // class, shop or story point) is added to the list as one extra row, built as the game builds its rows. The weapon at
 // the cursor shows as a 3D model: the list highlights its row, so the game draws its own smithy model, seen through a
 // window left in the overlay; START hands the stick to that model.
+//
+// On the create armor list the same window shows armor sets instead (smithy_armor.cpp): a row per set of one rarity
+// and hunter class, a column per part, and the set's skill points.
 
 #include "gathering_game_art.hpp"
 #include "mhf/psp/host.hpp"
@@ -14,6 +17,7 @@
 #include "psprecomp/guest_memory.hpp"
 #include "smithy_catalog.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -36,7 +40,7 @@ public:
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
     // Game thread, each frame of the smithy's state machine (its List*). True when the caller presses the game's decide
-    // button this frame: through Create/Improve Weapon and the weapon type after a SELECT hold, and through a buy.
+    // button this frame: through Create/Improve and the weapon type after a SELECT hold, and through a buy.
     [[nodiscard]] bool menu_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint64_t now_us) noexcept;
     // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the tree is
     // up, its turn and zoom go to the model, and in model control its stick too.
@@ -84,6 +88,23 @@ private:
     };
 
     [[nodiscard]] bool list_live(std::uint64_t now_us) const noexcept;
+    // The equipment at the cursor, as the game's list and the buy see it.
+    struct Pick {
+        std::uint8_t type{0};
+        std::uint16_t id{0};
+        std::uint8_t rarity{0};
+        std::uint32_t price{0};
+        const ForgeRecipe *forge{nullptr};
+        bool known{false}; // discovered: named and shown
+        bool owned{false};
+    };
+    struct ListRow {
+        std::uint8_t type{0};
+        std::uint16_t id{0};
+    };
+
+    [[nodiscard]] std::optional<Pick> pick() const;
+    [[nodiscard]] const std::string &pick_name() const;
     [[nodiscard]] bool buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
                                  std::uint64_t now_us) noexcept;
     void go_through_menu(std::uint64_t now_us) noexcept;
@@ -91,11 +112,12 @@ private:
     void poll_menu(std::uint32_t buttons, std::uint64_t now_us);
     void poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us);
     void buy(psprecomp::GuestMemory &memory, std::uint64_t now_us);
-    [[nodiscard]] BuyCheck buy_check(const psprecomp::GuestMemory &memory, const WeaponNode &w) const;
+    [[nodiscard]] BuyCheck buy_check(const psprecomp::GuestMemory &memory, const Pick &p) const;
     void draw_confirm(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory);
     [[nodiscard]] std::uint64_t hold_steps(std::uint64_t now_us) const noexcept;
-    [[nodiscard]] std::optional<WeaponNode> selected_row(const psprecomp::GuestMemory &memory) const noexcept;
-    // `back`: the tree as it was before a buy (class, cursor and scroll), else on the list's weapon.
+    // The list's highlighted row, when it is one the tree opens on (a weapon, or armor on the create list).
+    [[nodiscard]] std::optional<ListRow> selected_row(const psprecomp::GuestMemory &memory) const noexcept;
+    // `back`: the tree as it was before a buy (class, cursor and scroll), else on the list's row.
     bool open(psprecomp::GuestMemory &memory, bool back = false);
     [[nodiscard]] std::uint32_t zenny(const psprecomp::GuestMemory &memory) const noexcept;
     void close(psprecomp::GuestMemory &memory);
@@ -104,12 +126,16 @@ private:
     void move(std::uint32_t buttons);
     void poll_model_control(const mhf::psp::ControllerState &input, std::uint32_t pressed);
     void turn_model(const mhf::psp::ControllerState &input, std::uint64_t now_us);
-    [[nodiscard]] std::optional<std::uint32_t> list_row_of(const psprecomp::GuestMemory &memory,
-                                                           const WeaponNode &w) const noexcept;
-    bool show_list_row(psprecomp::GuestMemory &memory, const WeaponNode &w);
-    [[nodiscard]] bool extra_row_allowed(const WeaponNode &w) const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> list_row_of(const psprecomp::GuestMemory &memory, std::uint8_t type,
+                                                           std::uint16_t id) const noexcept;
+    bool show_list_row(psprecomp::GuestMemory &memory, const Pick &p);
+    [[nodiscard]] bool extra_row_allowed(const Pick &p) const noexcept;
+    void want_extra_row(const Pick &p) noexcept;
     void jump(psprecomp::GuestMemory &memory, std::uint64_t now_us);
     void toast(std::string text, std::uint64_t now_us);
+    // An entry of the master text: the live one, else the copy read from disk.
+    [[nodiscard]] std::optional<std::string> game_text(const psprecomp::GuestMemory &memory, std::uint32_t group,
+                                                       std::uint32_t entry) const;
     [[nodiscard]] std::string weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w) const;
     [[nodiscard]] std::string item_name(const psprecomp::GuestMemory &memory, std::uint16_t item) const;
     [[nodiscard]] const WeaponNode &node(std::int16_t index) const;
@@ -119,6 +145,27 @@ private:
     float draw_materials(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, const WeaponNode &n,
                          float x, float y, float w);
     void draw_help(mhf::overlay::Painter &painter, float y);
+
+    // The armor screen (smithy_armor.cpp).
+    struct ArmorRow {
+        std::size_t set{0}; // in armor_sets_
+        std::string label;  // the set's name, "????" while no piece is discovered
+        std::array<std::string, kArmorParts> names; // per column, empty while undiscovered or missing
+    };
+    [[nodiscard]] bool armor_known(std::int16_t piece) const noexcept;
+    [[nodiscard]] std::int16_t armor_at() const noexcept; // the piece at the cursor, kNoNode on a set without it
+    [[nodiscard]] std::uint8_t armor_mask() const noexcept;
+    // Rows of armor_rarity_ for the hunter's class and gender, the cursor on `focus` when it is among them.
+    void show_armor(const psprecomp::GuestMemory &memory, std::int16_t focus);
+    void show_armor_on(const psprecomp::GuestMemory &memory, std::int16_t focus); // its tab and class first
+    void step_armor_rarity(const psprecomp::GuestMemory &memory, int step);
+    void move_armor(std::uint32_t buttons);
+    [[nodiscard]] std::string armor_name(const psprecomp::GuestMemory &memory, std::int16_t piece) const;
+    [[nodiscard]] std::string skill_name(const psprecomp::GuestMemory &memory, std::uint8_t tree) const;
+    void draw_armor(mhf::overlay::Painter &painter);
+    void draw_armor_info(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory);
+    void draw_set_skills(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, float x, float y,
+                         float w);
 
     SmithySymbols symbols_;
     std::optional<std::uint32_t> resource_manager_;
@@ -131,6 +178,8 @@ private:
     std::atomic<std::uint64_t> menu_seen_us_{0}; // when Create Weapon / Improve Weapon was last up
     std::atomic<bool> menu_decide_{false};       // the game's menu takes its highlighted choice
     std::atomic<bool> menu_through_{false};      // and the weapon type menu after it too
+    std::atomic<bool> menu_armor_{false};        // the menu up is the armor one
+    std::atomic<bool> menu_no_tree_{false};      // and its choice leads to no tree (improving armor)
     // A buy: kBuyValid | seq << 56 | weapon type << 40 | id << 24 | box weapon type << 16 | id (the box weapon is the
     // one upgraded from, else the weapon again). The game thread drives the game's own buy and posts the result.
     static constexpr std::uint64_t kBuyValid = 1ull << 63;
@@ -161,7 +210,8 @@ private:
 
     bool open_{false};
     View view_{View::kTree};
-    bool weapon_list_{false};
+    bool weapon_list_{false}; // a list the tree opens on is up (weapons, or the create armor list)
+    bool list_armor_{false};  // and it is the armor one
     bool release_guard_{false};
     bool menu_up_{false}; // Create Weapon / Improve Weapon is up
     bool select_holding_{false};
@@ -172,7 +222,8 @@ private:
     std::uint32_t zenny_shown_{0}; // read when the tree opens
     bool reopen_back_{false};  // the pending open is the tree coming back after a buy
     std::uint64_t buy_since_us_{0};
-    std::int16_t buy_node_{kNoNode}; // the tree's cursor when Circle bought, and its view
+    std::int16_t buy_node_{kNoNode};  // the tree's cursor when Circle bought, and its view
+    std::int16_t buy_armor_{kNoNode}; // the same on the armor screen
     int buy_scroll_col_{0}, buy_scroll_row_{0};
     std::uint64_t open_pending_until_us_{0};
     std::uint32_t prev_buttons_{0};
@@ -182,7 +233,7 @@ private:
     // Where the game's list was when the tree opened: put back on closing.
     std::uint16_t list_page_{0}, list_cursor_{0};
     bool model_shown_{false}; // the list's highlighted row is the weapon at the cursor, so the game draws it
-    std::int16_t previewed_{kNoNode};
+    std::uint32_t previewed_{0}; // preview_key() of what the list shows
 
     std::uint8_t class_{0};
     int zoom_{1};
@@ -192,6 +243,15 @@ private:
     std::vector<std::int32_t> cell_of_;           // per node, its cell in this class or -1
     std::size_t cursor_{0};
     int scroll_col_{0}, scroll_row_{0};
+    // The armor screen.
+    bool armor_{false};
+    std::uint8_t armor_rarity_{0};
+    bool armor_gunner_{false};
+    std::vector<ArmorSet> armor_sets_; // made from the names once, the first time the screen opens
+    std::vector<ArmorRow> armor_rows_;
+    std::size_t armor_row_{0}, armor_col_{0};
+    int armor_scroll_{0};
+
     std::string toast_;
     std::uint64_t toast_until_us_{0};
 };

@@ -1,7 +1,9 @@
 #include "smithy_catalog.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
+#include <map>
 
 namespace mhf::mhfu {
 namespace {
@@ -21,7 +23,7 @@ constexpr std::uint8_t kForgeEnd = 0xFFu;
 // Armor: five table pointers (ArmorPart order) sit just before the weapon model classes; 40-byte records.
 constexpr std::uint32_t kArmorTablesBefore = 20u, kArmorStride = 40u;
 constexpr std::uint32_t kArmorFlags = 4u, kArmorRarity = 5u, kArmorPrice = 8u, kArmorDefense = 12u,
-                        kArmorResist = 13u, kArmorSlots = 19u, kArmorSet = 28u, kArmorSkills = 30u;
+                        kArmorResist = 13u, kArmorSlots = 19u, kArmorSkills = 30u;
 
 // GameSys offsets (the save's layout; the same in the four releases).
 constexpr std::uint32_t kEquipped = 0x4C0u;      // 6 x 12-byte pieces, the weapon first
@@ -150,7 +152,6 @@ std::vector<ArmorPiece> read_armor(const psprecomp::GuestMemory &memory, std::ui
                 p.resist[k] = static_cast<std::int8_t>(memory.load8(at + kArmorResist + k));
             }
             p.slots = memory.load8(at + kArmorSlots);
-            p.set = memory.load16(at + kArmorSet);
             for (std::uint32_t k = 0; k < p.skills.size(); ++k) {
                 p.skills[k] = {memory.load8(at + kArmorSkills + k * 2u),
                                static_cast<std::int8_t>(memory.load8(at + kArmorSkills + k * 2u + 1u))};
@@ -159,29 +160,6 @@ std::vector<ArmorPiece> read_armor(const psprecomp::GuestMemory &memory, std::ui
         }
     }
     return armor;
-}
-
-// Pieces sharing a set key make one set; id 0 of each part is "nothing".
-std::vector<ArmorSet> group_sets(const std::vector<ArmorPiece> &armor) {
-    std::vector<ArmorSet> sets;
-    std::vector<std::int16_t> by_key(0x10000u, kNoNode);
-    for (std::size_t i = 0; i < armor.size(); ++i) {
-        const ArmorPiece &p = armor[i];
-        if (p.id == 0u || p.set == 0u) continue; // no piece of the game has set key 0
-        std::int16_t &slot = by_key[p.set];
-        if (slot == kNoNode) {
-            slot = static_cast<std::int16_t>(sets.size());
-            sets.push_back({});
-            sets.back().flags = 0xFFu;
-        }
-        ArmorSet &set = sets[static_cast<std::size_t>(slot)];
-        std::int16_t &piece = set.pieces[static_cast<std::size_t>(p.part)];
-        if (piece != kNoNode) continue; // keys are unique within a part; keep the first if not
-        piece = static_cast<std::int16_t>(i);
-        set.flags &= p.flags;
-        set.rarity = std::max(set.rarity, p.rarity);
-    }
-    return sets;
 }
 
 void add_slots(const psprecomp::GuestMemory &memory, std::uint32_t at, std::uint32_t slots,
@@ -248,9 +226,6 @@ std::optional<SmithyCatalog> SmithyCatalog::read(const psprecomp::GuestMemory &m
     }
     return SmithyCatalog(std::move(nodes), std::move(armor));
 }
-
-SmithyCatalog::SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor)
-    : weapons_(std::move(weapons)), armor_(std::move(armor)), armor_sets_(group_sets(armor_)) {}
 
 std::int16_t SmithyCatalog::armor_index(std::uint8_t part, std::uint16_t id) noexcept {
     if (part >= kArmorParts || id >= kArmorPieces[part]) return kNoNode;
@@ -347,7 +322,103 @@ std::optional<HunterProgress> read_hunter_progress(const psprecomp::GuestMemory 
     for (std::uint32_t i = 0; i < kEquippedPieces; ++i) mark_owned(memory, gs + kEquipped + i * kPieceSize, catalog, p);
     for (std::uint32_t i = 0; i < kEquipBoxSlots; ++i) mark_owned(memory, gs + kEquipBox + i * kPieceSize, catalog, p);
     p.g_rank = memory.load16(gs + kProgress) >= kGRankProgress;
+    if (memory.load8(gs + kEquipped + 1u) == kGunnerType) p.weapon_type = kGunnerType;
     return p;
+}
+
+namespace {
+
+// A name's words: split at spaces and where a word runs into the next ("RathalosSoul" -> "Rathalos", "Soul").
+std::vector<std::string> name_words(const std::string &name) {
+    std::vector<std::string> words;
+    std::string word;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const char c = name[i];
+        const bool joined = i > 0u && std::islower(static_cast<unsigned char>(name[i - 1u])) != 0 &&
+                            std::isupper(static_cast<unsigned char>(c)) != 0;
+        if (c == ' ' || joined) {
+            if (!word.empty()) words.push_back(std::move(word));
+            word.clear();
+        }
+        if (c != ' ') word.push_back(c);
+    }
+    if (!word.empty()) words.push_back(std::move(word));
+    return words;
+}
+
+} // namespace
+
+std::vector<ArmorSet> group_armor_sets(const std::vector<ArmorPiece> &armor, const std::vector<std::string> &names) {
+    // A part's own words ("Helm", "Greaves"): seen in one part only, or nine times in ten when seen three times or more.
+    std::vector<std::vector<std::string>> words(armor.size());
+    std::map<std::string, std::array<int, kArmorParts>> seen;
+    for (std::size_t i = 0; i < armor.size() && i < names.size(); ++i) {
+        if (armor[i].id == 0u) continue;
+        words[i] = name_words(names[i]);
+        for (const std::string &w : words[i]) ++seen[w][static_cast<std::size_t>(armor[i].part)];
+    }
+    const auto part_word = [&](const std::string &w) {
+        const auto &counts = seen[w];
+        int total = 0, most = 0;
+        for (const int n : counts) {
+            total += n;
+            most = std::max(most, n);
+        }
+        return most == total || (total >= 3 && most * 10 >= total * 9);
+    };
+    // Groups: the rest of the name and the rarity. A piece without a name stays alone.
+    std::map<std::string, std::size_t> group_of;
+    std::vector<std::vector<std::int16_t>> groups;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (armor[i].id == 0u) continue;
+        std::string stem;
+        for (const std::string &w : words[i]) {
+            if (!part_word(w)) stem += w + " ";
+        }
+        if (stem.empty()) stem = words[i].empty() ? "#" + std::to_string(i) : names[i]; // nothing left: on its own
+        const std::string key = std::to_string(armor[i].rarity) + ":" + stem;
+        const auto [it, added] = group_of.emplace(key, groups.size());
+        if (added) groups.emplace_back();
+        groups[it->second].push_back(static_cast<std::int16_t>(i));
+    }
+    std::vector<ArmorSet> sets;
+    for (const auto &group : groups) {
+        for (const std::uint8_t cls : {kArmorBlademaster, kArmorGunner}) {
+            const std::uint8_t other = cls == kArmorBlademaster ? kArmorGunner : kArmorBlademaster;
+            const std::size_t first_of_class = sets.size();
+            for (const std::uint8_t gender : {kArmorMale, kArmorFemale}) {
+                ArmorSet set;
+                set.flags = static_cast<std::uint8_t>(cls | gender);
+                bool any = false;
+                for (std::size_t part = 0; part < kArmorParts; ++part) {
+                    // The class's own piece over one both wear; then the first for blademasters, the last for gunners.
+                    std::int16_t pick = kNoNode;
+                    bool pick_own = false;
+                    for (const std::int16_t i : group) {
+                        const ArmorPiece &p = armor[static_cast<std::size_t>(i)];
+                        if (static_cast<std::size_t>(p.part) != part || (p.flags & cls) == 0u || (p.flags & gender) == 0u) continue;
+                        const bool own = (p.flags & other) == 0u;
+                        if (pick == kNoNode || (own && !pick_own) || (own == pick_own && cls == kArmorGunner)) {
+                            pick = i;
+                            pick_own = own;
+                        }
+                    }
+                    if (pick == kNoNode) continue;
+                    set.pieces[part] = pick;
+                    set.rarity = std::max(set.rarity, armor[static_cast<std::size_t>(pick)].rarity);
+                    any = true;
+                }
+                if (!any) continue;
+                // The same pieces for both genders: one set.
+                if (sets.size() > first_of_class && sets.back().pieces == set.pieces) {
+                    sets.back().flags |= gender;
+                } else {
+                    sets.push_back(set);
+                }
+            }
+        }
+    }
+    return sets;
 }
 
 } // namespace mhf::mhfu

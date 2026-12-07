@@ -157,7 +157,7 @@ if(MHF_MHFU_GENERATED)
         target_compile_options(mhfu_generated PRIVATE -w -O1)
     endif()
     add_executable(mhfu host/main.cpp host/horn_songs.cpp host/gathering.cpp host/gathering_logic.cpp host/gathering_art.cpp
-        host/gathering_game_art.cpp host/guild_scaling.cpp host/quest_autoclear.cpp host/quest_timer_skip.cpp host/infinite_consumables.cpp host/combo_books.cpp host/item_loadouts.cpp host/master_text.cpp host/mh_ui_style.cpp host/radial_sets.cpp host/radial_catalog.cpp host/radial_wheel_art.cpp host/monster_tracker.cpp host/damage_numbers.cpp host/carve_invulnerability.cpp host/key_quests.cpp host/sharpness.cpp host/smithy_catalog.cpp host/smithy_tree.cpp)
+        host/gathering_game_art.cpp host/guild_scaling.cpp host/quest_autoclear.cpp host/quest_timer_skip.cpp host/infinite_consumables.cpp host/combo_books.cpp host/item_loadouts.cpp host/master_text.cpp host/mh_ui_style.cpp host/radial_sets.cpp host/radial_catalog.cpp host/radial_wheel_art.cpp host/monster_tracker.cpp host/damage_numbers.cpp host/carve_invulnerability.cpp host/key_quests.cpp host/sharpness.cpp host/smithy_catalog.cpp host/smithy_tree.cpp host/smithy_armor.cpp)
     # One program per region; the launcher picks it by the disc (launcher.cpp, game_program_name).
     set(MHF_MHFU_PROGRAM_NAME "mhfu" CACHE STRING "File name of the Freedom Unite program: mhfu (EU), mhfu-us (NA), mhfu-jp (JP) or mhfu-fuc (FUComplete)")
     set_target_properties(mhfu PROPERTIES OUTPUT_NAME ${MHF_MHFU_PROGRAM_NAME})

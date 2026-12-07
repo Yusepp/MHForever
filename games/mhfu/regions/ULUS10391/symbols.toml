@@ -108,7 +108,7 @@ mh_smithy_panel_draw_entry = 0x09A83CD8 # mh_smithy_panel_draw, which the game p
 # 2026-12-07 by matching the FUComplete code).
 mh_smithy_forge_price = 0x09AA66A8 # lobby_task.ovl: (List*, type, id) -> the row's price
 mh_equipment_name     = 0x0885C968 # (EquipSys*, type, id) -> the piece's name text
-mh_recipe_status      = 0x0885DFA0 # (EquipSys*, 1 forge, recipe, 0) -> 0 hidden, 1 listed, 2 every material in hand
+mh_recipe_status      = 0x0885DFA0 # (EquipSys*, table: 0 armor 1 weapons, recipe, 0) -> 0 hidden, 1 listed, 2 every material in hand
 mh_box_free_slot      = 0x088506A4 # (GameSys*) -> the first empty equipment box slot, 0xFFFF when the box is full
 mh_equipment_sys      = 0x08A62D74 # EquipSys*: a0 of the three above
 mh_pad_pressed        = 0x08A62D8C # u32: buttons pressed this frame as the menus read them (0x2000 decides)

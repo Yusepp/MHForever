@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -104,16 +105,15 @@ struct ArmorPiece {
     std::uint8_t defense{0};
     std::array<std::int8_t, 5> resist{}; // fire, water, thunder, ice, dragon
     std::uint8_t slots{0};
-    std::uint16_t set{0}; // the key the pieces of one set share
     std::array<SkillPoints, 5> skills{};
     ForgeRecipe forge;
 };
 
-// The pieces of one set, by part (kNoNode when the set has none), and what they share.
+// The pieces of one set, by part (kNoNode when the set has none). The game has no sets: group_armor_sets() makes them.
 struct ArmorSet {
     std::array<std::int16_t, kArmorParts> pieces{kNoNode, kNoNode, kNoNode, kNoNode, kNoNode};
-    std::uint8_t flags{0};  // every piece's flags ANDed
-    std::uint8_t rarity{0}; // the highest piece rarity
+    std::uint8_t flags{0};  // one class bit, and the genders it is for
+    std::uint8_t rarity{0};
 };
 
 // What the hunter has, read once per visit.
@@ -123,6 +123,7 @@ struct HunterProgress {
     std::vector<bool> owned;             // per node index: in the equipment box or equipped
     std::vector<bool> owned_armor;       // per armor index, the same way
     std::uint8_t gender{kArmorMale | kArmorFemale}; // from owned one-gender pieces; both when none tells
+    std::uint8_t weapon_type{kBlademasterType};       // of the equipped weapon
     bool g_rank{false};
 
     [[nodiscard]] std::uint32_t count(std::uint16_t item) const noexcept {
@@ -158,7 +159,6 @@ public:
     [[nodiscard]] const std::vector<WeaponNode> &weapons() const noexcept { return weapons_; }
     [[nodiscard]] static std::int16_t node_index(std::uint8_t type, std::uint16_t id) noexcept;
     [[nodiscard]] const std::vector<ArmorPiece> &armor() const noexcept { return armor_; }
-    [[nodiscard]] const std::vector<ArmorSet> &armor_sets() const noexcept { return armor_sets_; }
     // Box type code (0-4) and id to an armor index, or kNoNode.
     [[nodiscard]] static std::int16_t armor_index(std::uint8_t part, std::uint16_t id) noexcept;
 
@@ -172,13 +172,20 @@ public:
     [[nodiscard]] bool known(std::int16_t node, const HunterProgress &progress) const noexcept;
 
     // Tests build catalogs by hand.
-    explicit SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor = {});
+    explicit SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor = {}) noexcept
+        : weapons_(std::move(weapons)), armor_(std::move(armor)) {}
 
 private:
     std::vector<WeaponNode> weapons_;  // blademaster ids first, then gunner ids
-    std::vector<ArmorPiece> armor_;    // empty, or every part's table in ArmorPart order
-    std::vector<ArmorSet> armor_sets_; // in table order of their first piece
+    std::vector<ArmorPiece> armor_; // empty, or every part's table in ArmorPart order
 };
+
+// Sets from the pieces' names (`names[i]` for armor[i]): pieces whose names match once each part's own words are
+// dropped ("Bone Helm", "Bone Mail" -> "Bone"), of one rarity, make a set per class and gender. A piece both classes
+// wear goes to both sets; where a part has two such pieces (Helm, Cap) the blademaster set takes the first. In table
+// order of their first piece.
+[[nodiscard]] std::vector<ArmorSet> group_armor_sets(const std::vector<ArmorPiece> &armor,
+                                                     const std::vector<std::string> &names);
 
 [[nodiscard]] std::optional<HunterProgress> read_hunter_progress(const psprecomp::GuestMemory &memory,
                                                                  const SmithySymbols &symbols,

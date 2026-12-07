@@ -1,7 +1,9 @@
 #include "smithy_catalog.hpp"
 #include "check.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace {
@@ -164,7 +166,7 @@ void test_progress_and_spoilers() {
 constexpr std::uint32_t kArmorForge = 0x091A0000u, kArmorTables = 0x091B0000u, kArmorTableSize = 0x5000u;
 
 void armor(psprecomp::GuestMemory &mem, mhf::mhfu::ArmorPart part, std::uint16_t id, std::uint8_t flags,
-           std::uint8_t rarity, std::uint16_t set) {
+           std::uint8_t rarity) {
     const std::uint32_t at = kArmorTables + static_cast<std::uint32_t>(part) * kArmorTableSize + id * 40u;
     mem.store8(at + 4u, flags);
     mem.store8(at + 5u, rarity);
@@ -172,12 +174,11 @@ void armor(psprecomp::GuestMemory &mem, mhf::mhfu::ArmorPart part, std::uint16_t
     mem.store8(at + 12u, 20u);
     mem.store8(at + 13u, static_cast<std::uint8_t>(-2)); // fire
     mem.store8(at + 19u, 1u);
-    mem.store16(at + 28u, set);
     mem.store8(at + 30u, 9u); // skill tree 9, +3
     mem.store8(at + 31u, 3u);
 }
 
-void test_reads_armor_sets() {
+void test_reads_armor() {
     using mhf::mhfu::ArmorPart;
     psprecomp::GuestMemory mem;
     (void)sample_catalog(mem);
@@ -185,9 +186,8 @@ void test_reads_armor_sets() {
         mem.store32(kClasses - 20u + k * 4u, kArmorTables + k * kArmorTableSize);
     }
     constexpr std::uint8_t kAll = 15u, kMaleBlade = 5u;
-    armor(mem, ArmorPart::kHead, 1, kAll, 2u, 7u);
-    armor(mem, ArmorPart::kChest, 3, kMaleBlade, 4u, 7u);
-    armor(mem, ArmorPart::kLegs, 2, kAll, 0u, 8u);
+    armor(mem, ArmorPart::kHead, 1, kAll, 2u);
+    armor(mem, ArmorPart::kChest, 3, kMaleBlade, 4u);
     mem.store8(kArmorForge, 1u); // head 1
     mem.store8(kArmorForge + 1u, 1u);
     mem.store16(kArmorForge + 2u, 1u);
@@ -208,18 +208,70 @@ void test_reads_armor_sets() {
     MHF_CHECK(h.defense == 20u && h.resist[0] == -2 && h.slots == 1u && h.skills[0].tree == 9u && h.skills[0].points == 3);
     MHF_CHECK(h.forge.exists && h.forge.materials[0].item == kOre && h.forge.show == 1u);
 
-    const auto &sets = catalog->armor_sets();
-    MHF_CHECK(sets.size() == 2u); // the legs set (key 8) comes first in table order
-    if (sets.size() != 2u) return;
-    MHF_CHECK(sets[1].pieces[1] == head && sets[1].pieces[2] == chest && sets[1].pieces[0] == mhf::mhfu::kNoNode);
-    MHF_CHECK(sets[1].rarity == 4u && sets[1].flags == kMaleBlade);
-
     // Owning the male-only chest tells the gender.
     mem.store32(kGameSysPtr, kGameSys);
     mem.store8(kGameSys + 0x548u + 1u, 2u);
     mem.store16(kGameSys + 0x548u + 2u, 3u);
     const auto p = mhf::mhfu::read_hunter_progress(mem, symbols, *catalog);
     MHF_CHECK(p.has_value() && p->owns_armor(chest) && !p->owns_armor(head) && p->gender == mhf::mhfu::kArmorMale);
+}
+
+// Made-up names: a blademaster and a gunner set sharing two heads both classes wear, and a set split by rarity.
+void test_groups_armor_sets() {
+    using mhf::mhfu::ArmorPart;
+    using mhf::mhfu::ArmorPiece;
+    std::vector<ArmorPiece> pieces;
+    std::vector<std::string> names;
+    const auto add = [&](ArmorPart part, std::uint8_t flags, std::uint8_t rarity, const char *name) {
+        ArmorPiece p;
+        p.part = part;
+        p.id = static_cast<std::uint16_t>(pieces.size() + 1u);
+        p.flags = flags;
+        p.rarity = rarity;
+        pieces.push_back(p);
+        names.emplace_back(name);
+    };
+    constexpr std::uint8_t kBlade = 7u, kGun = 11u, kBoth = 15u;
+    const char *legs[] = {"Oak Greaves", "Pine Greaves", "Elm Greaves"};
+    for (const char *n : legs) add(ArmorPart::kLegs, kBlade, 0u, n);
+    add(ArmorPart::kLegs, kGun, 0u, "OakLeggings");
+    add(ArmorPart::kHead, kBoth, 0u, "Oak Helm");
+    add(ArmorPart::kHead, kBoth, 0u, "Oak Cap");
+    const char *helms[] = {"Pine Helm", "Elm Helm"};
+    for (const char *n : helms) add(ArmorPart::kHead, kBlade, 0u, n);
+    add(ArmorPart::kChest, kBlade, 0u, "Oak Mail");
+    add(ArmorPart::kChest, kGun, 0u, "Oak Vest");
+    add(ArmorPart::kChest, kBlade, 3u, "Oak Mail");      // a rarer Oak set
+    add(ArmorPart::kChest, 6u, 0u, "Pine Mail");          // female blademasters only
+    add(ArmorPart::kChest, kBlade, 0u, "Elm Mail");
+    const auto sets = mhf::mhfu::group_armor_sets(pieces, names);
+    const auto index = [&](const char *name, std::uint8_t rarity = 0u) {
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            if (names[i] == name && pieces[i].rarity == rarity) return static_cast<std::int16_t>(i);
+        }
+        return mhf::mhfu::kNoNode;
+    };
+    const auto find = [&](std::int16_t piece, std::uint8_t flags) -> const mhf::mhfu::ArmorSet * {
+        for (const auto &s : sets) {
+            if ((s.flags & flags) == flags && std::find(s.pieces.begin(), s.pieces.end(), piece) != s.pieces.end()) return &s;
+        }
+        return nullptr;
+    };
+    const auto *oak_blade = find(index("Oak Greaves"), mhf::mhfu::kArmorBlademaster);
+    const auto *oak_gun = find(index("OakLeggings"), mhf::mhfu::kArmorGunner);
+    MHF_CHECK(oak_blade != nullptr && oak_gun != nullptr);
+    if (oak_blade == nullptr || oak_gun == nullptr) return;
+    MHF_CHECK(oak_blade->pieces[1] == index("Oak Helm") && oak_gun->pieces[1] == index("Oak Cap"));
+    MHF_CHECK(oak_blade->pieces[2] == index("Oak Mail") && oak_gun->pieces[2] == index("Oak Vest"));
+    MHF_CHECK((oak_blade->flags & 3u) == 3u); // the same for both genders: one set
+    const auto *rare = find(index("Oak Mail", 3u), mhf::mhfu::kArmorBlademaster);
+    MHF_CHECK(rare != nullptr && rare != oak_blade && rare->rarity == 3u && rare->pieces[0] == mhf::mhfu::kNoNode);
+    // Pine: a male set without the chest and a female set with it.
+    const auto *pine_male = find(index("Pine Greaves"), mhf::mhfu::kArmorBlademaster | mhf::mhfu::kArmorMale);
+    const auto *pine_female = find(index("Pine Mail"), mhf::mhfu::kArmorFemale);
+    MHF_CHECK(pine_male != nullptr && pine_male->pieces[2] == mhf::mhfu::kNoNode);
+    MHF_CHECK(pine_female != nullptr && pine_female->pieces[0] == index("Pine Greaves"));
+    MHF_CHECK(find(index("Elm Mail"), mhf::mhfu::kArmorBlademaster)->pieces[1] == index("Elm Helm"));
 }
 
 void test_missing_symbols() {
@@ -233,7 +285,8 @@ int main() {
     test_reads_lines_and_branches();
     test_reads_stats();
     test_progress_and_spoilers();
-    test_reads_armor_sets();
+    test_reads_armor();
+    test_groups_armor_sets();
     test_missing_symbols();
     return mhf::test::finish("mhfu_smithy_catalog");
 }

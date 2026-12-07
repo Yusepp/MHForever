@@ -652,7 +652,8 @@ void serve_smithy_extra_row(Runtime &rt, Context &ctx) {
         mhf::mhfu::SmithyTree::ExtraRowFields fields;
         fields.price = call(*region::mh_smithy_forge_price, list, row.type, row.id, 0u);
         fields.name = call(*region::mh_equipment_name, equipment, row.type, row.id, 0u);
-        const bool ready = (call(*region::mh_recipe_status, equipment, 1u, row.recipe, 0u) & 0xFFu) == 2u;
+        const std::uint32_t table = row.type < mhf::mhfu::kArmorParts ? 0u : 1u; // the armor or the weapon recipes
+        const bool ready = (call(*region::mh_recipe_status, equipment, table, row.recipe, 0u) & 0xFFu) == 2u;
         const bool box_full = (call(*region::mh_box_free_slot, game_sys, 0u, 0u, 0u) & 0xFFFFu) == 0xFFFFu;
         fields.state = ready && !box_full && memory.load32(game_sys + kZenny) >= fields.price ? 0u : 1u;
         g_smithy_tree.place_extra_row(memory, list, row, fields);
