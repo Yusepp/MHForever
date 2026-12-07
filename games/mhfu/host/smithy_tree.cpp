@@ -258,13 +258,17 @@ bool SmithyTree::menu_frame(psprecomp::GuestMemory &memory, std::uint32_t list, 
     constexpr std::uint32_t kState = 33u; // u8
     if (!memory.contains(list, kListSize) || memory.load8(list + kListGoods) > kGoodsArmor) return false;
     const std::uint8_t state = memory.load8(list + kState);
-    if (state == kStateWeaponType) return menu_through_.load(std::memory_order_acquire);
-    if (state == kStateWeaponChoice) {
+    // Create/Improve and the weapon type (or armor part) menu after it: a SELECT hold on either opens the tree.
+    if (state == kStateWeaponChoice || state == kStateWeaponType) {
         const bool armor = memory.load8(list + kListGoods) == kGoodsArmor;
         menu_armor_.store(armor, std::memory_order_relaxed);
         menu_no_tree_.store(armor && memory.load8(list + kListAction) != 0u, std::memory_order_relaxed);
         menu_seen_us_.store(now_us, std::memory_order_release);
-        return menu_decide_.exchange(false, std::memory_order_acquire);
+        if (state == kStateWeaponChoice) return menu_decide_.exchange(false, std::memory_order_acquire);
+        // Here only the type is left to take: the decide meant for Create/Improve is spent too.
+        const bool through = menu_through_.load(std::memory_order_acquire);
+        if (through) menu_decide_.store(false, std::memory_order_relaxed);
+        return through;
     }
     return buy_frame(memory, list, state, now_us);
 }
@@ -662,18 +666,30 @@ void SmithyTree::close(psprecomp::GuestMemory &memory) {
 
 void SmithyTree::show_class(const psprecomp::GuestMemory &memory, std::uint8_t weapon_class, std::int16_t focus) {
     class_ = weapon_class;
-    cells_ = catalog_->tree(weapon_class);
+    // The layout never changes: worked out once per class.
+    auto &layout = class_cells_[weapon_class % kWeaponClasses];
+    if (layout.empty()) layout = catalog_->tree(weapon_class);
+    cells_ = layout;
     cell_of_.assign(catalog_->weapons().size(), -1);
     rows_.clear();
     names_.assign(cells_.size(), {});
+    ready_.assign(cells_.size(), false);
     cursor_ = 0u;
+    max_col_ = 0;
     for (std::size_t i = 0; i < cells_.size(); ++i) {
         const TreeCell &cell = cells_[i];
         cell_of_[static_cast<std::size_t>(cell.node)] = static_cast<std::int32_t>(i);
         if (cell.row >= rows_.size()) rows_.resize(cell.row + 1u);
         rows_[cell.row].push_back(i);
         if (cell.node == focus) cursor_ = i;
-        if (catalog_->known(cell.node, progress_)) names_[i] = weapon_name(memory, node(cell.node));
+        max_col_ = std::max(max_col_, static_cast<int>(cell.column));
+        if (!catalog_->known(cell.node, progress_)) continue;
+        const WeaponNode &w = node(cell.node);
+        names_[i] = weapon_name(memory, w);
+        // Can be made now: forged, or upgraded from a weapon in the box.
+        ready_[i] = (w.forge.exists && SmithyCatalog::forge_status(w.forge, progress_) == ForgeStatus::kReady) ||
+                    (w.parent != kNoNode && progress_.owns(static_cast<std::size_t>(w.parent)) &&
+                     SmithyCatalog::materials_in_hand(w.upgrade, progress_));
     }
     scroll_col_ = scroll_row_ = 0;
     move(0u); // brings the cursor into view
@@ -869,12 +885,21 @@ bool SmithyTree::extra_row_allowed(const Pick &p) const noexcept {
            (p.forge->show != kForgeShowGRank || progress_.g_rank);
 }
 
-std::string SmithyTree::weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w) const {
-    return game_text(memory, text_group(w.type), w.id).value_or("Weapon " + std::to_string(w.id));
+// Names are read from the game's text once, then kept.
+const std::string &SmithyTree::weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w) {
+    const std::int16_t at = SmithyCatalog::node_index(w.type, w.id);
+    if (at == kNoNode) return names_none_;
+    weapon_names_.resize(catalog_->weapons().size());
+    std::string &name = weapon_names_[static_cast<std::size_t>(at)];
+    if (name.empty()) name = game_text(memory, text_group(w.type), w.id).value_or("Weapon " + std::to_string(w.id));
+    return name;
 }
 
-std::string SmithyTree::item_name(const psprecomp::GuestMemory &memory, std::uint16_t item) const {
-    return game_text(memory, kGroupItems, item).value_or("Item " + std::to_string(item));
+const std::string &SmithyTree::item_name(const psprecomp::GuestMemory &memory, std::uint16_t item) {
+    if (item >= item_names_.size()) item_names_.resize(item + 1u);
+    std::string &name = item_names_[item];
+    if (name.empty()) name = game_text(memory, kGroupItems, item).value_or("Item " + std::to_string(item));
+    return name;
 }
 
 // The SELECT hold on the menu, 0-16.
@@ -1093,9 +1118,7 @@ void SmithyTree::draw_tree(mhf::overlay::Painter &painter) {
             painter.text(tx, y + z.cell_h * 0.5f + z.text * 0.36f, label, z.text, tint, known ? 1.0f : 0.8f);
         }
         // Owned: a brass check badge on the right edge; can be made now: a green dot beside it.
-        const bool ready = known && ((w.forge.exists && catalog_->forge_status(w.forge, progress_) == ForgeStatus::kReady) ||
-                                     (w.parent != kNoNode && progress_.owns(static_cast<std::size_t>(w.parent)) &&
-                                      SmithyCatalog::materials_in_hand(w.upgrade, progress_)));
+        const bool ready = ready_[i];
         if (owned) draw_owned_badge(painter, x + z.cell_w - badge - 1.0f, y + (z.cell_h - badge) * 0.5f, badge);
         if (ready) {
             const float rx = x + z.cell_w - (owned ? badge + 5.0f : 5.0f);
@@ -1105,8 +1128,6 @@ void SmithyTree::draw_tree(mhf::overlay::Painter &painter) {
     painter.unclip();
 
     // Where the view is in the whole tree: thin bars along the bottom and right edges.
-    int max_col = 0;
-    for (const TreeCell &c : cells_) max_col = std::max(max_col, static_cast<int>(c.column));
     const auto bar = [&](float at, float length, int first, int shown, int total, bool across) {
         if (total <= shown) return;
         const float start = length * static_cast<float>(first) / static_cast<float>(total);
@@ -1114,7 +1135,7 @@ void SmithyTree::draw_tree(mhf::overlay::Painter &painter) {
         if (across) painter.rect(kTreeX + start, at, size, 1.5f, kMhBrassLight, 0.8f);
         else painter.rect(at, kTreeY + start, 1.5f, size, kMhBrassLight, 0.8f);
     };
-    bar(kTreeY + kTreeH + 0.5f, kTreeW, scroll_col_, cols, max_col + 1, true);
+    bar(kTreeY + kTreeH + 0.5f, kTreeW, scroll_col_, cols, max_col_ + 1, true);
     bar(kTreeX + kTreeW + 0.5f, kTreeH, scroll_row_, rows, static_cast<int>(rows_.size()), false);
 }
 

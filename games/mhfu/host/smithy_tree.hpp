@@ -158,8 +158,8 @@ private:
     // An entry of the master text: the live one, else the copy read from disk.
     [[nodiscard]] std::optional<std::string> game_text(const psprecomp::GuestMemory &memory, std::uint32_t group,
                                                        std::uint32_t entry) const;
-    [[nodiscard]] std::string weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w) const;
-    [[nodiscard]] std::string item_name(const psprecomp::GuestMemory &memory, std::uint16_t item) const;
+    [[nodiscard]] const std::string &weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w);
+    [[nodiscard]] const std::string &item_name(const psprecomp::GuestMemory &memory, std::uint16_t item);
     [[nodiscard]] const WeaponNode &node(std::int16_t index) const;
     void draw_tree(mhf::overlay::Painter &painter);
     void draw_info(mhf::overlay::Painter &painter);
@@ -279,6 +279,11 @@ private:
     int zoom_{1};
     std::vector<TreeCell> cells_;
     std::vector<std::string> names_;              // per cell, empty while undiscovered
+    std::vector<bool> ready_;                     // per cell: can be made now
+    int max_col_{0};                              // the class's last column
+    std::array<std::vector<TreeCell>, kWeaponClasses> class_cells_; // each class's layout, made once
+    std::vector<std::string> weapon_names_, item_names_;            // read once, by node and item id
+    const std::string names_none_;
     std::vector<std::vector<std::size_t>> rows_;  // cells per row
     std::vector<std::int32_t> cell_of_;           // per node, its cell in this class or -1
     std::size_t cursor_{0};
