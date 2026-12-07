@@ -5,7 +5,8 @@
 #include <span>
 
 namespace mhf::mhfu {
-enum class GatheringKind { none, gather, mining, bugs, fishing, carve, supply_box, delivery_box };
+// climb: ivy, a net or a ledge in reach of the game's own Circle climb (not a gathering target).
+enum class GatheringKind { none, gather, mining, bugs, fishing, carve, supply_box, delivery_box, climb };
 
 // High-tier MHFU tool/bait IDs used for virtual (tool-free) gathering.
 constexpr std::uint16_t kMegaPickaxeId = 0x92;

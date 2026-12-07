@@ -1,5 +1,6 @@
 #include "gathering_art.hpp"
 #include <algorithm>
+#include <cmath>
 
 namespace mhf::mhfu {
 namespace {
@@ -60,6 +61,22 @@ std::shared_ptr<const std::vector<std::uint32_t>> make_chest_icon(bool red) {
     return pixels;
 }
 
+// Procedural 32x32 premultiplied-RGBA climb icon: two ivory chevrons pointing up with a dark edge, no game assets.
+std::shared_ptr<const std::vector<std::uint32_t>> make_climb_icon() {
+    auto pixels = std::make_shared<std::vector<std::uint32_t>>(32u * 32u, 0u);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x) {
+            // Distance below each chevron's arms (apex at x 15.5, rows 6 and 16; arms fall one row per column).
+            int best = 99;
+            for (const int apex : {6, 16}) {
+                const float arm = static_cast<float>(y - apex) - std::abs(static_cast<float>(x) - 15.5f);
+                if (std::abs(static_cast<float>(x) - 15.5f) <= 11.0f) best = std::min(best, static_cast<int>(std::abs(arm)));
+            }
+            if (best <= 3) (*pixels)[static_cast<std::size_t>(y * 32 + x)] = best <= 1 ? 0xffd8eef4u : 0xff181010u;
+        }
+    return pixels;
+}
+
 } // namespace
 
 std::uint8_t gathering_alpha(std::uint8_t previous, bool active) {
@@ -80,6 +97,9 @@ std::vector<overlay::HintSprite> gathering_sprites(const GatheringArt &art, Gath
             static const auto blue_chest = make_chest_icon(false);
             static const auto red_chest = make_chest_icon(true);
             sprites.push_back({229, 84, 24, 1, 32, kind == GatheringKind::delivery_box ? red_chest : blue_chest});
+        } else if (kind == GatheringKind::climb) {
+            static const auto climb = make_climb_icon();
+            sprites.push_back({229, 84, 24, 1, 32, climb});
         } else {
             add(icon_slot_for(kind), 229, 84, 24, 1);
         }

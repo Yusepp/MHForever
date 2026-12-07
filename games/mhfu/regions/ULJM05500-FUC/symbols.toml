@@ -104,6 +104,10 @@ mh_pouch_add       = 0x088D9BEC # (Player*, u16 id, s16 delta, 0): adds to (or t
 mh_combine_index   = 0x089A1F28 # u8[2] per lower item id: recipe count, first recipe
 mh_combine_recipes = 0x089A1870 # 10 bytes: s16 other item, s16 result, u8 rate class, u8 count class, u8 index, u8 flags
 
+# Climb prompts (host/gathering.cpp; found 2026-12-07 in game_task.ovl from the routine Circle runs while walking).
+mh_climb_wall_check = 0x09AA3C98 # (Player*) -> 1 touching ivy or a net (writes the facing to +500 and +800), else 0/2
+mh_climb_ledge_probe = 0x09AA3F80 # (Player*, float* out; f12 f13 f14 probe offsets) -> 1 when a ledge is in reach
+
 [offsets]
 system_active_overlays  = 0x00F7A3C0 # u16[6] inside System, active DATA.BIN file id per group (0xFFFF = none)
 

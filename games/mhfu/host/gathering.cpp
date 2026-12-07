@@ -2,11 +2,14 @@
 #include "gathering_logic.hpp"
 #include "mhf/psp/dialog.hpp"
 #include "mhf/psp/host.hpp"
+#include "mhf/psp/trace.hpp"
 #include "mhfu_region_data.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -18,26 +21,28 @@ constexpr std::uint32_t kGameSysPlayerSlot = 0x28, kGameSysMenu = 0x10;
 constexpr std::uint32_t kPlayerManagerPlayers = 0x0C, kPlayerSlots = 6;
 constexpr std::uint32_t kCockpitMenu = 0x604, kCockpitWindow = 0x52F;
 constexpr std::uint32_t kPlayerPosition = 0x200, kPlayerArea = 0x29A, kPlayerReady = 0x325;
+constexpr std::uint32_t kPlayerGroup = 0x298, kPlayerFacing = 0x1F4, kPlayerTurn = 0x320, kPlayerMoveFlags = 0x410;
 constexpr std::uint32_t kPlayerAction = 0x299, kPlayerTransportFlags = 0x614, kPlayerSelectedItem = 0x648;
 constexpr std::uint32_t kQuestObjectives = 0x728, kObjectiveStride = 8, kMaxObjectives = 2;
 constexpr std::uint32_t kObjectiveDelivery = 0x02, kObjectiveActive = 0x10, kObjectiveCleared = 0x20;
 constexpr std::uint32_t kNodeId = 16, kNodeRemaining = 18, kNodeType = 20;
 constexpr std::uint32_t kDynamicNodes = 20, kDynamicNodeSize = 32, kStaticNodeSize = 24;
 constexpr std::uint32_t kInventorySlots = 25, kCircle = 0x2000;
-constexpr std::uint8_t kGatherAction = 0x47, kCarveAction = 0x4a, kFishingAction = 0x4f, kMiningAction = 0x51, kBugAction = 0x52;
+constexpr std::uint8_t kRunAction = 0x1f, kGatherAction = 0x47, kCarveAction = 0x4a, kFishingAction = 0x4f, kMiningAction = 0x51, kBugAction = 0x52;
 constexpr std::uint16_t kFishingSpotKind = 23, kSupplyBoxKind = 24, kDeliveryBoxKind = 33;
 constexpr std::uint64_t kHintLifetimeUs = 150'000;
 
 struct HintText {
-    const char *mine, *bugs, *fish, *gather, *carve, *supply_box, *delivery_box, *depleted, *no_tool, *no_deliverable;
+    const char *mine, *bugs, *fish, *gather, *carve, *supply_box, *delivery_box, *depleted, *no_tool, *no_deliverable,
+        *climb, *climb_up;
 };
 constexpr std::array<HintText, 6> kHints{{
-    {"採掘", "虫捕り", "釣り", "採集", "剥ぎ取り", "支給品BOX", "納品BOX", "採集済み", "道具なし", "納品物なし"},
-    {"Mine", "Catch bugs", "Fish", "Gather", "Carve", "Supply Box", "Delivery Box", "Depleted", "No tool", "Nothing to deliver"},
-    {"Miner", "Attraper des insectes", "Pêcher", "Ramasser", "Dépecer", "Boîte de fournitures", "Boîte de livraison", "Épuisé", "Sans outil", "Rien à livrer"},
-    {"Minar", "Atrapar insectos", "Pescar", "Recoger", "Tallar", "Caja de suministros", "Caja de entregas", "Agotado", "Sin herramienta", "Nada que entregar"},
-    {"Abbauen", "Käfer fangen", "Angeln", "Sammeln", "Ausweiden", "Vorratsbox", "Lieferbox", "Erschöpft", "Kein Werkzeug", "Nichts abzugeben"},
-    {"Estrai", "Cattura insetti", "Pesca", "Raccogli", "Scuoia", "Cassa scorte", "Cassa consegne", "Esaurito", "Nessun attrezzo", "Nulla da consegnare"},
+    {"採掘", "虫捕り", "釣り", "採集", "剥ぎ取り", "支給品BOX", "納品BOX", "採集済み", "道具なし", "納品物なし", "つかまる", "よじ登る"},
+    {"Mine", "Catch bugs", "Fish", "Gather", "Carve", "Supply Box", "Delivery Box", "Depleted", "No tool", "Nothing to deliver", "Climb", "Climb up"},
+    {"Miner", "Attraper des insectes", "Pêcher", "Ramasser", "Dépecer", "Boîte de fournitures", "Boîte de livraison", "Épuisé", "Sans outil", "Rien à livrer", "Grimper", "Escalader"},
+    {"Minar", "Atrapar insectos", "Pescar", "Recoger", "Tallar", "Caja de suministros", "Caja de entregas", "Agotado", "Sin herramienta", "Nada que entregar", "Trepar", "Escalar"},
+    {"Abbauen", "Käfer fangen", "Angeln", "Sammeln", "Ausweiden", "Vorratsbox", "Lieferbox", "Erschöpft", "Kein Werkzeug", "Nichts abzugeben", "Klettern", "Hochklettern"},
+    {"Estrai", "Cattura insetti", "Pesca", "Raccogli", "Scuoia", "Cassa scorte", "Cassa consegne", "Esaurito", "Nessun attrezzo", "Nulla da consegnare", "Arrampicati", "Scala"},
 }};
 
 struct Target {
@@ -167,6 +172,41 @@ std::optional<Target> read_target(psp::Runtime &rt, const psp::Context &ctx, std
     return Target{index, type, remaining, dynamic && type == 2, false, false, false};
 }
 
+// Whether the game's own Circle climb (the movement routine runs it on Circle) would start here: ivy or a net the
+// hunter touches, or a ledge whose top is 60 to 300 units over the feet just ahead. Read-only: the wall check turns
+// the hunter to face the wall it finds, which is put back.
+enum class Climb { none, wall, ledge };
+Climb read_climb(psp::Runtime &rt, const psp::Context &ctx, std::uint32_t player, std::uint32_t scratch) {
+    if constexpr (region::mh_climb_wall_check && region::mh_climb_ledge_probe) {
+        auto &m = rt.memory();
+        const auto facing = m.load32(player + kPlayerFacing);
+        const auto turn = m.load16(player + kPlayerTurn);
+        auto wall = ctx;
+        wall.gpr[4] = player;
+        rt.call(wall, *region::mh_climb_wall_check);
+        m.store32(player + kPlayerFacing, facing);
+        m.store16(player + kPlayerTurn, turn);
+        if ((wall.gpr[2] & 0xffu) == 1u) return Climb::wall;
+        // The game skips the ledges while this flag is up.
+        if ((m.load32(player + kPlayerMoveFlags) & 4u) != 0u) return Climb::none;
+        // The routine's three probes, as (reach ahead, lowest top, band height). It also answers yes when its ray
+        // finds nothing, so only a top it wrote out counts.
+        constexpr std::array<std::array<float, 3>, 3> kProbes{{{55, 60, 120}, {55, 180, 30}, {55, 210, 90}}};
+        for (const auto &probe : kProbes) {
+            m.store32(scratch + 24, std::bit_cast<std::uint32_t>(std::numeric_limits<float>::quiet_NaN()));
+            auto ledge = ctx;
+            ledge.gpr[4] = player;
+            ledge.gpr[5] = scratch + 24;
+            ledge.fpr[12] = probe[0];
+            ledge.fpr[13] = probe[1];
+            ledge.fpr[14] = probe[2];
+            rt.call(ledge, *region::mh_climb_ledge_probe);
+            if (ledge.gpr[2] != 0u && std::isfinite(std::bit_cast<float>(m.load32(scratch + 24)))) return Climb::ledge;
+        }
+    }
+    return Climb::none;
+}
+
 } // namespace
 
 void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
@@ -234,6 +274,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
             tool_repeat_ = {};
             return;
         }
+        trace_action(rt, player);
         // Keep the tool selected (and any temporary virtual tool present) until the action finishes.
         // Never undo a later selection or write to a player that has left.
         if (selection_) {
@@ -314,6 +355,19 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         }
         if (!target) {
             tool_repeat_ = {};
+            // Free on foot (idle, walking or running) with nothing to gather: show where Circle climbs.
+            const bool on_foot = m.load8(player + kPlayerGroup) == 0 && (action == 0 || action == 1 || action == kRunAction);
+            if (indicators && on_foot && (m.load32(player + kPlayerMoveFlags) & 8u) == 0u) {
+                if (const auto climb = read_climb(rt, ctx, player, scratch_); climb != Climb::none) {
+                    const auto &text = kHints[language >= 0 && static_cast<std::size_t>(language) < kHints.size()
+                                                 ? static_cast<std::size_t>(language) : 1u];
+                    visual_active_ = true;
+                    kind_ = GatheringKind::climb;
+                    unavailable_ = false;
+                    button_ = true;
+                    hint_ = std::string{"○  "} + (climb == Climb::wall ? text.climb : text.climb_up);
+                }
+            }
             return;
         }
         const auto [index, type, remaining, carving, fishing, supply_box, delivery_box] = *target;
@@ -451,6 +505,36 @@ unsigned Gathering::pouch_count(std::uint16_t id) const noexcept {
     for (const GatheringItem &item : radial_pouch_)
         if (item.id == id) n += item.count;
     return id == 0u ? 0u : n;
+}
+
+// MHF_TRACE=actions: each change of the hunter's action (group at +0x298, action at +0x299), with the player bytes
+// that changed since the last one, for mapping the game's actions.
+void Gathering::trace_action(psp::Runtime &rt, std::uint32_t player) {
+    static const bool enabled = psp::trace_enabled("actions");
+    if (!enabled) return;
+    auto &m = rt.memory();
+    constexpr std::uint32_t kFirst = 0x180, kLast = 0x780;
+    const std::uint8_t group = m.load8(player + 0x298), action = m.load8(player + kPlayerAction);
+    if (player == traced_player_ && group == traced_group_ && action == traced_action_) return;
+    std::string changed;
+    if (player == traced_player_ && traced_bytes_.size() == kLast - kFirst) {
+        for (std::uint32_t o = kFirst; o < kLast && changed.size() < 900; ++o) {
+            const std::uint8_t now = m.load8(player + o);
+            if (now != traced_bytes_[o - kFirst]) {
+                char item[24];
+                std::snprintf(item, sizeof item, " %x:%02x>%02x", o, traced_bytes_[o - kFirst], now);
+                changed += item;
+            }
+        }
+    }
+    std::fprintf(stderr, "[mhfu][actions] t=%llu group=%u action=%u (was %u/%u) area=%u buttons=%05x%s\n",
+                 static_cast<unsigned long long>(rt.now_us() / 1000u), group, action, traced_group_, traced_action_,
+                 m.load16(player + kPlayerArea), psp::controller_state(rt).buttons, changed.c_str());
+    traced_player_ = player;
+    traced_group_ = group;
+    traced_action_ = action;
+    traced_bytes_.resize(kLast - kFirst);
+    for (std::uint32_t o = kFirst; o < kLast; ++o) traced_bytes_[o - kFirst] = m.load8(player + o);
 }
 
 std::optional<int> Gathering::combine_rate(std::size_t recipe) const noexcept {

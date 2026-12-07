@@ -6,6 +6,7 @@
 #include "mhf/psp/host.hpp"
 #include "mhfu_region_data.hpp"
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -27,6 +28,20 @@ void probe(Runtime &rt, Context &c) {
     rt.memory().store16(c.gpr[5], probed_type);
     c.gpr[2] = static_target ? 0 : 0xffff;
     c.gpr[16] = 0xdeadbeef;
+}
+// Climb routines: the wall check turns the hunter (which the prompt must put back); the ledge probe answers yes even
+// when it writes no height, as the game's does when its ray finds nothing.
+bool climb_wall = false, climb_ledge = false;
+[[maybe_unused]] void wall_check(Runtime &rt, Context &c) {
+    MHF_CHECK(c.gpr[4] == player);
+    rt.memory().store32(player + 0x1F4, std::uint32_t{0x4000});
+    rt.memory().store16(player + 0x320, std::uint16_t{0x4000});
+    c.gpr[2] = climb_wall ? 1u : 2u;
+}
+[[maybe_unused]] void ledge_probe(Runtime &rt, Context &c) {
+    MHF_CHECK(c.gpr[4] == player && c.fpr[12] == 55.0f);
+    if (climb_ledge) rt.memory().store32(c.gpr[5], std::bit_cast<std::uint32_t>(c.fpr[13] + 10.0f));
+    c.gpr[2] = 1;
 }
 [[maybe_unused]] void fishing_probe(Runtime &, Context &c) {
     MHF_CHECK(c.gpr[4] == player);
@@ -83,6 +98,12 @@ int main() {
         f.push_back({*region::mh_item_use, item_use});
         overlay_min = std::min({overlay_min, *region::mh_fishing_probe, *region::mh_item_use});
         overlay_max = std::max({overlay_max, *region::mh_fishing_probe, *region::mh_item_use});
+    }
+    if constexpr (region::mh_climb_wall_check && region::mh_climb_ledge_probe) {
+        f.push_back({*region::mh_climb_wall_check, wall_check});
+        f.push_back({*region::mh_climb_ledge_probe, ledge_probe});
+        overlay_min = std::min({overlay_min, *region::mh_climb_wall_check, *region::mh_climb_ledge_probe});
+        overlay_max = std::max({overlay_max, *region::mh_climb_wall_check, *region::mh_climb_ledge_probe});
     }
     std::sort(f.begin(), f.end(), [](const FunctionEntry &a, const FunctionEntry &b) { return a.address < b.address; });
     std::array<FunctionEntry, 2> main_functions{
@@ -497,6 +518,35 @@ int main() {
         localized.language = language;
         localized.update(rt, ctx);
         MHF_CHECK(localized.hint(rt) == "○  Gather");
+    }
+    if constexpr (region::mh_climb_wall_check && region::mh_climb_ledge_probe) {
+        // Nothing to gather: Circle's climb shows where it would start, and the hunter keeps facing the same way.
+        static_target = false;
+        const auto corpse_id = m.load16(corpse + 16);
+        m.store16(corpse + 16, std::uint16_t{0xffff}); // no carcass in reach either
+        m.store8(player + 0x298, std::uint8_t{0});
+        m.store8(player + 0x299, std::uint8_t{0});
+        m.store32(player + 0x1F4, std::uint32_t{0x1234});
+        m.store16(player + 0x320, std::uint16_t{0x1234});
+        mhf::mhfu::Gathering climbing;
+        climbing.indicators = true;
+        climbing.update(rt, ctx);
+        MHF_CHECK(climbing.hint(rt).empty()); // the probe's bare yes, with no ledge height, is not a ledge
+        MHF_CHECK(m.load32(player + 0x1F4) == 0x1234u && m.load16(player + 0x320) == 0x1234u);
+        climb_ledge = true;
+        climbing.update(rt, ctx);
+        MHF_CHECK(climbing.hint(rt) == "○  Climb up");
+        climb_wall = true;
+        climbing.update(rt, ctx);
+        MHF_CHECK(climbing.hint(rt) == "○  Climb");
+        MHF_CHECK(m.load32(player + 0x1F4) == 0x1234u && m.load16(player + 0x320) == 0x1234u);
+        m.store8(player + 0x299, std::uint8_t{0x47}); // busy gathering: no prompt
+        climbing.update(rt, ctx);
+        MHF_CHECK(climbing.hint(rt).empty());
+        m.store8(player + 0x299, std::uint8_t{0});
+        climb_wall = climb_ledge = false;
+        m.store16(corpse + 16, corpse_id);
+        static_target = true;
     }
     // Raw controller input must not leak into gameplay during a system dialog.
     m.store32(manager + 0x0c, player);

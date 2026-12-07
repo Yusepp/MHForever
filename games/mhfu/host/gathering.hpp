@@ -87,6 +87,10 @@ private:
     void update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t sys, std::uint32_t player, std::uint16_t use,
                        std::uint16_t combine);
     void refresh_combine_rates(psp::Runtime &rt, psp::Context &ctx);
+    void trace_action(psp::Runtime &rt, std::uint32_t player);
+    std::uint32_t traced_player_ = 0;
+    std::uint8_t traced_group_ = 0, traced_action_ = 0;
+    std::vector<std::uint8_t> traced_bytes_;
     void make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint32_t player, std::size_t recipe);
     bool radial_ready_ = false;
     std::uint64_t radial_ready_at_ = 0;
