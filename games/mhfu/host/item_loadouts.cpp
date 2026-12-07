@@ -1,5 +1,6 @@
 #include "item_loadouts.hpp"
 #include "gathering_logic.hpp"
+#include "master_text.hpp"
 
 #include "mh_ui_style.hpp"
 #include "quest_player.hpp"
@@ -399,88 +400,7 @@ const LoadoutSprite *pick_equip_icon(const LoadoutIcons &icons, std::size_t raw_
     }
 }
 
-// Master localized text archive layout in ResourceManager (same format across EU, US, JP, FUComplete):
-// header: u32 num_groups (~23), u32 table_offset (8), u32 group_offsets[num_groups].
-// Each group starts with an array of (possibly unaligned) u32 offsets from the group base to UTF-8 strings.
-constexpr std::uint32_t kResourceTable = 0x83C030u;
-constexpr std::uint32_t kResourceEntry = 12u;
-constexpr std::uint32_t kResources = 512u;
-constexpr std::uint32_t kGroupItems = 1u;
-constexpr std::uint32_t kGroupBlademaster = 3u;
-constexpr std::uint32_t kGroupGunner = 5u;
-constexpr std::uint32_t kGroupHead = 7u;
-constexpr std::uint32_t kGroupChest = 9u;
-constexpr std::uint32_t kGroupArms = 11u;
-constexpr std::uint32_t kGroupWaist = 13u;
-constexpr std::uint32_t kGroupLegs = 15u;
 constexpr std::uint8_t kEquipTypeBlademaster = 5u;
-
-std::uint32_t load_u32_unaligned(const psprecomp::GuestMemory &memory, std::uint32_t addr) noexcept {
-    return static_cast<std::uint32_t>(memory.load8(addr)) |
-           (static_cast<std::uint32_t>(memory.load8(addr + 1u)) << 8u) |
-           (static_cast<std::uint32_t>(memory.load8(addr + 2u)) << 16u) |
-           (static_cast<std::uint32_t>(memory.load8(addr + 3u)) << 24u);
-}
-
-bool printable_utf8(std::string_view text) noexcept {
-    if (text.empty()) return false;
-    for (std::size_t i = 0; i < text.size();) {
-        const auto c = static_cast<unsigned char>(text[i]);
-        const std::size_t len = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
-        if (len == 0 || i + len > text.size() || (len == 1 && c < 0x20)) return false;
-        for (std::size_t k = 1; k < len; ++k) {
-            if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) return false;
-        }
-        i += len;
-    }
-    return true;
-}
-
-std::optional<std::string> read_text_entry(const psprecomp::GuestMemory &memory, std::uint32_t res,
-                                           std::uint32_t group_idx, std::uint32_t entry_id) {
-    if (res == 0u || !memory.contains(res, 16u)) return std::nullopt;
-    const std::uint32_t num_groups = load_u32_unaligned(memory, res);
-    if (group_idx >= num_groups || !memory.contains(res + (group_idx + 2u) * 4u, 4u)) return std::nullopt;
-    const std::uint32_t group_off = load_u32_unaligned(memory, res + (group_idx + 2u) * 4u);
-    if (group_off == 0u) return std::nullopt;
-    const std::uint32_t group = res + group_off;
-    if (!memory.contains(group + entry_id * 4u, 4u)) return std::nullopt;
-    const std::uint32_t str_off = load_u32_unaligned(memory, group + entry_id * 4u);
-    if (str_off == 0xFFFFFFFFu || str_off == 0u || str_off > 0x200000u) return std::nullopt;
-    const std::uint32_t str_addr = group + str_off;
-    if (!memory.contains(str_addr, 2u)) return std::nullopt;
-
-    std::string out;
-    out.reserve(32);
-    for (std::uint32_t i = 0; i < 64u && memory.contains(str_addr + i, 1u); ++i) {
-        const char ch = static_cast<char>(memory.load8(str_addr + i));
-        if (ch == '\0' || ch == '\n' || ch == '\r') break;
-        out.push_back(ch);
-    }
-    return printable_utf8(out) ? std::optional(std::move(out)) : std::nullopt;
-}
-
-// Finds the resident master text archive (Items, Weapons, Armor) in ResourceManager.
-std::uint32_t find_master_text_resource(const psprecomp::GuestMemory &memory, ItemLoadoutsSymbols symbols) noexcept {
-    if (!symbols.resource_manager || !readable_word_address(memory, *symbols.resource_manager)) return 0u;
-    const std::uint32_t mgr = memory.load32(*symbols.resource_manager);
-    if (mgr == 0u || !memory.contains(mgr + kResourceTable, kResources * kResourceEntry)) return 0u;
-    for (std::uint32_t i = 0; i < kResources; ++i) {
-        const std::uint32_t id = memory.load32(mgr + kResourceTable + i * kResourceEntry);
-        if (id == 0xFFFFFFFFu) continue;
-        const std::uint32_t data = memory.load32(mgr + kResourceTable + i * kResourceEntry + 4u);
-        if (data == 0u || !memory.contains(data, 72u)) continue;
-        const std::uint32_t num_groups = load_u32_unaligned(memory, data);
-        const std::uint32_t table_off = load_u32_unaligned(memory, data + 4u);
-        if (num_groups >= 16u && num_groups <= 40u && table_off == 8u) {
-            if (read_text_entry(memory, data, kGroupItems, 1u).has_value() &&
-                read_text_entry(memory, data, kGroupBlademaster, 1u).has_value()) {
-                return data;
-            }
-        }
-    }
-    return 0u;
-}
 
 std::string fit_text(mhf::overlay::Painter &painter, std::string text, float fsize, float max_w) {
     if (!painter.font_ok() || max_w <= 8.0f || painter.measure(text, fsize, false) <= max_w) return text;
@@ -492,34 +412,6 @@ std::string fit_text(mhf::overlay::Painter &painter, std::string text, float fsi
         if (painter.measure(text + "..", fsize, false) <= max_w) return text + "..";
     }
     return text;
-}
-
-std::optional<std::string> read_text_entry_from_bytes(const std::vector<std::uint8_t> &buf,
-                                                      std::uint32_t group_idx, std::uint32_t entry_id) {
-    if (buf.size() < 16u) return std::nullopt;
-    auto u32 = [&](std::size_t off) -> std::uint32_t {
-        return static_cast<std::uint32_t>(buf[off]) | (static_cast<std::uint32_t>(buf[off + 1u]) << 8u) |
-               (static_cast<std::uint32_t>(buf[off + 2u]) << 16u) | (static_cast<std::uint32_t>(buf[off + 3u]) << 24u);
-    };
-    const std::uint32_t num_groups = u32(0u);
-    if (group_idx >= num_groups || (group_idx + 3u) * 4u > buf.size()) return std::nullopt;
-    const std::uint32_t group_off = u32((group_idx + 2u) * 4u);
-    if (group_off == 0u || static_cast<std::size_t>(group_off) + static_cast<std::size_t>(entry_id) * 4u + 4u > buf.size()) {
-        return std::nullopt;
-    }
-    const std::uint32_t str_off = u32(static_cast<std::size_t>(group_off) + static_cast<std::size_t>(entry_id) * 4u);
-    if (str_off == 0xFFFFFFFFu || str_off == 0u) return std::nullopt;
-    const std::size_t str_pos = static_cast<std::size_t>(group_off) + static_cast<std::size_t>(str_off);
-    if (str_pos >= buf.size()) return std::nullopt;
-
-    std::string out;
-    out.reserve(32);
-    for (std::size_t i = 0; i < 64u && str_pos + i < buf.size(); ++i) {
-        const char ch = static_cast<char>(buf[str_pos + i]);
-        if (ch == '\0' || ch == '\n' || ch == '\r') break;
-        out.push_back(ch);
-    }
-    return printable_utf8(out) ? std::optional(std::move(out)) : std::nullopt;
 }
 
 std::string resolve_item_name(const psprecomp::GuestMemory &memory, std::uint32_t text_res,
@@ -1266,7 +1158,7 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
     const bool on_items = tab_ == Tab::Items;
     const bool on_radial = tab_ == Tab::Radial;
     const std::uint32_t gs = valid_game_sys(memory, symbols_);
-    const std::uint32_t text_res = find_master_text_resource(memory, symbols_);
+    const std::uint32_t text_res = find_master_text_resource(memory, symbols_.resource_manager);
 
     // Two-window native MHFU layout (matching Equipment Box & Smithy screens).
     const float win_y = 14.0f;
@@ -1867,7 +1759,7 @@ void ItemLoadouts::render_radial_wheel(mhf::overlay::Painter &painter, const psp
                                       const RadialWheel &wheel, std::uint64_t now_us) const {
     constexpr float kCx = 240.0f, kCy = 128.0f;
     const float plate_y = kCy + kWheelRing + kWheelSlot * 0.5f + 5.0f;
-    const std::uint32_t text_res = find_master_text_resource(memory, symbols_);
+    const std::uint32_t text_res = find_master_text_resource(memory, symbols_.resource_manager);
     if (!wheel.visible()) {
         // A moment's notice of the combination just made or missed.
         const auto [result, made] = live_.combine_notice ? live_.combine_notice(now_us) : std::pair<std::uint16_t, bool>{};
