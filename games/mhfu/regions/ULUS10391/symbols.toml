@@ -33,6 +33,7 @@ mh_smithy_create_list_update  = 0x09AA2EE0 # (List*): the create lists (weapons,
 mh_smithy_improve_list_update = 0x09AA4A60 # (List*): the improve list, once per frame
 mh_smithy_panel_draw          = 0x09A83CD8 # (List*): the panel the list shows (details, materials or Info)
 mh_smithy_model_update        = 0x09AB71C8 # (Model*): the smithy's weapon model; the left stick turns it
+mh_smithy_menu_update         = 0x09AA1C70 # (List*): the smithy's menus and lists, once per frame; state u8 at +33 (2: Create/Improve, cursor u8 at +37), goods u8 at +36 (0 weapons)
 
 [data]
 # Original icon atlases in DATA.BIN: first Western language has the same icon layout as the other languages.
@@ -102,6 +103,14 @@ mh_smithy_question_box   = 0x09B042C8 # the question box: position, size, then i
 mh_smithy_skill_info_hint = 0x09B04338 # 1 pair: where the Skill Info hint ends (it is right-aligned)
 mh_smithy_model_scissor  = 0x09B086D0 # first entry: the screen rectangle the weapon model is drawn in
 mh_smithy_panel_draw_entry = 0x09A83CD8 # mh_smithy_panel_draw, which the game program also calls (both panels at once)
+# The weapon tree's extra forge row (--smithy-trees): what the forge list builder fills in for each row (found
+# 2026-12-07 by matching the FUComplete code).
+mh_smithy_forge_price = 0x09AA66A8 # lobby_task.ovl: (List*, type, id) -> the row's price
+mh_equipment_name     = 0x0885C968 # (EquipSys*, type, id) -> the piece's name text
+mh_recipe_status      = 0x0885DFA0 # (EquipSys*, 1 forge, recipe, 0) -> 0 hidden, 1 listed, 2 every material in hand
+mh_box_free_slot      = 0x088506A4 # (GameSys*) -> the first empty equipment box slot, 0xFFFF when the box is full
+mh_equipment_sys      = 0x08A62D74 # EquipSys*: a0 of the three above
+mh_pad_pressed        = 0x08A62D8C # u32: buttons pressed this frame as the menus read them (0x2000 decides)
 mh_pad_input             = 0x08A62D84 # Pad*: this frame's buttons and sticks as the game reads them (s8 stick x at +2, y at +4)
 mh_draw_done             = 0x08A62D65 # u8: set when the game's drawing for the frame is done (mh_draw_wait waits for it)
 # Dynamic Guild quest scaling: active quest header (+0x4C) and per-species scaling group (+0x14F).

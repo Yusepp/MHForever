@@ -1,6 +1,7 @@
 #pragma once
 
-// The smithy's weapon tree: press SELECT on a weapon list to open it. It shows one weapon class as lines of upgrades,
+// The smithy's weapon tree: hold SELECT on Create Weapon / Improve Weapon (the game goes into that list) or press it
+// on a weapon list to open it. It shows one weapon class as lines of upgrades,
 // hides what the hunter hasn't discovered yet, and Circle on a weapon moves the game's own list to it, so forging and
 // upgrading stay the game's (its question, sounds and cost). A discovered weapon the forge list leaves out (another
 // class, shop or story point) is added to the list as one extra row, built as the game builds its rows. The weapon at
@@ -34,9 +35,14 @@ public:
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
+    // Game thread, from the smithy menu's update: whether Create Weapon / Improve Weapon is up. True when the tree wants
+    // the game's menu to take the highlighted choice this frame (the caller presses the game's decide button).
+    [[nodiscard]] bool mark_menu(bool weapon_choice, std::uint64_t now_us) noexcept;
     // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the tree is
     // up, its turn and zoom go to the model, and in model control its stick too.
     void drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept;
+    // Game thread: the tree is up (the list must not read the stick the model gets).
+    [[nodiscard]] bool model_up() const noexcept { return model_open_.load(std::memory_order_acquire); }
 
     // The forge list's extra row. Game thread, from the create list hook: take() says what the tree wants, then
     // place() writes the row the game's builder would (with `fields` from the game's own functions) and highlights it,
@@ -65,7 +71,7 @@ public:
     [[nodiscard]] std::uint64_t ui_key(std::uint64_t now_us) const noexcept;
     void render(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint64_t now_us);
     // While open, and after closing until every button is up (the X, Circle or SELECT that closed it is not the list's).
-    [[nodiscard]] bool suppress_game_input() const noexcept { return open_ || release_guard_; }
+    [[nodiscard]] bool suppress_game_input() const noexcept { return open_ || release_guard_ || open_pending_; }
     // SELECT on a weapon list opens the tree, so the list doesn't get it.
     [[nodiscard]] std::uint32_t game_button_clear_mask() const noexcept;
 
@@ -73,6 +79,9 @@ private:
     enum class View : std::uint8_t { kTree, kModel };
 
     [[nodiscard]] bool list_live(std::uint64_t now_us) const noexcept;
+    [[nodiscard]] bool menu_live(std::uint64_t now_us) const noexcept;
+    void poll_menu(std::uint32_t buttons, std::uint64_t now_us);
+    [[nodiscard]] std::uint64_t hold_steps(std::uint64_t now_us) const noexcept;
     [[nodiscard]] std::optional<WeaponNode> selected_row(const psprecomp::GuestMemory &memory) const noexcept;
     bool open(const psprecomp::GuestMemory &memory);
     void close(psprecomp::GuestMemory &memory, bool keep_list);
@@ -105,6 +114,8 @@ private:
     std::atomic<std::uint32_t> list_{0};
     std::atomic<bool> improve_{false};
     std::atomic<std::uint64_t> list_seen_us_{0};
+    std::atomic<std::uint64_t> menu_seen_us_{0}; // when Create Weapon / Improve Weapon was last up
+    std::atomic<bool> menu_decide_{false};       // the game's menu takes its highlighted choice
 
     // The model's requests to the game thread.
     std::atomic<bool> model_open_{false};    // the tree is up
@@ -128,6 +139,11 @@ private:
     View view_{View::kTree};
     bool weapon_list_{false};
     bool release_guard_{false};
+    bool menu_up_{false}; // Create Weapon / Improve Weapon is up
+    bool select_holding_{false};
+    std::uint64_t select_hold_start_us_{0};
+    bool open_pending_{false}; // the menu took the choice: open on the list once it is up
+    std::uint64_t open_pending_until_us_{0};
     std::uint32_t prev_buttons_{0};
     std::uint64_t repeat_at_us_{0};
     std::uint64_t last_poll_us_{0};

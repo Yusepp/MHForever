@@ -25,7 +25,8 @@ constexpr std::uint32_t kListSelected = 64u; // u32: page * 8 + cursor, set by t
 constexpr std::uint32_t kListCount = 72u;    // u32: rows
 constexpr std::uint32_t kListSize = 80u;
 constexpr std::uint32_t kListPages = 52u;    // s16: pages, (rows + 7) / 8
-constexpr std::uint32_t kListKind = 37u;     // u8: 1 for the weapon lists
+constexpr std::uint32_t kListGoods = 36u;    // u8: 0 weapons, 1 armor
+constexpr std::uint32_t kListAction = 37u;   // u8: 0 create, 1 improve
 constexpr std::uint32_t kListOwnRows = 108u; // the forge lists' rows are kept here, and kListRows points to them
 constexpr std::uint32_t kRowSize = 16u, kRowsPerPage = 8u, kMaxRows = 2000u, kPagedMode = 4u;
 
@@ -42,6 +43,8 @@ constexpr double kTurnPerSecond = 65536.0 / 3.0;          // a full turn in thre
 
 constexpr std::uint64_t kListHeartbeatUs = 80'000u;
 constexpr std::uint64_t kOpenHeartbeatUs = 500'000u; // a slow first draw is not the list closing
+constexpr std::uint64_t kSelectHoldOpenUs = 350'000u;
+constexpr std::uint64_t kOpenPendingUs = 3'000'000u;  // the game's way from its menu into the list
 constexpr std::uint64_t kRepeatDelayUs = 300'000u, kRepeatUs = 80'000u;
 constexpr std::uint64_t kToastUs = 2'000'000u;
 constexpr float kStickDeadzone = 0.5f;
@@ -85,8 +88,10 @@ std::uint32_t text_group(std::uint8_t type) { return type == kBlademasterType ? 
 
 std::uint32_t stick_dirs(const mhf::psp::ControllerState &in) {
     const float x = (static_cast<float>(in.lx) - 128.0f) / 127.0f, y = (static_cast<float>(in.ly) - 128.0f) / 127.0f;
-    return (x < -kStickDeadzone ? kLeft : 0u) | (x > kStickDeadzone ? kRight : 0u) | (y < -kStickDeadzone ? kUp : 0u) |
-           (y > kStickDeadzone ? kDown : 0u);
+    // One direction, the stronger axis: a slightly diagonal stick doesn't jump two ways.
+    if (std::max(std::abs(x), std::abs(y)) < kStickDeadzone) return 0u;
+    if (std::abs(x) > std::abs(y)) return x < 0.0f ? kLeft : kRight;
+    return y < 0.0f ? kUp : kDown;
 }
 
 std::int32_t stick_axis(std::uint8_t raw, bool minus, bool plus) {
@@ -134,7 +139,7 @@ std::pair<SmithyTree::ExtraRowWant, SmithyTree::ExtraRow> SmithyTree::take_extra
 namespace {
 // The forge list's own rows, when `list` is a forge weapon list the extra row can go in.
 std::optional<std::uint32_t> forge_rows(const psprecomp::GuestMemory &memory, std::uint32_t list) noexcept {
-    if (!memory.contains(list, kListOwnRows) || memory.load8(list + kListKind) != 1u ||
+    if (!memory.contains(list, kListOwnRows) || memory.load8(list + kListGoods) != 0u || memory.load8(list + kListAction) != 0u ||
         memory.load8(list + kListMode) == kPagedMode || memory.load32(list + kListRows) != list + kListOwnRows) {
         return std::nullopt;
     }
@@ -183,9 +188,45 @@ bool SmithyTree::list_live(std::uint64_t now_us) const noexcept {
     return seen != 0u && now_us >= seen && now_us - seen <= allowance;
 }
 
-bool SmithyTree::shown(std::uint64_t now_us) const noexcept { return list_live(now_us) && (open_ || weapon_list_); }
+bool SmithyTree::mark_menu(bool weapon_choice, std::uint64_t now_us) noexcept {
+    if (!weapon_choice) return false;
+    menu_seen_us_.store(now_us, std::memory_order_release);
+    return menu_decide_.exchange(false, std::memory_order_acquire);
+}
 
-std::uint32_t SmithyTree::game_button_clear_mask() const noexcept { return weapon_list_ && !open_ ? kSelect : 0u; }
+bool SmithyTree::menu_live(std::uint64_t now_us) const noexcept {
+    const std::uint64_t seen = menu_seen_us_.load(std::memory_order_acquire);
+    return seen != 0u && now_us >= seen && now_us - seen <= kListHeartbeatUs;
+}
+
+bool SmithyTree::shown(std::uint64_t now_us) const noexcept {
+    return (list_live(now_us) && (open_ || weapon_list_)) || (menu_up_ && menu_live(now_us));
+}
+
+std::uint32_t SmithyTree::game_button_clear_mask() const noexcept {
+    return (weapon_list_ || menu_up_) && !open_ ? kSelect : 0u;
+}
+
+// Create Weapon / Improve Weapon: holding SELECT takes the highlighted choice as the game's decide button would, and the
+// tree opens on the list that comes up. The player's input stays from the game meanwhile.
+void SmithyTree::poll_menu(std::uint32_t buttons, std::uint64_t now_us) {
+    weapon_list_ = false;
+    if ((buttons & kSelect) == 0u || release_guard_ || open_pending_) {
+        select_holding_ = false;
+        return;
+    }
+    if (!select_holding_) {
+        select_holding_ = true;
+        select_hold_start_us_ = now_us;
+        return;
+    }
+    if (now_us - select_hold_start_us_ < kSelectHoldOpenUs) return;
+    select_holding_ = false;
+    release_guard_ = true;
+    open_pending_ = true;
+    open_pending_until_us_ = now_us + kOpenPendingUs;
+    menu_decide_.store(true, std::memory_order_release);
+}
 
 const WeaponNode &SmithyTree::node(std::int16_t index) const {
     return catalog_->weapons()[static_cast<std::size_t>(index)];
@@ -216,9 +257,13 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     else if (repeat) repeat_at_us_ = now_us + kRepeatUs;
     prev_buttons_ = buttons;
     if (release_guard_ && input.buttons == 0u) release_guard_ = false;
+    if (open_pending_ && (!enabled || now_us >= open_pending_until_us_)) open_pending_ = false;
 
+    menu_up_ = enabled && !open_ && menu_live(now_us);
+    if (menu_up_) return poll_menu(buttons, now_us);
+    select_holding_ = false;
     if (!enabled || !list_live(now_us)) {
-        open_ = weapon_list_ = release_guard_ = false;
+        open_ = weapon_list_ = false;
         view_ = View::kTree;
         model_open_.store(false, std::memory_order_release);
         model_control_.store(false, std::memory_order_relaxed);
@@ -226,8 +271,9 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     }
     if (!open_) {
         weapon_list_ = selected_row(memory).has_value();
-        // SELECT opens the tree; the list never sees it (see game_button_clear_mask).
-        if (weapon_list_ && !release_guard_ && (pressed & kSelect) != 0u) {
+        // SELECT opens the tree (the list never sees it, see game_button_clear_mask), or the list came from the menu.
+        if (weapon_list_ && (open_pending_ || (!release_guard_ && (pressed & kSelect) != 0u))) {
+            open_pending_ = false;
             open_ = open(memory);
             last_poll_us_ = now_us;
         }
@@ -398,10 +444,17 @@ void SmithyTree::move(std::uint32_t buttons) {
         return best;
     };
     std::int32_t to = -1;
+    // Up and down stay in the column (the next weapon at the same upgrade step), else the closest row, else any.
+    const auto vertical = [&](bool up) {
+        const auto ahead = [&](const TreeCell &c) { return up ? c.row < here.row : c.row > here.row; };
+        std::int32_t to = nearest([&](const TreeCell &c) { return ahead(c) && c.column == here.column; }, 1, 0);
+        if (to < 0) to = nearest(ahead, 64, 1);
+        return to;
+    };
     if ((buttons & kUp) != 0u) {
-        to = nearest([&](const TreeCell &c) { return c.row < here.row; }, 2, 3);
+        to = vertical(true);
     } else if ((buttons & kDown) != 0u) {
-        to = nearest([&](const TreeCell &c) { return c.row > here.row; }, 2, 3);
+        to = vertical(false);
     } else if ((buttons & kLeft) != 0u) {
         if (w.parent != kNoNode) to = cell_of_[static_cast<std::size_t>(w.parent)];
         if (to < 0) to = nearest([&](const TreeCell &c) { return c.column < here.column; }, 3, 2);
@@ -422,8 +475,10 @@ void SmithyTree::move(std::uint32_t buttons) {
     const ZoomLevel &z = kZooms[zoom_];
     const int cols = visible(kTreeW, z.cell_w, z.col_pitch), rows = visible(kTreeH, z.cell_h, z.row_pitch);
     const TreeCell &at = cells_[cursor_];
-    scroll_col_ = std::clamp(scroll_col_, at.column - cols + 1, static_cast<int>(at.column));
-    scroll_row_ = std::clamp(scroll_row_, static_cast<int>(at.row) - rows + 1, static_cast<int>(at.row));
+    // One cell of context around the cursor where there is room.
+    const int mc = cols >= 3 ? 1 : 0, mr = rows >= 3 ? 1 : 0;
+    scroll_col_ = std::max(0, std::clamp(scroll_col_, at.column - cols + 1 + mc, static_cast<int>(at.column) - mc));
+    scroll_row_ = std::max(0, std::clamp(scroll_row_, static_cast<int>(at.row) - rows + 1 + mr, static_cast<int>(at.row) - mr));
 }
 
 void SmithyTree::toast(std::string text, std::uint64_t now_us) {
@@ -496,22 +551,29 @@ std::string SmithyTree::item_name(const psprecomp::GuestMemory &memory, std::uin
     return "Item " + std::to_string(item);
 }
 
+// The SELECT hold on the menu, 0-16.
+std::uint64_t SmithyTree::hold_steps(std::uint64_t now_us) const noexcept {
+    if (!select_holding_ || now_us < select_hold_start_us_) return 0u;
+    return std::min<std::uint64_t>((now_us - select_hold_start_us_) * 16u / kSelectHoldOpenUs, 16u);
+}
+
 std::uint64_t SmithyTree::ui_key(std::uint64_t now_us) const noexcept {
     const bool toasting = now_us < toast_until_us_;
     const auto bit = [](bool b, unsigned at) { return static_cast<std::uint64_t>(b) << at; };
     return bit(open_, 63u) | bit(toasting, 62u) | bit(view_ == View::kModel, 61u) | bit(model_shown_, 60u) |
            bit(model_zoom_.load(std::memory_order_relaxed), 59u) | (static_cast<std::uint64_t>(zoom_ & 3) << 56u) |
            (static_cast<std::uint64_t>(class_ & 0xFu) << 48u) | (static_cast<std::uint64_t>(cursor_ & 0xFFFFu) << 32u) |
-           (static_cast<std::uint64_t>(scroll_col_ & 0xFF) << 24u) | (static_cast<std::uint64_t>(scroll_row_ & 0xFFFF) << 8u);
+           (static_cast<std::uint64_t>(scroll_col_ & 0xFF) << 24u) | (static_cast<std::uint64_t>(scroll_row_ & 0xFFFF) << 8u) |
+           bit(menu_up_, 7u) | hold_steps(now_us);
 }
 
 void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint64_t now_us) {
     if (!open_) {
-        // The prompt, top right, above the list.
-        constexpr float x = 372.0f, y = 6.0f, w = 100.0f, h = 14.0f;
-        draw_mh_ribbon(painter, x, y, w, h);
+        // The prompt, top right: hold on the menu (the ribbon fills), press on the list.
+        constexpr float x = 352.0f, y = 6.0f, w = 120.0f, h = 14.0f;
+        draw_mh_ribbon(painter, x, y, w, h, static_cast<float>(hold_steps(now_us)) / 16.0f);
         draw_ps_button(painter, x + 4.0f, y + 2.5f, 26.0f, 9.0f, "SELECT", kMhWhite, false);
-        painter.text(x + 34.0f, y + 10.0f, "Weapon Tree", 7.0f, kMhWhite, 0.95f, false);
+        painter.text(x + 34.0f, y + 10.0f, menu_up_ ? "Hold: Weapon Tree" : "Weapon Tree", 7.0f, kMhWhite, 0.95f, false);
         return;
     }
     // Everything but the model box: the edges beside it, the two windows and the help bar.

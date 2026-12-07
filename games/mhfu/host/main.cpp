@@ -606,6 +606,15 @@ void on_smithy_list_update(Runtime &rt, Context &ctx, std::uint32_t setup, Smith
     if (!rt.memory().contains(list, kSmithyListFlags + 4)) return;
     if (g_smithy_trees.load(std::memory_order_relaxed)) {
         g_smithy_tree.mark_list(list, &seen == &g_smithy_improve_info, rt.now_us());
+        // In model control the tree moves the model through the game's stick: the list reads it as centred.
+        if constexpr (region::mh_pad_input) {
+            psprecomp::GuestMemory &memory = rt.memory();
+            const std::uint32_t pad = memory.load32(*region::mh_pad_input);
+            if (g_smithy_tree.model_up() && memory.contains(pad, 5)) {
+                memory.store8(pad + 2, std::uint8_t{0});
+                memory.store8(pad + 4, std::uint8_t{0});
+            }
+        }
     }
     if (!g_smithy_browse) return;
     refresh_smithy_info(rt, ctx, list, setup, seen);
@@ -668,6 +677,28 @@ void on_smithy_improve_list_update(Runtime &rt, Context &ctx) {
 
 // Hook on mh_smithy_model_update(Model*): the left stick turns Info's pages while the layout is on, so the hidden weapon
 // model must not turn with it (it would come back turned): the stick reads as centred for the model.
+// Hook on mh_smithy_menu_update(List*): tells the weapon tree when Create Weapon / Improve Weapon is up, and presses the
+// menu's decide button for it when the player held SELECT there (the game then opens that list as usual).
+void on_smithy_menu_update(Runtime &rt, Context &ctx) {
+    if constexpr (kSmithyBrowseMapped && region::mh_pad_pressed) {
+        if (!g_smithy_trees.load(std::memory_order_relaxed) ||
+            !village_overlay_at(rt, *region::mh_smithy_create_info_setup)) {
+            return;
+        }
+        constexpr std::uint32_t kState = 33u, kGoods = 36u, kWeaponChoiceState = 2u, kDecide = 0x2000u;
+        psprecomp::GuestMemory &memory = rt.memory();
+        const std::uint32_t list = ctx.gpr[4];
+        if (!memory.contains(list, kGoods + 1u)) return;
+        const bool weapon_choice = memory.load8(list + kState) == kWeaponChoiceState && memory.load8(list + kGoods) == 0u;
+        if (g_smithy_tree.mark_menu(weapon_choice, rt.now_us())) {
+            memory.store32(*region::mh_pad_pressed, memory.load32(*region::mh_pad_pressed) | kDecide);
+        }
+    } else {
+        (void)rt;
+        (void)ctx;
+    }
+}
+
 void on_smithy_model_update(Runtime &rt, Context &ctx) {
     if constexpr (kSmithyBrowseMapped && region::mh_pad_input) {
         if (g_smithy_trees.load(std::memory_order_relaxed)) {
@@ -2089,6 +2120,7 @@ int main(int argc, char **argv) {
             runtime.register_hook("mh_smithy_create_list_update", &on_smithy_create_list_update);
             runtime.register_hook("mh_smithy_improve_list_update", &on_smithy_improve_list_update);
             runtime.register_hook("mh_smithy_model_update", &on_smithy_model_update);
+            runtime.register_hook("mh_smithy_menu_update", &on_smithy_menu_update);
         }
         if (smithy_browse && kSmithyBrowseMapped) {
             for (const char *patch : kSmithyBrowsePatches) runtime.enable_patch(patch);
@@ -2727,7 +2759,7 @@ int main(int argc, char **argv) {
                                       [](int v) { g_item_pouch_loadouts = v != 0; }, "Items & Crafting"});
             if (kSmithyBrowseMapped) {
                 frontend.add_game_option({"smithyTrees", "Smithy weapon trees",
-                                          "Press Select on Create Weapon or Improve Weapon to see the upgrade lines, stats and 3D model; Circle forges or goes to a weapon.",
+                                          "Hold Select on Create Weapon / Improve Weapon, or press it on a weapon list, to see the upgrade lines, stats and 3D model; Circle forges or goes to a weapon.",
                                           false, g_smithy_trees.load() ? 1 : 0, 0, 1, 1, "",
                                           [](int v) { g_smithy_trees = v != 0; }, "Items & Crafting"});
             }
