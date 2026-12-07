@@ -95,6 +95,12 @@ mh_smithy_question_box   = 0x09AFEF60 # the question box: position, size, then i
 mh_smithy_skill_info_hint = 0x09AFEFA0 # 1 pair: where the Skill Info hint ends (it is right-aligned)
 mh_smithy_model_scissor  = 0x09B03300 # first entry: the screen rectangle the weapon model is drawn in
 mh_smithy_panel_draw_entry = 0x09A7ED60 # mh_smithy_panel_draw, which the game program also calls (both panels at once)
+# The weapon tree's extra forge row (--smithy-trees): what the forge list builder fills in for each row.
+mh_smithy_forge_price = 0x09AA1540 # lobby_task.ovl: (List*, type, id) -> the row's price
+mh_equipment_name     = 0x0885C960 # (EquipSys*, type, id) -> the piece's name text
+mh_recipe_status      = 0x0885DF98 # (EquipSys*, 1 forge, recipe, 0) -> 0 hidden, 1 listed, 2 every material in hand
+mh_box_free_slot      = 0x088505E8 # (GameSys*) -> the first empty equipment box slot, 0xFFFF when the box is full
+mh_equipment_sys      = 0x08A5DD24 # EquipSys*: a0 of the three above
 mh_pad_input             = 0x08A5DD34 # Pad*: this frame's buttons and sticks as the game reads them (s8 stick x at +2, y at +4)
 mh_draw_done             = 0x08A5DD15 # u8: set when the game's drawing for the frame is done (mh_draw_wait waits for it)
 # Dynamic Guild quest scaling: active quest header (+0x4C) and per-species scaling group (+0x14F).

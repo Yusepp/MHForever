@@ -24,6 +24,9 @@ constexpr std::uint32_t kListCursor = 60u;   // s16: the highlighted row on the 
 constexpr std::uint32_t kListSelected = 64u; // u32: page * 8 + cursor, set by the game from the two above
 constexpr std::uint32_t kListCount = 72u;    // u32: rows
 constexpr std::uint32_t kListSize = 80u;
+constexpr std::uint32_t kListPages = 52u;    // s16: pages, (rows + 7) / 8
+constexpr std::uint32_t kListKind = 37u;     // u8: 1 for the weapon lists
+constexpr std::uint32_t kListOwnRows = 108u; // the forge lists' rows are kept here, and kListRows points to them
 constexpr std::uint32_t kRowSize = 16u, kRowsPerPage = 8u, kMaxRows = 2000u, kPagedMode = 4u;
 
 // The smithy Model* (lobby_task.ovl). Its update adds kModelSpin to the turn every frame and moves it by the game's
@@ -112,13 +115,68 @@ void SmithyTree::drive_model(psprecomp::GuestMemory &memory, std::uint32_t model
         memory.store32(model + kModelPanY, std::bit_cast<std::uint32_t>(0.0f));
     }
     memory.store8(model + kModelZoom, model_zoom_.load(std::memory_order_relaxed) ? 1u : 0u);
-    // The player's turn is added; in model control the game's own spin is held still.
+    // The game spins the model on its own; the player's turn replaces that spin on the frames it comes in.
     const auto turn = static_cast<std::uint32_t>(model_turn_.exchange(0, std::memory_order_relaxed));
-    memory.store32(model + kModelTurn, memory.load32(model + kModelTurn) + turn - (control ? kModelSpin : 0u));
+    if (turn != 0u) memory.store32(model + kModelTurn, memory.load32(model + kModelTurn) + turn - kModelSpin);
     if (memory.contains(pad, kPadStickY + 1u)) {
         memory.store8(pad + kPadStickX, static_cast<std::uint8_t>(control ? model_pan_x_.load(std::memory_order_relaxed) : 0));
         memory.store8(pad + kPadStickY, static_cast<std::uint8_t>(control ? model_pan_y_.load(std::memory_order_relaxed) : 0));
     }
+}
+
+std::pair<SmithyTree::ExtraRowWant, SmithyTree::ExtraRow> SmithyTree::take_extra_row() noexcept {
+    const std::uint64_t want = extra_want_.exchange(kExtraNone, std::memory_order_acquire);
+    if (want == kExtraDrop) return {ExtraRowWant::kDrop, {}};
+    if ((want & kExtraPlace) == 0u) return {ExtraRowWant::kNothing, {}};
+    return {ExtraRowWant::kPlace,
+            {static_cast<std::uint8_t>(want >> 32u), static_cast<std::uint16_t>(want >> 16u),
+             static_cast<std::uint16_t>(want)}};
+}
+
+namespace {
+// The forge list's own rows, when `list` is a forge weapon list the extra row can go in.
+std::optional<std::uint32_t> forge_rows(const psprecomp::GuestMemory &memory, std::uint32_t list) noexcept {
+    if (!memory.contains(list, kListOwnRows) || memory.load8(list + kListKind) != 1u ||
+        memory.load8(list + kListMode) == kPagedMode || memory.load32(list + kListRows) != list + kListOwnRows) {
+        return std::nullopt;
+    }
+    return list + kListOwnRows;
+}
+
+void set_rows(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint32_t count) noexcept {
+    memory.store32(list + kListCount, count);
+    memory.store16(list + kListPages, static_cast<std::uint16_t>((count + kRowsPerPage - 1u) / kRowsPerPage));
+}
+} // namespace
+
+// The row goes after the game's rows (or over the extra row already there), as the builder writes its rows: price,
+// name, state, type, id, forge record.
+void SmithyTree::place_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list, const ExtraRow &row,
+                                 const ExtraRowFields &fields) noexcept {
+    const auto rows = forge_rows(memory, list);
+    if (!rows) return;
+    const std::uint32_t count = memory.load32(list + kListCount);
+    const bool reuse = list == extra_list_ && count == extra_index_ + 1u;
+    const std::uint32_t index = reuse ? extra_index_ : count;
+    if (index + 1u >= kMaxRows || !memory.contains(*rows, (index + 1u) * kRowSize)) return;
+    const std::uint32_t at = *rows + index * kRowSize;
+    memory.store32(at, fields.price);
+    memory.store32(at + 4u, fields.name);
+    memory.store16(at + 8u, fields.state);
+    memory.store16(at + 10u, row.type);
+    memory.store16(at + 12u, row.id);
+    memory.store16(at + 14u, row.recipe);
+    set_rows(memory, list, index + 1u);
+    memory.store16(list + kListPage, static_cast<std::uint16_t>(index / kRowsPerPage));
+    memory.store16(list + kListCursor, static_cast<std::uint16_t>(index % kRowsPerPage));
+    extra_list_ = list;
+    extra_index_ = index;
+}
+
+void SmithyTree::drop_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list) noexcept {
+    if (list != extra_list_ || !forge_rows(memory, list)) return;
+    if (memory.load32(list + kListCount) == extra_index_ + 1u) set_rows(memory, list, extra_index_);
+    extra_list_ = 0u;
 }
 
 bool SmithyTree::list_live(std::uint64_t now_us) const noexcept {
@@ -266,7 +324,16 @@ void SmithyTree::preview(psprecomp::GuestMemory &memory) {
     const std::int16_t at = cells_.empty() ? kNoNode : cells_[cursor_].node;
     if (at == previewed_) return;
     previewed_ = at;
-    model_shown_ = at != kNoNode && !names_[cursor_].empty() && show_list_row(memory, node(at));
+    model_shown_ = false;
+    if (at == kNoNode || names_[cursor_].empty()) return;
+    const WeaponNode &w = node(at);
+    if (show_list_row(memory, w)) {
+        model_shown_ = true;
+    } else if (extra_row_allowed(w)) {
+        extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge_recipe,
+                          std::memory_order_release);
+        model_shown_ = true;
+    }
     if (model_shown_) model_reset_.store(true, std::memory_order_relaxed);
 }
 
@@ -299,6 +366,7 @@ bool SmithyTree::open(const psprecomp::GuestMemory &memory) {
 // `keep_list`: the list stays where the tree moved it (Circle); otherwise it goes back to where it was.
 void SmithyTree::close(psprecomp::GuestMemory &memory, bool keep_list) {
     const std::uint32_t list = list_.load(std::memory_order_relaxed);
+    if (!keep_list) extra_want_.store(kExtraDrop, std::memory_order_release);
     if (!keep_list && memory.contains(list, kListSize)) {
         memory.store16(list + kListPage, list_page_);
         memory.store16(list + kListCursor, list_cursor_);
@@ -419,7 +487,19 @@ void SmithyTree::jump(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
                                    ? node(w.parent)
                                    : w;
     if (show_list_row(memory, target)) return close(memory, true);
-    toast(improve ? "Not in your equipment box" : "Not in this forge list", now_us);
+    if (improve) return toast("Upgrading needs the weapon before it in your box", now_us);
+    if (!w.forgeable) return toast("Can't be forged: upgrade it on the improve list", now_us);
+    if (!extra_row_allowed(w)) return toast("Can be forged in G rank", now_us);
+    // The extra row is on its way (the game thread adds it); the list highlights it once it is there.
+    extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge_recipe,
+                      std::memory_order_release);
+    close(memory, true);
+}
+
+// Discovered weapons only, on the forge list, and the G rank ones from G rank on.
+bool SmithyTree::extra_row_allowed(const WeaponNode &w) const noexcept {
+    return weapon_list_ && !improve_.load(std::memory_order_relaxed) && w.forgeable &&
+           (w.forge_show != kForgeShowGRank || progress_.g_rank);
 }
 
 std::string SmithyTree::weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w) const {
@@ -497,7 +577,8 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
         const bool hidden = cells_.empty() || names_[cursor_].empty();
         const char *why = hidden ? "????"
                           : improve_.load(std::memory_order_relaxed) ? "Only weapons in your box have a model here."
-                                                                     : "Only weapons in this forge list have a model.";
+                                                                     : !node(cells_[cursor_].node).forgeable ? "Made by upgrading: no model on this list."
+                                                                     : "Forged from G rank on.";
         const float tw = painter.measure(why, 6.8f);
         painter.text(kHoleX + (kHoleW - tw) * 0.5f, kHoleY + kHoleH * 0.5f, why, 6.8f, kMhDimText, 0.95f);
     }
@@ -532,7 +613,7 @@ void SmithyTree::draw_help(mhf::overlay::Painter &painter, float y) {
         hint("R-Stick", 28.0f, kMhWhite, false, "Turn");
         hint("START", 24.0f, kMhWhite, false, "Move model");
     }
-    hint("O", 10.0f, kBtnCircle, true, improve ? "Go to weapon" : "Go to list");
+    hint("O", 10.0f, kBtnCircle, true, improve ? "Go to weapon" : "Forge");
     hint("X", 10.0f, kBtnCross, true, "Back");
 }
 

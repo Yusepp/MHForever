@@ -100,6 +100,7 @@ void test_reads_lines_and_branches() {
     MHF_CHECK(w[3].upgrade[0].item == kBone && w[3].upgrade[0].count == 5u);
     MHF_CHECK(w[1].forgeable && w[1].forge[0].item == kOre && w[1].forge_keys == 0u);
     MHF_CHECK(w[5].forge_keys == 1u && w[7].forge_show == 2u && w[7].weapon_class == kClassB);
+    MHF_CHECK(w[1].forge_recipe == 0u && w[5].forge_recipe == 1u && w[7].forge_recipe == 2u);
     MHF_CHECK(w[4].price == 4000u && w[4].rarity == 3u);
 
     const auto cells = catalog.tree(kClassA);

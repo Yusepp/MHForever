@@ -44,6 +44,7 @@ struct Material {
 using Materials = std::array<Material, 4>;
 
 inline constexpr std::int16_t kNoNode = -1;
+inline constexpr std::uint8_t kForgeShowGRank = 2u; // WeaponNode::forge_show
 
 // What the game's Info page shows, as displayed. Gunner weapons fill in the attack only.
 struct WeaponStats {
@@ -72,6 +73,7 @@ struct WeaponNode {
     bool forgeable{false};
     std::uint8_t forge_show{0}; // 0 needs the key materials, 1 always shown, 2 G rank
     std::uint8_t forge_keys{0}; // bit k: material k is a key material
+    std::uint16_t forge_recipe{0}; // index of the forge record
     Materials forge{};
 };
 

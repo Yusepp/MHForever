@@ -616,8 +616,50 @@ void on_smithy_list_update(Runtime &rt, Context &ctx, std::uint32_t setup, Smith
     if (info_open) page_smithy_info_with_stick(rt, list);
 }
 
+// The weapon tree's extra forge row (SmithyTree::place_extra_row), filled in by the game's own functions as its list
+// builder does: price, name, and whether it can be forged now (every material, the zenny and room in the box).
+void serve_smithy_extra_row(Runtime &rt, Context &ctx) {
+    if constexpr (region::mh_smithy_forge_price && region::mh_equipment_name && region::mh_recipe_status &&
+                  region::mh_box_free_slot && region::mh_equipment_sys && region::mh_game_sys) {
+        const auto [want, row] = g_smithy_tree.take_extra_row();
+        if (want == mhf::mhfu::SmithyTree::ExtraRowWant::kNothing) return;
+        psprecomp::GuestMemory &memory = rt.memory();
+        const std::uint32_t list = ctx.gpr[4];
+        if (want == mhf::mhfu::SmithyTree::ExtraRowWant::kDrop) return g_smithy_tree.drop_extra_row(memory, list);
+        const auto call = [&](std::uint32_t function, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
+                              std::uint32_t a3) {
+            Context c = ctx;
+            c.gpr[4] = a0;
+            c.gpr[5] = a1;
+            c.gpr[6] = a2;
+            c.gpr[7] = a3;
+            rt.call(c, function);
+            return c.gpr[2];
+        };
+        constexpr std::uint32_t kZenny = 0x696F0u; // GameSys: u32, the hunter's zenny
+        const std::uint32_t equipment = memory.load32(*region::mh_equipment_sys);
+        const std::uint32_t game_sys = memory.load32(*region::mh_game_sys);
+        mhf::mhfu::SmithyTree::ExtraRowFields fields;
+        fields.price = call(*region::mh_smithy_forge_price, list, row.type, row.id, 0u);
+        fields.name = call(*region::mh_equipment_name, equipment, row.type, row.id, 0u);
+        const bool ready = (call(*region::mh_recipe_status, equipment, 1u, row.recipe, 0u) & 0xFFu) == 2u;
+        const bool box_full = (call(*region::mh_box_free_slot, game_sys, 0u, 0u, 0u) & 0xFFFFu) == 0xFFFFu;
+        fields.state = ready && !box_full && memory.load32(game_sys + kZenny) >= fields.price ? 0u : 1u;
+        g_smithy_tree.place_extra_row(memory, list, row, fields);
+    } else {
+        (void)rt;
+        (void)ctx;
+    }
+}
+
 void on_smithy_create_list_update(Runtime &rt, Context &ctx) {
-    if constexpr (kSmithyBrowseMapped) on_smithy_list_update(rt, ctx, *region::mh_smithy_create_info_setup, g_smithy_create_info);
+    if constexpr (kSmithyBrowseMapped) {
+        on_smithy_list_update(rt, ctx, *region::mh_smithy_create_info_setup, g_smithy_create_info);
+        if (g_smithy_trees.load(std::memory_order_relaxed) &&
+            village_overlay_at(rt, *region::mh_smithy_create_info_setup)) {
+            serve_smithy_extra_row(rt, ctx);
+        }
+    }
 }
 
 void on_smithy_improve_list_update(Runtime &rt, Context &ctx) {

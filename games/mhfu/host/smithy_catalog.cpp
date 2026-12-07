@@ -18,7 +18,6 @@ constexpr std::uint32_t kUpgradeChildren = 16u; // 5 x u16 weapon ids, 0 = none
 constexpr std::size_t kMaxChildren = 5u;
 constexpr std::uint32_t kMaxForgeRecords = 4096u;
 constexpr std::uint8_t kForgeEnd = 0xFFu;
-constexpr std::uint8_t kForgeShowGRank = 2u;
 
 // GameSys offsets (the save's layout; the same in the four releases).
 constexpr std::uint32_t kEquipped = 0x4C0u;      // 6 x 12-byte pieces, the weapon first
@@ -112,6 +111,7 @@ void read_forge(const psprecomp::GuestMemory &memory, std::uint32_t table, std::
         WeaponNode &node = nodes[static_cast<std::size_t>(index)];
         if (node.forgeable) continue; // the first record is the one the forge list uses
         node.forgeable = true;
+        node.forge_recipe = static_cast<std::uint16_t>(i);
         node.forge_show = memory.load8(at + 1u);
         node.forge = read_materials(memory, at + 4u);
         for (std::uint32_t k = 0; k < 4u; ++k) {

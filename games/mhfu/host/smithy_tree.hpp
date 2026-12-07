@@ -2,8 +2,10 @@
 
 // The smithy's weapon tree: hold SELECT on a weapon list to open it. It shows one weapon class as lines of upgrades,
 // hides what the hunter hasn't discovered yet, and Circle on a weapon moves the game's own list to it, so forging and
-// upgrading stay the game's. The weapon at the cursor shows as a 3D model: the list highlights its row, so the game
-// draws its own smithy model, seen through a window left in the overlay; START hands the stick to that model.
+// upgrading stay the game's (its question, sounds and cost). A discovered weapon the forge list leaves out (another
+// class, shop or story point) is added to the list as one extra row, built as the game builds its rows. The weapon at
+// the cursor shows as a 3D model: the list highlights its row, so the game draws its own smithy model, seen through a
+// window left in the overlay; START hands the stick to that model.
 
 #include "gathering_game_art.hpp"
 #include "mhf/psp/host.hpp"
@@ -35,6 +37,25 @@ public:
     // up, its turn and zoom go to the model, and in model control its stick too.
     void drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept;
 
+    // The forge list's extra row. Game thread, from the create list hook: take() says what the tree wants, then
+    // place() writes the row the game's builder would (with `fields` from the game's own functions) and highlights it,
+    // or drop() takes it away again.
+    struct ExtraRow {
+        std::uint8_t type{0};
+        std::uint16_t id{0};
+        std::uint16_t recipe{0};
+    };
+    struct ExtraRowFields {
+        std::uint32_t price{0};
+        std::uint32_t name{0};  // guest address of the name text
+        std::uint16_t state{0}; // 0 can be forged, 1 not (materials, zenny or a full box)
+    };
+    enum class ExtraRowWant : std::uint8_t { kNothing, kPlace, kDrop };
+    [[nodiscard]] std::pair<ExtraRowWant, ExtraRow> take_extra_row() noexcept;
+    void place_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list, const ExtraRow &row,
+                         const ExtraRowFields &fields) noexcept;
+    void drop_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list) noexcept;
+
     // Frontend thread.
     void poll(psprecomp::GuestMemory &memory, const mhf::psp::ControllerState &input, std::uint64_t now_us,
               bool enabled);
@@ -62,6 +83,7 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> list_row_of(const psprecomp::GuestMemory &memory,
                                                            const WeaponNode &w) const noexcept;
     bool show_list_row(psprecomp::GuestMemory &memory, const WeaponNode &w);
+    [[nodiscard]] bool extra_row_allowed(const WeaponNode &w) const noexcept;
     void jump(psprecomp::GuestMemory &memory, std::uint64_t now_us);
     void toast(std::string text, std::uint64_t now_us);
     [[nodiscard]] std::string weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w) const;
@@ -85,11 +107,17 @@ private:
 
     // The model's requests to the game thread.
     std::atomic<bool> model_open_{false};    // the tree is up
-    std::atomic<bool> model_control_{false}; // START: the stick moves the model, and the game's spin stops
+    std::atomic<bool> model_control_{false}; // START: the stick moves the model
     std::atomic<std::int32_t> model_pan_x_{0}, model_pan_y_{0}; // -127..127, as the game's stick
     std::atomic<std::int32_t> model_turn_{0};                  // turn not applied yet (65536 = a full turn)
     std::atomic<bool> model_zoom_{false};
     std::atomic<bool> model_reset_{false};
+
+    // The extra row the tree wants: kExtraNone, kExtraDrop, or kExtraPlace | type << 32 | id << 16 | recipe.
+    static constexpr std::uint64_t kExtraNone = 0u, kExtraDrop = 1u, kExtraPlace = 1ull << 48;
+    std::atomic<std::uint64_t> extra_want_{kExtraNone};
+    // Game thread only: the list holding the extra row and its index.
+    std::uint32_t extra_list_{0}, extra_index_{0};
 
     std::optional<SmithyCatalog> catalog_; // the game's tables: read once
     HunterProgress progress_;              // read each time the tree opens
