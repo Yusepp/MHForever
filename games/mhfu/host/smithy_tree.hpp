@@ -2,8 +2,8 @@
 
 // The smithy's weapon tree: hold SELECT on a weapon list to open it. It shows one weapon class as lines of upgrades,
 // hides what the hunter hasn't discovered yet, and Circle on a weapon moves the game's own list to it, so forging and
-// upgrading stay the game's. START shows the weapon's 3D model: the game's own smithy model, which the list draws for
-// its highlighted row, seen through a window in the overlay and turned, moved and zoomed through the game's model.
+// upgrading stay the game's. The weapon at the cursor shows as a 3D model: the list highlights its row, so the game
+// draws its own smithy model, seen through a window left in the overlay; START hands the stick to that model.
 
 #include "gathering_game_art.hpp"
 #include "mhf/psp/host.hpp"
@@ -31,8 +31,8 @@ public:
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
-    // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the 3D view
-    // is up, the view's stick, turn and zoom go to the model.
+    // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the tree is
+    // up, its turn and zoom go to the model, and in model control its stick too.
     void drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept;
 
     // Frontend thread.
@@ -55,9 +55,10 @@ private:
     bool open(const psprecomp::GuestMemory &memory);
     void close(psprecomp::GuestMemory &memory, bool keep_list);
     void show_class(const psprecomp::GuestMemory &memory, std::uint8_t weapon_class, std::int16_t focus);
+    void preview(psprecomp::GuestMemory &memory);
     void move(std::uint32_t buttons);
-    void poll_model_view(psprecomp::GuestMemory &memory, const mhf::psp::ControllerState &input, std::uint32_t pressed,
-                         std::uint64_t now_us);
+    void poll_model_control(const mhf::psp::ControllerState &input, std::uint32_t pressed);
+    void turn_model(const mhf::psp::ControllerState &input, std::uint64_t now_us);
     [[nodiscard]] std::optional<std::uint32_t> list_row_of(const psprecomp::GuestMemory &memory,
                                                            const WeaponNode &w) const noexcept;
     bool show_list_row(psprecomp::GuestMemory &memory, const WeaponNode &w);
@@ -67,11 +68,10 @@ private:
     [[nodiscard]] std::string item_name(const psprecomp::GuestMemory &memory, std::uint16_t item) const;
     [[nodiscard]] const WeaponNode &node(std::int16_t index) const;
     void draw_tree(mhf::overlay::Painter &painter);
-    void draw_side(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory);
+    void draw_info(mhf::overlay::Painter &painter);
     float draw_stats(mhf::overlay::Painter &painter, const WeaponNode &n, float x, float y, float w);
     float draw_materials(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, const WeaponNode &n,
                          float x, float y, float w);
-    void draw_model_view(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory);
     void draw_help(mhf::overlay::Painter &painter, float y);
 
     SmithySymbols symbols_;
@@ -83,8 +83,9 @@ private:
     std::atomic<bool> improve_{false};
     std::atomic<std::uint64_t> list_seen_us_{0};
 
-    // The 3D view's requests to the game thread.
-    std::atomic<bool> model_view_{false};
+    // The model's requests to the game thread.
+    std::atomic<bool> model_open_{false};    // the tree is up
+    std::atomic<bool> model_control_{false}; // START: the stick moves the model, and the game's spin stops
     std::atomic<std::int32_t> model_pan_x_{0}, model_pan_y_{0}; // -127..127, as the game's stick
     std::atomic<std::int32_t> model_turn_{0};                  // turn not applied yet (65536 = a full turn)
     std::atomic<bool> model_zoom_{false};
@@ -107,7 +108,8 @@ private:
 
     // Where the game's list was when the tree opened: put back on closing unless Circle moved it.
     std::uint16_t list_page_{0}, list_cursor_{0};
-    bool model_shown_{false}; // the list's highlighted row is the weapon in the 3D view, so the game draws it
+    bool model_shown_{false}; // the list's highlighted row is the weapon at the cursor, so the game draws it
+    std::int16_t previewed_{kNoNode};
 
     std::uint8_t class_{0};
     int zoom_{1};

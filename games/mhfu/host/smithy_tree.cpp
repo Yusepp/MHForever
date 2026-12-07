@@ -45,21 +45,22 @@ constexpr std::uint64_t kRepeatDelayUs = 300'000u, kRepeatUs = 80'000u;
 constexpr std::uint64_t kToastUs = 2'000'000u;
 constexpr float kStickDeadzone = 0.5f;
 
-// The 480 x 272 screen.
-constexpr float kWinX = 10.0f, kWinY = 10.0f, kWinW = 460.0f, kWinH = 252.0f;
-constexpr float kTreeX = 20.0f, kTreeY = 40.0f, kTreeW = 290.0f, kTreeH = 194.0f;
-constexpr float kSideX = 318.0f, kSideW = 144.0f;
-constexpr float kHelpY = kWinY + kWinH - 17.0f;
-// The game's model box (where its smithy screen draws the weapon), left as a window in the 3D view.
+// The 480 x 272 screen. Left: the weapon's name and stats over the game's model box, which stays uncovered; right:
+// the class tree and the materials.
 constexpr float kHoleX = 10.0f, kHoleY = 105.0f, kHoleW = 220.0f, kHoleH = 149.0f;
+constexpr float kInfoX = 4.0f, kInfoY = 4.0f, kInfoW = 228.0f, kInfoH = 99.0f;
+constexpr float kRightX = 234.0f, kRightY = 4.0f, kRightW = 242.0f, kRightH = 250.0f;
+constexpr float kTreeX = 242.0f, kTreeY = 32.0f, kTreeW = 224.0f, kTreeH = 136.0f;
+constexpr float kMatY = 170.0f;
+constexpr float kHelpY = 258.0f;
 
 // Tree zoom levels: far shows the shape only, near the full names.
 struct ZoomLevel {
     float cell_w, cell_h, col_pitch, row_pitch, text;
 };
-constexpr ZoomLevel kZooms[] = {{26.0f, 8.0f, 32.0f, 10.0f, 0.0f},
-                                {84.0f, 16.0f, 97.0f, 19.4f, 6.6f},
-                                {128.0f, 22.0f, 145.0f, 26.0f, 8.0f}};
+constexpr ZoomLevel kZooms[] = {{24.0f, 8.0f, 30.0f, 10.0f, 0.0f},
+                                {66.0f, 14.0f, 77.0f, 17.0f, 6.2f},
+                                {104.0f, 20.0f, 118.0f, 24.0f, 7.6f}};
 constexpr int kZoomLevels = static_cast<int>(std::size(kZooms));
 int visible(float area, float cell, float pitch) { return static_cast<int>((area - cell) / pitch) + 1; }
 
@@ -104,18 +105,19 @@ void SmithyTree::mark_list(std::uint32_t list, bool improve, std::uint64_t now_u
 }
 
 void SmithyTree::drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept {
-    if (!model_view_.load(std::memory_order_acquire) || !memory.contains(model, kModelSize)) return;
+    if (!model_open_.load(std::memory_order_acquire) || !memory.contains(model, kModelSize)) return;
+    const bool control = model_control_.load(std::memory_order_relaxed);
     if (model_reset_.exchange(false, std::memory_order_relaxed)) {
         memory.store32(model + kModelPanX, std::bit_cast<std::uint32_t>(0.0f));
         memory.store32(model + kModelPanY, std::bit_cast<std::uint32_t>(0.0f));
     }
     memory.store8(model + kModelZoom, model_zoom_.load(std::memory_order_relaxed) ? 1u : 0u);
-    // The view holds the game's own spin still and turns the model by the player's turn instead.
+    // The player's turn is added; in model control the game's own spin is held still.
     const auto turn = static_cast<std::uint32_t>(model_turn_.exchange(0, std::memory_order_relaxed));
-    memory.store32(model + kModelTurn, memory.load32(model + kModelTurn) + turn - kModelSpin);
+    memory.store32(model + kModelTurn, memory.load32(model + kModelTurn) + turn - (control ? kModelSpin : 0u));
     if (memory.contains(pad, kPadStickY + 1u)) {
-        memory.store8(pad + kPadStickX, static_cast<std::uint8_t>(model_pan_x_.load(std::memory_order_relaxed)));
-        memory.store8(pad + kPadStickY, static_cast<std::uint8_t>(model_pan_y_.load(std::memory_order_relaxed)));
+        memory.store8(pad + kPadStickX, static_cast<std::uint8_t>(control ? model_pan_x_.load(std::memory_order_relaxed) : 0));
+        memory.store8(pad + kPadStickY, static_cast<std::uint8_t>(control ? model_pan_y_.load(std::memory_order_relaxed) : 0));
     }
 }
 
@@ -154,8 +156,10 @@ std::optional<WeaponNode> SmithyTree::selected_row(const psprecomp::GuestMemory 
 
 void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::ControllerState &input, std::uint64_t now_us,
                       bool enabled) {
-    // The left stick moves like the d-pad, except in the 3D view where it moves the model.
-    const std::uint32_t buttons = input.buttons | (view_ == View::kTree ? stick_dirs(input) : 0u);
+    // The right stick also presses the d-pad: here it turns the model instead. The left stick moves like the d-pad,
+    // except in model control where it moves the model.
+    const std::uint32_t right_stick = input.buttons & ~input.dpad_buttons & (kUp | kDown | kLeft | kRight);
+    const std::uint32_t buttons = (input.buttons & ~right_stick) | (view_ == View::kTree ? stick_dirs(input) : 0u);
     const std::uint32_t pressed = buttons & ~prev_buttons_;
     const bool repeat = buttons != 0u && buttons == prev_buttons_ && now_us >= repeat_at_us_;
     if (buttons != prev_buttons_) repeat_at_us_ = now_us + kRepeatDelayUs;
@@ -166,7 +170,8 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     if (!enabled || !list_live(now_us)) {
         open_ = weapon_list_ = select_holding_ = false;
         view_ = View::kTree;
-        model_view_.store(false, std::memory_order_release);
+        model_open_.store(false, std::memory_order_release);
+        model_control_.store(false, std::memory_order_relaxed);
         sort_pulse_until_us_ = 0u;
         return;
     }
@@ -188,26 +193,30 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
             select_holding_ = false;
             release_guard_ = true;
             open_ = open(memory);
+            last_poll_us_ = now_us;
         }
         return;
     }
 
-    if (view_ == View::kModel) return poll_model_view(memory, input, pressed, now_us);
+    turn_model(input, now_us);
+    if ((pressed & kCircle) != 0u) return jump(memory, now_us);
+    if (view_ == View::kModel) {
+        if ((pressed & (kStart | kCross)) != 0u) {
+            view_ = View::kTree;
+            model_control_.store(false, std::memory_order_relaxed);
+        } else if ((pressed & kSelect) != 0u) {
+            close(memory, false);
+        } else {
+            poll_model_control(input, pressed);
+        }
+        return;
+    }
     if ((pressed & (kCross | kSelect)) != 0u) {
         close(memory, false);
-    } else if ((pressed & kCircle) != 0u) {
-        jump(memory, now_us);
     } else if ((pressed & kStart) != 0u) {
-        if (cells_.empty()) return;
-        if (names_[cursor_].empty()) return toast("Not discovered yet", now_us);
-        const WeaponNode &w = node(cells_[cursor_].node);
+        if (!model_shown_) return toast(cells_.empty() || names_[cursor_].empty() ? "Not discovered yet" : "No model here", now_us);
         view_ = View::kModel;
-        model_shown_ = show_list_row(memory, w);
-        model_zoom_.store(false, std::memory_order_relaxed);
-        model_turn_.store(0, std::memory_order_relaxed);
-        model_reset_.store(true, std::memory_order_relaxed);
-        model_view_.store(true, std::memory_order_release);
-        last_poll_us_ = now_us;
+        model_control_.store(true, std::memory_order_relaxed);
     } else if ((pressed & (kTriangle | kSquare)) != 0u) {
         const int zoom = std::clamp(zoom_ + ((pressed & kTriangle) != 0u ? 1 : -1), 0, kZoomLevels - 1);
         if (zoom != zoom_) {
@@ -222,40 +231,43 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     } else {
         move(repeat ? buttons : pressed);
     }
+    preview(memory);
 }
 
-// The 3D view: the d-pad and left stick move the model, L/R and the right stick turn it.
-void SmithyTree::poll_model_view(psprecomp::GuestMemory &memory, const mhf::psp::ControllerState &input,
-                                 std::uint32_t pressed, std::uint64_t now_us) {
+// The right stick turns the model; in model control L/R too.
+void SmithyTree::turn_model(const mhf::psp::ControllerState &input, std::uint64_t now_us) {
     const double dt = static_cast<double>(std::min<std::uint64_t>(now_us - last_poll_us_, 100'000u)) / 1e6;
     last_poll_us_ = now_us;
-    if ((pressed & (kStart | kCross | kSelect)) != 0u) {
-        view_ = View::kTree;
-        model_view_.store(false, std::memory_order_release);
-        if ((pressed & kSelect) != 0u) close(memory, false);
-        return;
+    double turn = input.right_stick_x;
+    if (view_ == View::kModel) {
+        if ((input.buttons & kLTrigger) != 0u) turn -= 1.0;
+        if ((input.buttons & kRTrigger) != 0u) turn += 1.0;
     }
-    if ((pressed & kCircle) != 0u) {
-        model_view_.store(false, std::memory_order_release);
-        view_ = View::kTree;
-        return jump(memory, now_us);
+    if (std::abs(turn) > 0.15) {
+        model_turn_.fetch_add(static_cast<std::int32_t>(std::clamp(turn, -1.0, 1.0) * kTurnPerSecond * dt),
+                              std::memory_order_relaxed);
     }
+}
+
+// Model control: the d-pad and left stick move the model, Triangle zooms, Square puts it back.
+void SmithyTree::poll_model_control(const mhf::psp::ControllerState &input, std::uint32_t pressed) {
     if ((pressed & kTriangle) != 0u) model_zoom_.store(!model_zoom_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if ((pressed & kSquare) != 0u) {
         model_zoom_.store(false, std::memory_order_relaxed);
         model_reset_.store(true, std::memory_order_relaxed);
     }
-    // Only the d-pad itself moves the model: the right stick also presses the d-pad, and it turns instead.
     const std::uint32_t dpad = input.buttons & input.dpad_buttons;
     model_pan_x_.store(stick_axis(input.lx, (dpad & kLeft) != 0u, (dpad & kRight) != 0u), std::memory_order_relaxed);
     model_pan_y_.store(stick_axis(input.ly, (dpad & kUp) != 0u, (dpad & kDown) != 0u), std::memory_order_relaxed);
-    double turn = input.right_stick_x;
-    if ((input.buttons & kLTrigger) != 0u) turn -= 1.0;
-    if ((input.buttons & kRTrigger) != 0u) turn += 1.0;
-    if (std::abs(turn) > 0.15) {
-        model_turn_.fetch_add(static_cast<std::int32_t>(std::clamp(turn, -1.0, 1.0) * kTurnPerSecond * dt),
-                              std::memory_order_relaxed);
-    }
+}
+
+// The list follows the cursor, so the game shows the weapon's model. Undiscovered weapons stay hidden.
+void SmithyTree::preview(psprecomp::GuestMemory &memory) {
+    const std::int16_t at = cells_.empty() ? kNoNode : cells_[cursor_].node;
+    if (at == previewed_) return;
+    previewed_ = at;
+    model_shown_ = at != kNoNode && !names_[cursor_].empty() && show_list_row(memory, node(at));
+    if (model_shown_) model_reset_.store(true, std::memory_order_relaxed);
 }
 
 bool SmithyTree::open(const psprecomp::GuestMemory &memory) {
@@ -274,6 +286,13 @@ bool SmithyTree::open(const psprecomp::GuestMemory &memory) {
     list_cursor_ = memory.load16(list + kListCursor);
     const std::int16_t at = SmithyCatalog::node_index(row->type, row->id);
     show_class(memory, node(at).weapon_class, at);
+    previewed_ = at; // the list is on it already
+    model_shown_ = true;
+    model_zoom_.store(false, std::memory_order_relaxed);
+    model_turn_.store(0, std::memory_order_relaxed);
+    model_control_.store(false, std::memory_order_relaxed);
+    model_reset_.store(true, std::memory_order_relaxed);
+    model_open_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -286,7 +305,8 @@ void SmithyTree::close(psprecomp::GuestMemory &memory, bool keep_list) {
     }
     open_ = false;
     view_ = View::kTree;
-    model_view_.store(false, std::memory_order_release);
+    model_open_.store(false, std::memory_order_release);
+    model_control_.store(false, std::memory_order_relaxed);
     release_guard_ = true;
 }
 
@@ -439,39 +459,64 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
         painter.text(x + 34.0f, y + 10.0f, "Hold: Weapon Tree", 7.0f, kMhWhite, 0.95f, false);
         return;
     }
-    if (view_ == View::kModel) {
-        draw_model_view(painter, memory);
-    } else {
-        draw_mh_window(painter, kWinX, kWinY, kWinW, kWinH, 0.92f);
-        draw_mh_ribbon(painter, kWinX + 6.0f, kWinY + 7.0f, kWinW - 12.0f, 17.0f);
-        if (icons_.weapon_classes[class_].valid()) {
-            draw_tinted_icon(painter, kWinX + 12.0f, kWinY + 8.0f, 15.0f, icons_.weapon_classes[class_], kMhWhite);
-        }
-        painter.text(kWinX + 32.0f, kWinY + 20.0f, kClassNames[class_], 9.0f, kMhHeaderYellow, 1.0f, true);
-        draw_ps_button(painter, kWinX + 200.0f, kWinY + 10.5f, 14.0f, 10.0f, "L", kMhWhite, false);
-        draw_ps_button(painter, kWinX + 218.0f, kWinY + 10.5f, 14.0f, 10.0f, "R", kMhWhite, false);
-        painter.text(kWinX + 236.0f, kWinY + 19.0f, "Class", 7.0f, kMhDimText, 0.95f);
-        painter.text(kWinX + 330.0f, kWinY + 19.0f, improve_.load(std::memory_order_relaxed) ? "Upgrade" : "Forge", 8.0f,
-                     kMhWhite, 0.95f, true);
-        draw_tree(painter);
-        draw_side(painter, memory);
-        draw_help(painter, kHelpY);
+    // Everything but the model box: the edges beside it, the two windows and the help bar.
+    painter.rect(0.0f, kHoleY - 1.0f, kHoleX - 1.0f, kHoleH + 2.0f, kMhPanelBg, 0.96f);
+    painter.rect(kHoleX + kHoleW + 1.0f, kHoleY - 1.0f, kRightX - kHoleX - kHoleW - 1.0f, kHoleH + 2.0f, kMhPanelBg, 0.96f);
+    painter.rect(0.0f, 255.0f, 480.0f, 17.0f, kMhPanelBg, 0.96f);
+    draw_mh_window(painter, kInfoX, kInfoY, kInfoW, kInfoH, 0.94f);
+    draw_mh_window(painter, kRightX, kRightY, kRightW, kRightH, 0.94f);
+
+    // The class header.
+    draw_mh_ribbon(painter, kRightX + 6.0f, kRightY + 6.0f, kRightW - 12.0f, 16.0f);
+    if (icons_.weapon_classes[class_].valid()) {
+        draw_tinted_icon(painter, kRightX + 10.0f, kRightY + 6.5f, 15.0f, icons_.weapon_classes[class_], kMhWhite);
     }
+    painter.text(kRightX + 29.0f, kRightY + 18.0f, kClassNames[class_], 8.4f, kMhHeaderYellow, 1.0f, true);
+    painter.text(kRightX + 150.0f, kRightY + 17.5f, improve_.load(std::memory_order_relaxed) ? "Upgrade" : "Forge", 7.4f,
+                 kMhWhite, 0.95f, true);
+    draw_ps_button(painter, kRightX + 196.0f, kRightY + 8.5f, 14.0f, 10.0f, "L", kMhWhite, false);
+    draw_ps_button(painter, kRightX + 213.0f, kRightY + 8.5f, 14.0f, 10.0f, "R", kMhWhite, false);
+
+    draw_tree(painter);
+    draw_info(painter);
+    if (!cells_.empty() && !names_[cursor_].empty()) {
+        const WeaponNode &n = node(cells_[cursor_].node);
+        WeaponNode forge_only = n, upgrade_only = n;
+        forge_only.parent = kNoNode;
+        upgrade_only.forgeable = false;
+        draw_materials(painter, memory, forge_only, kTreeX, kMatY, 108.0f);
+        draw_materials(painter, memory, upgrade_only, kTreeX + 114.0f, kMatY, 110.0f);
+    }
+
+    // The model's frame: green while the stick moves it. Without a model, why.
+    const bool control = view_ == View::kModel;
+    draw_rect_border(painter, kHoleX - 1.0f, kHoleY - 1.0f, kHoleW + 2.0f, kHoleH + 2.0f, control ? 1.6f : 1.2f,
+                     control ? kMhArrowGreen : kMhBrassLight, 0.95f);
+    if (!model_shown_) {
+        painter.rect(kHoleX, kHoleY, kHoleW, kHoleH, kMhPanelBg, 0.96f);
+        const bool hidden = cells_.empty() || names_[cursor_].empty();
+        const char *why = hidden ? "????"
+                          : improve_.load(std::memory_order_relaxed) ? "Only weapons in your box have a model here."
+                                                                     : "Only weapons in this forge list have a model.";
+        const float tw = painter.measure(why, 6.8f);
+        painter.text(kHoleX + (kHoleW - tw) * 0.5f, kHoleY + kHoleH * 0.5f, why, 6.8f, kMhDimText, 0.95f);
+    }
+    draw_help(painter, kHelpY);
+
     if (now_us < toast_until_us_) {
         const float tw = painter.measure(toast_, 7.0f) + 12.0f;
-        const float ty = view_ == View::kModel ? 242.0f : kHelpY - 14.0f;
-        painter.rrect(kWinX + kWinW - tw - 10.0f, ty - 0.5f, tw, 12.0f, 2.0f, kMhErrBg, 0.95f);
-        painter.text(kWinX + kWinW - tw - 4.0f, ty + 8.5f, toast_, 7.0f, kMhErrText, 1.0f);
+        const float tx = kRightX + kRightW - tw - 8.0f, ty = kTreeY + kTreeH - 14.0f;
+        painter.rrect(tx, ty, tw, 12.0f, 2.0f, kMhErrBg, 0.95f);
+        painter.text(tx + 6.0f, ty + 9.0f, toast_, 7.0f, kMhErrText, 1.0f);
     }
 }
 
 void SmithyTree::draw_help(mhf::overlay::Painter &painter, float y) {
-    painter.rect(kWinX + 6.0f, y - 2.0f, kWinW - 12.0f, 0.7f, kMhBrassDark, 0.9f);
-    float x = kWinX + 10.0f;
+    float x = 8.0f;
     const auto hint = [&](const char *key, float kw, Color fg, bool round, const char *action) {
         draw_ps_button(painter, x, y + 1.0f, kw, 10.0f, key, fg, round);
         x += kw + 3.0f;
-        x += painter.text(x, y + 9.5f, action, 6.8f, kMhWhite, 0.95f) + 8.0f;
+        x += painter.text(x, y + 9.5f, action, 6.6f, kMhWhite, 0.95f) + 7.0f;
     };
     const bool improve = improve_.load(std::memory_order_relaxed);
     if (view_ == View::kModel) {
@@ -479,12 +524,13 @@ void SmithyTree::draw_help(mhf::overlay::Painter &painter, float y) {
         hint("L/R", 18.0f, kMhWhite, false, "Turn");
         hint("△", 10.0f, kBtnTriangle, true, "Zoom");
         hint("□", 10.0f, kBtnSquare, true, "Reset");
-        hint("START", 24.0f, kMhWhite, false, "Tree");
+        hint("START", 24.0f, kMhWhite, false, "Done");
     } else {
         hint("L/R", 18.0f, kMhWhite, false, "Class");
         hint("△", 10.0f, kBtnTriangle, true, "Zoom in");
         hint("□", 10.0f, kBtnSquare, true, "Zoom out");
-        hint("START", 24.0f, kMhWhite, false, "3D model");
+        hint("R-Stick", 28.0f, kMhWhite, false, "Turn");
+        hint("START", 24.0f, kMhWhite, false, "Move model");
     }
     hint("O", 10.0f, kBtnCircle, true, improve ? "Go to weapon" : "Go to list");
     hint("X", 10.0f, kBtnCross, true, "Back");
@@ -654,69 +700,26 @@ float SmithyTree::draw_materials(mhf::overlay::Painter &painter, const psprecomp
     return y;
 }
 
-void SmithyTree::draw_side(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory) {
-    const float x = kSideX, w = kSideW;
-    float y = kTreeY;
-    painter.rect(x - 2.0f, y - 2.0f, w + 4.0f, kTreeH + 4.0f, kMhCellBg, 0.55f);
+// The weapon at the cursor: name, rarity, price, stats.
+void SmithyTree::draw_info(mhf::overlay::Painter &painter) {
+    const float x = kInfoX + 8.0f, w = kInfoW - 16.0f;
+    draw_mh_ribbon(painter, kInfoX + 6.0f, kInfoY + 6.0f, kInfoW - 12.0f, 16.0f);
     if (cells_.empty()) return;
     const std::int16_t at = cells_[cursor_].node;
     const WeaponNode &n = node(at);
     const std::string &name = names_[cursor_];
     if (name.empty()) {
-        painter.text(x + 4.0f, y + 12.0f, "????", 9.0f, kMhDimText, 0.9f, true);
-        painter.text(x + 4.0f, y + 26.0f, "Not discovered yet.", 7.0f, kMhDimText, 0.9f);
+        painter.text(x + 2.0f, kInfoY + 18.0f, "????", 8.6f, kMhDimText, 0.9f, true);
+        painter.text(x, kInfoY + 38.0f, "Not discovered yet.", 7.0f, kMhDimText, 0.9f);
         return;
     }
-    painter.text(x + 4.0f, y + 11.0f, fit_text(painter, name, 8.6f, w - 8.0f), 8.6f, rarity_color(n.rarity), 1.0f, true);
-    y += 21.0f;
-    painter.text(x + 4.0f, y, "Rare " + std::to_string(n.rarity + 1u), 6.8f, rarity_color(n.rarity), 0.95f);
+    painter.text(x + 2.0f, kInfoY + 18.0f, fit_text(painter, name, 8.6f, w - 4.0f), 8.6f, rarity_color(n.rarity), 1.0f, true);
+    float y = kInfoY + 34.0f;
+    painter.text(x, y, "Rare " + std::to_string(n.rarity + 1u), 6.8f, rarity_color(n.rarity), 0.95f);
     painter.text(x + 46.0f, y, std::to_string(n.price) + "z", 6.8f, kMhWhite, 0.95f);
     if (progress_.owns(static_cast<std::size_t>(at))) painter.text(x + w - 30.0f, y, "Owned", 6.8f, kMhBrassLight, 0.95f, true);
-    y += 10.0f;
-    y = draw_stats(painter, n, x + 4.0f, y, w - 8.0f);
-    draw_materials(painter, memory, n, x + 2.0f, y - 6.0f, w - 4.0f);
-}
-
-// The 3D view: panels around the game's model box, which stays uncovered.
-void SmithyTree::draw_model_view(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory) {
-    if (cells_.empty()) return;
-    const std::int16_t at = cells_[cursor_].node;
-    const WeaponNode &n = node(at);
-
-    // Header: name, rarity, price, and the materials in two columns.
-    draw_mh_window(painter, kWinX, 4.0f, kWinW, kHoleY - 6.0f, 0.94f);
-    draw_mh_ribbon(painter, kWinX + 6.0f, 10.0f, kWinW - 12.0f, 16.0f);
-    const LoadoutSprite &sprite = icons_.weapon_classes[class_];
-    if (sprite.valid()) draw_tinted_icon(painter, kWinX + 12.0f, 10.5f, 15.0f, sprite, rarity_color(n.rarity));
-    painter.text(kWinX + 32.0f, 22.0f, fit_text(painter, names_[cursor_], 9.0f, 250.0f), 9.0f, rarity_color(n.rarity), 1.0f, true);
-    painter.text(kWinX + 300.0f, 21.5f, "Rare " + std::to_string(n.rarity + 1u), 7.0f, kMhWhite, 0.95f);
-    painter.text(kWinX + 346.0f, 21.5f, std::to_string(n.price) + "z", 7.0f, kMhWhite, 0.95f);
-    if (progress_.owns(static_cast<std::size_t>(at))) painter.text(kWinX + 410.0f, 21.5f, "Owned", 7.0f, kMhBrassLight, 1.0f, true);
-    WeaponNode forge_only = n, upgrade_only = n;
-    forge_only.parent = kNoNode;
-    upgrade_only.forgeable = false;
-    draw_materials(painter, memory, forge_only, kWinX + 12.0f, 24.0f, 210.0f);
-    draw_materials(painter, memory, upgrade_only, kWinX + 238.0f, 24.0f, 210.0f);
-
-    // Stats, right of the model.
-    constexpr float kRightX = kHoleX + kHoleW + 4.0f, kRightW = kWinX + kWinW - kRightX;
-    draw_mh_window(painter, kRightX, kHoleY, kRightW, kHoleH, 0.94f);
-    painter.text(kRightX + 10.0f, kHoleY + 16.0f, kClassNames[class_], 8.0f, kMhHeaderYellow, 1.0f, true);
-    painter.rect(kRightX + 8.0f, kHoleY + 20.0f, kRightW - 16.0f, 0.7f, kMhRuleGreen, 0.8f);
-    draw_stats(painter, n, kRightX + 10.0f, kHoleY + 32.0f, kRightW - 20.0f);
-
-    // The model's frame; inside it, the game's own model box, or why there is no model.
-    draw_rect_border(painter, kHoleX - 1.0f, kHoleY - 1.0f, kHoleW + 2.0f, kHoleH + 2.0f, 1.2f, kMhBrassLight, 0.95f);
-    if (!model_shown_) {
-        painter.rect(kHoleX, kHoleY, kHoleW, kHoleH, kMhPanelBg, 0.96f);
-        const char *why = improve_.load(std::memory_order_relaxed) ? "Only weapons in your box can be shown here."
-                                                                   : "Only weapons in this forge list can be shown.";
-        painter.text(kHoleX + 10.0f, kHoleY + kHoleH * 0.5f, why, 6.8f, kMhDimText, 0.95f);
-    }
-
-    // The help bar, over the game's.
-    painter.rect(0.0f, 255.0f, 480.0f, 17.0f, kMhPanelBg, 0.96f);
-    draw_help(painter, 258.0f);
+    y += 11.0f;
+    draw_stats(painter, n, x, y, w);
 }
 
 } // namespace mhf::mhfu
