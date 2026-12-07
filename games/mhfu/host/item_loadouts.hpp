@@ -83,6 +83,7 @@ public:
 
     void set_storage_path(std::string path);
     void set_text_archive(std::vector<std::uint8_t> archive);
+    [[nodiscard]] const std::vector<std::uint8_t> &text_archive() const noexcept { return text_archive_; }
     void set_icons(LoadoutIcons icons);
     void load_from_disk();
     void save_to_disk() const;

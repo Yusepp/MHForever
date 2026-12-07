@@ -1,6 +1,6 @@
 #pragma once
 
-// The smithy's weapon tree: hold SELECT on a weapon list to open it. It shows one weapon class as lines of upgrades,
+// The smithy's weapon tree: press SELECT on a weapon list to open it. It shows one weapon class as lines of upgrades,
 // hides what the hunter hasn't discovered yet, and Circle on a weapon moves the game's own list to it, so forging and
 // upgrading stay the game's (its question, sounds and cost). A discovered weapon the forge list leaves out (another
 // class, shop or story point) is added to the list as one extra row, built as the game builds its rows. The weapon at
@@ -28,8 +28,9 @@ public:
         : symbols_(symbols), resource_manager_(resource_manager) {}
 
     void set_icons(LoadoutIcons icons) { icons_ = std::move(icons); }
-    // The master text read from disk, for when the live one isn't loaded (it isn't in the smithy).
-    void set_text_archive(std::vector<std::uint8_t> archive) { text_archive_ = std::move(archive); }
+    // The master text read from disk, for when the live one isn't loaded (it isn't in the smithy). A borrow: the item
+    // loadouts own the one copy, and both live for the whole run.
+    void set_text_archive(const std::vector<std::uint8_t> *archive) noexcept { text_archive_ = archive; }
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
@@ -63,10 +64,10 @@ public:
     // Changes whenever the drawing would.
     [[nodiscard]] std::uint64_t ui_key(std::uint64_t now_us) const noexcept;
     void render(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint64_t now_us);
-    [[nodiscard]] bool suppress_game_input() const noexcept { return open_; }
-    // SELECT is held back from the list until a short tap is known not to be a hold.
+    // While open, and after closing until every button is up (the X, Circle or SELECT that closed it is not the list's).
+    [[nodiscard]] bool suppress_game_input() const noexcept { return open_ || release_guard_; }
+    // SELECT on a weapon list opens the tree, so the list doesn't get it.
     [[nodiscard]] std::uint32_t game_button_clear_mask() const noexcept;
-    [[nodiscard]] std::uint32_t game_button_force_mask() const noexcept;
 
 private:
     enum class View : std::uint8_t { kTree, kModel };
@@ -99,7 +100,7 @@ private:
     SmithySymbols symbols_;
     std::optional<std::uint32_t> resource_manager_;
     LoadoutIcons icons_;
-    std::vector<std::uint8_t> text_archive_;
+    const std::vector<std::uint8_t> *text_archive_{nullptr};
 
     std::atomic<std::uint32_t> list_{0};
     std::atomic<bool> improve_{false};
@@ -126,10 +127,7 @@ private:
     bool open_{false};
     View view_{View::kTree};
     bool weapon_list_{false};
-    bool select_holding_{false};
     bool release_guard_{false};
-    std::uint64_t select_hold_start_us_{0};
-    std::uint64_t sort_pulse_until_us_{0};
     std::uint32_t prev_buttons_{0};
     std::uint64_t repeat_at_us_{0};
     std::uint64_t last_poll_us_{0};

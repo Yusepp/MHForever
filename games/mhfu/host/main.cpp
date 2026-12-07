@@ -2127,8 +2127,8 @@ int main(int argc, char **argv) {
             g_item_loadouts.set_storage_path((std::filesystem::path(options.memstick_root) / "item_loadouts.txt").string());
         }
         if (auto text_arc = mhf::mhfu::load_game_text_archive(options.disc_image, exe); !text_arc.empty()) {
-            g_smithy_tree.set_text_archive(text_arc);
             g_item_loadouts.set_text_archive(std::move(text_arc));
+            g_smithy_tree.set_text_archive(&g_item_loadouts.text_archive());
         g_item_loadouts.set_radial_live({
             [](std::uint16_t id) { return g_gathering.pouch_count(id); },
             [](std::size_t recipe) { return g_gathering.combine_rate(recipe); },
@@ -2367,7 +2367,7 @@ int main(int argc, char **argv) {
                                                            g_smithy_tree.suppress_game_input());
                         frontend.set_game_button_overrides(
                             g_item_loadouts.game_button_clear_mask() | g_smithy_tree.game_button_clear_mask(),
-                            g_item_loadouts.game_button_force_mask() | g_smithy_tree.game_button_force_mask());
+                            g_item_loadouts.game_button_force_mask());
                         frontend.set_game_text_input(g_item_loadouts.renaming());
                     }
                 }
@@ -2727,7 +2727,7 @@ int main(int argc, char **argv) {
                                       [](int v) { g_item_pouch_loadouts = v != 0; }, "Items & Crafting"});
             if (kSmithyBrowseMapped) {
                 frontend.add_game_option({"smithyTrees", "Smithy weapon trees",
-                                          "Hold Select on a smithy weapon list to see its upgrade lines, stats and 3D model; Circle moves the list to a weapon.",
+                                          "Press Select on Create Weapon or Improve Weapon to see the upgrade lines, stats and 3D model; Circle forges or goes to a weapon.",
                                           false, g_smithy_trees.load() ? 1 : 0, 0, 1, 1, "",
                                           [](int v) { g_smithy_trees = v != 0; }, "Items & Crafting"});
             }
