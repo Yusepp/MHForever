@@ -29,6 +29,8 @@ constexpr std::uint32_t kFirstSkillText = 906u;     // and the skills they turn 
 // Resistances as stored (fire, water, thunder, ice, dragon) with their element colours.
 constexpr const char *kResistNames[] = {"Fire", "Water", "Thndr", "Ice", "Drgn"};
 constexpr std::size_t kResistColor[] = {1u, 2u, 3u, 5u, 4u};
+constexpr int kTierPoints[] = {-20, -15, -10, 10, 15, 20}; // where a tree's skills turn on
+constexpr std::size_t kSkillLines = 8u;                    // the set skills panel's lines
 
 std::uint32_t armor_text_group(ArmorPart part) {
     switch (part) {
@@ -97,29 +99,79 @@ std::int16_t SmithyTree::armor_at() const noexcept {
 
 std::uint8_t SmithyTree::armor_mask() const noexcept { return armor_gunner_ ? kArmorGunner : kArmorBlademaster; }
 
+// Rows of one rarity, or with a skill search the sets of every rarity with points in it, the most first.
 void SmithyTree::show_armor(const psprecomp::GuestMemory &memory, std::int16_t focus) {
     const auto &sets = armor_sets_;
     armor_rows_.clear();
-    bool focused = false;
     for (std::size_t s = 0; s < sets.size(); ++s) {
         const ArmorSet &set = sets[s];
-        if (set.rarity != armor_rarity_ || (set.flags & armor_mask()) == 0u || (set.flags & progress_.gender) == 0u) continue;
+        if ((set.flags & armor_mask()) == 0u || (set.flags & progress_.gender) == 0u) continue;
+        if (armor_search_ == 0u && set.rarity != armor_rarity_) continue;
         ArmorRow row;
         row.set = s;
         for (std::size_t c = 0; c < kArmorParts; ++c) {
             const std::int16_t piece = set.pieces[static_cast<std::size_t>(kColumnParts[c])];
             if (armor_known(piece)) row.names[c] = armor_name(memory, piece);
-            if (piece != kNoNode && piece == focus) {
-                armor_row_ = armor_rows_.size();
-                armor_col_ = c;
-                focused = true;
-            }
         }
+        set_skills(row);
+        if (armor_search_ != 0u && row.searched <= 0) continue;
         row.label = set_label(row.names);
         armor_rows_.push_back(std::move(row));
     }
+    if (armor_search_ != 0u) {
+        std::stable_sort(armor_rows_.begin(), armor_rows_.end(), [&](const ArmorRow &a, const ArmorRow &b) {
+            return a.searched != b.searched ? a.searched > b.searched : sets[a.set].rarity < sets[b.set].rarity;
+        });
+    }
+    bool focused = false;
+    for (std::size_t r = 0; r < armor_rows_.size() && !focused && focus != kNoNode; ++r) {
+        const auto &pieces = sets[armor_rows_[r].set].pieces;
+        for (std::size_t c = 0; c < kArmorParts && !focused; ++c) {
+            if (pieces[static_cast<std::size_t>(kColumnParts[c])] != focus) continue;
+            armor_row_ = r;
+            armor_col_ = c;
+            focused = true;
+        }
+    }
     if (!focused) armor_row_ = std::min(armor_row_, armor_rows_.empty() ? 0u : armor_rows_.size() - 1u);
     move_armor(0u);
+}
+
+int SmithyTree::tree_points(const ArmorPiece &piece, std::uint8_t tree) noexcept {
+    int points = 0;
+    for (const SkillPoints &s : piece.skills) {
+        if (s.tree == tree) points += s.points;
+    }
+    return points;
+}
+
+// What the set's discovered pieces come to per tree, once per row (the panel draws from it every frame).
+void SmithyTree::set_skills(ArmorRow &row) const {
+    const ArmorSet &set = armor_sets_[row.set];
+    row.skills.clear();
+    row.all_known = true;
+    for (std::size_t c = 0; c < kArmorParts; ++c) {
+        const std::int16_t piece = set.pieces[static_cast<std::size_t>(kColumnParts[c])];
+        if (piece == kNoNode) continue;
+        if (row.names[c].empty()) {
+            row.all_known = false;
+            continue;
+        }
+        for (const SkillPoints &s : catalog_->armor()[static_cast<std::size_t>(piece)].skills) {
+            if (s.tree == 0u) continue;
+            auto it = std::find_if(row.skills.begin(), row.skills.end(), [&](const SetSkill &k) { return k.tree == s.tree; });
+            if (it == row.skills.end()) row.skills.push_back({s.tree, s.points, 0u});
+            else it->points += s.points;
+        }
+    }
+    row.searched = 0;
+    for (SetSkill &k : row.skills) {
+        k.skill = catalog_->skill(k.tree, k.points);
+        if (k.tree == armor_search_) row.searched = k.points;
+    }
+    std::stable_sort(row.skills.begin(), row.skills.end(), [](const SetSkill &a, const SetSkill &b) {
+        return (a.skill != 0u) != (b.skill != 0u) ? a.skill != 0u : a.points > b.points;
+    });
 }
 
 // The tab and class of the focused piece's set (else the hunter's weapon), then its rows.
@@ -135,6 +187,67 @@ void SmithyTree::show_armor_on(const psprecomp::GuestMemory &memory, std::int16_
     }
     show_armor(memory, focus);
     if (armor_rows_.empty()) step_armor_rarity(memory, 1);
+}
+
+// Triangle: the trees with points on a discovered piece this class and gender can wear, by name.
+void SmithyTree::open_search() {
+    std::vector<bool> seen(tree_names_.size(), false);
+    for (std::size_t i = 0; i < catalog_->armor().size(); ++i) {
+        const ArmorPiece &a = catalog_->armor()[i];
+        if ((a.flags & armor_mask()) == 0u || (a.flags & progress_.gender) == 0u) continue;
+        if (!armor_known(static_cast<std::int16_t>(i))) continue;
+        for (const SkillPoints &s : a.skills) {
+            if (s.tree != 0u && s.points > 0 && s.tree < seen.size()) seen[s.tree] = true;
+        }
+    }
+    search_trees_.assign(1u, 0u);
+    for (std::size_t t = 1; t < seen.size(); ++t) {
+        if (seen[t]) search_trees_.push_back(static_cast<std::uint8_t>(t));
+    }
+    std::sort(search_trees_.begin() + 1, search_trees_.end(),
+              [&](std::uint8_t a, std::uint8_t b) { return tree_name(a) < tree_name(b); });
+    const auto at = std::find(search_trees_.begin(), search_trees_.end(), armor_search_);
+    search_cursor_ = at == search_trees_.end() ? 0u : static_cast<std::size_t>(at - search_trees_.begin());
+    search_scroll_ = std::max(0, static_cast<int>(search_cursor_) - kVisibleRows / 2);
+    search_open_ = true;
+}
+
+void SmithyTree::poll_search(const psprecomp::GuestMemory &memory, std::uint32_t pressed, std::uint32_t moved) {
+    if ((pressed & (kCross | kTriangle | kSelect)) != 0u) {
+        search_open_ = false;
+        return;
+    }
+    if ((pressed & kCircle) != 0u) {
+        search_open_ = false;
+        const std::int16_t at = armor_at();
+        armor_search_ = search_trees_[search_cursor_];
+        armor_row_ = 0u;
+        armor_scroll_ = 0;
+        show_armor(memory, at);
+        if (armor_search_ == 0u && armor_rows_.empty()) step_armor_rarity(memory, 1);
+        return;
+    }
+    const int last = static_cast<int>(search_trees_.size()) - 1;
+    int cursor = static_cast<int>(search_cursor_);
+    if ((moved & kUp) != 0u) --cursor;
+    if ((moved & kDown) != 0u) ++cursor;
+    if ((moved & kLTrigger) != 0u) cursor -= kVisibleRows;
+    if ((moved & kRTrigger) != 0u) cursor += kVisibleRows;
+    search_cursor_ = static_cast<std::size_t>(std::clamp(cursor, 0, last));
+    const int row = static_cast<int>(search_cursor_);
+    search_scroll_ = std::max(0, std::clamp(search_scroll_, row - kVisibleRows + 1, row));
+}
+
+// L/R while searching: the next tree in the search list.
+void SmithyTree::step_search(const psprecomp::GuestMemory &memory, int step) {
+    if (search_trees_.size() < 2u) return;
+    const auto at = std::find(search_trees_.begin() + 1, search_trees_.end(), armor_search_);
+    const auto n = static_cast<std::ptrdiff_t>(search_trees_.size() - 1u);
+    const std::ptrdiff_t i = at == search_trees_.end() ? 0 : at - search_trees_.begin() - 1;
+    armor_search_ = search_trees_[static_cast<std::size_t>((i + step + n) % n + 1)];
+    armor_row_ = 0u;
+    armor_scroll_ = 0;
+    show_armor(memory, kNoNode);
 }
 
 // L/R: the next rarity with sets for this class.
@@ -182,28 +295,58 @@ std::optional<std::string> SmithyTree::game_text(const psprecomp::GuestMemory &m
 }
 
 std::string SmithyTree::armor_name(const psprecomp::GuestMemory &memory, std::int16_t piece) const {
+    if (static_cast<std::size_t>(piece) < armor_names_.size()) return armor_names_[static_cast<std::size_t>(piece)];
     const ArmorPiece &a = catalog_->armor()[static_cast<std::size_t>(piece)];
     return game_text(memory, armor_text_group(a.part), a.id).value_or("Armor " + std::to_string(a.id));
 }
 
-std::string SmithyTree::skill_name(const psprecomp::GuestMemory &memory, std::uint8_t tree) const {
-    return game_text(memory, 0u, kFirstSkillTreeText + tree).value_or("Skill " + std::to_string(tree));
+// The skill tree names and the names of the skills they turn on, read once with the sets.
+void SmithyTree::read_skill_names(const psprecomp::GuestMemory &memory) {
+    const std::size_t trees = catalog_->skill_trees() != 0u ? catalog_->skill_trees() : 256u;
+    tree_names_.assign(trees, {});
+    skill_names_.assign(256u, {});
+    for (std::size_t t = 1; t < trees; ++t) {
+        tree_names_[t] = game_text(memory, 0u, kFirstSkillTreeText + static_cast<std::uint32_t>(t))
+                             .value_or("Skill " + std::to_string(t));
+        for (const int points : kTierPoints) {
+            const std::uint8_t skill = catalog_->skill(static_cast<std::uint8_t>(t), points);
+            if (skill != 0u && skill_names_[skill].empty()) {
+                skill_names_[skill] = game_text(memory, 0u, kFirstSkillText + skill).value_or(tree_names_[t]);
+            }
+        }
+    }
+}
+
+const std::string &SmithyTree::tree_name(std::uint8_t tree) const {
+    static const std::string kUnknown = "????";
+    return tree < tree_names_.size() && !tree_names_[tree].empty() ? tree_names_[tree] : kUnknown;
+}
+
+const std::string &SmithyTree::skill_text(std::uint8_t skill) const {
+    return skill < skill_names_.size() && !skill_names_[skill].empty() ? skill_names_[skill] : tree_name(0u);
 }
 
 void SmithyTree::draw_armor(mhf::overlay::Painter &painter) {
     painter.text(kRightX + 12.0f, kRightY + 18.0f, "Armor", 8.4f, kMhHeaderYellow, 1.0f, true);
-    painter.text(kRightX + 52.0f, kRightY + 18.0f, "Rare " + std::to_string(armor_rarity_ + 1u), 8.0f,
-                 rarity_color(armor_rarity_), 1.0f, true);
+    if (armor_search_ != 0u) {
+        painter.text(kRightX + 52.0f, kRightY + 18.0f, fit_text(painter, tree_name(armor_search_), 8.0f, 58.0f), 8.0f,
+                     kMhOkText, 1.0f, true);
+    } else {
+        painter.text(kRightX + 52.0f, kRightY + 18.0f, "Rare " + std::to_string(armor_rarity_ + 1u), 8.0f,
+                     rarity_color(armor_rarity_), 1.0f, true);
+    }
     painter.text(kRightX + 112.0f, kRightY + 17.5f, armor_gunner_ ? "Gunner" : "Blademaster", 7.4f, kMhWhite, 0.95f, true);
 
     painter.rect(kTreeX - 2.0f, kTreeY - 2.0f, kTreeW + 4.0f, kTreeH + 4.0f, kMhCellBg, 0.55f);
+    if (search_open_) return draw_search(painter);
     const float cols_x = kTreeX + kLabelW + 4.0f;
     for (std::size_t c = 0; c < kArmorParts; ++c) {
         const LoadoutSprite &icon = part_icon(icons_, kColumnParts[c]);
         if (icon.valid()) draw_tinted_icon(painter, cols_x + static_cast<float>(c) * kColPitch + 5.0f, kTreeY, 11.0f, icon, kMhWhite);
     }
     if (armor_rows_.empty()) {
-        painter.text(kTreeX + 8.0f, kTreeY + kHeadH + 12.0f, "No sets", 8.0f, kMhDimText, 0.9f);
+        painter.text(kTreeX + 8.0f, kTreeY + kHeadH + 12.0f, armor_search_ != 0u ? "No discovered set has it" : "No sets",
+                     8.0f, kMhDimText, 0.9f);
         return;
     }
     const auto &sets = armor_sets_;
@@ -212,7 +355,15 @@ void SmithyTree::draw_armor(mhf::overlay::Painter &painter) {
         const ArmorSet &set = sets[row.set];
         const float y = kTreeY + kHeadH + static_cast<float>(r - armor_scroll_) * kRowPitch;
         const bool any_known = row.label != "????";
-        painter.text(kTreeX + 2.0f, y + 9.5f, fit_text(painter, row.label, 6.6f, kLabelW - 4.0f), 6.6f,
+        float label_w = kLabelW - 4.0f;
+        if (armor_search_ != 0u) { // the set's points in the searched tree, at the label's end
+            const std::string pts = signed_text(row.searched);
+            const float pw = painter.measure(pts, 6.6f, true);
+            const bool on = catalog_->skill(armor_search_, row.searched) != 0u;
+            painter.text(kTreeX + kLabelW - pw - 1.0f, y + 9.5f, pts, 6.6f, on ? kMhOkText : kMhWhite, 1.0f, true);
+            label_w -= pw + 3.0f;
+        }
+        painter.text(kTreeX + 2.0f, y + 9.5f, fit_text(painter, row.label, 6.6f, label_w), 6.6f,
                      any_known ? rarity_color(set.rarity) : kMhDimText, any_known ? 1.0f : 0.8f);
         for (std::size_t c = 0; c < kArmorParts; ++c) {
             const std::int16_t piece = set.pieces[static_cast<std::size_t>(kColumnParts[c])];
@@ -231,9 +382,11 @@ void SmithyTree::draw_armor(mhf::overlay::Painter &painter) {
             draw_rect_border(painter, x, y, kCellW, kRowH, here ? 1.0f : 0.6f,
                              here ? kMhArrowGreen : owned ? kMhBrassLight : kMhBrassDark, 0.9f);
             const LoadoutSprite &icon = part_icon(icons_, a.part);
+            // While searching, the pieces without the skill are faint.
+            const bool helps = armor_search_ == 0u || tree_points(a, armor_search_) > 0;
             if (icon.valid()) {
                 draw_tinted_icon(painter, x + 2.0f, y + 1.5f, kRowH - 3.0f, icon, known ? rarity_color(a.rarity) : kMhDimText,
-                                 known ? 1.0f : 0.45f);
+                                 known && helps ? 1.0f : 0.45f);
             }
             if (!known) painter.text(x + 13.0f, y + 9.5f, "?", 6.6f, kMhDimText, 0.9f);
             constexpr float kBadge = 7.0f;
@@ -254,7 +407,35 @@ void SmithyTree::draw_armor(mhf::overlay::Painter &painter) {
 }
 
 // The piece at the cursor: name, rarity, price, defense, slots, resistances and skill points.
-void SmithyTree::draw_armor_info(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory) {
+// The search list in the grid's place: every set, then the trees, with the skill +10 points turn on.
+void SmithyTree::draw_search(mhf::overlay::Painter &painter) {
+    painter.text(kTreeX + 4.0f, kTreeY + 9.0f, "Skill search", 7.4f, kMhHeaderYellow, 1.0f, true);
+    for (int r = search_scroll_; r < static_cast<int>(search_trees_.size()) && r < search_scroll_ + kVisibleRows; ++r) {
+        const std::uint8_t tree = search_trees_[static_cast<std::size_t>(r)];
+        const float y = kTreeY + kHeadH + static_cast<float>(r - search_scroll_) * kRowPitch;
+        const bool here = static_cast<std::size_t>(r) == search_cursor_;
+        if (here) draw_mh_select_bar(painter, kTreeX, y, kTreeW, kRowH);
+        if (tree == 0u) {
+            painter.text(kTreeX + 6.0f, y + 9.5f, "Every set (by rarity)", 6.8f, kMhWhite, 0.95f);
+            continue;
+        }
+        painter.text(kTreeX + 6.0f, y + 9.5f, tree_name(tree), 6.8f, tree == armor_search_ ? kMhOkText : kMhWhite, 0.95f);
+        const std::uint8_t skill = catalog_->skill(tree, 10);
+        if (skill != 0u) {
+            painter.text(kTreeX + kTreeW * 0.45f, y + 9.5f, fit_text(painter, skill_text(skill), 6.6f, kTreeW * 0.55f - 6.0f),
+                         6.6f, kMhDimText, 0.9f);
+        }
+    }
+    const int total = static_cast<int>(search_trees_.size());
+    if (total > kVisibleRows) {
+        const float area = kTreeH - kHeadH;
+        const float start = area * static_cast<float>(search_scroll_) / static_cast<float>(total);
+        const float size = std::max(6.0f, area * static_cast<float>(kVisibleRows) / static_cast<float>(total));
+        painter.rect(kTreeX + kTreeW + 0.5f, kTreeY + kHeadH + start, 1.5f, size, kMhBrassLight, 0.8f);
+    }
+}
+
+void SmithyTree::draw_armor_info(mhf::overlay::Painter &painter) {
     const float x = kInfoX + 8.0f, w = kInfoW - 16.0f;
     draw_mh_ribbon(painter, kInfoX + 6.0f, kInfoY + 6.0f, kInfoW - 12.0f, 16.0f);
     const std::int16_t at = armor_at();
@@ -302,55 +483,30 @@ void SmithyTree::draw_armor_info(mhf::overlay::Painter &painter, const psprecomp
         const float py = y + static_cast<float>(shown / 2) * 9.0f;
         const std::string pts = signed_text(s.points);
         const float pw = painter.measure(pts, 6.6f, true);
-        painter.text(px, py, fit_text(painter, skill_name(memory, s.tree), 6.6f, w * 0.5f - pw - 8.0f), 6.6f, kMhWhite, 0.95f);
+        painter.text(px, py, fit_text(painter, tree_name(s.tree), 6.6f, w * 0.5f - pw - 8.0f), 6.6f,
+                     s.tree == armor_search_ ? kMhOkText : kMhWhite, 0.95f);
         painter.text(px + w * 0.5f - pw - 6.0f, py, pts, 6.6f, s.points > 0 ? kMhOkText : kMhErrText, 1.0f, true);
         ++shown;
     }
 }
 
-// The set's skill points over its discovered pieces, the strongest first.
-void SmithyTree::draw_set_skills(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, float x, float y,
-                                 float w) {
+// The set's skill points over its discovered pieces: skills that are on first, named after the skill.
+void SmithyTree::draw_set_skills(mhf::overlay::Painter &painter, float x, float y, float w) {
     if (armor_rows_.empty()) return;
     const ArmorRow &row = armor_rows_[armor_row_];
-    const ArmorSet &set = armor_sets_[row.set];
-    std::vector<std::pair<std::uint8_t, int>> totals;
-    bool all_known = true;
-    for (std::size_t c = 0; c < kArmorParts; ++c) {
-        const std::int16_t piece = set.pieces[static_cast<std::size_t>(kColumnParts[c])];
-        if (piece == kNoNode) continue;
-        if (row.names[c].empty()) {
-            all_known = false;
-            continue;
-        }
-        for (const SkillPoints &s : catalog_->armor()[static_cast<std::size_t>(piece)].skills) {
-            if (s.tree == 0u) continue;
-            auto it = std::find_if(totals.begin(), totals.end(), [&](const auto &t) { return t.first == s.tree; });
-            if (it == totals.end()) totals.emplace_back(s.tree, s.points);
-            else it->second += s.points;
-        }
-    }
-    // Skills that are on come first, then the other trees by points.
-    const auto on = [&](const auto &t) { return catalog_->skill(t.first, t.second) != 0u; };
-    std::stable_sort(totals.begin(), totals.end(), [&](const auto &a, const auto &b) {
-        return on(a) != on(b) ? on(a) : a.second > b.second;
-    });
     y += 4.0f;
     painter.rect(x, y, w, 0.7f, kMhRuleGreen, 0.8f);
     y += 9.0f;
-    painter.text(x + 2.0f, y, all_known ? "Set skills" : "Set skills (so far)", 7.0f, kMhHeaderYellow, 1.0f, true);
-    constexpr std::size_t kLines = 8u;
-    for (std::size_t i = 0; i < totals.size() && i < kLines; ++i) {
+    painter.text(x + 2.0f, y, row.all_known ? "Set skills" : "Set skills (so far)", 7.0f, kMhHeaderYellow, 1.0f, true);
+    for (std::size_t i = 0; i < row.skills.size() && i < kSkillLines; ++i) {
         y += 9.0f;
-        const auto [tree, points] = totals[i];
-        const std::uint8_t skill = catalog_->skill(tree, points);
-        const std::string pts = signed_text(points);
+        const SetSkill &k = row.skills[i];
+        const std::string pts = signed_text(k.points);
         const float pw = painter.measure(pts, 6.6f);
-        const std::string name = skill != 0u ? game_text(memory, 0u, kFirstSkillText + skill).value_or(skill_name(memory, tree))
-                                             : skill_name(memory, tree);
-        const auto colour = skill == 0u ? kMhDimText : points > 0 ? kMhOkText : kMhErrText;
-        painter.text(x + 4.0f, y, fit_text(painter, name, 6.6f, w - pw - 12.0f), 6.6f, skill != 0u ? colour : kMhWhite,
-                     skill != 0u ? 1.0f : 0.7f);
+        const auto colour = k.skill == 0u ? kMhDimText : k.points > 0 ? kMhOkText : kMhErrText;
+        const std::string &name = k.skill != 0u ? skill_text(k.skill) : tree_name(k.tree);
+        painter.text(x + 4.0f, y, fit_text(painter, name, 6.6f, w - pw - 12.0f), 6.6f, k.skill != 0u ? colour : kMhWhite,
+                     k.skill != 0u ? 1.0f : 0.7f);
         painter.text(x + w - pw - 2.0f, y, pts, 6.6f, colour, 1.0f);
     }
 }

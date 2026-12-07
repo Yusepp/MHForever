@@ -629,13 +629,14 @@ void on_smithy_list_update(Runtime &rt, Context &ctx, std::uint32_t setup, Smith
 // The weapon tree's extra forge row (SmithyTree::place_extra_row), filled in by the game's own functions as its list
 // builder does: price, name, and whether it can be forged now (every material, the zenny and room in the box).
 void serve_smithy_extra_row(Runtime &rt, Context &ctx) {
-    if constexpr (region::mh_smithy_forge_price && region::mh_equipment_name && region::mh_recipe_status &&
-                  region::mh_box_free_slot && region::mh_equipment_sys && region::mh_game_sys) {
-        const auto [want, row] = g_smithy_tree.take_extra_row();
-        if (want == mhf::mhfu::SmithyTree::ExtraRowWant::kNothing) return;
+    if constexpr (region::mh_smithy_forge_price && region::mh_smithy_armor_list_build && region::mh_equipment_name &&
+                  region::mh_recipe_status && region::mh_box_free_slot && region::mh_equipment_sys &&
+                  region::mh_game_sys) {
+        using Want = mhf::mhfu::SmithyTree::ExtraRowWant;
+        const auto [want, row, spot] = g_smithy_tree.take_extra_row();
+        if (want == Want::kNothing) return;
         psprecomp::GuestMemory &memory = rt.memory();
         const std::uint32_t list = ctx.gpr[4];
-        if (want == mhf::mhfu::SmithyTree::ExtraRowWant::kDrop) return g_smithy_tree.drop_extra_row(memory, list);
         const auto call = [&](std::uint32_t function, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
                               std::uint32_t a3) {
             Context c = ctx;
@@ -646,6 +647,20 @@ void serve_smithy_extra_row(Runtime &rt, Context &ctx) {
             rt.call(c, function);
             return c.gpr[2];
         };
+        // The armor list shows one part at a time: the game's builder fills it again for another part.
+        const auto aim = [&](std::uint8_t type, std::uint8_t cls) {
+            if (g_smithy_tree.aim_armor_list(memory, list, type, cls)) call(*region::mh_smithy_armor_list_build, list, 0u, 0u, 0u);
+        };
+        if (want == Want::kDrop) return g_smithy_tree.drop_extra_row(memory, list);
+        if (want == Want::kRestore) {
+            g_smithy_tree.drop_extra_row(memory, list);
+            aim(spot.type, spot.cls);
+            return g_smithy_tree.put_list_spot(memory, list, spot.page, spot.cursor);
+        }
+        if (row.type < mhf::mhfu::kArmorParts) {
+            aim(row.type, 0u);
+            if (g_smithy_tree.focus_list_row(memory, list, row.type, row.id)) return;
+        }
         constexpr std::uint32_t kZenny = 0x696F0u; // GameSys: u32, the hunter's zenny
         const std::uint32_t equipment = memory.load32(*region::mh_equipment_sys);
         const std::uint32_t game_sys = memory.load32(*region::mh_game_sys);

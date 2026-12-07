@@ -178,6 +178,7 @@ public:
     // Tests build catalogs by hand.
     // The skill a tree's points turn on (an index into the skill names), or 0 when none does.
     [[nodiscard]] std::uint8_t skill(std::uint8_t tree, int points) const noexcept;
+    [[nodiscard]] std::size_t skill_trees() const noexcept { return skills_.size(); }
 
     explicit SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor = {},
                            std::vector<SkillTiers> skills = {}) noexcept

@@ -61,11 +61,33 @@ public:
         std::uint32_t name{0};  // guest address of the name text
         std::uint16_t state{0}; // 0 can be forged, 1 not (materials, zenny or a full box)
     };
-    enum class ExtraRowWant : std::uint8_t { kNothing, kPlace, kDrop };
-    [[nodiscard]] std::pair<ExtraRowWant, ExtraRow> take_extra_row() noexcept;
+    // Where the armor list was when the tree opened: its part (as an armor type), class filter, page and cursor.
+    struct ListSpot {
+        std::uint8_t type{0};
+        std::uint8_t cls{0};
+        std::uint16_t page{0};
+        std::uint16_t cursor{0};
+    };
+    // kRestore: drop the extra row and put the armor list back on `spot`.
+    enum class ExtraRowWant : std::uint8_t { kNothing, kPlace, kDrop, kRestore };
+    struct ExtraRowRequest {
+        ExtraRowWant want{ExtraRowWant::kNothing};
+        ExtraRow row;
+        ListSpot spot;
+    };
+    [[nodiscard]] ExtraRowRequest take_extra_row() noexcept;
     void place_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list, const ExtraRow &row,
                          const ExtraRowFields &fields) noexcept;
     void drop_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list) noexcept;
+    // The create armor list holds one part and class filter at a time. Points it at the part of armor `type` and class
+    // filter `cls` (0 every class), and true when that changed it: the caller then runs the game's list builder.
+    [[nodiscard]] bool aim_armor_list(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t type,
+                                      std::uint8_t cls) noexcept;
+    // Highlights the list's row for the equipment, true when the list has one.
+    bool focus_list_row(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t type, std::uint16_t id) noexcept;
+    // Highlights row page * 8 + cursor, or the first row when the list is shorter now.
+    void put_list_spot(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint16_t page,
+                       std::uint16_t cursor) noexcept;
 
     // Frontend thread.
     void poll(psprecomp::GuestMemory &memory, const mhf::psp::ControllerState &input, std::uint64_t now_us,
@@ -147,10 +169,18 @@ private:
     void draw_help(mhf::overlay::Painter &painter, float y);
 
     // The armor screen (smithy_armor.cpp).
+    struct SetSkill {
+        std::uint8_t tree{0};
+        int points{0};
+        std::uint8_t skill{0}; // what the points turn on, 0 nothing
+    };
     struct ArmorRow {
         std::size_t set{0}; // in armor_sets_
         std::string label;  // the set's name, "????" while no piece is discovered
         std::array<std::string, kArmorParts> names; // per column, empty while undiscovered or missing
+        std::vector<SetSkill> skills; // over the discovered pieces: skills that are on first, then by points
+        bool all_known{true};
+        int searched{0}; // the searched tree's points
     };
     [[nodiscard]] bool armor_known(std::int16_t piece) const noexcept;
     [[nodiscard]] std::int16_t armor_at() const noexcept; // the piece at the cursor, kNoNode on a set without it
@@ -161,11 +191,19 @@ private:
     void step_armor_rarity(const psprecomp::GuestMemory &memory, int step);
     void move_armor(std::uint32_t buttons);
     [[nodiscard]] std::string armor_name(const psprecomp::GuestMemory &memory, std::int16_t piece) const;
-    [[nodiscard]] std::string skill_name(const psprecomp::GuestMemory &memory, std::uint8_t tree) const;
+    [[nodiscard]] const std::string &tree_name(std::uint8_t tree) const;
+    [[nodiscard]] const std::string &skill_text(std::uint8_t skill) const;
+    void read_skill_names(const psprecomp::GuestMemory &memory);
+    [[nodiscard]] static int tree_points(const ArmorPiece &piece, std::uint8_t tree) noexcept;
+    void set_skills(ArmorRow &row) const;
+    // Triangle: the skill search list, of the trees on discovered pieces for this class.
+    void open_search();
+    void poll_search(const psprecomp::GuestMemory &memory, std::uint32_t pressed, std::uint32_t moved);
+    void step_search(const psprecomp::GuestMemory &memory, int step);
     void draw_armor(mhf::overlay::Painter &painter);
-    void draw_armor_info(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory);
-    void draw_set_skills(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, float x, float y,
-                         float w);
+    void draw_search(mhf::overlay::Painter &painter);
+    void draw_armor_info(mhf::overlay::Painter &painter);
+    void draw_set_skills(mhf::overlay::Painter &painter, float x, float y, float w);
 
     SmithySymbols symbols_;
     std::optional<std::uint32_t> resource_manager_;
@@ -198,8 +236,9 @@ private:
     std::atomic<bool> model_zoom_{false};
     std::atomic<bool> model_reset_{false};
 
-    // The extra row the tree wants: kExtraNone, kExtraDrop, or kExtraPlace | type << 32 | id << 16 | recipe.
-    static constexpr std::uint64_t kExtraNone = 0u, kExtraDrop = 1u, kExtraPlace = 1ull << 48;
+    // The extra row the tree wants: kExtraNone, kExtraDrop, kExtraPlace | type << 32 | id << 16 | recipe, or
+    // kExtraRestore | cursor << 32 | page << 16 | class << 8 | armor type.
+    static constexpr std::uint64_t kExtraNone = 0u, kExtraDrop = 1u, kExtraPlace = 1ull << 48, kExtraRestore = 1ull << 49;
     std::atomic<std::uint64_t> extra_want_{kExtraNone};
     // Game thread only: the list holding the extra row and its index.
     std::uint32_t extra_list_{0}, extra_index_{0};
@@ -232,6 +271,7 @@ private:
 
     // Where the game's list was when the tree opened: put back on closing.
     std::uint16_t list_page_{0}, list_cursor_{0};
+    std::uint8_t list_part_{0}, list_class_{0}; // the armor list's part (an armor type) and class filter
     bool model_shown_{false}; // the list's highlighted row is the weapon at the cursor, so the game draws it
     std::uint32_t previewed_{0}; // preview_key() of what the list shows
 
@@ -248,9 +288,17 @@ private:
     std::uint8_t armor_rarity_{0};
     bool armor_gunner_{false};
     std::vector<ArmorSet> armor_sets_; // made from the names once, the first time the screen opens
+    std::vector<std::string> armor_names_;              // by piece, read with the sets
+    std::vector<std::string> tree_names_, skill_names_; // by tree and skill id, read with the sets
     std::vector<ArmorRow> armor_rows_;
     std::size_t armor_row_{0}, armor_col_{0};
     int armor_scroll_{0};
+    // The skill search: a tree to search for (0 none: the rarity tabs), and its list while it is up.
+    std::uint8_t armor_search_{0};
+    bool search_open_{false};
+    std::vector<std::uint8_t> search_trees_; // 0 (every set), then the trees by name
+    std::size_t search_cursor_{0};
+    int search_scroll_{0};
 
     std::string toast_;
     std::uint64_t toast_until_us_{0};

@@ -32,6 +32,14 @@ constexpr std::uint32_t kListGoods = 36u;    // u8: 0 weapons, 1 armor (kGoodsAr
 constexpr std::uint32_t kListAction = 37u;   // u8: 0 create, 1 improve
 constexpr std::uint32_t kListOwnRows = 108u; // the forge lists' rows are kept here, and kListRows points to them
 constexpr std::uint8_t kGoodsArmor = 1u;
+// The create armor list: one part and class at a time, as its builder (mh_smithy_armor_list_build) reads them.
+constexpr std::uint32_t kListPart = 38u;    // u8: head, chest, arms, waist, legs (armor types 1-4, 0)
+constexpr std::uint32_t kListClass = 48u;   // u8: 0 every class, 1 blademaster, 2 gunner
+constexpr std::uint32_t kListTop = 58u;     // s16: reset with the page when the game rebuilds the list
+constexpr std::uint32_t kListRebuilt = 80u; // u8: 1 keeps the builder from repeating its box-full message
+constexpr std::uint32_t kHunterGender = 1248u; // u8 in the list's owner (List +0): 0 male, 1 female
+std::uint8_t part_of_type(std::uint8_t type) { return static_cast<std::uint8_t>((type + kArmorParts - 1u) % kArmorParts); }
+std::uint8_t type_of_part(std::uint8_t part) { return static_cast<std::uint8_t>((part + 1u) % kArmorParts); }
 constexpr std::uint32_t kRowSize = 16u, kRowsPerPage = 8u, kMaxRows = 2000u, kPagedMode = 4u;
 
 // The smithy Model* (lobby_task.ovl). Its update adds kModelSpin to the turn every frame and moves it by the game's
@@ -138,13 +146,21 @@ void SmithyTree::drive_model(psprecomp::GuestMemory &memory, std::uint32_t model
     }
 }
 
-std::pair<SmithyTree::ExtraRowWant, SmithyTree::ExtraRow> SmithyTree::take_extra_row() noexcept {
+SmithyTree::ExtraRowRequest SmithyTree::take_extra_row() noexcept {
     const std::uint64_t want = extra_want_.exchange(kExtraNone, std::memory_order_acquire);
-    if (want == kExtraDrop) return {ExtraRowWant::kDrop, {}};
-    if ((want & kExtraPlace) == 0u) return {ExtraRowWant::kNothing, {}};
-    return {ExtraRowWant::kPlace,
-            {static_cast<std::uint8_t>(want >> 32u), static_cast<std::uint16_t>(want >> 16u),
-             static_cast<std::uint16_t>(want)}};
+    ExtraRowRequest r;
+    if (want == kExtraDrop) {
+        r.want = ExtraRowWant::kDrop;
+    } else if ((want & kExtraRestore) != 0u) {
+        r.want = ExtraRowWant::kRestore;
+        r.spot = {static_cast<std::uint8_t>(want), static_cast<std::uint8_t>(want >> 8u),
+                  static_cast<std::uint16_t>(want >> 16u), static_cast<std::uint16_t>(want >> 32u)};
+    } else if ((want & kExtraPlace) != 0u) {
+        r.want = ExtraRowWant::kPlace;
+        r.row = {static_cast<std::uint8_t>(want >> 32u), static_cast<std::uint16_t>(want >> 16u),
+                 static_cast<std::uint16_t>(want)};
+    }
+    return r;
 }
 
 namespace {
@@ -185,6 +201,45 @@ void SmithyTree::place_extra_row(psprecomp::GuestMemory &memory, std::uint32_t l
     memory.store16(list + kListCursor, static_cast<std::uint16_t>(index % kRowsPerPage));
     extra_list_ = list;
     extra_index_ = index;
+}
+
+bool SmithyTree::aim_armor_list(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t type,
+                                std::uint8_t cls) noexcept {
+    if (type >= kArmorParts || !forge_rows(memory, list) || memory.load8(list + kListGoods) != kGoodsArmor) return false;
+    const std::uint8_t part = part_of_type(type);
+    if (memory.load8(list + kListPart) == part && memory.load8(list + kListClass) == cls) return false;
+    // What the game's own class switch writes before it rebuilds the list.
+    memory.store8(list + kListPart, part);
+    memory.store8(list + kListClass, cls);
+    memory.store16(list + kListPage, 0u);
+    memory.store16(list + kListTop, 0u);
+    memory.store16(list + kListCursor, 0u);
+    memory.store32(list + kListSelected, 0u);
+    memory.store8(list + kListRebuilt, 1u);
+    extra_list_ = 0u; // the builder writes its rows over the extra one
+    return true;
+}
+
+bool SmithyTree::focus_list_row(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t type,
+                                std::uint16_t id) noexcept {
+    const std::uint32_t rows = memory.load32(list + kListRows), count = memory.load32(list + kListCount);
+    if (count > kMaxRows || !memory.contains(rows, count * kRowSize)) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t row = rows + i * kRowSize;
+        if (memory.load8(row + 10u) != type || memory.load16(row + 12u) != id) continue;
+        memory.store16(list + kListPage, static_cast<std::uint16_t>(i / kRowsPerPage));
+        memory.store16(list + kListCursor, static_cast<std::uint16_t>(i % kRowsPerPage));
+        return true;
+    }
+    return false;
+}
+
+void SmithyTree::put_list_spot(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint16_t page,
+                               std::uint16_t cursor) noexcept {
+    if (!memory.contains(list, kListSize)) return;
+    const bool fits = std::uint32_t{page} * kRowsPerPage + cursor < memory.load32(list + kListCount);
+    memory.store16(list + kListPage, fits ? page : 0u);
+    memory.store16(list + kListCursor, fits ? cursor : 0u);
 }
 
 void SmithyTree::drop_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list) noexcept {
@@ -409,6 +464,7 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
         else if ((pressed & (kCross | kSelect)) != 0u) view_ = View::kTree;
         return;
     }
+    if (search_open_) return poll_search(memory, pressed, repeat ? buttons : pressed);
     if ((pressed & kCircle) != 0u) return jump(memory, now_us);
     if (view_ == View::kModel) {
         if ((pressed & (kStart | kCross)) != 0u) {
@@ -430,7 +486,11 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
         model_control_.store(true, std::memory_order_relaxed);
     } else if (armor_) {
         if ((pressed & (kLTrigger | kRTrigger)) != 0u) {
-            step_armor_rarity(memory, (pressed & kLTrigger) != 0u ? -1 : 1);
+            const int step = (pressed & kLTrigger) != 0u ? -1 : 1;
+            if (armor_search_ != 0u) step_search(memory, step);
+            else step_armor_rarity(memory, step);
+        } else if ((pressed & kTriangle) != 0u) {
+            open_search();
         } else if ((pressed & kSquare) != 0u) {
             armor_gunner_ = !armor_gunner_;
             show_armor(memory, armor_at());
@@ -528,13 +588,27 @@ bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
         memory.store16(list + kListPage, 0u);
         memory.store16(list + kListCursor, 0u);
     }
-    list_page_ = memory.load16(list + kListPage);
-    list_cursor_ = memory.load16(list + kListCursor);
+    // The armor list keeps its part, class and spot from before a buy (the tree moves it between parts meanwhile).
+    if (!armor || !back) {
+        list_page_ = memory.load16(list + kListPage);
+        list_cursor_ = memory.load16(list + kListCursor);
+    }
+    if (armor && !back) {
+        list_part_ = type_of_part(memory.load8(list + kListPart) % kArmorParts);
+        list_class_ = memory.load8(list + kListClass);
+    }
+    // The hunter's gender, as the armor list filters it.
+    const std::uint32_t owner = memory.load32(list);
+    if (memory.contains(owner + kHunterGender, 1u) && memory.load8(owner + kHunterGender) <= 1u) {
+        progress_.gender = memory.load8(owner + kHunterGender) == 0u ? kArmorMale : kArmorFemale;
+    }
     armor_ = armor;
     if (armor && armor_sets_.empty()) {
         std::vector<std::string> names(catalog_->armor().size());
         for (std::size_t i = 0; i < names.size(); ++i) names[i] = armor_name(memory, static_cast<std::int16_t>(i));
         armor_sets_ = group_armor_sets(catalog_->armor(), names);
+        armor_names_ = std::move(names);
+        read_skill_names(memory);
     }
     if (armor) {
         const std::int16_t at = row ? SmithyCatalog::armor_index(row->type, row->id) : kNoNode;
@@ -570,7 +644,11 @@ bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
 // The list goes back to where it was when the tree opened, without the extra row.
 void SmithyTree::close(psprecomp::GuestMemory &memory) {
     const std::uint32_t list = list_.load(std::memory_order_relaxed);
-    extra_want_.store(kExtraDrop, std::memory_order_release);
+    extra_want_.store(armor_ ? kExtraRestore | std::uint64_t{list_cursor_} << 32u | std::uint64_t{list_page_} << 16u |
+                                   std::uint64_t{list_class_} << 8u | list_part_
+                             : kExtraDrop,
+                      std::memory_order_release);
+    search_open_ = false;
     if (memory.contains(list, kListSize)) {
         memory.store16(list + kListPage, list_page_);
         memory.store16(list + kListCursor, list_cursor_);
@@ -809,12 +887,15 @@ std::uint64_t SmithyTree::ui_key(std::uint64_t now_us) const noexcept {
     const bool toasting = now_us < toast_until_us_;
     const auto bit = [](bool b, unsigned at) { return static_cast<std::uint64_t>(b) << at; };
     // The armor screen packs its tab, cursor and scroll where the tree keeps its own.
+    // With the skill search: the searched tree and the search list's cursor and scroll while it is up.
     const std::uint64_t tab = armor_ ? armor_rarity_ : class_;
-    const std::uint64_t cursor = armor_ ? armor_row_ * kArmorParts + armor_col_ : cursor_;
-    const std::uint64_t col = armor_ ? (armor_gunner_ ? 1u : 0u) : static_cast<std::uint64_t>(scroll_col_);
-    const std::uint64_t row = static_cast<std::uint64_t>(armor_ ? armor_scroll_ : scroll_row_);
+    const std::uint64_t cursor = !armor_ ? cursor_ : search_open_ ? search_cursor_ : armor_row_ * kArmorParts + armor_col_;
+    const std::uint64_t col = armor_ ? (armor_search_ & 0x7Fu) | (armor_gunner_ ? 0x80u : 0u)
+                                     : static_cast<std::uint64_t>(scroll_col_);
+    const std::uint64_t row = static_cast<std::uint64_t>(!armor_ ? scroll_row_ : search_open_ ? search_scroll_ : armor_scroll_);
+    const std::uint64_t zoom = armor_ ? (search_open_ ? 1u : 0u) : static_cast<std::uint64_t>(zoom_ & 3);
     return bit(open_, 63u) | bit(toasting, 62u) | bit(view_ == View::kModel, 61u) | bit(model_shown_, 60u) |
-           bit(model_zoom_.load(std::memory_order_relaxed), 59u) | (static_cast<std::uint64_t>(zoom_ & 3) << 56u) |
+           bit(model_zoom_.load(std::memory_order_relaxed), 59u) | (zoom << 56u) |
            ((tab & 0xFu) << 48u) | ((cursor & 0xFFFFu) << 32u) | ((col & 0xFFu) << 24u) | ((row & 0xFFFFu) << 8u) |
            bit(menu_up_, 7u) | bit(view_ == View::kConfirm, 6u) | bit(buying_, 5u) | bit(armor_, 4u) | hold_steps(now_us);
 }
@@ -844,7 +925,7 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
     draw_ps_button(painter, kRightX + 213.0f, kRightY + 8.5f, 14.0f, 10.0f, "R", kMhWhite, false);
     if (armor_) {
         draw_armor(painter);
-        draw_armor_info(painter, memory);
+        draw_armor_info(painter);
     } else {
         if (icons_.weapon_classes[class_].valid()) {
             draw_tinted_icon(painter, kRightX + 10.0f, kRightY + 6.5f, 15.0f, icons_.weapon_classes[class_], kMhWhite);
@@ -863,7 +944,7 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
             forge_only.forge = catalog_->armor()[static_cast<std::size_t>(at)].forge;
             draw_materials(painter, memory, forge_only, kTreeX, kMatY, 108.0f);
         }
-        draw_set_skills(painter, memory, kTreeX + 114.0f, kMatY, 110.0f);
+        draw_set_skills(painter, kTreeX + 114.0f, kMatY, 110.0f);
     } else if (!cells_.empty() && !names_[cursor_].empty()) {
         const WeaponNode &n = node(cells_[cursor_].node);
         WeaponNode forge_only = n, upgrade_only = n;
@@ -925,8 +1006,14 @@ void SmithyTree::draw_help(mhf::overlay::Painter &painter, float y) {
         hint("△", 10.0f, kBtnTriangle, true, "Zoom");
         hint("□", 10.0f, kBtnSquare, true, "Reset");
         hint("START", 24.0f, kMhWhite, false, "Done");
+    } else if (armor_ && search_open_) {
+        hint("O", 10.0f, kBtnCircle, true, "Search");
+        hint("L/R", 18.0f, kMhWhite, false, "Page");
+        hint("X", 10.0f, kBtnCross, true, "Cancel");
+        return;
     } else if (armor_) {
-        hint("L/R", 18.0f, kMhWhite, false, "Rarity");
+        hint("L/R", 18.0f, kMhWhite, false, armor_search_ != 0u ? "Skill" : "Rarity");
+        hint("△", 10.0f, kBtnTriangle, true, "Skill search");
         hint("□", 10.0f, kBtnSquare, true, armor_gunner_ ? "Blademaster" : "Gunner");
         hint("R-Stick", 28.0f, kMhWhite, false, "Turn");
         hint("START", 24.0f, kMhWhite, false, "Move model");
