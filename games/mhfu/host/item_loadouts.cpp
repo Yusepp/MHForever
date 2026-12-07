@@ -1833,9 +1833,11 @@ void ItemLoadouts::render_radial_wheel(mhf::overlay::Painter &painter, const psp
     }
     // Under it, the chosen slot's name, or the set's.
     const bool named = chosen && !radial_sets_[set][*chosen].empty();
-    const std::string name = named ? radial_slot_name(memory, text_res, radial_sets_[set][*chosen])
-                                   : std::string{kRadialSetNames[set]} + "  (R3)";
-    const std::string shown = fit_text(painter, name, 7.6f, 150.0f);
+    const std::string name = named                                    ? radial_slot_name(memory, text_res, radial_sets_[set][*chosen])
+                             : filled_slots(radial_sets_[set]) == 0u ? std::string{kRadialSetNames[set]} +
+                                                                           ": empty, fill it on the Loadouts Radial tab"
+                                                                     : std::string{kRadialSetNames[set]} + "  (R3)";
+    const std::string shown = fit_text(painter, name, 7.6f, named ? 150.0f : 260.0f);
     const float nw = painter.font_ok() ? painter.measure(shown, 7.6f, named) : 60.0f;
     draw_plate(painter, kCx, plate_y, nw + 16.0f, 14.0f, open);
     painter.text(kCx - nw * 0.5f, plate_y + 10.0f, shown, 7.6f, named ? kMhHeaderYellow : kMhDimText, open, named);

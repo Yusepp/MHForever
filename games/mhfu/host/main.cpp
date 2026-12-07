@@ -2230,8 +2230,8 @@ int main(int argc, char **argv) {
                         using namespace mhf::psp::buttons;
                         const auto &sets = g_item_loadouts.radial_sets();
                         mhf::mhfu::RadialWheel::Input wheel_in;
-                        wheel_in.allowed = g_radial_menu.load(std::memory_order_relaxed) && g_gathering.radial_ready(now) &&
-                                           std::ranges::any_of(sets, [](const auto &s) { return mhf::mhfu::filled_slots(s) != 0u; });
+                        // Empty sets open too, so the menu shows where to fill them instead of doing nothing.
+                        wheel_in.allowed = g_radial_menu.load(std::memory_order_relaxed) && g_gathering.radial_ready(now);
                         wheel_in.l_held = (pad.buttons & kLTrigger) != 0u;
                         wheel_in.face_pressed = (pad.buttons & ~radial_held & (kSquare | kCircle | kTriangle | kCross)) != 0u;
                         wheel_in.r3_pressed = pad.right_stick_click && !radial_r3;
