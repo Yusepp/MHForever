@@ -15,7 +15,8 @@ constexpr std::uint32_t kBladeWeapons = 0x09100000u, kGunWeapons = 0x09110000u, 
                         kGameSysPtr = 0x09160000u, kGameSys = 0x09200000u, kMultipliers = 0x09170000u,
                         kSharpGroups = 0x09180000u, kSharpRows = 0x09190000u;
 constexpr mhf::mhfu::SmithySymbols kSymbols{kGameSysPtr,   kForge,     kBladeUpgrades, kGunUpgrades, kBladeWeapons,
-                                            kGunWeapons,   kClasses,   kMultipliers,   kSharpGroups, kSharpRows};
+                                            kGunWeapons,   kClasses,   kMultipliers,   kSharpGroups, kSharpRows,
+                                            std::nullopt};
 constexpr std::uint8_t kClassA = 3u, kClassB = 4u;
 constexpr std::uint16_t kModelA = 10u, kModelB = 11u;
 constexpr std::uint16_t kOre = 100u, kBone = 101u, kKeyScale = 102u;
@@ -159,6 +160,68 @@ void test_progress_and_spoilers() {
     MHF_CHECK(!SmithyCatalog::materials_in_hand(w[3].upgrade, *p));
 }
 
+// Armor tables sit behind five pointers just before the weapon model classes.
+constexpr std::uint32_t kArmorForge = 0x091A0000u, kArmorTables = 0x091B0000u, kArmorTableSize = 0x5000u;
+
+void armor(psprecomp::GuestMemory &mem, mhf::mhfu::ArmorPart part, std::uint16_t id, std::uint8_t flags,
+           std::uint8_t rarity, std::uint16_t set) {
+    const std::uint32_t at = kArmorTables + static_cast<std::uint32_t>(part) * kArmorTableSize + id * 40u;
+    mem.store8(at + 4u, flags);
+    mem.store8(at + 5u, rarity);
+    mem.store32(at + 8u, 300u);
+    mem.store8(at + 12u, 20u);
+    mem.store8(at + 13u, static_cast<std::uint8_t>(-2)); // fire
+    mem.store8(at + 19u, 1u);
+    mem.store16(at + 28u, set);
+    mem.store8(at + 30u, 9u); // skill tree 9, +3
+    mem.store8(at + 31u, 3u);
+}
+
+void test_reads_armor_sets() {
+    using mhf::mhfu::ArmorPart;
+    psprecomp::GuestMemory mem;
+    (void)sample_catalog(mem);
+    for (std::uint32_t k = 0; k < mhf::mhfu::kArmorParts; ++k) {
+        mem.store32(kClasses - 20u + k * 4u, kArmorTables + k * kArmorTableSize);
+    }
+    constexpr std::uint8_t kAll = 15u, kMaleBlade = 5u;
+    armor(mem, ArmorPart::kHead, 1, kAll, 2u, 7u);
+    armor(mem, ArmorPart::kChest, 3, kMaleBlade, 4u, 7u);
+    armor(mem, ArmorPart::kLegs, 2, kAll, 0u, 8u);
+    mem.store8(kArmorForge, 1u); // head 1
+    mem.store8(kArmorForge + 1u, 1u);
+    mem.store16(kArmorForge + 2u, 1u);
+    mem.store16(kArmorForge + 4u, kOre);
+    mem.store16(kArmorForge + 6u, 3u);
+    mem.store8(kArmorForge + 26u, 0xFFu);
+    mhf::mhfu::SmithySymbols symbols = kSymbols;
+    symbols.armor_forge_recipes = kArmorForge;
+    const auto catalog = SmithyCatalog::read(mem, symbols);
+    MHF_CHECK(catalog.has_value());
+    if (!catalog) return;
+
+    const std::int16_t head = SmithyCatalog::armor_index(1u, 1u), chest = SmithyCatalog::armor_index(2u, 3u);
+    MHF_CHECK(head == 421 && chest == 420 + 436 + 3);
+    MHF_CHECK(SmithyCatalog::armor_index(5u, 1u) == mhf::mhfu::kNoNode);
+    MHF_CHECK(SmithyCatalog::armor_index(4u, 409u) == mhf::mhfu::kNoNode);
+    const auto &h = catalog->armor()[static_cast<std::size_t>(head)];
+    MHF_CHECK(h.defense == 20u && h.resist[0] == -2 && h.slots == 1u && h.skills[0].tree == 9u && h.skills[0].points == 3);
+    MHF_CHECK(h.forge.exists && h.forge.materials[0].item == kOre && h.forge.show == 1u);
+
+    const auto &sets = catalog->armor_sets();
+    MHF_CHECK(sets.size() == 2u); // the legs set (key 8) comes first in table order
+    if (sets.size() != 2u) return;
+    MHF_CHECK(sets[1].pieces[1] == head && sets[1].pieces[2] == chest && sets[1].pieces[0] == mhf::mhfu::kNoNode);
+    MHF_CHECK(sets[1].rarity == 4u && sets[1].flags == kMaleBlade);
+
+    // Owning the male-only chest tells the gender.
+    mem.store32(kGameSysPtr, kGameSys);
+    mem.store8(kGameSys + 0x548u + 1u, 2u);
+    mem.store16(kGameSys + 0x548u + 2u, 3u);
+    const auto p = mhf::mhfu::read_hunter_progress(mem, symbols, *catalog);
+    MHF_CHECK(p.has_value() && p->owns_armor(chest) && !p->owns_armor(head) && p->gender == mhf::mhfu::kArmorMale);
+}
+
 void test_missing_symbols() {
     psprecomp::GuestMemory mem;
     MHF_CHECK(!SmithyCatalog::read(mem, {}).has_value());
@@ -170,6 +233,7 @@ int main() {
     test_reads_lines_and_branches();
     test_reads_stats();
     test_progress_and_spoilers();
+    test_reads_armor_sets();
     test_missing_symbols();
     return mhf::test::finish("mhfu_smithy_catalog");
 }

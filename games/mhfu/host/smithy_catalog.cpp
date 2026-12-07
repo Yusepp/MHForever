@@ -18,6 +18,10 @@ constexpr std::uint32_t kUpgradeChildren = 16u; // 5 x u16 weapon ids, 0 = none
 constexpr std::size_t kMaxChildren = 5u;
 constexpr std::uint32_t kMaxForgeRecords = 4096u;
 constexpr std::uint8_t kForgeEnd = 0xFFu;
+// Armor: five table pointers (ArmorPart order) sit just before the weapon model classes; 40-byte records.
+constexpr std::uint32_t kArmorTablesBefore = 20u, kArmorStride = 40u;
+constexpr std::uint32_t kArmorFlags = 4u, kArmorRarity = 5u, kArmorPrice = 8u, kArmorDefense = 12u,
+                        kArmorResist = 13u, kArmorSlots = 19u, kArmorSet = 28u, kArmorSkills = 30u;
 
 // GameSys offsets (the save's layout; the same in the four releases).
 constexpr std::uint32_t kEquipped = 0x4C0u;      // 6 x 12-byte pieces, the weapon first
@@ -27,6 +31,7 @@ constexpr std::uint32_t kPouch = 0x6AEA6u;       // 24 x {id u16, count u16}
 constexpr std::uint32_t kAcquired = 0x6AC54u;    // u32 bitfield per item id
 constexpr std::uint32_t kProgress = 0x4B8u;      // u16 hunter progress; G rank from 14
 constexpr std::uint16_t kGRankProgress = 14u;
+constexpr std::uint32_t kEquippedPieces = 6u;
 constexpr std::uint32_t kPieceSize = 12u, kEquipBoxSlots = 1000u, kItemBoxSlots = 1000u, kPouchSlots = 24u;
 constexpr std::uint32_t kAcquiredWords = (kItemIds + 31u) / 32u;
 
@@ -115,15 +120,68 @@ ForgeRecipe read_forge_record(const psprecomp::GuestMemory &memory, std::uint32_
     return r;
 }
 
-void read_forge(const psprecomp::GuestMemory &memory, std::uint32_t table, std::vector<WeaponNode> &nodes) {
+// Fills each item's recipe from a forge table; find(type, id) gives the item's recipe or nullptr.
+template <typename Find> void read_forge(const psprecomp::GuestMemory &memory, std::uint32_t table, Find find) {
     for (std::uint32_t i = 0; i < kMaxForgeRecords; ++i) {
         const std::uint32_t at = table + i * kForgeStride;
         if (!memory.contains(at, kForgeStride) || memory.load8(at) == kForgeEnd) return;
-        const std::int16_t index = SmithyCatalog::node_index(memory.load8(at), memory.load16(at + 2u));
-        if (index == kNoNode) continue;
-        ForgeRecipe &forge = nodes[static_cast<std::size_t>(index)].forge;
-        if (!forge.exists) forge = read_forge_record(memory, at, i); // the first record is the one the list uses
+        ForgeRecipe *forge = find(memory.load8(at), memory.load16(at + 2u));
+        if (forge != nullptr && !forge->exists) *forge = read_forge_record(memory, at, i); // the first record wins, as in the list
     }
+}
+
+// Every armor record, in ArmorPart order; empty when a table is out of reach.
+std::vector<ArmorPiece> read_armor(const psprecomp::GuestMemory &memory, std::uint32_t model_classes) {
+    std::vector<ArmorPiece> armor;
+    if (model_classes < kArmorTablesBefore || !memory.contains(model_classes - kArmorTablesBefore, 20u)) return armor;
+    for (std::size_t part = 0; part < kArmorParts; ++part) {
+        const std::uint32_t table = memory.load32(model_classes - kArmorTablesBefore + static_cast<std::uint32_t>(part) * 4u);
+        if (!memory.contains(table, kArmorPieces[part] * kArmorStride)) return {};
+        for (std::uint16_t id = 0; id < kArmorPieces[part]; ++id) {
+            const std::uint32_t at = table + id * kArmorStride;
+            ArmorPiece p;
+            p.part = static_cast<ArmorPart>(part);
+            p.id = id;
+            p.flags = memory.load8(at + kArmorFlags);
+            p.rarity = memory.load8(at + kArmorRarity);
+            p.price = memory.load32(at + kArmorPrice);
+            p.defense = memory.load8(at + kArmorDefense);
+            for (std::uint32_t k = 0; k < p.resist.size(); ++k) {
+                p.resist[k] = static_cast<std::int8_t>(memory.load8(at + kArmorResist + k));
+            }
+            p.slots = memory.load8(at + kArmorSlots);
+            p.set = memory.load16(at + kArmorSet);
+            for (std::uint32_t k = 0; k < p.skills.size(); ++k) {
+                p.skills[k] = {memory.load8(at + kArmorSkills + k * 2u),
+                               static_cast<std::int8_t>(memory.load8(at + kArmorSkills + k * 2u + 1u))};
+            }
+            armor.push_back(p);
+        }
+    }
+    return armor;
+}
+
+// Pieces sharing a set key make one set; id 0 of each part is "nothing".
+std::vector<ArmorSet> group_sets(const std::vector<ArmorPiece> &armor) {
+    std::vector<ArmorSet> sets;
+    std::vector<std::int16_t> by_key(0x10000u, kNoNode);
+    for (std::size_t i = 0; i < armor.size(); ++i) {
+        const ArmorPiece &p = armor[i];
+        if (p.id == 0u || p.set == 0u) continue; // no piece of the game has set key 0
+        std::int16_t &slot = by_key[p.set];
+        if (slot == kNoNode) {
+            slot = static_cast<std::int16_t>(sets.size());
+            sets.push_back({});
+            sets.back().flags = 0xFFu;
+        }
+        ArmorSet &set = sets[static_cast<std::size_t>(slot)];
+        std::int16_t &piece = set.pieces[static_cast<std::size_t>(p.part)];
+        if (piece != kNoNode) continue; // keys are unique within a part; keep the first if not
+        piece = static_cast<std::int16_t>(i);
+        set.flags &= p.flags;
+        set.rarity = std::max(set.rarity, p.rarity);
+    }
+    return sets;
 }
 
 void add_slots(const psprecomp::GuestMemory &memory, std::uint32_t at, std::uint32_t slots,
@@ -134,9 +192,21 @@ void add_slots(const psprecomp::GuestMemory &memory, std::uint32_t at, std::uint
     }
 }
 
-void mark_owned(const psprecomp::GuestMemory &memory, std::uint32_t piece, std::vector<bool> &owned) {
-    const std::int16_t node = SmithyCatalog::node_index(memory.load8(piece + 1u), memory.load16(piece + 2u));
-    if (node != kNoNode) owned[static_cast<std::size_t>(node)] = true;
+// A 12-byte equipment piece (+1 type, +2 id): a weapon node or an armor piece. Owned one-gender armor tells the
+// hunter's gender, as the forge only lists the hunter's own.
+void mark_owned(const psprecomp::GuestMemory &memory, std::uint32_t piece, const SmithyCatalog &catalog,
+                HunterProgress &p) {
+    const std::uint8_t type = memory.load8(piece + 1u);
+    const std::uint16_t id = memory.load16(piece + 2u);
+    if (const std::int16_t node = SmithyCatalog::node_index(type, id); node != kNoNode) {
+        p.owned[static_cast<std::size_t>(node)] = true;
+        return;
+    }
+    const std::int16_t index = SmithyCatalog::armor_index(type, id);
+    if (id == 0u || index == kNoNode || static_cast<std::size_t>(index) >= p.owned_armor.size()) return;
+    p.owned_armor[static_cast<std::size_t>(index)] = true;
+    const std::uint8_t gender = catalog.armor()[static_cast<std::size_t>(index)].flags & (kArmorMale | kArmorFemale);
+    if (gender == kArmorMale || gender == kArmorFemale) p.gender = gender;
 }
 
 } // namespace
@@ -164,8 +234,29 @@ std::optional<SmithyCatalog> SmithyCatalog::read(const psprecomp::GuestMemory &m
     read_weapons(memory, s, kGunnerType, kGunnerWeapons, nodes);
     link_upgrades(memory, *s.blademaster_upgrades, kBlademasterType, kBlademasterWeapons, nodes);
     link_upgrades(memory, *s.gunner_upgrades, kGunnerType, kGunnerWeapons, nodes);
-    read_forge(memory, *s.weapon_forge_recipes, nodes);
-    return SmithyCatalog(std::move(nodes));
+    read_forge(memory, *s.weapon_forge_recipes, [&](std::uint8_t type, std::uint16_t id) -> ForgeRecipe * {
+        const std::int16_t i = node_index(type, id);
+        return i == kNoNode ? nullptr : &nodes[static_cast<std::size_t>(i)].forge;
+    });
+    std::vector<ArmorPiece> armor;
+    if (s.armor_forge_recipes) armor = read_armor(memory, *s.weapon_model_classes);
+    if (!armor.empty()) {
+        read_forge(memory, *s.armor_forge_recipes, [&](std::uint8_t type, std::uint16_t id) -> ForgeRecipe * {
+            const std::int16_t i = armor_index(type, id);
+            return i == kNoNode ? nullptr : &armor[static_cast<std::size_t>(i)].forge;
+        });
+    }
+    return SmithyCatalog(std::move(nodes), std::move(armor));
+}
+
+SmithyCatalog::SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor)
+    : weapons_(std::move(weapons)), armor_(std::move(armor)), armor_sets_(group_sets(armor_)) {}
+
+std::int16_t SmithyCatalog::armor_index(std::uint8_t part, std::uint16_t id) noexcept {
+    if (part >= kArmorParts || id >= kArmorPieces[part]) return kNoNode;
+    std::uint16_t before = 0;
+    for (std::size_t k = 0; k < part; ++k) before = static_cast<std::uint16_t>(before + kArmorPieces[k]);
+    return static_cast<std::int16_t>(before + id);
 }
 
 std::vector<TreeCell> SmithyCatalog::tree(std::uint8_t weapon_class) const {
@@ -239,7 +330,7 @@ std::optional<HunterProgress> read_hunter_progress(const psprecomp::GuestMemory 
                                                    const SmithyCatalog &catalog) {
     if (!s.game_sys || !memory.contains(*s.game_sys, 4u)) return std::nullopt;
     const std::uint32_t gs = memory.load32(*s.game_sys);
-    if (gs == 0u || !memory.contains(gs + kEquipped, kPieceSize) ||
+    if (gs == 0u || !memory.contains(gs + kEquipped, kEquippedPieces * kPieceSize) ||
         !memory.contains(gs + kEquipBox, kEquipBoxSlots * kPieceSize) ||
         !memory.contains(gs + kItemBox, kItemBoxSlots * 4u) || !memory.contains(gs + kPouch, kPouchSlots * 4u) ||
         !memory.contains(gs + kAcquired, kAcquiredWords * 4u) || !memory.contains(gs + kProgress, 2u)) {
@@ -252,8 +343,9 @@ std::optional<HunterProgress> read_hunter_progress(const psprecomp::GuestMemory 
     p.acquired.resize(kAcquiredWords);
     for (std::uint32_t w = 0; w < kAcquiredWords; ++w) p.acquired[w] = memory.load32(gs + kAcquired + w * 4u);
     p.owned.assign(catalog.weapons().size(), false);
-    mark_owned(memory, gs + kEquipped, p.owned);
-    for (std::uint32_t i = 0; i < kEquipBoxSlots; ++i) mark_owned(memory, gs + kEquipBox + i * kPieceSize, p.owned);
+    p.owned_armor.assign(catalog.armor().size(), false);
+    for (std::uint32_t i = 0; i < kEquippedPieces; ++i) mark_owned(memory, gs + kEquipped + i * kPieceSize, catalog, p);
+    for (std::uint32_t i = 0; i < kEquipBoxSlots; ++i) mark_owned(memory, gs + kEquipBox + i * kPieceSize, catalog, p);
     p.g_rank = memory.load16(gs + kProgress) >= kGRankProgress;
     return p;
 }

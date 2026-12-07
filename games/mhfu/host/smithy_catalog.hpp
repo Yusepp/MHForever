@@ -25,6 +25,7 @@ struct SmithySymbols {
     std::optional<std::uint32_t> attack_multipliers;   // u32 per weapon class
     std::optional<std::uint32_t> sharpness_class_rows; // a pointer per weapon class to its eight sharpness rows
     std::optional<std::uint32_t> sharpness_rows;       // 40 rows of seven u16 cumulative tier ends
+    std::optional<std::uint32_t> armor_forge_recipes;  // the same records for armor; optional (no armor sets)
 
     [[nodiscard]] constexpr bool complete() const noexcept {
         return game_sys && weapon_forge_recipes && blademaster_upgrades && gunner_upgrades && blademaster_weapons &&
@@ -36,6 +37,13 @@ inline constexpr std::uint8_t kBlademasterType = 5u, kGunnerType = 6u;
 inline constexpr std::uint16_t kBlademasterWeapons = 1150u, kGunnerWeapons = 354u;
 inline constexpr std::uint8_t kWeaponClasses = 11u;
 inline constexpr std::uint16_t kItemIds = 1261u; // the acquired-items bitfield covers ids below this
+
+// Armor parts in the game's order (forge and box type codes 0-4); each has its own table of 40-byte records.
+enum class ArmorPart : std::uint8_t { kLegs, kHead, kChest, kArms, kWaist };
+inline constexpr std::size_t kArmorParts = 5u;
+inline constexpr std::array<std::uint16_t, kArmorParts> kArmorPieces{420u, 436u, 420u, 411u, 409u};
+// ArmorPiece::flags
+inline constexpr std::uint8_t kArmorMale = 1u, kArmorFemale = 2u, kArmorBlademaster = 4u, kArmorGunner = 8u;
 
 struct Material {
     std::uint16_t item{0};
@@ -82,11 +90,39 @@ struct WeaponNode {
     ForgeRecipe forge;
 };
 
+struct SkillPoints {
+    std::uint8_t tree{0}; // 0 = none; the name is master text group 0, entry 806 + tree
+    std::int8_t points{0};
+};
+
+struct ArmorPiece {
+    ArmorPart part{ArmorPart::kLegs};
+    std::uint16_t id{0};
+    std::uint8_t flags{0};  // kArmorMale | kArmorFemale | kArmorBlademaster | kArmorGunner
+    std::uint8_t rarity{0}; // 0-based, as stored
+    std::uint32_t price{0};
+    std::uint8_t defense{0};
+    std::array<std::int8_t, 5> resist{}; // fire, water, thunder, ice, dragon
+    std::uint8_t slots{0};
+    std::uint16_t set{0}; // the key the pieces of one set share
+    std::array<SkillPoints, 5> skills{};
+    ForgeRecipe forge;
+};
+
+// The pieces of one set, by part (kNoNode when the set has none), and what they share.
+struct ArmorSet {
+    std::array<std::int16_t, kArmorParts> pieces{kNoNode, kNoNode, kNoNode, kNoNode, kNoNode};
+    std::uint8_t flags{0};  // every piece's flags ANDed
+    std::uint8_t rarity{0}; // the highest piece rarity
+};
+
 // What the hunter has, read once per visit.
 struct HunterProgress {
     std::vector<std::uint32_t> held;     // per item id: pouch + box
     std::vector<std::uint32_t> acquired; // bitfield per item id: obtained at least once
     std::vector<bool> owned;             // per node index: in the equipment box or equipped
+    std::vector<bool> owned_armor;       // per armor index, the same way
+    std::uint8_t gender{kArmorMale | kArmorFemale}; // from owned one-gender pieces; both when none tells
     bool g_rank{false};
 
     [[nodiscard]] std::uint32_t count(std::uint16_t item) const noexcept {
@@ -96,6 +132,10 @@ struct HunterProgress {
         return item / 32u < acquired.size() && ((acquired[item / 32u] >> (item % 32u)) & 1u) != 0u;
     }
     [[nodiscard]] bool owns(std::size_t node) const noexcept { return node < owned.size() && owned[node]; }
+    [[nodiscard]] bool owns_armor(std::int16_t piece) const noexcept {
+        return piece >= 0 && static_cast<std::size_t>(piece) < owned_armor.size() &&
+               owned_armor[static_cast<std::size_t>(piece)];
+    }
 };
 
 // The game's forge list status for a weapon (the forge list check in the executable): hidden, listed, or every
@@ -117,6 +157,10 @@ public:
 
     [[nodiscard]] const std::vector<WeaponNode> &weapons() const noexcept { return weapons_; }
     [[nodiscard]] static std::int16_t node_index(std::uint8_t type, std::uint16_t id) noexcept;
+    [[nodiscard]] const std::vector<ArmorPiece> &armor() const noexcept { return armor_; }
+    [[nodiscard]] const std::vector<ArmorSet> &armor_sets() const noexcept { return armor_sets_; }
+    // Box type code (0-4) and id to an armor index, or kNoNode.
+    [[nodiscard]] static std::int16_t armor_index(std::uint8_t part, std::uint16_t id) noexcept;
 
     // Lines of one weapon class: roots in table order (a weapon upgraded from another class is a root too), the
     // first upgrade on the same row, others below.
@@ -128,10 +172,12 @@ public:
     [[nodiscard]] bool known(std::int16_t node, const HunterProgress &progress) const noexcept;
 
     // Tests build catalogs by hand.
-    explicit SmithyCatalog(std::vector<WeaponNode> weapons) noexcept : weapons_(std::move(weapons)) {}
+    explicit SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor = {});
 
 private:
-    std::vector<WeaponNode> weapons_; // blademaster ids first, then gunner ids
+    std::vector<WeaponNode> weapons_;  // blademaster ids first, then gunner ids
+    std::vector<ArmorPiece> armor_;    // empty, or every part's table in ArmorPart order
+    std::vector<ArmorSet> armor_sets_; // in table order of their first piece
 };
 
 [[nodiscard]] std::optional<HunterProgress> read_hunter_progress(const psprecomp::GuestMemory &memory,

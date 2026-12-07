@@ -77,6 +77,7 @@ mh_blademaster_weapons  = 0x0895A0EC # 24 bytes per blademaster weapon id: model
 mh_gunner_weapons       = 0x08960CBC # 28 bytes per gunner weapon id, the same header: model u16 at +0x00, rarity u8 at +0x02, price u32 at +0x04
 # Smithy trees (found 2026-12-07 from the forge list builder; the tables are the same in the four releases).
 mh_weapon_forge_recipes = 0x0894944C # 26 bytes per forge recipe, ends at type 0xFF (see smithy_catalog.cpp)
+mh_armor_forge_recipes  = 0x0893B938 # the same 26-byte records for armor, types 0-4 (legs, head, chest, arms, waist)
 mh_weapon_attack_multipliers = 0x0893ACDC # u32 per weapon class: displayed attack = raw attack * this / 100
 mh_blademaster_upgrades = 0x0894FAE4 # 28 bytes per blademaster weapon id: cost to upgrade into it, its upgrades
 mh_gunner_upgrades      = 0x089578AC # 28 bytes per gunner weapon id, as mh_blademaster_upgrades
