@@ -18,7 +18,7 @@ constexpr std::uint32_t kBladeWeapons = 0x09100000u, kGunWeapons = 0x09110000u, 
                         kSharpGroups = 0x09180000u, kSharpRows = 0x09190000u;
 constexpr mhf::mhfu::SmithySymbols kSymbols{kGameSysPtr,   kForge,     kBladeUpgrades, kGunUpgrades, kBladeWeapons,
                                             kGunWeapons,   kClasses,   kMultipliers,   kSharpGroups, kSharpRows,
-                                            std::nullopt};
+                                            std::nullopt,  std::nullopt};
 constexpr std::uint8_t kClassA = 3u, kClassB = 4u;
 constexpr std::uint16_t kModelA = 10u, kModelB = 11u;
 constexpr std::uint16_t kOre = 100u, kBone = 101u, kKeyScale = 102u;
@@ -194,8 +194,13 @@ void test_reads_armor() {
     mem.store16(kArmorForge + 4u, kOre);
     mem.store16(kArmorForge + 6u, 3u);
     mem.store8(kArmorForge + 26u, 0xFFu);
+    // Skill tree 1 turns on skill 4 at +10 and 5 at +15 and +20, skill 3 at -10 and below; tree 2 ends the table.
+    constexpr std::uint32_t kSkills = 0x091A8000u;
+    const std::uint8_t tiers[] = {1u, 3u, 3u, 3u, 4u, 5u, 5u, 0xFFu};
+    for (std::size_t k = 0; k < sizeof tiers; ++k) mem.store8(kSkills + 7u + static_cast<std::uint32_t>(k), tiers[k]);
     mhf::mhfu::SmithySymbols symbols = kSymbols;
     symbols.armor_forge_recipes = kArmorForge;
+    symbols.skill_activations = kSkills;
     const auto catalog = SmithyCatalog::read(mem, symbols);
     MHF_CHECK(catalog.has_value());
     if (!catalog) return;
@@ -207,6 +212,9 @@ void test_reads_armor() {
     const auto &h = catalog->armor()[static_cast<std::size_t>(head)];
     MHF_CHECK(h.defense == 20u && h.resist[0] == -2 && h.slots == 1u && h.skills[0].tree == 9u && h.skills[0].points == 3);
     MHF_CHECK(h.forge.exists && h.forge.materials[0].item == kOre && h.forge.show == 1u);
+    MHF_CHECK(catalog->skill(1u, 9) == 0u && catalog->skill(1u, 10) == 4u && catalog->skill(1u, 15) == 5u);
+    MHF_CHECK(catalog->skill(1u, 25) == 5u && catalog->skill(1u, -10) == 3u && catalog->skill(1u, -30) == 3u);
+    MHF_CHECK(catalog->skill(2u, 20) == 0u && catalog->skill(0u, 20) == 0u);
 
     // Owning the male-only chest tells the gender.
     mem.store32(kGameSysPtr, kGameSys);

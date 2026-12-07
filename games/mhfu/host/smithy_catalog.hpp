@@ -15,6 +15,9 @@
 
 namespace mhf::mhfu {
 
+// The skills one tree turns on at -20, -15, -10, +10, +15 and +20 points (0 none).
+using SkillTiers = std::array<std::uint8_t, 6>;
+
 struct SmithySymbols {
     std::optional<std::uint32_t> game_sys;             // GameSys*
     std::optional<std::uint32_t> weapon_forge_recipes; // 26-byte forge records, ends at type 0xFF
@@ -27,6 +30,7 @@ struct SmithySymbols {
     std::optional<std::uint32_t> sharpness_class_rows; // a pointer per weapon class to its eight sharpness rows
     std::optional<std::uint32_t> sharpness_rows;       // 40 rows of seven u16 cumulative tier ends
     std::optional<std::uint32_t> armor_forge_recipes;  // the same records for armor; optional (no armor sets)
+    std::optional<std::uint32_t> skill_activations;    // 7 bytes per skill tree; optional (points only)
 
     [[nodiscard]] constexpr bool complete() const noexcept {
         return game_sys && weapon_forge_recipes && blademaster_upgrades && gunner_upgrades && blademaster_weapons &&
@@ -172,12 +176,17 @@ public:
     [[nodiscard]] bool known(std::int16_t node, const HunterProgress &progress) const noexcept;
 
     // Tests build catalogs by hand.
-    explicit SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor = {}) noexcept
-        : weapons_(std::move(weapons)), armor_(std::move(armor)) {}
+    // The skill a tree's points turn on (an index into the skill names), or 0 when none does.
+    [[nodiscard]] std::uint8_t skill(std::uint8_t tree, int points) const noexcept;
+
+    explicit SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor = {},
+                           std::vector<SkillTiers> skills = {}) noexcept
+        : weapons_(std::move(weapons)), armor_(std::move(armor)), skills_(std::move(skills)) {}
 
 private:
     std::vector<WeaponNode> weapons_;  // blademaster ids first, then gunner ids
     std::vector<ArmorPiece> armor_; // empty, or every part's table in ArmorPart order
+    std::vector<SkillTiers> skills_; // by tree id; empty when the table is unknown
 };
 
 // Sets from the pieces' names (`names[i]` for armor[i]): pieces whose names match once each part's own words are

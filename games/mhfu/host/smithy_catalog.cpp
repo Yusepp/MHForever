@@ -224,7 +224,31 @@ std::optional<SmithyCatalog> SmithyCatalog::read(const psprecomp::GuestMemory &m
             return i == kNoNode ? nullptr : &armor[static_cast<std::size_t>(i)].forge;
         });
     }
-    return SmithyCatalog(std::move(nodes), std::move(armor));
+    std::vector<SkillTiers> skills;
+    if (s.skill_activations) {
+        // Tree 0 is no skill; the table ends at a tree id of 0xFF.
+        constexpr std::uint32_t kRecord = 7u, kMaxTrees = 256u;
+        for (std::uint32_t t = 0; t < kMaxTrees && memory.contains(*s.skill_activations + t * kRecord, kRecord); ++t) {
+            const std::uint32_t at = *s.skill_activations + t * kRecord;
+            if (t > 0u && memory.load8(at) == 0xFFu) break;
+            SkillTiers tiers{};
+            for (std::size_t k = 0; k < tiers.size() && t > 0u; ++k) tiers[k] = memory.load8(at + 1u + k);
+            skills.push_back(tiers);
+        }
+    }
+    return SmithyCatalog(std::move(nodes), std::move(armor), std::move(skills));
+}
+
+std::uint8_t SmithyCatalog::skill(std::uint8_t tree, int points) const noexcept {
+    if (tree >= skills_.size()) return 0u;
+    const SkillTiers &t = skills_[tree];
+    if (points >= 20) return t[5];
+    if (points >= 15) return t[4];
+    if (points >= 10) return t[3];
+    if (points <= -20) return t[0];
+    if (points <= -15) return t[1];
+    if (points <= -10) return t[2];
+    return 0u;
 }
 
 std::int16_t SmithyCatalog::armor_index(std::uint8_t part, std::uint16_t id) noexcept {

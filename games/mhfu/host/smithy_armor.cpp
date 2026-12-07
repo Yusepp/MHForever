@@ -25,6 +25,7 @@ constexpr std::uint8_t kRarities = 10u;
 constexpr float kHeadH = 13.0f, kRowPitch = 15.0f, kRowH = 13.0f, kLabelW = 100.0f, kColPitch = 24.0f, kCellW = 22.0f;
 constexpr int kVisibleRows = static_cast<int>((kTreeH - kHeadH) / kRowPitch);
 constexpr std::uint32_t kFirstSkillTreeText = 806u; // master text group 0: skill tree names, 806 + tree id
+constexpr std::uint32_t kFirstSkillText = 906u;     // and the skills they turn on, 906 + skill
 // Resistances as stored (fire, water, thunder, ice, dragon) with their element colours.
 constexpr const char *kResistNames[] = {"Fire", "Water", "Thndr", "Ice", "Drgn"};
 constexpr std::size_t kResistColor[] = {1u, 2u, 3u, 5u, 4u};
@@ -329,7 +330,11 @@ void SmithyTree::draw_set_skills(mhf::overlay::Painter &painter, const psprecomp
             else it->second += s.points;
         }
     }
-    std::stable_sort(totals.begin(), totals.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    // Skills that are on come first, then the other trees by points.
+    const auto on = [&](const auto &t) { return catalog_->skill(t.first, t.second) != 0u; };
+    std::stable_sort(totals.begin(), totals.end(), [&](const auto &a, const auto &b) {
+        return on(a) != on(b) ? on(a) : a.second > b.second;
+    });
     y += 4.0f;
     painter.rect(x, y, w, 0.7f, kMhRuleGreen, 0.8f);
     y += 9.0f;
@@ -337,11 +342,16 @@ void SmithyTree::draw_set_skills(mhf::overlay::Painter &painter, const psprecomp
     constexpr std::size_t kLines = 8u;
     for (std::size_t i = 0; i < totals.size() && i < kLines; ++i) {
         y += 9.0f;
-        const std::string pts = signed_text(totals[i].second);
+        const auto [tree, points] = totals[i];
+        const std::uint8_t skill = catalog_->skill(tree, points);
+        const std::string pts = signed_text(points);
         const float pw = painter.measure(pts, 6.6f);
-        painter.text(x + 4.0f, y, fit_text(painter, skill_name(memory, totals[i].first), 6.6f, w - pw - 12.0f), 6.6f,
-                     kMhWhite, 0.95f);
-        painter.text(x + w - pw - 2.0f, y, pts, 6.6f, totals[i].second > 0 ? kMhOkText : kMhErrText, 1.0f);
+        const std::string name = skill != 0u ? game_text(memory, 0u, kFirstSkillText + skill).value_or(skill_name(memory, tree))
+                                             : skill_name(memory, tree);
+        const auto colour = skill == 0u ? kMhDimText : points > 0 ? kMhOkText : kMhErrText;
+        painter.text(x + 4.0f, y, fit_text(painter, name, 6.6f, w - pw - 12.0f), 6.6f, skill != 0u ? colour : kMhWhite,
+                     skill != 0u ? 1.0f : 0.7f);
+        painter.text(x + w - pw - 2.0f, y, pts, 6.6f, colour, 1.0f);
     }
 }
 

@@ -474,7 +474,7 @@ mhf::mhfu::SmithyTree g_smithy_tree{
     {region::mh_game_sys, region::mh_weapon_forge_recipes, region::mh_blademaster_upgrades, region::mh_gunner_upgrades,
      region::mh_blademaster_weapons, region::mh_gunner_weapons, region::mh_weapon_model_classes,
      region::mh_weapon_attack_multipliers, region::mh_sharpness_class_rows, region::mh_sharpness_rows,
-     region::mh_armor_forge_recipes},
+     region::mh_armor_forge_recipes, region::mh_skill_activations},
     region::mh_resource_manager};
 
 // The hooked smithy functions start functions in other overlays too: only the village overlay's are the smithy's.
