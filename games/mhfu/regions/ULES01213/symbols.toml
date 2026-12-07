@@ -67,6 +67,11 @@ mh_dual_element_value_zero_it   = 0x089CF12D # u8
 mh_game_sys             = 0x089CC438 # GameSys*: the hunter's equipment, which player this machine plays
 mh_player_manager       = 0x09A4F0C4 # PlayerManager*: the Player* of each player slot
 mh_blademaster_weapons  = 0x08959FCC # 24 bytes per blademaster weapon id: model id u16 at +0x00, a horn's note set u8 at +0x13
+mh_gunner_weapons       = 0x08960B9C # 28 bytes per gunner weapon id, the same header: model u16 at +0x00, rarity u8 at +0x02, price u32 at +0x04
+# Smithy trees (found 2026-12-07 from the forge list builder; the tables are the same in the four releases).
+mh_weapon_forge_recipes = 0x0894932C # 26 bytes per forge recipe, ends at type 0xFF (see smithy_catalog.cpp)
+mh_blademaster_upgrades = 0x0894F9C4 # 28 bytes per blademaster weapon id: cost to upgrade into it, its upgrades
+mh_gunner_upgrades      = 0x0895778C # 28 bytes per gunner weapon id, as mh_blademaster_upgrades
 mh_weapon_model_classes = 0x08978488 # u8 per weapon model id: its weapon class (8 = hunting horn)
 mh_item_table           = 0x0899D198 # 24 bytes per item id: u8 rarity at +0x02, u8 icon_id at +0x05, u8 icon_color at +0x06
 mh_sharpness_rows      = 0x0897900C # 40 rows of seven s16 cumulative tier limits
