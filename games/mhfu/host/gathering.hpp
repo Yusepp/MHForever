@@ -39,8 +39,11 @@ public:
     std::uint8_t radial_gesture = 0;
     // The hunter is in a quest and free to act (no menu, dialog or cut-in), as of an update within the last 200 ms.
     [[nodiscard]] bool radial_ready(std::uint64_t now_us) const noexcept {
-        return radial_ready_ && now_us - radial_ready_at_ < 200'000u;
+        return radial_ready_ && now_us - radial_ready_at_ < kRadialReadyFreshUs;
     }
+    // Whether an open radial menu may stay up: the last update found the hunter free. No update for a while is not
+    // enough to close it, as the game's own L menu (held L) stops the hunter's updates until L is let go.
+    [[nodiscard]] bool radial_stays_open() const noexcept { return radial_ready_; }
     // How many of an item the pouch held at the last update the menu was open.
     [[nodiscard]] unsigned pouch_count(std::uint16_t id) const noexcept;
     // The game's recipes, read on the first update in the field.
@@ -93,8 +96,10 @@ private:
     std::uint32_t traced_player_ = 0;
     std::uint8_t traced_group_ = 0, traced_action_ = 0;
     std::uint32_t traced_menus_ = 0;
+    std::uint32_t traced_not_ready_ = 0;
     std::vector<std::uint8_t> traced_bytes_;
     void make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint32_t player, std::size_t recipe);
+    static constexpr std::uint64_t kRadialReadyFreshUs = 200'000u;
     bool radial_ready_ = false;
     std::uint64_t radial_ready_at_ = 0;
     std::array<GatheringItem, 25> radial_pouch_{};

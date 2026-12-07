@@ -2263,19 +2263,28 @@ int main(int argc, char **argv) {
                                                g_quest_start_tracker.load(std::memory_order_relaxed),
                                                g_capturable_indicator.load(std::memory_order_relaxed));
                         // The radial menu. While it is up the d-pad (the right stick's camera presses among it) is
-                        // kept from the game, and L too unless Square or Circle is held with it.
+                        // kept from the game; L itself still reaches it, so L with Square or Circle works as ever.
                         using namespace mhf::psp::buttons;
                         const auto &sets = g_item_loadouts.radial_sets();
                         mhf::mhfu::RadialWheel::Input wheel_in;
                         // Empty sets open too, so the menu shows where to fill them instead of doing nothing.
-                        wheel_in.allowed = g_radial_menu.load(std::memory_order_relaxed) && g_gathering.radial_ready(now);
+                        // Once up it stays over the game's own L menu, which pauses the updates radial_ready needs.
+                        wheel_in.allowed = g_radial_menu.load(std::memory_order_relaxed) &&
+                                           (g_radial_wheel.visible() ? g_gathering.radial_stays_open()
+                                                                     : g_gathering.radial_ready(now));
                         wheel_in.l_held = (raw.buttons & kLTrigger) != 0u;
                         wheel_in.r3_pressed = raw.right_stick_click && !radial_r3;
                         wheel_in.x = raw.right_stick_x;
                         wheel_in.y = raw.right_stick_y;
                         wheel_in.now_us = now;
                         radial_r3 = raw.right_stick_click;
-                        if (const auto use = g_radial_wheel.step(wheel_in)) {
+                        const bool was_up = g_radial_wheel.visible();
+                        const auto use = g_radial_wheel.step(wheel_in);
+                        if (static const bool trace = mhf::psp::trace_enabled("actions"); trace && was_up && !g_radial_wheel.visible())
+                            std::fprintf(stderr, "[mhfu][actions] t=%llu radial closed allowed=%d l_held=%d used=%d\n",
+                                         static_cast<unsigned long long>(now / 1000u), wheel_in.allowed ? 1 : 0,
+                                         wheel_in.l_held ? 1 : 0, use ? 1 : 0);
+                        if (use) {
                             using mhf::mhfu::RadialKind;
                             const auto &slot = sets[g_radial_wheel.set()][*use];
                             if (slot.kind == RadialKind::item || slot.kind == RadialKind::ammo) g_gathering.radial_item = slot.id;
@@ -2286,15 +2295,16 @@ int main(int argc, char **argv) {
                         }
                         g_gathering.radial_open = g_radial_steering = g_radial_wheel.visible();
                         frontend.set_game_input_suppressed(false);
-                        // L reaches the game only with Square or Circle, so L with them still turns the item bar,
-                        // as in later games; held alone, the game would open its own L menu over the wheel.
-                        const bool turning_bar = (raw.buttons & (kSquare | kCircle)) != 0u;
-                        frontend.set_game_button_overrides(
-                            g_radial_steering ? kUp | kDown | kLeft | kRight | (turning_bar ? 0u : kLTrigger) : 0u, 0u);
+                        // L stays with the game: its item bar is up beside the wheel and L with Square or Circle
+                        // still turns it, as in later games.
+                        frontend.set_game_button_overrides(g_radial_steering ? kUp | kDown | kLeft | kRight : 0u, 0u);
                         frontend.set_game_text_input(false);
                     } else {
                         g_radial_wheel.step({});
                         g_gathering.radial_open = g_radial_steering = false;
+                        // A pick still waiting for an update when the quest ended is dropped, not used in the next one.
+                        g_gathering.radial_item = g_gathering.radial_combine = 0;
+                        g_gathering.radial_gesture = 0;
                         g_quest_timer_skip.clear();
                         g_infinite_consumables.clear(&rt->memory());
                         g_monster_tracker.clear();

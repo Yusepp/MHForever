@@ -640,9 +640,23 @@ void Gathering::update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t
     auto &m = rt.memory();
     const auto cockpit = m.load32(*region::mh_cockpit);
     // Not the cockpit window: holding L opens the item bar, which sets it.
-    radial_ready_ = !(input_blocked && input_blocked()) && psp::current_dialog(rt).kind == psp::DialogView::Kind::None &&
-                    m.contains(cockpit, 0x605) && m.load8(sys + kGameSysMenu) == 0 &&
-                    m.load8(cockpit + kCockpitMenu) == 0 && m.load8(player + kPlayerReady) <= 1;
+    const bool has_cockpit = m.contains(cockpit, 0x605);
+    const std::uint32_t not_ready = (input_blocked && input_blocked() ? 1u : 0u) |
+                                    (psp::current_dialog(rt).kind != psp::DialogView::Kind::None ? 2u : 0u) |
+                                    (!has_cockpit ? 4u : 0u) | (m.load8(sys + kGameSysMenu) != 0 ? 8u : 0u) |
+                                    (has_cockpit && m.load8(cockpit + kCockpitMenu) != 0 ? 16u : 0u) |
+                                    (m.load8(player + kPlayerReady) > 1 ? 32u : 0u);
+    radial_ready_ = not_ready == 0u;
+    static const bool trace = psp::trace_enabled("actions");
+    if (trace && not_ready != traced_not_ready_) {
+        std::fprintf(stderr,
+                     "[mhfu][actions] t=%llu radial not_ready=%02x (1 input 2 dialog 4 cockpit 8 game menu 16 cockpit "
+                     "menu 32 busy) game=%u cockpit=%u window=%u ready=%u buttons=%05x\n",
+                     static_cast<unsigned long long>(rt.now_us() / 1000u), not_ready, m.load8(sys + kGameSysMenu),
+                     has_cockpit ? m.load8(cockpit + kCockpitMenu) : 0u, has_cockpit ? m.load8(cockpit + kCockpitWindow) : 0u,
+                     m.load8(player + kPlayerReady), psp::controller_state(rt).buttons);
+        traced_not_ready_ = not_ready;
+    }
     radial_ready_at_ = rt.now_us();
     // The game's combination rates (one call per recipe): once, for the loadout tab, then only while the wheel is up,
     // at once when it opens and each second after (skills and books can change them mid-quest).
