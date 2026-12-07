@@ -30,7 +30,7 @@ if(MHF_BUILD_TESTS)
             COMMAND mhfu_test_region_data ${CMAKE_CURRENT_SOURCE_DIR}/regions/${test_region}/symbols.toml ${test_data} ${disc}
             DEPENDS mhfu_test_region_data ${gathering_region_maps})
         set(test_name test_mhfu_gathering_runtime_${disc})
-        add_executable(${test_name} tests/test_gathering_runtime.cpp host/gathering.cpp host/gathering_logic.cpp
+        add_executable(${test_name} tests/test_gathering_runtime.cpp host/gathering.cpp host/gathering_logic.cpp host/radial_catalog.cpp
             host/gathering_art.cpp ${test_header})
         target_include_directories(${test_name} PRIVATE host ${test_data} ${PROJECT_SOURCE_DIR}/tests/support)
         target_link_libraries(${test_name} PRIVATE mhf_psp_runtime mhf_core)
@@ -100,7 +100,7 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_mhfu_combo_books PRIVATE psprecomp_core)
     mhf_target_warnings(test_mhfu_combo_books)
     add_test(NAME mhfu_combo_books COMMAND test_mhfu_combo_books)
-    add_executable(test_mhfu_item_loadouts tests/test_item_loadouts.cpp host/item_loadouts.cpp host/radial_sets.cpp)
+    add_executable(test_mhfu_item_loadouts tests/test_item_loadouts.cpp host/item_loadouts.cpp host/radial_sets.cpp host/radial_catalog.cpp host/radial_wheel_art.cpp)
     target_include_directories(test_mhfu_item_loadouts PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
     target_link_libraries(test_mhfu_item_loadouts PRIVATE mhf_psp_runtime mhf_overlay)
     mhf_target_warnings(test_mhfu_item_loadouts)
@@ -151,7 +151,7 @@ if(MHF_MHFU_GENERATED)
         target_compile_options(mhfu_generated PRIVATE -w -O1)
     endif()
     add_executable(mhfu host/main.cpp host/horn_songs.cpp host/gathering.cpp host/gathering_logic.cpp host/gathering_art.cpp
-        host/gathering_game_art.cpp host/guild_scaling.cpp host/quest_autoclear.cpp host/quest_timer_skip.cpp host/infinite_consumables.cpp host/combo_books.cpp host/item_loadouts.cpp host/radial_sets.cpp host/monster_tracker.cpp host/damage_numbers.cpp host/carve_invulnerability.cpp host/key_quests.cpp host/sharpness.cpp)
+        host/gathering_game_art.cpp host/guild_scaling.cpp host/quest_autoclear.cpp host/quest_timer_skip.cpp host/infinite_consumables.cpp host/combo_books.cpp host/item_loadouts.cpp host/radial_sets.cpp host/radial_catalog.cpp host/radial_wheel_art.cpp host/monster_tracker.cpp host/damage_numbers.cpp host/carve_invulnerability.cpp host/key_quests.cpp host/sharpness.cpp)
     # One program per region; the launcher picks it by the disc (launcher.cpp, game_program_name).
     set(MHF_MHFU_PROGRAM_NAME "mhfu" CACHE STRING "File name of the Freedom Unite program: mhfu (EU), mhfu-us (NA), mhfu-jp (JP) or mhfu-fuc (FUComplete)")
     set_target_properties(mhfu PROPERTIES OUTPUT_NAME ${MHF_MHFU_PROGRAM_NAME})

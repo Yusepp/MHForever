@@ -2,9 +2,12 @@
 
 #include "gathering_art.hpp"
 #include "mhf/psp/runtime.hpp"
+#include "radial_catalog.hpp"
 #include <array>
 #include <functional>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace mhf::mhfu {
 // Opt-in gathering assistance for mapped releases. Inspired by Lunng's Gathering Nodes mod.
@@ -30,12 +33,28 @@ public:
     // as if chosen on the item bar (which is put back when the action ends).
     bool radial_open = false;
     std::uint16_t radial_item = 0;
+    // A combination to make at the next update: its index in the game's recipe list plus one.
+    std::uint16_t radial_combine = 0;
     // The hunter is in a quest and free to act (no menu, dialog or cut-in), as of an update within the last 200 ms.
     [[nodiscard]] bool radial_ready(std::uint64_t now_us) const noexcept {
         return radial_ready_ && now_us - radial_ready_at_ < 200'000u;
     }
     // How many of an item the pouch held at the last update the menu was open.
     [[nodiscard]] unsigned pouch_count(std::uint16_t id) const noexcept;
+    // The game's recipes, read on the first update in the field.
+    [[nodiscard]] const std::vector<CombineRecipe> &combine_recipes() const noexcept { return recipes_; }
+    // The game's own success rate (0..100) of a recipe, with the hunter's skills and books and the combo books
+    // option, read once a second in the field; -1 when the game would not make it, nullopt before the first read.
+    [[nodiscard]] std::optional<int> combine_rate(std::size_t recipe) const noexcept;
+    // The last combination the menu made, for a moment's notice: its result, and whether it worked.
+    struct CombineOutcome {
+        std::uint16_t result = 0;
+        bool made = false;
+        std::uint64_t at_us = 0;
+    };
+    [[nodiscard]] const CombineOutcome &combine_outcome() const noexcept { return combine_outcome_; }
+    // Changes whenever the counts, the rates or the outcome change, so the menu is drawn again only then.
+    [[nodiscard]] std::uint32_t radial_version() const noexcept { return radial_version_; }
 
 private:
     struct VirtualTool {
@@ -65,10 +84,19 @@ private:
         bool active = false;
     };
     bool repeat_available(psp::Runtime &rt, psp::Context &ctx, std::uint32_t player);
-    void update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t sys, std::uint32_t player, std::uint16_t use);
+    void update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t sys, std::uint32_t player, std::uint16_t use,
+                       std::uint16_t combine);
+    void refresh_combine_rates(psp::Runtime &rt, psp::Context &ctx);
+    void make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint32_t player, std::size_t recipe);
     bool radial_ready_ = false;
     std::uint64_t radial_ready_at_ = 0;
     std::array<GatheringItem, 25> radial_pouch_{};
+    std::vector<CombineRecipe> recipes_;
+    std::array<std::int8_t, kCombineRecipeCount> rates_{};
+    bool rates_known_ = false;
+    std::uint64_t rates_at_ = 0;
+    CombineOutcome combine_outcome_{};
+    std::uint32_t radial_version_ = 0;
     std::optional<Selection> selection_;
     Repeat repeat_{};
     ToolRepeat tool_repeat_{};

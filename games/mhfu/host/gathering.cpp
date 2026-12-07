@@ -245,7 +245,8 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
                 clear_selection();
             }
         }
-        update_radial(rt, ctx, sys, player, std::exchange(radial_item, std::uint16_t{0}));
+        update_radial(rt, ctx, sys, player, std::exchange(radial_item, std::uint16_t{0}),
+                      std::exchange(radial_combine, std::uint16_t{0}));
         if (!modern_carving || !circle) {
             repeat_ = {};
             tool_repeat_ = {};
@@ -452,23 +453,115 @@ unsigned Gathering::pouch_count(std::uint16_t id) const noexcept {
     return id == 0u ? 0u : n;
 }
 
+std::optional<int> Gathering::combine_rate(std::size_t recipe) const noexcept {
+    if (!rates_known_ || recipe >= rates_.size()) return std::nullopt;
+    return rates_[recipe];
+}
+
+void Gathering::refresh_combine_rates(psp::Runtime &rt, psp::Context &ctx) {
+    if constexpr (region::mh_combine_system && region::mh_combine_pair_rate && region::mh_combine_index &&
+                  region::mh_combine_recipes) {
+        auto &m = rt.memory();
+        if (recipes_.empty()) recipes_ = read_combine_recipes(m, *region::mh_combine_index, *region::mh_combine_recipes);
+        const auto system = m.load32(*region::mh_combine_system);
+        if (recipes_.empty() || system == 0u) return;
+        // The game's own rate for each pair; the combo books option hooks its end (mh_combine_rate_done).
+        std::array<std::int8_t, kCombineRecipeCount> rates{};
+        for (std::size_t i = 0; i < recipes_.size(); ++i) {
+            if (recipes_[i].result == 0u) {
+                rates[i] = -1;
+                continue;
+            }
+            auto call = ctx;
+            call.gpr[4] = system;
+            call.gpr[5] = recipes_[i].a;
+            call.gpr[6] = recipes_[i].b;
+            call.gpr[7] = 0;
+            rt.call(call, *region::mh_combine_pair_rate);
+            const auto rate = static_cast<std::int32_t>(call.gpr[2]);
+            rates[i] = static_cast<std::int8_t>(rate < 0 ? -1 : std::min(rate, 100));
+        }
+        if (!rates_known_ || rates != rates_) ++radial_version_;
+        rates_ = rates;
+        rates_known_ = true;
+    }
+}
+
+void Gathering::make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint32_t player, std::size_t recipe) {
+    if constexpr (region::mh_combine_system && region::mh_combine_items && region::mh_pouch_add && region::mh_item_table) {
+        auto &m = rt.memory();
+        if (recipe >= recipes_.size() || recipes_[recipe].result == 0u) return;
+        const CombineRecipe r = recipes_[recipe];
+        if (pouch_count(r.a) == 0u || pouch_count(r.b) == 0u) return;
+        // Only when the result has somewhere to go: a stack of it with room, an empty slot, or a slot an ingredient
+        // frees. The game's own menu checks the same before it combines.
+        const unsigned limit = item_stack_limit(m, *region::mh_item_table, r.result);
+        const bool room = pouch_count(r.a) == 1u || pouch_count(r.b) == 1u ||
+                          std::ranges::any_of(radial_pouch_, [&](const GatheringItem &i) {
+                              return i.id == 0u || i.count == 0u || (i.id == r.result && i.count < limit);
+                          });
+        if (!room) {
+            combine_outcome_ = {r.result, false, rt.now_us()};
+            ++radial_version_;
+            return;
+        }
+        if (!scratch_) {
+            const auto block = rt.allocate_kernel_block("gathering-query", 32);
+            if (!block) return;
+            scratch_ = *block;
+        }
+        m.store8(scratch_, 0);
+        auto call = ctx;
+        call.gpr[4] = m.load32(*region::mh_combine_system);
+        call.gpr[5] = scratch_;
+        call.gpr[6] = player;
+        call.gpr[7] = r.a;
+        call.gpr[8] = r.b;
+        call.gpr[9] = 0;
+        rt.call(call, *region::mh_combine_items); // rolls the rate and takes both ingredients
+        const auto result = static_cast<std::int32_t>(call.gpr[2]);
+        const auto count = m.load8(scratch_);
+        const bool made = result > 0 && count != 0u;
+        // The game's menu adds the result itself; here it goes straight to the pouch.
+        if (made) {
+            auto add = ctx;
+            add.gpr[4] = player;
+            add.gpr[5] = static_cast<std::uint32_t>(result);
+            add.gpr[6] = count;
+            add.gpr[7] = 0;
+            rt.call(add, *region::mh_pouch_add);
+        }
+        combine_outcome_ = {made ? static_cast<std::uint16_t>(result) : r.result, made, rt.now_us()};
+        ++radial_version_;
+    }
+}
+
 void Gathering::update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t sys, std::uint32_t player,
-                              std::uint16_t use) {
+                              std::uint16_t use, std::uint16_t combine) {
     auto &m = rt.memory();
     const auto cockpit = m.load32(*region::mh_cockpit);
+    // Not the cockpit window: holding L opens the item bar, which sets it.
     radial_ready_ = !(input_blocked && input_blocked()) && psp::current_dialog(rt).kind == psp::DialogView::Kind::None &&
                     m.contains(cockpit, 0x605) && m.load8(sys + kGameSysMenu) == 0 &&
-                    m.load8(cockpit + kCockpitMenu) == 0 && m.load8(cockpit + kCockpitWindow) == 0 &&
-                    m.load8(player + kPlayerReady) <= 1;
+                    m.load8(cockpit + kCockpitMenu) == 0 && m.load8(player + kPlayerReady) <= 1;
     radial_ready_at_ = rt.now_us();
-    if (!radial_ready_ || (!radial_open && use == 0u)) return;
+    if (radial_ready_at_ - rates_at_ >= 1'000'000u) {
+        rates_at_ = radial_ready_at_;
+        refresh_combine_rates(rt, ctx);
+    }
+    if (!radial_ready_ || (!radial_open && use == 0u && combine == 0u)) return;
     auto bag_call = ctx; // a copy: the interrupted game's registers stay as they were
     bag_call.gpr[4] = sys;
     bag_call.gpr[5] = 0;
     rt.call(bag_call, *region::mh_inventory_slot);
     const auto bag = bag_call.gpr[2];
     if (!m.contains(bag, kInventorySlots * 4)) return;
-    for (std::uint32_t i = 0; i < kInventorySlots; ++i) radial_pouch_[i] = {m.load16(bag + 4u * i), m.load16(bag + 4u * i + 2)};
+    for (std::uint32_t i = 0; i < kInventorySlots; ++i) {
+        const GatheringItem item{m.load16(bag + 4u * i), m.load16(bag + 4u * i + 2)};
+        if (item.id != radial_pouch_[i].id || item.count != radial_pouch_[i].count) ++radial_version_;
+        radial_pouch_[i] = item;
+    }
+    if (combine != 0u) make_combination(rt, ctx, player, combine - 1u);
     // Not while a gathering tool is still selected for its action.
     if (use == 0u || selection_) return;
     const auto slot = std::ranges::find_if(radial_pouch_, [&](const GatheringItem &i) { return i.id == use && i.count != 0; });

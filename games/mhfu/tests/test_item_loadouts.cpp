@@ -1,4 +1,5 @@
 #include "item_loadouts.hpp"
+#include "radial_wheel_art.hpp"
 #include "check.hpp"
 
 #include <cstdint>
@@ -297,6 +298,54 @@ void test_radial_wheel() {
     MHF_CHECK(!w.step(in(false, 1'030'000)));
 }
 
+// What each set may hold, from the item table's use bytes, and the recipes read through their per-item index.
+void test_radial_catalog() {
+    using namespace mhf::mhfu;
+    psprecomp::GuestMemory mem;
+    constexpr std::uint32_t kItems = 0x08A00000u, kIndex = 0x08B00000u, kRecipes = 0x08B10000u;
+    const auto item = [&](std::uint16_t id, std::uint8_t group, std::uint8_t use, std::uint8_t stack) {
+        const std::uint32_t e = kItems + id * 24u;
+        mem.store8(e, group);
+        mem.store8(e + 1u, use);
+        mem.store8(e + 3u, stack);
+    };
+    item(10, 0, 1, 10);  // a potion
+    item(96, 2, 2, 99);  // ammo
+    item(128, 3, 0, 20); // a coating
+    item(200, 0, 0, 99); // a material
+    MHF_CHECK(item_use(mem, kItems, 10) == ItemUse::usable && item_stack_limit(mem, kItems, 10) == 10u);
+    MHF_CHECK(item_use(mem, kItems, 96) == ItemUse::ammo && item_use(mem, kItems, 128) == ItemUse::coating);
+    MHF_CHECK(item_use(mem, kItems, 200) == ItemUse::none && item_use(mem, kItems, 0) == ItemUse::none);
+    MHF_CHECK(radial_takes_item(RadialKind::item, ItemUse::usable) && !radial_takes_item(RadialKind::item, ItemUse::ammo));
+    MHF_CHECK(radial_takes_item(RadialKind::ammo, ItemUse::coating) && !radial_takes_item(RadialKind::ammo, ItemUse::none));
+    MHF_CHECK(radial_kind_of_set(1) == RadialKind::combine && radial_kind_of_set(4) == RadialKind::empty);
+
+    // Item 10 has recipe 0 (with 11, makes 12); item 20 points at recipe 1, whose other item is lower: left out.
+    mem.store8(kIndex + 2u * 10u, 1);
+    mem.store8(kIndex + 2u * 10u + 1u, 0);
+    mem.store8(kIndex + 2u * 20u, 1);
+    mem.store8(kIndex + 2u * 20u + 1u, 1);
+    mem.store16(kRecipes, 11);
+    mem.store16(kRecipes + 2u, 12);
+    mem.store16(kRecipes + 10u, 5);
+    mem.store16(kRecipes + 12u, 13);
+    const auto recipes = read_combine_recipes(mem, kIndex, kRecipes);
+    MHF_CHECK(recipes.size() == kCombineRecipeCount);
+    MHF_CHECK(recipes[0].a == 10u && recipes[0].b == 11u && recipes[0].result == 12u);
+    MHF_CHECK(recipes[1].result == 0u);
+}
+
+// The wheel's pieces: square, the right size for the scale, see-through outside their shapes.
+void test_radial_wheel_art() {
+    using namespace mhf::mhfu;
+    const RadialWheelArt &art = radial_wheel_art(2.0f);
+    MHF_CHECK(art.slot_filled.valid() && art.slot_filled.size == static_cast<int>(kWheelSlot * 2.0f));
+    const auto alpha = [](const WheelSprite &s, int x, int y) { return s.pixels[static_cast<std::size_t>(y) * s.size + x] >> 24u; };
+    MHF_CHECK(alpha(art.slot_filled, art.slot_filled.size / 2, art.slot_filled.size / 2) > 200u && alpha(art.slot_filled, 0, 0) == 0u);
+    MHF_CHECK(art.hub[0].pixels != art.hub[1].pixels && art.hub[1].pixels != art.hub[2].pixels);
+    MHF_CHECK(radial_wheel_art(3.0f).slot_filled.size == static_cast<int>(kWheelSlot * 3.0f));
+}
+
 } // namespace
 
 int main() {
@@ -308,5 +357,7 @@ int main() {
     test_damaged_armor_file_loads();
     test_radial_sets();
     test_radial_wheel();
+    test_radial_catalog();
+    test_radial_wheel_art();
     return mhf::test::finish("mhfu_item_loadouts");
 }

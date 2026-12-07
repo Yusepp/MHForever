@@ -2,6 +2,7 @@
 
 #include "mh_ui_style.hpp"
 #include "quest_player.hpp"
+#include "radial_wheel_art.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -44,6 +45,8 @@ constexpr mhf::overlay::Color kMhEquippedBlue{0.118f, 0.361f, 0.620f};
 constexpr mhf::overlay::Color kMhOkText{0.640f, 0.940f, 0.580f};
 constexpr mhf::overlay::Color kMhErrBg{0.340f, 0.110f, 0.100f};
 constexpr mhf::overlay::Color kMhErrText{1.0f, 0.680f, 0.640f};
+// The radial menu's sets, each holding one kind (radial_kind_of_set).
+constexpr const char *kRadialSetNames[kRadialSets] = {"Items", "Combinations", "Ammo & Coatings", "Gestures"};
 constexpr mhf::overlay::Color kBtnCapBg{0.130f, 0.130f, 0.130f};
 constexpr mhf::overlay::Color kBtnCapBorder{0.580f, 0.575f, 0.545f};
 constexpr mhf::overlay::Color kBtnCircle{0.930f, 0.350f, 0.350f};
@@ -621,6 +624,10 @@ void ItemLoadouts::load_from_disk() {
     radial_sets_ = {};
     if (storage_path_.empty()) return;
     radial_sets_ = load_radial_sets(radial_storage_path());
+    // Each set holds one kind; anything else (from before sets had kinds) is left out.
+    for (std::size_t s = 0; s < kRadialSets; ++s)
+        for (RadialSlot &slot : radial_sets_[s])
+            if (slot.kind != radial_kind_of_set(s)) slot = {};
 
     if (std::ifstream in(storage_path_); in) {
         std::string line;
@@ -1079,23 +1086,45 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
         else if ((pressed & kSelect) != 0u) set_radial_slot(radial_set_, radial_slot_, {});
         else if ((pressed & (kCross | kStart)) != 0u) radial_mode_ = RadialMode::sets;
         else if ((pressed & kCircle) != 0u) {
-            // Every item id the hunter holds, pouch first, each once.
-            picker_ids_.clear();
+            // What this set's kind can hold: the usable items (or ammo and coatings) the hunter has, pouch first,
+            // each once; or every combination, those the hunter holds both parts of first.
+            const RadialKind kind = radial_kind_of_set(radial_set_);
+            std::vector<std::uint16_t> held;
             if (const std::uint32_t gs = valid_game_sys(memory, symbols_); gs != 0u) {
                 const auto add = [&](std::uint32_t base, std::size_t count) {
                     for (std::size_t i = 0; i < count; ++i) {
                         const ItemSlot s = read_slot(memory, base, i);
-                        if (s.id != 0u && s.count > 0u && std::ranges::find(picker_ids_, s.id) == picker_ids_.end())
-                            picker_ids_.push_back(s.id);
+                        if (s.id != 0u && s.count > 0u && std::ranges::find(held, s.id) == held.end()) held.push_back(s.id);
                     }
                 };
                 add(gs + kGameSysPouchBase, kItemPouchSlots);
                 add(gs + kGameSysBoxBase, kItemBoxSlots);
             }
+            const auto holds = [&](std::uint16_t id) { return std::ranges::find(held, id) != held.end(); };
+            picker_ids_.clear();
+            picker_held_.clear();
+            if (kind == RadialKind::combine && live_.recipes) {
+                const auto &recipes = live_.recipes();
+                for (const bool first : {true, false}) {
+                    for (std::size_t i = 0; i < recipes.size(); ++i) {
+                        if (recipes[i].result == 0u) continue;
+                        const bool both = holds(recipes[i].a) && holds(recipes[i].b);
+                        if (both != first) continue;
+                        picker_ids_.push_back(static_cast<std::uint16_t>(i));
+                        picker_held_.push_back(both);
+                    }
+                }
+            } else if (symbols_.item_table) {
+                for (const std::uint16_t id : held) {
+                    if (!radial_takes_item(kind, item_use(memory, *symbols_.item_table, id))) continue;
+                    picker_ids_.push_back(id);
+                    picker_held_.push_back(true);
+                }
+            }
             const RadialSlot &current = radial_sets_[radial_set_][radial_slot_];
             const auto at = std::ranges::find(picker_ids_, current.id);
-            picker_pos_ = current.kind == RadialKind::item && at != picker_ids_.end()
-                              ? static_cast<std::size_t>(at - picker_ids_.begin()) : 0u;
+            picker_pos_ = !current.empty() && at != picker_ids_.end() ? static_cast<std::size_t>(at - picker_ids_.begin())
+                                                                      : 0u;
             if (!picker_ids_.empty()) radial_mode_ = RadialMode::picker;
         }
         break;
@@ -1112,7 +1141,7 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
         } else if ((pressed & (kRight | kRTrigger)) != 0u) {
             picker_pos_ = std::min(picker_pos_ + 8u, n - 1u);
         } else if ((pressed & kCircle) != 0u) {
-            set_radial_slot(radial_set_, radial_slot_, {RadialKind::item, picker_ids_[picker_pos_]});
+            set_radial_slot(radial_set_, radial_slot_, {radial_kind_of_set(radial_set_), picker_ids_[picker_pos_]});
             radial_mode_ = RadialMode::ring;
         }
         break;
@@ -1257,10 +1286,11 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
             painter.image(l_in_x + 12.5f, ry + 4.0f, 12.0f, list_icon->pixels->data(), list_icon->size, sel ? 1.0f : 0.85f);
             text_x = l_in_x + 27.0f;
         }
-        painter.text(text_x, ry + 13.2f, "Radial Set " + std::to_string(i + 1), 8.0f, kMhWhite, sel ? 1.0f : 0.88f, sel);
         const std::size_t filled = filled_slots(radial_sets_[i]);
         const std::string detail = filled == 0u ? "---" : std::to_string(filled) + "/8";
         const float dw = painter.font_ok() ? painter.measure(detail, 7.4f, false) : 20.0f;
+        const std::string title = fit_text(painter, kRadialSetNames[i], 8.0f, l_in_x + l_in_w - 8.0f - dw - text_x);
+        painter.text(text_x, ry + 13.2f, title, 8.0f, kMhWhite, sel ? 1.0f : 0.88f, sel);
         painter.text(l_in_x + l_in_w - 4.0f - dw, ry + 13.0f, detail, 7.4f,
                      sel ? kMhHeaderYellow : (filled != 0u ? kMhWhite : kMhDimText), 0.95f, false);
     }
@@ -1585,163 +1615,230 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
     return true;
 }
 
-// The Radial tab's right window: the chosen set's 8 slots on a ring (slot 0 at the top, clockwise, as the in-quest
-// radial menu lays them out), or the item picker for the slot being set.
+const CombineRecipe *ItemLoadouts::recipe(std::size_t index) const {
+    if (!live_.recipes) return nullptr;
+    const auto &recipes = live_.recipes();
+    return index < recipes.size() && recipes[index].result != 0u ? &recipes[index] : nullptr;
+}
+
+std::string ItemLoadouts::radial_slot_name(const psprecomp::GuestMemory &memory, std::uint32_t text_res,
+                                           const RadialSlot &slot) const {
+    switch (slot.kind) {
+    case RadialKind::item:
+    case RadialKind::ammo: return resolve_item_name(memory, text_res, text_archive_, slot.id);
+    case RadialKind::combine:
+        if (const CombineRecipe *r = recipe(slot.id)) return resolve_item_name(memory, text_res, text_archive_, r->result);
+        return "?";
+    default: return slot.empty() ? std::string{"Empty"} : std::string{"?"};
+    }
+}
+
+void ItemLoadouts::draw_slot_icon(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
+                                  std::uint16_t item, float x, float y, float size, float opacity) const {
+    const ItemMeta meta = resolve_item_meta(memory, symbols_, item);
+    const mhf::overlay::Color tint = meta.icon_color
+        ? ((*meta.icon_color == 0u && meta.rarity >= 3u) ? rarity_color(meta.rarity) : item_palette_color(*meta.icon_color))
+        : item_icon_tint(item);
+    if (const LoadoutSprite *ico = pick_item_icon(icons_, item, meta.icon_id))
+        draw_tinted_icon(painter, x, y, size, *ico, tint, opacity);
+}
+
+namespace {
+
+// Small text with a dark drop shadow, readable over any icon.
+void shadowed_text(mhf::overlay::Painter &painter, float x, float baseline, const std::string &text, float size,
+                   mhf::overlay::Color color, float opacity) {
+    painter.text(x + 0.6f, baseline + 0.6f, text, size, kMhFrameInk, 0.9f * opacity, true);
+    painter.text(x, baseline, text, size, color, opacity, true);
+}
+
+void draw_sprite(mhf::overlay::Painter &painter, const WheelSprite &sprite, float cx, float cy, float side, float opacity) {
+    if (sprite.valid())
+        painter.image(cx - side * 0.5f, cy - side * 0.5f, side, sprite.pixels.data(), sprite.size, opacity);
+}
+
+// A plate in the cockpit's style: smoked panel with a brass rail, centred on cx; returns its left edge.
+float draw_plate(mhf::overlay::Painter &painter, float cx, float y, float w, float h, float opacity) {
+    const float x = cx - w * 0.5f;
+    painter.rect(x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, kMhPanelBg, 0.84f * opacity);
+    draw_rect_border(painter, x, y, w, h, 0.8f, kMhFrameInk, 0.95f * opacity);
+    draw_rect_border(painter, x + 0.8f, y + 0.8f, w - 1.6f, h - 1.6f, 0.9f, kMhBrassLight, 0.9f * opacity);
+    return x;
+}
+
+} // namespace
+
+void ItemLoadouts::draw_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::size_t set,
+                              float cx, float cy, std::optional<std::size_t> chosen, bool live, float opacity) const {
+    const RadialWheelArt &art = radial_wheel_art(painter.scale());
+    const RadialSet &slots = radial_sets_[std::min(set, kRadialSets - 1u)];
+    draw_sprite(painter, art.links, cx, cy, kWheelLinks, opacity);
+    draw_sprite(painter, art.hub[chosen ? *chosen + 1u : 0u], cx, cy, kWheelHub, opacity);
+    const float rw = painter.font_ok() ? painter.measure("R", 6.6f, true) : 4.0f;
+    painter.text(cx - rw * 0.5f, cy + 2.4f, "R", 6.6f, kMhWhite, opacity, true);
+
+    for (std::size_t i = 0; i < kRadialSlots; ++i) {
+        const float angle = static_cast<float>(i) * 2.0f * std::numbers::pi_v<float> / static_cast<float>(kRadialSlots);
+        const float sx = cx + std::sin(angle) * kWheelRing, sy = cy - std::cos(angle) * kWheelRing;
+        const RadialSlot &slot = slots[i];
+        const bool sel = chosen == i;
+        draw_sprite(painter, slot.empty() ? art.slot_empty : sel ? art.slot_chosen : art.slot_filled, sx, sy, kWheelSlot,
+                    opacity);
+        if (slot.empty()) continue;
+
+        // What the slot makes or uses, whether it can be used now, and the number shown in its corner.
+        std::uint16_t icon = slot.id;
+        bool usable = true;
+        std::string corner;
+        mhf::overlay::Color corner_color = kMhWhite;
+        if (slot.kind == RadialKind::combine) {
+            const CombineRecipe *r = recipe(slot.id);
+            icon = r ? r->result : 0u;
+            if (r && live && live_.pouch_count) usable = live_.pouch_count(r->a) != 0u && live_.pouch_count(r->b) != 0u;
+            if (r && live_.combine_rate)
+                if (const auto rate = live_.combine_rate(slot.id); rate && *rate >= 0) corner = std::to_string(*rate) + "%";
+            corner_color = kMhHeaderYellow;
+        } else if (live && live_.pouch_count) {
+            const unsigned have = live_.pouch_count(slot.id);
+            usable = have != 0u;
+            if (have != 0u) corner = std::to_string(have);
+        }
+        constexpr float kIcon = 16.0f;
+        if (icon != 0u)
+            draw_slot_icon(painter, memory, icon, sx - kIcon * 0.5f, sy - kIcon * 0.5f - 0.5f, kIcon,
+                           (usable ? 1.0f : 0.45f) * opacity);
+        if (!corner.empty()) {
+            const float w = painter.font_ok() ? painter.measure(corner, 5.6f, true) : 8.0f;
+            shadowed_text(painter, sx + 10.5f - w, sy + 11.0f, corner, 5.6f, corner_color, opacity);
+        }
+        if (!usable) draw_sprite(painter, art.cross, sx, sy, kWheelSlot, opacity);
+    }
+}
+
+// The Radial tab's right window: the chosen set as the in-quest menu draws it, or the picker for the slot being set.
 void ItemLoadouts::render_radial_tab(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
                                      std::uint32_t text_res, float x, float y, float w, float h) const {
-    const auto item_icon = [&](std::uint16_t id, float ix, float iy, float size, float opacity) {
-        const ItemMeta meta = resolve_item_meta(memory, symbols_, id);
-        const mhf::overlay::Color rare = rarity_color(meta.rarity);
-        const mhf::overlay::Color tint = meta.icon_color
-            ? ((*meta.icon_color == 0u && meta.rarity >= 3u) ? rare : item_palette_color(*meta.icon_color))
-            : item_icon_tint(id);
-        if (const LoadoutSprite *ico = pick_item_icon(icons_, id, meta.icon_id))
-            draw_tinted_icon(painter, ix, iy, size, *ico, tint, opacity);
-        return rare;
+    const RadialKind kind = radial_kind_of_set(radial_set_);
+    const auto rate_text = [&](std::size_t index) -> std::string {
+        const auto rate = live_.combine_rate ? live_.combine_rate(index) : std::nullopt;
+        return rate && *rate >= 0 ? std::to_string(*rate) + "%" : std::string{"--%"};
     };
-    const auto slot_name = [&](const RadialSlot &slot) -> std::string {
-        if (slot.kind == RadialKind::item) return resolve_item_name(memory, text_res, text_archive_, slot.id);
-        return slot.empty() ? std::string{"Empty"} : std::string{"?"};
+    const auto ingredients = [&](const CombineRecipe &r) {
+        return resolve_item_name(memory, text_res, text_archive_, r.a) + " + " +
+               resolve_item_name(memory, text_res, text_archive_, r.b);
     };
 
-    const RadialSet &set = radial_sets_[radial_set_];
     if (radial_mode_ == RadialMode::picker) {
-        painter.text(x, y + 16.5f, "[Slot " + std::to_string(radial_slot_ + 1) + ": choose an item]", 8.6f,
-                     kMhHeaderYellow, 0.98f, false);
+        painter.text(x, y + 16.5f, "[Slot " + std::to_string(radial_slot_ + 1) + ": " + kRadialSetNames[radial_set_] + "]",
+                     8.6f, kMhHeaderYellow, 0.98f, false);
         const std::string pos = std::to_string(picker_pos_ + 1) + " / " + std::to_string(picker_ids_.size());
         const float pw = painter.font_ok() ? painter.measure(pos, 7.6f, false) : 24.0f;
         painter.text(x + w - pw, y + 16.5f, pos, 7.6f, kMhWhite, 0.95f, false);
         painter.rect(x, y + 22.0f, w, 1.3f, kMhRuleGreen, 0.92f);
-        constexpr std::size_t kRows = 9u;
+        constexpr std::size_t kRows = 8u;
         const std::size_t first = picker_pos_ >= kRows / 2u
             ? std::min(picker_pos_ - kRows / 2u, picker_ids_.size() > kRows ? picker_ids_.size() - kRows : 0u) : 0u;
         for (std::size_t r = 0; r < kRows && first + r < picker_ids_.size(); ++r) {
             const std::size_t i = first + r;
             const float ry = y + 28.0f + static_cast<float>(r) * 21.0f;
             const bool sel = i == picker_pos_;
+            const bool held = i < picker_held_.size() && picker_held_[i];
             if (sel) draw_mh_select_bar(painter, x - 2.0f, ry, w + 4.0f, 18.5f);
             else painter.rect(x, ry, w, 18.5f, kMhCellBg, 0.55f);
-            const mhf::overlay::Color rare = item_icon(picker_ids_[i], x + 4.0f, ry + 2.5f, 13.5f, sel ? 1.0f : 0.9f);
-            const std::string name = fit_text(painter, resolve_item_name(memory, text_res, text_archive_, picker_ids_[i]),
-                                              8.0f, w - 30.0f);
-            painter.text(x + 22.0f, ry + 12.6f, name, 8.0f, sel ? kMhWhite : rare, 0.98f, sel);
+            std::uint16_t item = picker_ids_[i];
+            std::string right;
+            if (kind == RadialKind::combine) {
+                const CombineRecipe *rec = recipe(picker_ids_[i]);
+                item = rec ? rec->result : 0u;
+                right = rate_text(picker_ids_[i]);
+            }
+            const float rw = right.empty() ? 0.0f : (painter.font_ok() ? painter.measure(right, 7.6f, false) : 18.0f);
+            if (item != 0u) draw_slot_icon(painter, memory, item, x + 4.0f, ry + 2.5f, 13.5f, held ? 1.0f : 0.5f);
+            const ItemMeta meta = resolve_item_meta(memory, symbols_, item);
+            const std::string name = fit_text(painter, resolve_item_name(memory, text_res, text_archive_, item), 8.0f,
+                                              w - 30.0f - rw - 6.0f);
+            painter.text(x + 22.0f, ry + 12.6f, name, 8.0f, sel ? kMhWhite : held ? rarity_color(meta.rarity) : kMhDimText,
+                         0.98f, sel);
+            if (!right.empty())
+                painter.text(x + w - 4.0f - rw, ry + 12.6f, right, 7.6f, held ? kMhHeaderYellow : kMhDimText, 0.95f, false);
         }
+        // What the chosen combination takes.
+        if (kind == RadialKind::combine && picker_pos_ < picker_ids_.size())
+            if (const CombineRecipe *rec = recipe(picker_ids_[picker_pos_])) {
+                painter.rect(x, y + h - 26.0f, w, 1.0f, kMhRuleGreen, 0.7f);
+                painter.text(x, y + h - 14.5f, fit_text(painter, ingredients(*rec), 7.6f, w), 7.6f, kMhDimText, 0.95f, false);
+            }
         return;
     }
 
-    painter.text(x, y + 16.5f, "[Radial Set " + std::to_string(radial_set_ + 1) + "]", 8.6f, kMhHeaderYellow, 0.98f,
-                 false);
-    const std::string hint = radial_mode_ == RadialMode::ring ? "Editing" : "Hold L + right stick in quests";
+    painter.text(x, y + 16.5f, "[" + std::string{kRadialSetNames[radial_set_]} + "]", 8.6f, kMhHeaderYellow, 0.98f, false);
+    const std::string hint = kind == RadialKind::gesture ? "Not available yet"
+                             : radial_mode_ == RadialMode::ring ? "Editing" : "Hold L + right stick in quests";
     const float hw = painter.font_ok() ? painter.measure(hint, 7.0f, false) : 60.0f;
-    painter.text(x + w - hw, y + 16.5f, hint, 7.0f, radial_mode_ == RadialMode::ring ? kMhArrowGreen : kMhDimText,
-                 0.95f, false);
+    painter.text(x + w - hw, y + 16.5f, hint, 7.0f, radial_mode_ == RadialMode::ring ? kMhArrowGreen : kMhDimText, 0.95f,
+                 false);
     painter.rect(x, y + 22.0f, w, 1.3f, kMhRuleGreen, 0.92f);
 
-    // An ellipse wide enough that neighbouring cells never touch.
-    const float cx = x + w * 0.5f, cy = y + 28.0f + (h - 48.0f) * 0.5f;
-    constexpr float kRadiusX = 100.0f, kRadiusY = 66.0f, kCellW = 54.0f, kCellH = 30.0f;
     const bool editing = radial_mode_ == RadialMode::ring;
-    for (std::size_t i = 0; i < kRadialSlots; ++i) {
-        const float angle = static_cast<float>(i) * 2.0f * std::numbers::pi_v<float> / static_cast<float>(kRadialSlots);
-        const float sx = cx + std::sin(angle) * kRadiusX - kCellW * 0.5f;
-        const float sy = cy - std::cos(angle) * kRadiusY - kCellH * 0.5f;
-        const bool sel = editing && i == radial_slot_;
-        const RadialSlot &slot = set[i];
-        painter.rect(sx, sy, kCellW, kCellH, sel ? kMhSelectGreen : kMhCellBg, sel ? 0.92f : (slot.empty() ? 0.5f : 0.88f));
-        draw_rect_border(painter, sx, sy, kCellW, kCellH, sel ? 1.0f : 0.7f, sel ? kMhWhite : kMhBrassDark,
-                         slot.empty() ? 0.4f : 0.85f);
-        if (slot.empty()) {
-            const float nw = painter.font_ok() ? painter.measure(std::to_string(i + 1), 7.0f, false) : 5.0f;
-            painter.text(sx + (kCellW - nw) * 0.5f, sy + 18.5f, std::to_string(i + 1), 7.0f, kMhDimText, 0.8f, false);
-            continue;
+    const float cx = x + w * 0.5f, cy = y + 30.0f + kWheelRing + kWheelSlot * 0.5f + 4.0f;
+    draw_wheel(painter, memory, radial_set_, cx, cy, editing ? std::optional<std::size_t>{radial_slot_} : std::nullopt,
+               false, 1.0f);
+
+    // Under the wheel: the chosen slot's name, and what a combination takes.
+    if (!editing) return;
+    const RadialSlot &slot = radial_sets_[radial_set_][radial_slot_];
+    const float py = cy + kWheelRing + kWheelSlot * 0.5f + 8.0f;
+    const std::string name = fit_text(painter, radial_slot_name(memory, text_res, slot), 8.0f, w - 24.0f);
+    const float nw = painter.font_ok() ? painter.measure(name, 8.0f, true) : 60.0f;
+    draw_plate(painter, cx, py, nw + 18.0f, 15.0f, 1.0f);
+    painter.text(cx - nw * 0.5f, py + 10.6f, name, 8.0f, slot.empty() ? kMhDimText : kMhHeaderYellow, 0.98f, true);
+    if (slot.kind == RadialKind::combine)
+        if (const CombineRecipe *rec = recipe(slot.id)) {
+            const std::string parts = fit_text(painter, ingredients(*rec) + "   " + rate_text(slot.id), 7.2f, w - 8.0f);
+            const float pw = painter.font_ok() ? painter.measure(parts, 7.2f, false) : 80.0f;
+            painter.text(cx - pw * 0.5f, py + 26.0f, parts, 7.2f, kMhDimText, 0.95f, false);
         }
-        const mhf::overlay::Color rare = slot.kind == RadialKind::item
-            ? item_icon(slot.id, sx + (kCellW - 14.0f) * 0.5f, sy + 2.5f, 14.0f, 1.0f) : kMhWhite;
-        const std::string name = fit_text(painter, slot_name(slot), 6.2f, kCellW - 4.0f);
-        const float nw = painter.font_ok() ? painter.measure(name, 6.2f, false) : kCellW - 4.0f;
-        painter.text(sx + (kCellW - nw) * 0.5f, sy + kCellH - 4.0f, name, 6.2f, sel ? kMhWhite : rare, 0.98f, false);
-    }
-    // The centre names the chosen slot while editing.
-    if (editing) {
-        const std::string name = fit_text(painter, slot_name(set[radial_slot_]), 7.6f, kRadiusX * 1.2f);
-        const float nw = painter.font_ok() ? painter.measure(name, 7.6f, true) : 40.0f;
-        painter.text(cx - nw * 0.5f, cy + 3.0f, name, 7.6f, kMhHeaderYellow, 0.98f, true);
-    }
 }
 
 void ItemLoadouts::render_radial_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
-                                      const RadialWheel &wheel, const std::function<unsigned(std::uint16_t)> &count,
-                                      std::uint64_t now_us) const {
-    if (!wheel.visible()) return;
-    const float open = wheel.open_progress(now_us);
+                                      const RadialWheel &wheel, std::uint64_t now_us) const {
+    constexpr float kCx = 240.0f, kCy = 128.0f;
+    const float plate_y = kCy + kWheelRing + kWheelSlot * 0.5f + 5.0f;
     const std::uint32_t text_res = find_master_text_resource(memory, symbols_);
-    const RadialSet &set = radial_sets_[std::min(wheel.set(), kRadialSets - 1u)];
+    if (!wheel.visible()) {
+        // A moment's notice of the combination just made or missed.
+        const auto [result, made] = live_.combine_notice ? live_.combine_notice(now_us) : std::pair<std::uint16_t, bool>{};
+        if (result == 0u) return;
+        const std::string text = made ? resolve_item_name(memory, text_res, text_archive_, result)
+                                      : "Combination failed";
+        const float tw = painter.font_ok() ? painter.measure(text, 7.6f, true) : 60.0f;
+        const float left = draw_plate(painter, kCx, plate_y, tw + 36.0f, 16.0f, 1.0f);
+        draw_slot_icon(painter, memory, result, left + 5.0f, plate_y + 2.0f, 12.0f, made ? 1.0f : 0.45f);
+        painter.text(left + 21.0f, plate_y + 11.0f, text, 7.6f, made ? kMhOkText : kMhErrText, 0.98f, true);
+        if (made) painter.text(left + 21.0f + tw + 3.0f, plate_y + 11.0f, "+", 7.6f, kMhOkText, 0.98f, true);
+        return;
+    }
+    const float open = wheel.open_progress(now_us);
+    const std::size_t set = std::min(wheel.set(), kRadialSets - 1u);
     const std::optional<std::size_t> chosen = wheel.chosen();
-    constexpr float kCx = 240.0f, kCy = 136.0f, kRing = 72.0f, kCell = 17.0f, kBack = 100.0f;
-    constexpr mhf::overlay::Color kCross{0.92f, 0.22f, 0.18f};
+    draw_wheel(painter, memory, set, kCx, kCy, chosen, true, open);
 
-    // A dark disc with a brass rim, and the ring the slots sit on; both grow in as the wheel opens.
-    const float back = kBack * (0.75f + 0.25f * open);
-    painter.rrect(kCx - back, kCy - back, back * 2.0f, back * 2.0f, back, kMhPanelBg, 0.62f * open);
-    painter.rrect(kCx - back, kCy - back, back * 2.0f, back * 2.0f, back, kMhBrassDark, 0.85f * open, 1.4f);
-    const float ring = kRing * (0.6f + 0.4f * open);
-    painter.rrect(kCx - ring, kCy - ring, ring * 2.0f, ring * 2.0f, ring, kMhCellBg, 0.75f * open, 3.0f);
-
-    for (std::size_t i = 0; i < kRadialSlots; ++i) {
-        const float angle = static_cast<float>(i) * 2.0f * std::numbers::pi_v<float> / static_cast<float>(kRadialSlots);
-        const float sx = kCx + std::sin(angle) * ring, sy = kCy - std::cos(angle) * ring;
-        const bool sel = chosen == i;
-        const float r = kCell * (sel ? 1.18f : 1.0f);
-        const RadialSlot &slot = set[i];
-        const unsigned have = slot.kind == RadialKind::item ? count(slot.id) : 0u;
-        painter.rrect(sx - r, sy - r, r * 2.0f, r * 2.0f, r, sel ? kMhSelectGreen : kMhCellBg,
-                      (sel ? 0.95f : 0.85f) * open);
-        painter.rrect(sx - r, sy - r, r * 2.0f, r * 2.0f, r, sel ? kMhWhite : kMhBrassDark,
-                      (slot.empty() ? 0.45f : 0.95f) * open, sel ? 1.6f : 1.0f);
-        if (slot.empty()) {
-            const std::string n = std::to_string(i + 1);
-            const float nw = painter.font_ok() ? painter.measure(n, 7.0f, false) : 4.0f;
-            painter.text(sx - nw * 0.5f, sy + 2.5f, n, 7.0f, kMhDimText, 0.7f * open, false);
-            continue;
-        }
-        if (slot.kind == RadialKind::item) {
-            const ItemMeta meta = resolve_item_meta(memory, symbols_, slot.id);
-            const mhf::overlay::Color tint = meta.icon_color
-                ? ((*meta.icon_color == 0u && meta.rarity >= 3u) ? rarity_color(meta.rarity) : item_palette_color(*meta.icon_color))
-                : item_icon_tint(slot.id);
-            const float size = r * 1.25f;
-            if (const LoadoutSprite *ico = pick_item_icon(icons_, slot.id, meta.icon_id))
-                draw_tinted_icon(painter, sx - size * 0.5f, sy - size * 0.5f - 1.0f, size, *ico, tint,
-                                 (have != 0u ? 1.0f : 0.4f) * open);
-            // The pouch's count under the icon; a red cross over an item the pouch is out of.
-            if (have != 0u) {
-                const std::string n = std::to_string(have);
-                const float nw = painter.font_ok() ? painter.measure(n, 6.4f, true) : 6.0f;
-                painter.text(sx + r - nw - 1.0f, sy + r - 1.5f, n, 6.4f, kMhWhite, open, true);
-            } else {
-                const float xw = painter.font_ok() ? painter.measure("×", 16.0f, true) : 8.0f;
-                painter.text(sx - xw * 0.5f, sy + 5.5f, "×", 16.0f, kCross, 0.95f * open, true);
-            }
-        }
-    }
-
-    // The middle names the chosen slot, and which set is up.
-    if (chosen && !set[*chosen].empty()) {
-        const RadialSlot &slot = set[*chosen];
-        const std::string name = fit_text(painter,
-            slot.kind == RadialKind::item ? resolve_item_name(memory, text_res, text_archive_, slot.id) : std::string{"?"},
-            8.2f, kRing * 1.3f);
-        const float nw = painter.font_ok() ? painter.measure(name, 8.2f, true) : 40.0f;
-        painter.text(kCx - nw * 0.5f, kCy + 1.0f, name, 8.2f, kMhHeaderYellow, open, true);
-    }
+    // Which set is up, as four pips over the wheel.
+    const float pip_y = kCy - kWheelRing - kWheelSlot * 0.5f - 7.0f;
     for (std::size_t s = 0; s < kRadialSets; ++s) {
-        const float dx = kCx - 15.0f + static_cast<float>(s) * 10.0f;
-        const bool on = s == wheel.set();
-        painter.rrect(dx - 2.5f, kCy + 12.0f, 5.0f, 5.0f, 2.5f, on ? kMhArrowGreen : kMhDimText, (on ? 1.0f : 0.5f) * open);
+        const bool on = s == set;
+        const float px = kCx - 13.5f + static_cast<float>(s) * 9.0f;
+        painter.rect(px - 2.2f, pip_y - 2.2f, 4.4f, 4.4f, kMhFrameInk, 0.9f * open);
+        painter.rect(px - 1.5f, pip_y - 1.5f, 3.0f, 3.0f, on ? kMhHeaderYellow : kMhDimText, (on ? 1.0f : 0.6f) * open);
     }
-    const std::string r3 = "R3: Set " + std::to_string(wheel.set() + 1);
-    const float rw = painter.font_ok() ? painter.measure(r3, 6.4f, false) : 30.0f;
-    painter.text(kCx - rw * 0.5f, kCy + 28.0f, r3, 6.4f, kMhDimText, 0.9f * open, false);
+    // Under it, the chosen slot's name, or the set's.
+    const bool named = chosen && !radial_sets_[set][*chosen].empty();
+    const std::string name = named ? radial_slot_name(memory, text_res, radial_sets_[set][*chosen])
+                                   : std::string{kRadialSetNames[set]} + "  (R3)";
+    const std::string shown = fit_text(painter, name, 7.6f, 150.0f);
+    const float nw = painter.font_ok() ? painter.measure(shown, 7.6f, named) : 60.0f;
+    draw_plate(painter, kCx, plate_y, nw + 16.0f, 14.0f, open);
+    painter.text(kCx - nw * 0.5f, plate_y + 10.0f, shown, 7.6f, named ? kMhHeaderYellow : kMhDimText, open, named);
 }
 
 } // namespace mhf::mhfu

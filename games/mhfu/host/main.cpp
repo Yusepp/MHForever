@@ -676,6 +676,16 @@ mhf::mhfu::DamageNumbers g_damage_numbers;
 std::atomic<bool> g_radial_menu{true};
 mhf::mhfu::RadialWheel g_radial_wheel;
 bool g_radial_steering = false;
+constexpr std::uint64_t kCombineNoticeUs = 1'500'000; // how long a combination's result shows
+
+// Everything the radial menu's look depends on, packed so a change of any part changes the key (never 0).
+std::uint64_t radial_overlay_key(std::uint64_t now) {
+    const auto chosen = g_radial_wheel.chosen();
+    const auto open_step = static_cast<std::uint64_t>(g_radial_wheel.open_progress(now) * 4.0f); // 0..4
+    return 1u | (std::uint64_t{g_radial_wheel.visible()} << 1u) | (std::uint64_t{g_radial_wheel.set() & 7u} << 2u) |
+           (std::uint64_t{chosen ? *chosen + 1u : 0u} << 5u) | (open_step << 9u) |
+           (std::uint64_t{g_gathering.radial_version()} << 12u);
+}
 
 struct SemanticHitFlash {
     std::array<float, 3> world_pos{};
@@ -2044,6 +2054,15 @@ int main(int argc, char **argv) {
         }
         if (auto text_arc = mhf::mhfu::load_game_text_archive(options.disc_image, exe); !text_arc.empty()) {
             g_item_loadouts.set_text_archive(std::move(text_arc));
+        g_item_loadouts.set_radial_live({
+            [](std::uint16_t id) { return g_gathering.pouch_count(id); },
+            [](std::size_t recipe) { return g_gathering.combine_rate(recipe); },
+            []() -> const std::vector<mhf::mhfu::CombineRecipe> & { return g_gathering.combine_recipes(); },
+            [](std::uint64_t now) {
+                const auto &o = g_gathering.combine_outcome();
+                return o.at_us != 0u && now - o.at_us < kCombineNoticeUs ? std::pair{o.result, o.made}
+                                                                         : std::pair<std::uint16_t, bool>{};
+            }});
         }
         std::function<void()> extra;
         if (!dump_folder.empty() || seconds > 0 || !script.empty() || language_pick) {
@@ -2222,12 +2241,17 @@ int main(int argc, char **argv) {
                         radial_held = pad.buttons;
                         radial_r3 = pad.right_stick_click;
                         if (const auto use = g_radial_wheel.step(wheel_in)) {
-                            if (const auto &slot = sets[g_radial_wheel.set()][*use]; slot.kind == mhf::mhfu::RadialKind::item)
-                                g_gathering.radial_item = slot.id;
+                            using mhf::mhfu::RadialKind;
+                            const auto &slot = sets[g_radial_wheel.set()][*use];
+                            if (slot.kind == RadialKind::item || slot.kind == RadialKind::ammo) g_gathering.radial_item = slot.id;
+                            else if (slot.kind == RadialKind::combine)
+                                g_gathering.radial_combine = static_cast<std::uint16_t>(slot.id + 1u);
                         }
                         g_gathering.radial_open = g_radial_steering = g_radial_wheel.visible();
                         frontend.set_game_input_suppressed(false);
-                        frontend.set_game_button_overrides(g_radial_steering ? kUp | kDown | kLeft | kRight : 0u, 0u);
+                        // L too, so the item bar it opened folds away under the menu.
+                        frontend.set_game_button_overrides(g_radial_steering ? kUp | kDown | kLeft | kRight | kLTrigger : 0u,
+                                                           0u);
                         frontend.set_game_text_input(false);
                     } else {
                         g_radial_wheel.step({});
@@ -2354,7 +2378,7 @@ int main(int argc, char **argv) {
                      image = std::shared_ptr<const std::vector<std::uint32_t>>{},
                      qol_pool = std::array<std::shared_ptr<std::vector<std::uint32_t>>, 2>{},
                      qol_overlay_active = false,
-                     hud_drawn_at = std::uint64_t{0}]() mutable {
+                     hud_drawn_at = std::uint64_t{0}, radial_drawn = std::uint64_t{0}]() mutable {
                 if (previous) previous();
                 // Acquire a reusable ping-pong overlay buffer (zero steady-state multi-MB heap churn).
                 auto acquire_buf = [&](std::size_t pixels, bool zero_now) {
@@ -2456,7 +2480,9 @@ int main(int argc, char **argv) {
                     }
                 }
                 const bool show_skip = g_skip_quest_clear_timer.load(std::memory_order_relaxed) && g_quest_timer_skip.can_skip();
-                const bool show_radial = g_radial_wheel.visible();
+                const auto &combined = g_gathering.combine_outcome();
+                const bool show_radial = g_radial_wheel.visible() ||
+                                         (combined.at_us != 0u && now - combined.at_us < kCombineNoticeUs);
                 if (g_monster_tracker.in_active_quest() || show_skip || show_radial) {
                     const bool show_dmg = g_damage_numbers_enabled.load(std::memory_order_relaxed) && g_damage_numbers.active_count() > 0u;
                     if (!show_dmg && !show_skip && !show_radial) {
@@ -2465,17 +2491,18 @@ int main(int argc, char **argv) {
                             image.reset();
                             frontend.set_game_overlay(nullptr);
                         }
-                    } else if (now - hud_drawn_at >= (show_radial ? 16'000u : 33'000u)) {
+                    } else if (const std::uint64_t radial_key = show_radial ? radial_overlay_key(now) : 0u;
+                               show_radial ? radial_key != radial_drawn || !image : now - hud_drawn_at >= 33'000u) {
+                        // The radial menu is drawn again only when something on it changes.
                         hud_drawn_at = now;
+                        radial_drawn = radial_key;
                         // The radial menu draws sharp, at the window's size; damage numbers wait while it is up.
                         if (show_radial || (show_skip && !show_dmg)) {
                             const auto [ow, oh] = frontend.overlay_size();
                             auto buf = acquire_buf(static_cast<std::size_t>(ow) * static_cast<std::size_t>(oh), false);
                             qol_painter->begin(*buf, ow, oh, static_cast<float>(ow) / 480.0f);
                             if (show_skip) g_quest_timer_skip.render_card(*qol_painter, g_gathering.language);
-                            if (show_radial)
-                                g_item_loadouts.render_radial_wheel(*qol_painter, rt->memory(), g_radial_wheel,
-                                                                    [](std::uint16_t id) { return g_gathering.pouch_count(id); }, now);
+                            if (show_radial) g_item_loadouts.render_radial_wheel(*qol_painter, rt->memory(), g_radial_wheel, now);
                             qol_painter->end();
                             image = buf;
                             qol_overlay_active = true;

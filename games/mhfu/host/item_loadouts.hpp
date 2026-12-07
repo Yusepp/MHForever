@@ -4,6 +4,7 @@
 #include "mhf/psp/host.hpp"
 #include "overlay/painter.hpp"
 #include "psprecomp/guest_memory.hpp"
+#include "radial_catalog.hpp"
 #include "radial_sets.hpp"
 
 #include <array>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mhf::mhfu {
@@ -94,9 +96,18 @@ public:
     LoadoutResult rename_armor_preset(std::size_t index, std::string name);
     LoadoutResult clear_armor_preset(std::size_t index);
 
-    // Radial menu sets (0..3, 8 slots each), saved at once on every change.
+    // Radial menu sets (0..3, 8 slots each, each set one kind: radial_kind_of_set), saved at once on every change.
     [[nodiscard]] const RadialSets &radial_sets() const noexcept { return radial_sets_; }
     void set_radial_slot(std::size_t set, std::size_t slot, RadialSlot value);
+    // What the radial menu shows of the game as it is, read on the game's thread (Gathering).
+    struct RadialLive {
+        std::function<unsigned(std::uint16_t)> pouch_count;
+        std::function<std::optional<int>(std::size_t)> combine_rate;
+        std::function<const std::vector<CombineRecipe> &()> recipes;
+        // The combination made (true) or missed in the last moment: its result, 0 for none.
+        std::function<std::pair<std::uint16_t, bool>(std::uint64_t)> combine_notice;
+    };
+    void set_radial_live(RadialLive live) { live_ = std::move(live); }
 
     // House & Guild Hall Item Box integration (driven by mh_item_box_update hook).
     void mark_box_open(std::uint64_t now_us) noexcept;
@@ -114,10 +125,9 @@ public:
     void handle_text_cancel();
     // Draws the MH-styled [SELECT] Loadouts pill or full two-column Item & Armor Sets visualizer using TrueType Painter.
     bool render_box_ui(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint64_t now_us) const;
-    // The in-quest radial menu over the middle of the screen, with the pouch's count of each item (`count`).
+    // The in-quest radial menu in the middle of the screen while it is up, then a moment's notice of a combination.
     void render_radial_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
-                             const RadialWheel &wheel, const std::function<unsigned(std::uint16_t)> &count,
-                             std::uint64_t now_us) const;
+                             const RadialWheel &wheel, std::uint64_t now_us) const;
 
 private:
     [[nodiscard]] std::string armor_storage_path() const;
@@ -125,6 +135,15 @@ private:
     void poll_radial_tab(const psprecomp::GuestMemory &memory, std::uint32_t pressed);
     void render_radial_tab(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint32_t text_res,
                            float x, float y, float w, float h) const;
+    // A set's 8 slots around the R stick, centred on (cx, cy); `live` adds the pouch's counts and a cross over what
+    // cannot be used now.
+    void draw_wheel(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::size_t set, float cx,
+                    float cy, std::optional<std::size_t> chosen, bool live, float opacity) const;
+    void draw_slot_icon(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint16_t item, float x,
+                        float y, float size, float opacity) const;
+    [[nodiscard]] std::string radial_slot_name(const psprecomp::GuestMemory &memory, std::uint32_t text_res,
+                                               const RadialSlot &slot) const;
+    [[nodiscard]] const CombineRecipe *recipe(std::size_t index) const;
 
     void set_toast(const LoadoutResult &res, std::uint64_t now_us);
     void commit_rename(std::uint64_t now_us);
@@ -142,8 +161,10 @@ private:
     RadialMode radial_mode_{RadialMode::sets};
     std::size_t radial_set_{0};
     std::size_t radial_slot_{0};
-    std::vector<std::uint16_t> picker_ids_;
+    std::vector<std::uint16_t> picker_ids_; // item ids, or recipe indices in the combinations set
+    std::vector<bool> picker_held_;         // the hunter holds the item, or both ingredients
     std::size_t picker_pos_{0};
+    RadialLive live_;
     std::uint64_t box_seen_us_{0};
     std::uint32_t prev_buttons_{0};
     std::size_t selected_{0};
