@@ -203,11 +203,15 @@ void test_damaged_armor_file_loads() {
     mhf::mhfu::ItemLoadouts loadouts({}, path);
     loadouts.load_from_disk();
     loadouts.save_to_disk();
-    std::ifstream in(path + ".armor");
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string text;
+    {
+        std::ifstream in(path + ".armor"); // closed before the folder goes: Windows won't delete an open file
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
     MHF_CHECK(text.find("0102030405060708090a0b0c") != std::string::npos); // the good piece stays
     MHF_CHECK(text.find("zz") == std::string::npos && text.find("1g") == std::string::npos);
-    std::filesystem::remove_all(dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec); // a leftover temp folder is no failure
 }
 
 } // namespace
