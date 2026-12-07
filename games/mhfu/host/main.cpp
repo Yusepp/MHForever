@@ -677,25 +677,17 @@ void on_smithy_improve_list_update(Runtime &rt, Context &ctx) {
 
 // Hook on mh_smithy_model_update(Model*): the left stick turns Info's pages while the layout is on, so the hidden weapon
 // model must not turn with it (it would come back turned): the stick reads as centred for the model.
-// Hook on mh_smithy_menu_update(List*): tells the weapon tree when Create Weapon / Improve Weapon is up, and presses the
-// menu's decide button for it when the player held SELECT there (the game then opens that list as usual).
+// Hook on mh_smithy_menu_update(List*), the smithy's state machine: the weapon tree follows it and presses the game's
+// decide button when it drives the game (into the list after a SELECT hold, through a buy).
 void on_smithy_menu_update(Runtime &rt, Context &ctx) {
     if constexpr (kSmithyBrowseMapped && region::mh_pad_pressed) {
         if (!g_smithy_trees.load(std::memory_order_relaxed) ||
             !village_overlay_at(rt, *region::mh_smithy_create_info_setup)) {
             return;
         }
-        // States: 2 Create/Improve (cursor u8 at +37), 3 the weapon type (cursor u8 at +38).
-        constexpr std::uint32_t kState = 33u, kGoods = 36u, kWeaponChoiceState = 2u, kWeaponTypeState = 3u;
         constexpr std::uint32_t kDecide = 0x2000u;
         psprecomp::GuestMemory &memory = rt.memory();
-        const std::uint32_t list = ctx.gpr[4];
-        if (!memory.contains(list, kGoods + 1u)) return;
-        const std::uint8_t state = memory.load8(list + kState);
-        const bool weapons = memory.load8(list + kGoods) == 0u;
-        const bool decide = g_smithy_tree.mark_menu(weapons && state == kWeaponChoiceState,
-                                                    weapons && state == kWeaponTypeState, rt.now_us());
-        if (decide | (weapons && g_smithy_tree.buy_frame(memory, list, state, rt.now_us()))) {
+        if (g_smithy_tree.menu_frame(memory, ctx.gpr[4], rt.now_us())) {
             memory.store32(*region::mh_pad_pressed, memory.load32(*region::mh_pad_pressed) | kDecide);
         }
     } else {

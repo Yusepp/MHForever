@@ -35,15 +35,9 @@ public:
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
-    // Game thread, from the smithy menu's update: `weapon_choice`, Create Weapon / Improve Weapon is up; `weapon_type`,
-    // the weapon type menu after it. True when the tree wants the menu to take its highlighted choice this frame (the
-    // caller presses the game's decide button): on the first after a SELECT hold, then on the second, so the game goes
-    // on into the list.
-    [[nodiscard]] bool mark_menu(bool weapon_choice, bool weapon_type, std::uint64_t now_us) noexcept;
-    // Game thread, every smithy menu frame (List*, its state u8): true when Circle in the tree asked to buy the weapon
-    // the list now shows, so the caller presses the game's decide button and the game asks as usual.
-    [[nodiscard]] bool buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
-                                 std::uint64_t now_us) noexcept;
+    // Game thread, each frame of the smithy's state machine (its List*). True when the caller presses the game's decide
+    // button this frame: through Create/Improve Weapon and the weapon type after a SELECT hold, and through a buy.
+    [[nodiscard]] bool menu_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint64_t now_us) noexcept;
     // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the tree is
     // up, its turn and zoom go to the model, and in model control its stick too.
     void drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept;
@@ -90,6 +84,9 @@ private:
     };
 
     [[nodiscard]] bool list_live(std::uint64_t now_us) const noexcept;
+    [[nodiscard]] bool buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
+                                 std::uint64_t now_us) noexcept;
+    void go_through_menu(std::uint64_t now_us) noexcept;
     [[nodiscard]] bool menu_live(std::uint64_t now_us) const noexcept;
     void poll_menu(std::uint32_t buttons, std::uint64_t now_us);
     void poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us);
@@ -101,7 +98,7 @@ private:
     // `back`: the tree as it was before a buy (class, cursor and scroll), else on the list's weapon.
     bool open(psprecomp::GuestMemory &memory, bool back = false);
     [[nodiscard]] std::uint32_t zenny(const psprecomp::GuestMemory &memory) const noexcept;
-    void close(psprecomp::GuestMemory &memory, bool keep_list);
+    void close(psprecomp::GuestMemory &memory);
     void show_class(const psprecomp::GuestMemory &memory, std::uint8_t weapon_class, std::int16_t focus);
     void preview(psprecomp::GuestMemory &memory);
     void move(std::uint32_t buttons);
@@ -141,10 +138,7 @@ private:
     std::atomic<std::uint8_t> buy_result_{0};      // BuyResult
     // Game thread only: the buy being driven.
     std::uint64_t g_buy_want_{0}, g_buy_decided_us_{0}, g_buy_since_us_{0};
-    std::uint32_t g_buy_state_{0};
     bool g_buy_asked_{false};
-    std::atomic<std::uint32_t> menu_state_{0};     // the smithy's state, as the menu hook last saw it
-    std::atomic<std::uint64_t> menu_state_us_{0};
 
     // The model's requests to the game thread.
     std::atomic<bool> model_open_{false};    // the tree is up
@@ -180,13 +174,12 @@ private:
     std::uint64_t buy_since_us_{0};
     std::int16_t buy_node_{kNoNode}; // the tree's cursor when Circle bought, and its view
     int buy_scroll_col_{0}, buy_scroll_row_{0};
-    std::uint32_t buy_zenny_{0};
     std::uint64_t open_pending_until_us_{0};
     std::uint32_t prev_buttons_{0};
     std::uint64_t repeat_at_us_{0};
     std::uint64_t last_poll_us_{0};
 
-    // Where the game's list was when the tree opened: put back on closing unless Circle moved it.
+    // Where the game's list was when the tree opened: put back on closing.
     std::uint16_t list_page_{0}, list_cursor_{0};
     bool model_shown_{false}; // the list's highlighted row is the weapon at the cursor, so the game draws it
     std::int16_t previewed_{kNoNode};

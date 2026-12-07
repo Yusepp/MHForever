@@ -47,7 +47,7 @@ constexpr std::uint64_t kOpenHeartbeatUs = 500'000u; // a slow first draw is not
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u;
 constexpr std::uint64_t kOpenPendingUs = 5'000'000u;
 // The smithy's states (List* +33): its menus, then the lists the player browses.
-constexpr std::uint32_t kStateCreateList = 6u, kStateImproveList = 7u;
+constexpr std::uint32_t kStateWeaponChoice = 2u, kStateWeaponType = 3u, kStateCreateList = 6u, kStateImproveList = 7u;
 constexpr std::uint32_t kStateQuestion = 8u, kStateLastMessage = 13u;
 constexpr std::uint64_t kBuySeekUs = 1'500'000u;   // the row never came, or the game said no at once
 constexpr std::uint64_t kBuyGiveUpUs = 20'000'000u; // the game never got back to its list
@@ -218,19 +218,31 @@ bool SmithyTree::list_live(std::uint64_t now_us) const noexcept {
     return seen != 0u && now_us >= seen && now_us - seen <= allowance;
 }
 
-bool SmithyTree::mark_menu(bool weapon_choice, bool weapon_type, std::uint64_t now_us) noexcept {
-    if (weapon_type) return menu_through_.load(std::memory_order_acquire);
-    if (!weapon_choice) return false;
-    menu_seen_us_.store(now_us, std::memory_order_release);
-    return menu_decide_.exchange(false, std::memory_order_acquire);
+bool SmithyTree::menu_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint64_t now_us) noexcept {
+    constexpr std::uint32_t kState = 33u; // u8
+    if (!memory.contains(list, kListSize) || memory.load8(list + kListGoods) != 0u) return false; // weapons only
+    const std::uint8_t state = memory.load8(list + kState);
+    if (state == kStateWeaponType) return menu_through_.load(std::memory_order_acquire);
+    if (state == kStateWeaponChoice) {
+        menu_seen_us_.store(now_us, std::memory_order_release);
+        return menu_decide_.exchange(false, std::memory_order_acquire);
+    }
+    return buy_frame(memory, list, state, now_us);
+}
+
+// After a SELECT hold, or a buy that ended on the menus: the game takes the highlighted menu choices into the list,
+// and the tree opens on it. Input stays the tree's meanwhile.
+void SmithyTree::go_through_menu(std::uint64_t now_us) noexcept {
+    release_guard_ = open_pending_ = true;
+    open_pending_until_us_ = now_us + kOpenPendingUs;
+    menu_through_.store(true, std::memory_order_release);
+    menu_decide_.store(true, std::memory_order_release);
 }
 
 // Game thread. While a buy runs the game is driven to its end: the row is highlighted and taken, the question answered
 // Yes and its messages closed, so the player only sees the tree.
 bool SmithyTree::buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
                            std::uint64_t now_us) noexcept {
-    menu_state_.store(state, std::memory_order_relaxed);
-    menu_state_us_.store(now_us, std::memory_order_release);
     const std::uint64_t want = buy_want_.load(std::memory_order_acquire);
     if ((want & kBuyValid) == 0u || !memory.contains(list, kListSize)) return false;
     if (want != g_buy_want_) { // a new buy
@@ -238,11 +250,6 @@ bool SmithyTree::buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, s
         g_buy_asked_ = false;
         g_buy_decided_us_ = 0u;
         g_buy_since_us_ = now_us;
-        g_buy_state_ = kStateCreateList;
-    }
-    if (state != g_buy_state_) {
-        std::fprintf(stderr, "[smithy-tree] buying: smithy state %u -> %u\n", g_buy_state_, state);
-        g_buy_state_ = state;
     }
     const auto finish = [&](BuyResult result) {
         buy_want_.store(0u, std::memory_order_release);
@@ -320,12 +327,7 @@ void SmithyTree::poll_menu(std::uint32_t buttons, std::uint64_t now_us) {
     }
     if (now_us - select_hold_start_us_ < kSelectHoldOpenUs) return;
     select_holding_ = false;
-    release_guard_ = true;
-    open_pending_ = true;
-    open_pending_until_us_ = now_us + kOpenPendingUs;
-    menu_through_.store(true, std::memory_order_release);
-    menu_decide_.store(true, std::memory_order_release);
-    std::fprintf(stderr, "[smithy-tree] SELECT held on the menu: going into the list\n");
+    go_through_menu(now_us);
 }
 
 const WeaponNode &SmithyTree::node(std::int16_t index) const {
@@ -385,7 +387,7 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
             menu_through_.store(false, std::memory_order_release);
             open_ = open(memory, reopen_back_);
             reopen_back_ = false;
-            std::fprintf(stderr, "[smithy-tree] %s\n", open_ ? "opened" : "could not open (game tables not read)");
+            if (!open_) std::fprintf(stderr, "[smithy-tree] could not open: the game's tables were not read\n");
             last_poll_us_ = now_us;
         }
         return;
@@ -403,14 +405,14 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
             view_ = View::kTree;
             model_control_.store(false, std::memory_order_relaxed);
         } else if ((pressed & kSelect) != 0u) {
-            close(memory, false);
+            close(memory);
         } else {
             poll_model_control(input, pressed);
         }
         return;
     }
     if ((pressed & (kCross | kSelect)) != 0u) {
-        close(memory, false);
+        close(memory);
     } else if ((pressed & kStart) != 0u) {
         if (!model_shown_) return toast(cells_.empty() || names_[cursor_].empty() ? "Not discovered yet" : "No model here", now_us);
         view_ = View::kModel;
@@ -521,11 +523,11 @@ bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
     return true;
 }
 
-// `keep_list`: the list stays where the tree moved it (Circle); otherwise it goes back to where it was.
-void SmithyTree::close(psprecomp::GuestMemory &memory, bool keep_list) {
+// The list goes back to where it was when the tree opened, without the extra row.
+void SmithyTree::close(psprecomp::GuestMemory &memory) {
     const std::uint32_t list = list_.load(std::memory_order_relaxed);
-    if (!keep_list) extra_want_.store(kExtraDrop, std::memory_order_release);
-    if (!keep_list && memory.contains(list, kListSize)) {
+    extra_want_.store(kExtraDrop, std::memory_order_release);
+    if (memory.contains(list, kListSize)) {
         memory.store16(list + kListPage, list_page_);
         memory.store16(list + kListCursor, list_cursor_);
     }
@@ -696,7 +698,6 @@ void SmithyTree::buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
     buy_node_ = at;
     buy_scroll_col_ = scroll_col_;
     buy_scroll_row_ = scroll_row_;
-    buy_zenny_ = c.zenny;
     buy_since_us_ = now_us;
 }
 
@@ -712,11 +713,8 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
     if (result == BuyResult::kLeft) { // the game went back to its menus: through them again, as a SELECT hold does
         open_ = false;
         model_open_.store(false, std::memory_order_release);
-        open_pending_ = reopen_back_ = true;
-        open_pending_until_us_ = now_us + kOpenPendingUs;
-        menu_through_.store(true, std::memory_order_release);
-        menu_decide_.store(true, std::memory_order_release);
-        return;
+        reopen_back_ = true;
+        return go_through_menu(now_us);
     }
     const bool had = progress_.owns(static_cast<std::size_t>(buy_node_));
     open_ = list_live(now_us) && open(memory, true);
@@ -727,8 +725,6 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
     }
     last_poll_us_ = now_us;
     const bool owns = progress_.owns(static_cast<std::size_t>(buy_node_));
-    std::fprintf(stderr, "[smithy-tree] bought: zenny %u -> %u, weapon owned %s -> %s\n", buy_zenny_, zenny(memory),
-                 had ? "yes" : "no", owns ? "yes" : "no");
     const std::string name = names_.empty() ? std::string{} : names_[cursor_];
     if (owns && !had) toast((improve_.load(std::memory_order_relaxed) ? "Upgraded to " : "Forged ") + name, now_us);
     else toast("The smithy couldn't make it", now_us);
