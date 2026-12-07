@@ -22,10 +22,13 @@ struct SmithySymbols {
     std::optional<std::uint32_t> blademaster_weapons;  // 24 bytes per blademaster weapon id
     std::optional<std::uint32_t> gunner_weapons;       // 28 bytes per gunner weapon id
     std::optional<std::uint32_t> weapon_model_classes; // u8 per weapon model id
+    std::optional<std::uint32_t> attack_multipliers;   // u32 per weapon class
+    std::optional<std::uint32_t> sharpness_class_rows; // a pointer per weapon class to its eight sharpness rows
+    std::optional<std::uint32_t> sharpness_rows;       // 40 rows of seven u16 cumulative tier ends
 
     [[nodiscard]] constexpr bool complete() const noexcept {
         return game_sys && weapon_forge_recipes && blademaster_upgrades && gunner_upgrades && blademaster_weapons &&
-               gunner_weapons && weapon_model_classes;
+               gunner_weapons && weapon_model_classes && attack_multipliers && sharpness_class_rows && sharpness_rows;
     }
 };
 
@@ -42,12 +45,27 @@ using Materials = std::array<Material, 4>;
 
 inline constexpr std::int16_t kNoNode = -1;
 
+// What the game's Info page shows, as displayed. Gunner weapons fill in the attack only.
+struct WeaponStats {
+    std::uint16_t attack{0};
+    std::int8_t affinity{0};     // percent
+    std::uint8_t defense{0};
+    std::uint8_t slots{0};
+    std::uint8_t element{0};     // 1 fire, 2 water, 3 thunder, 4 dragon, 5 ice
+    std::uint16_t element_value{0};
+    std::uint8_t status{0};      // 1 poison, 2 paralysis, 3 sleep
+    std::uint16_t status_value{0};
+    std::array<std::uint16_t, 7> sharpness{}; // cumulative tier ends, red first; all 0 when unknown
+    std::uint16_t sharpness_max{0};           // without Sharpness+1, which adds 50 up to 450
+};
+
 struct WeaponNode {
     std::uint8_t type{0}; // kBlademasterType or kGunnerType
     std::uint16_t id{0};
     std::uint8_t weapon_class{0xFF};
     std::uint8_t rarity{0}; // 0-based, as stored
     std::uint32_t price{0};
+    WeaponStats stats;
     std::int16_t parent{kNoNode};
     std::vector<std::int16_t> children;
     Materials upgrade{}; // cost to upgrade into this weapon from its parent

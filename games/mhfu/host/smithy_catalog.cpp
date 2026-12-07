@@ -1,5 +1,6 @@
 #include "smithy_catalog.hpp"
 
+#include <algorithm>
 #include <functional>
 
 namespace mhf::mhfu {
@@ -7,6 +8,12 @@ namespace {
 
 constexpr std::uint32_t kBlademasterStride = 24u, kGunnerStride = 28u, kUpgradeStride = 28u, kForgeStride = 26u;
 constexpr std::uint32_t kWeaponModels = 553u;
+// Blademaster weapon record fields; a gunner record has its attack at +8.
+constexpr std::uint32_t kBladeSharpRow = 8u, kBladeSharpLevel = 9u, kBladeAttack = 10u, kBladeDefense = 12u,
+                        kBladeAffinity = 13u, kBladeElement = 14u, kBladeStatus = 16u, kBladeSlots = 18u,
+                        kGunAttack = 8u;
+constexpr std::uint32_t kSharpRowsPerClass = 8u, kSharpRows = 40u, kSharpRowSize = 14u;
+constexpr std::uint16_t kSharpBase = 150u, kSharpStep = 50u, kSharpCap = 450u;
 constexpr std::uint32_t kUpgradeChildren = 16u; // 5 x u16 weapon ids, 0 = none
 constexpr std::size_t kMaxChildren = 5u;
 constexpr std::uint32_t kMaxForgeRecords = 4096u;
@@ -33,6 +40,33 @@ Materials read_materials(const psprecomp::GuestMemory &memory, std::uint32_t at)
     return out;
 }
 
+// The attack as the game shows it (raw * the class multiplier / 100), and the blademaster stats.
+void read_stats(const psprecomp::GuestMemory &memory, const SmithySymbols &s, std::uint32_t at, bool blademaster,
+                WeaponNode &node) noexcept {
+    if (node.weapon_class >= kWeaponClasses) return;
+    WeaponStats &st = node.stats;
+    const std::uint32_t multiplier = memory.load32(*s.attack_multipliers + node.weapon_class * 4u);
+    st.attack = static_cast<std::uint16_t>(memory.load16(at + (blademaster ? kBladeAttack : kGunAttack)) * multiplier / 100u);
+    if (!blademaster) return;
+    st.affinity = static_cast<std::int8_t>(memory.load8(at + kBladeAffinity));
+    st.defense = memory.load8(at + kBladeDefense);
+    st.slots = memory.load8(at + kBladeSlots);
+    st.element = memory.load8(at + kBladeElement);
+    st.element_value = static_cast<std::uint16_t>(memory.load8(at + kBladeElement + 1u) * 10u);
+    st.status = memory.load8(at + kBladeStatus);
+    st.status_value = static_cast<std::uint16_t>(memory.load8(at + kBladeStatus + 1u) * 10u);
+    // The game's own rule: maximum 150 + 50 per level (Sharpness+1 adds 50 more, up to 450).
+    st.sharpness_max = static_cast<std::uint16_t>(
+        std::min<std::uint32_t>(kSharpBase + kSharpStep * memory.load8(at + kBladeSharpLevel), kSharpCap));
+    const std::uint32_t row = memory.load8(at + kBladeSharpRow);
+    const std::uint32_t group = memory.load32(*s.sharpness_class_rows + node.weapon_class * 4u);
+    if (row >= kSharpRowsPerClass || group < *s.sharpness_rows ||
+        group - *s.sharpness_rows > (kSharpRows - kSharpRowsPerClass) * kSharpRowSize) return;
+    for (std::uint32_t tier = 0; tier < st.sharpness.size(); ++tier) {
+        st.sharpness[tier] = memory.load16(group + row * kSharpRowSize + tier * 2u);
+    }
+}
+
 void read_weapons(const psprecomp::GuestMemory &memory, const SmithySymbols &s, std::uint8_t type,
                   std::uint16_t count, std::vector<WeaponNode> &out) {
     const bool blademaster = type == kBlademasterType;
@@ -47,6 +81,7 @@ void read_weapons(const psprecomp::GuestMemory &memory, const SmithySymbols &s, 
         if (model < kWeaponModels) node.weapon_class = memory.load8(*s.weapon_model_classes + model);
         node.rarity = memory.load8(at + 2u);
         node.price = memory.load32(at + 4u);
+        read_stats(memory, s, at, blademaster, node);
         out.push_back(std::move(node));
     }
 }
@@ -111,7 +146,10 @@ std::optional<SmithyCatalog> SmithyCatalog::read(const psprecomp::GuestMemory &m
         !memory.contains(*s.gunner_weapons, kGunnerWeapons * kGunnerStride) ||
         !memory.contains(*s.blademaster_upgrades, kBlademasterWeapons * kUpgradeStride) ||
         !memory.contains(*s.gunner_upgrades, kGunnerWeapons * kUpgradeStride) ||
-        !memory.contains(*s.weapon_model_classes, kWeaponModels)) {
+        !memory.contains(*s.weapon_model_classes, kWeaponModels) ||
+        !memory.contains(*s.attack_multipliers, kWeaponClasses * 4u) ||
+        !memory.contains(*s.sharpness_class_rows, kWeaponClasses * 4u) ||
+        !memory.contains(*s.sharpness_rows, kSharpRows * kSharpRowSize)) {
         return std::nullopt;
     }
     std::vector<WeaponNode> nodes;

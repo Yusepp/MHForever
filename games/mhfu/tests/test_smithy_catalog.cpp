@@ -12,9 +12,10 @@ using mhf::mhfu::SmithyCatalog;
 // A made-up layout: none of this is game data.
 constexpr std::uint32_t kBladeWeapons = 0x09100000u, kGunWeapons = 0x09110000u, kBladeUpgrades = 0x09120000u,
                         kGunUpgrades = 0x09130000u, kForge = 0x09140000u, kClasses = 0x09150000u,
-                        kGameSysPtr = 0x09160000u, kGameSys = 0x09200000u;
-constexpr mhf::mhfu::SmithySymbols kSymbols{kGameSysPtr, kForge, kBladeUpgrades, kGunUpgrades,
-                                            kBladeWeapons, kGunWeapons, kClasses};
+                        kGameSysPtr = 0x09160000u, kGameSys = 0x09200000u, kMultipliers = 0x09170000u,
+                        kSharpGroups = 0x09180000u, kSharpRows = 0x09190000u;
+constexpr mhf::mhfu::SmithySymbols kSymbols{kGameSysPtr,   kForge,     kBladeUpgrades, kGunUpgrades, kBladeWeapons,
+                                            kGunWeapons,   kClasses,   kMultipliers,   kSharpGroups, kSharpRows};
 constexpr std::uint8_t kClassA = 3u, kClassB = 4u;
 constexpr std::uint16_t kModelA = 10u, kModelB = 11u;
 constexpr std::uint16_t kOre = 100u, kBone = 101u, kKeyScale = 102u;
@@ -24,6 +25,13 @@ void blade(psprecomp::GuestMemory &mem, std::uint16_t id, std::uint16_t model, s
     mem.store16(at, model);
     mem.store8(at + 2u, rarity);
     mem.store32(at + 4u, 1000u * (rarity + 1u));
+    mem.store8(at + 8u, 1u);   // sharpness row
+    mem.store8(at + 9u, 2u);   // sharpness level: 150 + 2 * 50
+    mem.store16(at + 10u, 50u); // raw attack
+    mem.store8(at + 13u, static_cast<std::uint8_t>(-10));
+    mem.store8(at + 14u, 3u);
+    mem.store8(at + 15u, 25u);
+    mem.store8(at + 18u, 2u);
 }
 
 void upgrades(psprecomp::GuestMemory &mem, std::uint16_t id, std::vector<std::uint16_t> children,
@@ -53,6 +61,11 @@ SmithyCatalog sample_catalog(psprecomp::GuestMemory &mem) {
     g_forge_records = 0;
     mem.store8(kClasses + kModelA, kClassA);
     mem.store8(kClasses + kModelB, kClassB);
+    for (std::uint32_t c = 0; c < mhf::mhfu::kWeaponClasses; ++c) {
+        mem.store32(kMultipliers + c * 4u, 100u + c * 10u);
+        mem.store32(kSharpGroups + c * 4u, kSharpRows);
+    }
+    for (std::uint32_t t = 0; t < 7u; ++t) mem.store16(kSharpRows + 14u + t * 2u, static_cast<std::uint16_t>(60u * (t + 1u)));
     for (std::uint16_t id = 1; id <= 6; ++id) blade(mem, id, kModelA, static_cast<std::uint8_t>(id - 1u));
     blade(mem, 7, kModelB, 7u);
     blade(mem, 8, kModelB, 8u);
@@ -68,6 +81,15 @@ SmithyCatalog sample_catalog(psprecomp::GuestMemory &mem) {
     auto catalog = SmithyCatalog::read(mem, kSymbols);
     MHF_CHECK(catalog.has_value());
     return *catalog;
+}
+
+void test_reads_stats() {
+    psprecomp::GuestMemory mem;
+    const SmithyCatalog catalog = sample_catalog(mem);
+    const auto &st = catalog.weapons()[2].stats;
+    MHF_CHECK(st.attack == 50u * (100u + kClassA * 10u) / 100u);
+    MHF_CHECK(st.affinity == -10 && st.element == 3u && st.element_value == 250u && st.slots == 2u);
+    MHF_CHECK(st.sharpness_max == 250u && st.sharpness[0] == 60u && st.sharpness[6] == 420u);
 }
 
 void test_reads_lines_and_branches() {
@@ -145,6 +167,7 @@ void test_missing_symbols() {
 
 int main() {
     test_reads_lines_and_branches();
+    test_reads_stats();
     test_progress_and_spoilers();
     test_missing_symbols();
     return mhf::test::finish("mhfu_smithy_catalog");
