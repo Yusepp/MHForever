@@ -272,18 +272,18 @@ EquipMeta resolve_equip_meta(const psprecomp::GuestMemory &memory, const ItemLoa
     const std::uint16_t piece_id = static_cast<std::uint16_t>(piece[2]) | (static_cast<std::uint16_t>(piece[3]) << 8u);
     constexpr std::uint32_t kBlademasterCount = 1150u;
     constexpr std::uint32_t kBlademasterStride = 24u;
+    constexpr std::uint32_t kGunnerCount = 354u;
     constexpr std::uint32_t kGunnerStride = 28u;
     constexpr std::uint32_t kWeaponModels = 553u;
     constexpr std::uint32_t kArmorStride = 40u;
 
     if (raw_slot == 0u) {
-        if (!symbols.blademaster_weapons || !symbols.weapon_model_classes) return meta;
+        if (!symbols.weapon_model_classes) return meta;
         std::uint32_t entry = 0u;
-        if (piece[1] == 5u && piece_id < kBlademasterCount) {
+        if (piece[1] == 5u && symbols.blademaster_weapons && piece_id < kBlademasterCount) {
             entry = *symbols.blademaster_weapons + static_cast<std::uint32_t>(piece_id) * kBlademasterStride;
-        } else if (piece[1] == 6u && piece_id < 512u) {
-            entry = *symbols.blademaster_weapons + kBlademasterCount * kBlademasterStride +
-                    static_cast<std::uint32_t>(piece_id) * kGunnerStride;
+        } else if (piece[1] == 6u && symbols.gunner_weapons && piece_id < kGunnerCount) {
+            entry = *symbols.gunner_weapons + static_cast<std::uint32_t>(piece_id) * kGunnerStride;
         }
         if (entry != 0u && memory.contains(entry, 4u)) {
             const std::uint16_t model = memory.load16(entry);

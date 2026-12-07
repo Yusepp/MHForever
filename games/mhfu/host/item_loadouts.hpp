@@ -23,7 +23,8 @@ namespace mhf::mhfu {
 struct ItemLoadoutsSymbols {
     std::optional<std::uint32_t> game_sys;            // GameSys* pointer in guest RAM
     std::optional<std::uint32_t> resource_manager;    // ResourceManager* pointer in guest RAM (for live localized names)
-    std::optional<std::uint32_t> blademaster_weapons; // Blademaster weapon table (gunner table follows at +1150*24)
+    std::optional<std::uint32_t> blademaster_weapons; // 24-byte blademaster weapon records
+    std::optional<std::uint32_t> gunner_weapons;      // 28-byte gunner weapon records
     std::optional<std::uint32_t> weapon_model_classes;// u8[553] model->class table (5 armor table ptrs at -20)
     std::optional<std::uint32_t> item_table;          // 24-byte ItemInfo[id]: rarity(+2), icon_id(+5), icon_color(+6)
 
