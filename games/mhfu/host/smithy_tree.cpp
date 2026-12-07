@@ -105,6 +105,22 @@ std::int32_t stick_axis(std::uint8_t raw, bool minus, bool plus) {
     return std::clamp(static_cast<std::int32_t>(raw) - 128, -127, 127);
 }
 
+// Owned: a round brass badge with a dark check mark, `d` across, its top left at (x, y).
+void draw_owned_badge(mhf::overlay::Painter &painter, float x, float y, float d) {
+    painter.rrect(x, y, d, d, d * 0.5f, kMhBrassLight, 1.0f);
+    const float dot = std::max(0.8f, d * 0.16f);
+    const auto stroke = [&](float x0, float y0, float x1, float y1) {
+        constexpr int kSteps = 6;
+        for (int i = 0; i <= kSteps; ++i) {
+            const float t = static_cast<float>(i) / kSteps;
+            painter.rect(x + d * (x0 + (x1 - x0) * t) - dot * 0.5f, y + d * (y0 + (y1 - y0) * t) - dot * 0.5f, dot, dot,
+                         kMhCellBg, 1.0f);
+        }
+    };
+    stroke(0.24f, 0.52f, 0.43f, 0.72f);
+    stroke(0.43f, 0.72f, 0.77f, 0.30f);
+}
+
 std::string signed_text(int value) { return (value > 0 ? "+" : "") + std::to_string(value); }
 
 } // namespace
@@ -397,7 +413,13 @@ void SmithyTree::preview(psprecomp::GuestMemory &memory) {
     if (model_shown_) model_reset_.store(true, std::memory_order_relaxed);
 }
 
-bool SmithyTree::open(const psprecomp::GuestMemory &memory) {
+std::uint32_t SmithyTree::zenny(const psprecomp::GuestMemory &memory) const noexcept {
+    constexpr std::uint32_t kZenny = 0x696F0u; // GameSys: u32
+    const std::uint32_t game_sys = symbols_.game_sys ? memory.load32(*symbols_.game_sys) : 0u;
+    return memory.contains(game_sys + kZenny, 4u) ? memory.load32(game_sys + kZenny) : 0u;
+}
+
+bool SmithyTree::open(const psprecomp::GuestMemory &memory, bool back) {
     const auto row = selected_row(memory);
     if (!row) return false;
     if (!catalog_) catalog_ = SmithyCatalog::read(memory, symbols_);
@@ -412,8 +434,14 @@ bool SmithyTree::open(const psprecomp::GuestMemory &memory) {
     list_page_ = memory.load16(list + kListPage);
     list_cursor_ = memory.load16(list + kListCursor);
     const std::int16_t at = SmithyCatalog::node_index(row->type, row->id);
-    show_class(memory, node(at).weapon_class, at);
-    previewed_ = at; // the list is on it already
+    const std::int16_t focus = back && buy_node_ != kNoNode ? buy_node_ : at;
+    show_class(memory, node(focus).weapon_class, focus);
+    if (back) {
+        scroll_col_ = buy_scroll_col_;
+        scroll_row_ = buy_scroll_row_;
+        move(0u);
+    }
+    previewed_ = focus == at ? at : kNoNode; // the list is on it already, or preview() moves it
     model_shown_ = true;
     model_zoom_.store(false, std::memory_order_relaxed);
     model_turn_.store(0, std::memory_order_relaxed);
@@ -572,6 +600,10 @@ void SmithyTree::buy(psprecomp::GuestMemory &memory, const WeaponNode &row, std:
                     std::memory_order_release);
     buying_ = true;
     buy_left_list_ = false;
+    buy_node_ = cells_[cursor_].node;
+    buy_scroll_col_ = scroll_col_;
+    buy_scroll_row_ = scroll_row_;
+    buy_zenny_ = zenny(memory);
     buy_list_state_ = improve_.load(std::memory_order_relaxed) ? kStateImproveList : kStateCreateList;
     buy_since_us_ = now_us;
     close(memory, true);
@@ -594,8 +626,11 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
     buying_ = false;
     buy_want_.store(0u, std::memory_order_release);
     if (selected_row(memory)) {
-        open_ = open(memory);
+        const bool had = progress_.owns(static_cast<std::size_t>(buy_node_));
+        open_ = open(memory, true);
         last_poll_us_ = now_us;
+        std::fprintf(stderr, "[smithy-tree] back from the smithy: zenny %u -> %u, weapon owned %s -> %s\n", buy_zenny_,
+                     zenny(memory), had ? "yes" : "no", progress_.owns(static_cast<std::size_t>(buy_node_)) ? "yes" : "no");
     }
 }
 
@@ -772,6 +807,8 @@ void SmithyTree::draw_tree(mhf::overlay::Painter &painter) {
         const bool owned = progress_.owns(static_cast<std::size_t>(c.node));
         const Color tint = known ? rarity_color(w.rarity) : kMhDimText;
         painter.rect(x, y, z.cell_w, z.cell_h, kMhCellBg, 0.9f);
+        if (owned) painter.rect(x, y, z.cell_w, z.cell_h, kMhBrassDark, 0.35f); // owned: a warm cell
+        const float badge = std::min(z.cell_h - 2.0f, 9.0f);
         if (i == cursor_) draw_mh_select_bar(painter, x, y, z.cell_w, z.cell_h);
         draw_rect_border(painter, x, y, z.cell_w, z.cell_h, i == cursor_ ? 1.0f : 0.6f,
                          i == cursor_ ? kMhArrowGreen : owned ? kMhBrassLight : kMhBrassDark, 0.9f);
@@ -783,14 +820,18 @@ void SmithyTree::draw_tree(mhf::overlay::Painter &painter) {
             const LoadoutSprite &sprite = icons_.weapon_classes[class_];
             if (sprite.valid()) draw_tinted_icon(painter, x + 2.0f, y + 2.0f, icon, sprite, tint, known ? 1.0f : 0.45f);
             const float tx = x + icon + 4.0f;
-            const std::string label = known ? fit_text(painter, names_[i], z.text, x + z.cell_w - tx - 6.0f) : "????";
+            const std::string label = known ? fit_text(painter, names_[i], z.text, x + z.cell_w - tx - (owned ? badge + 4.0f : 6.0f)) : "????";
             painter.text(tx, y + z.cell_h * 0.5f + z.text * 0.36f, label, z.text, tint, known ? 1.0f : 0.8f);
         }
-        // Can be made now: a green mark; owned: a brass one.
+        // Owned: a brass check badge on the right edge; can be made now: a green dot beside it.
         const bool ready = known && ((w.forgeable && catalog_->forge_status(w, progress_) == ForgeStatus::kReady) ||
                                      (w.parent != kNoNode && progress_.owns(static_cast<std::size_t>(w.parent)) &&
                                       SmithyCatalog::materials_in_hand(w.upgrade, progress_)));
-        if (owned || ready) painter.rect(x + z.cell_w - 5.0f, y + 2.0f, 3.0f, 3.0f, owned ? kMhBrassLight : kMhArrowGreen, 1.0f);
+        if (owned) draw_owned_badge(painter, x + z.cell_w - badge - 1.0f, y + (z.cell_h - badge) * 0.5f, badge);
+        if (ready) {
+            const float rx = x + z.cell_w - (owned ? badge + 5.0f : 5.0f);
+            painter.rect(rx, y + 2.0f, 3.0f, 3.0f, kMhArrowGreen, 1.0f);
+        }
     }
     painter.unclip();
 

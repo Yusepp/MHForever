@@ -91,7 +91,9 @@ private:
     void buy(psprecomp::GuestMemory &memory, const WeaponNode &row, std::uint64_t now_us);
     [[nodiscard]] std::uint64_t hold_steps(std::uint64_t now_us) const noexcept;
     [[nodiscard]] std::optional<WeaponNode> selected_row(const psprecomp::GuestMemory &memory) const noexcept;
-    bool open(const psprecomp::GuestMemory &memory);
+    // `back`: the tree as it was before a buy (class, cursor and scroll), else on the list's weapon.
+    bool open(const psprecomp::GuestMemory &memory, bool back = false);
+    [[nodiscard]] std::uint32_t zenny(const psprecomp::GuestMemory &memory) const noexcept;
     void close(psprecomp::GuestMemory &memory, bool keep_list);
     void show_class(const psprecomp::GuestMemory &memory, std::uint8_t weapon_class, std::int16_t focus);
     void preview(psprecomp::GuestMemory &memory);
@@ -160,6 +162,9 @@ private:
     bool buy_left_list_{false};
     std::uint32_t buy_list_state_{0};
     std::uint64_t buy_since_us_{0};
+    std::int16_t buy_node_{kNoNode}; // the tree's cursor when Circle bought, and its view
+    int buy_scroll_col_{0}, buy_scroll_row_{0};
+    std::uint32_t buy_zenny_{0};
     std::uint64_t open_pending_until_us_{0};
     std::uint32_t prev_buttons_{0};
     std::uint64_t repeat_at_us_{0};
