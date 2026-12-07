@@ -47,9 +47,10 @@ constexpr std::uint64_t kOpenHeartbeatUs = 500'000u; // a slow first draw is not
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u;
 constexpr std::uint64_t kOpenPendingUs = 5'000'000u;
 // The smithy's states (List* +33): its menus, then the lists the player browses.
-constexpr std::uint32_t kStateWeaponChoice = 2u, kStateWeaponType = 3u, kStateCreateList = 6u, kStateImproveList = 7u;
-constexpr std::uint64_t kBuyAnswerUs = 1'500'000u;   // the game took no decide: it said no at once
-constexpr std::uint64_t kBuyGiveUpUs = 120'000'000u;  // the game's way from its menu into the list
+constexpr std::uint32_t kStateCreateList = 6u, kStateImproveList = 7u;
+constexpr std::uint32_t kStateQuestion = 8u, kStateLastMessage = 13u;
+constexpr std::uint64_t kBuySeekUs = 1'500'000u;   // the row never came, or the game said no at once
+constexpr std::uint64_t kBuyGiveUpUs = 20'000'000u; // the game never got back to its list
 constexpr std::uint64_t kRepeatDelayUs = 300'000u, kRepeatUs = 80'000u;
 constexpr std::uint64_t kToastUs = 2'000'000u;
 constexpr float kStickDeadzone = 0.5f;
@@ -224,22 +225,71 @@ bool SmithyTree::mark_menu(bool weapon_choice, bool weapon_type, std::uint64_t n
     return menu_decide_.exchange(false, std::memory_order_acquire);
 }
 
-bool SmithyTree::buy_frame(const psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
+// Game thread. While a buy runs the game is driven to its end: the row is highlighted and taken, the question answered
+// Yes and its messages closed, so the player only sees the tree.
+bool SmithyTree::buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
                            std::uint64_t now_us) noexcept {
     menu_state_.store(state, std::memory_order_relaxed);
     menu_state_us_.store(now_us, std::memory_order_release);
     const std::uint64_t want = buy_want_.load(std::memory_order_acquire);
-    if (want == 0u || (state != kStateCreateList && state != kStateImproveList)) return false;
-    if (!memory.contains(list, kListSize) || memory.load8(list + kListInfo) != 0u) return false;
+    if ((want & kBuyValid) == 0u || !memory.contains(list, kListSize)) return false;
+    if (want != g_buy_want_) { // a new buy
+        g_buy_want_ = want;
+        g_buy_asked_ = false;
+        g_buy_decided_us_ = 0u;
+        g_buy_since_us_ = now_us;
+        g_buy_state_ = kStateCreateList;
+    }
+    if (state != g_buy_state_) {
+        std::fprintf(stderr, "[smithy-tree] buying: smithy state %u -> %u\n", g_buy_state_, state);
+        g_buy_state_ = state;
+    }
+    const auto finish = [&](BuyResult result) {
+        buy_want_.store(0u, std::memory_order_release);
+        g_buy_want_ = 0u;
+        buy_result_.store(static_cast<std::uint8_t>(result), std::memory_order_release);
+        return false;
+    };
+    constexpr std::uint32_t kYesNo = 40u; // u8: the question's cursor, 0 Yes
+    if (state == kStateQuestion) {
+        g_buy_asked_ = true;
+        memory.store8(list + kYesNo, 0u);
+        return true;
+    }
+    if (state > kStateQuestion && state <= kStateLastMessage) { // the game's messages: close them
+        g_buy_asked_ = true;
+        return true;
+    }
+    if (state != kStateCreateList && state != kStateImproveList) {
+        return state < kStateCreateList ? finish(g_buy_asked_ ? BuyResult::kLeft : BuyResult::kRefused) : false;
+    }
+    if (g_buy_asked_) return finish(BuyResult::kDone);
+    // On a list: the weapon itself (forge, or its upgrade), else the box weapon it is upgraded from.
     const std::uint32_t rows = memory.load32(list + kListRows), count = memory.load32(list + kListCount);
-    const std::uint32_t at = memory.load32(list + kListSelected);
-    if (at >= count || count > kMaxRows || !memory.contains(rows, count * kRowSize)) return false;
-    const std::uint32_t row = rows + at * kRowSize;
-    if (memory.load8(row + 10u) != ((want >> 32u) & 0xFFu) || memory.load16(row + 12u) != ((want >> 16u) & 0xFFFFu)) {
+    if (count > kMaxRows || !memory.contains(rows, count * kRowSize)) return false;
+    const auto find = [&](std::uint64_t key) -> std::optional<std::uint32_t> {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t row = rows + i * kRowSize;
+            if (memory.load8(row + 10u) == ((key >> 16u) & 0xFFu) && memory.load16(row + 12u) == (key & 0xFFFFu)) return i;
+        }
+        return std::nullopt;
+    };
+    auto at = find(want >> 24u);
+    if (!at) at = find(want);
+    if (!at) {
+        return now_us - g_buy_since_us_ >= kBuySeekUs ? finish(BuyResult::kRefused) : false; // the extra row comes
+    }
+    if (memory.load32(list + kListSelected) != *at) {
+        memory.store16(list + kListPage, static_cast<std::uint16_t>(*at / kRowsPerPage));
+        memory.store16(list + kListCursor, static_cast<std::uint16_t>(*at % kRowsPerPage));
         return false;
     }
-    buy_want_.store(0u, std::memory_order_release);
-    return true;
+    if (g_buy_decided_us_ == 0u) {
+        g_buy_decided_us_ = now_us;
+        return true;
+    }
+    // Taken but still on the list: the game said no (its refusal sound played).
+    return now_us - g_buy_decided_us_ >= kBuySeekUs ? finish(BuyResult::kRefused) : false;
 }
 
 bool SmithyTree::menu_live(std::uint64_t now_us) const noexcept {
@@ -248,7 +298,7 @@ bool SmithyTree::menu_live(std::uint64_t now_us) const noexcept {
 }
 
 bool SmithyTree::shown(std::uint64_t now_us) const noexcept {
-    return (list_live(now_us) && (open_ || weapon_list_)) || (menu_up_ && menu_live(now_us));
+    return buying_ || (list_live(now_us) && (open_ || weapon_list_)) || (menu_up_ && menu_live(now_us));
 }
 
 std::uint32_t SmithyTree::game_button_clear_mask() const noexcept {
@@ -342,6 +392,11 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     }
 
     turn_model(input, now_us);
+    if (view_ == View::kConfirm) {
+        if ((pressed & kCircle) != 0u) buy(memory, now_us);
+        else if ((pressed & (kCross | kSelect)) != 0u) view_ = View::kTree;
+        return;
+    }
     if ((pressed & kCircle) != 0u) return jump(memory, now_us);
     if (view_ == View::kModel) {
         if ((pressed & (kStart | kCross)) != 0u) {
@@ -428,22 +483,28 @@ std::uint32_t SmithyTree::zenny(const psprecomp::GuestMemory &memory) const noex
     return memory.contains(game_sys + kZenny, 4u) ? memory.load32(game_sys + kZenny) : 0u;
 }
 
-bool SmithyTree::open(const psprecomp::GuestMemory &memory, bool back) {
+bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
+    back = back && buy_node_ != kNoNode;
     const auto row = selected_row(memory);
-    if (!row) return false;
+    if (!row && !back) return false;
     if (!catalog_) catalog_ = SmithyCatalog::read(memory, symbols_);
     if (!catalog_) return false;
     auto progress = read_hunter_progress(memory, symbols_, *catalog_);
     if (!progress) return false;
     progress_ = std::move(*progress);
+    zenny_shown_ = zenny(memory);
     text_res_ = find_master_text_resource(memory, resource_manager_);
     toast_until_us_ = 0u;
     view_ = View::kTree;
     const std::uint32_t list = list_.load(std::memory_order_relaxed);
+    if (!row) { // the list was rebuilt under its highlight: back to its top
+        memory.store16(list + kListPage, 0u);
+        memory.store16(list + kListCursor, 0u);
+    }
     list_page_ = memory.load16(list + kListPage);
     list_cursor_ = memory.load16(list + kListCursor);
-    const std::int16_t at = SmithyCatalog::node_index(row->type, row->id);
-    const std::int16_t focus = back && buy_node_ != kNoNode ? buy_node_ : at;
+    const std::int16_t at = row ? SmithyCatalog::node_index(row->type, row->id) : kNoNode;
+    const std::int16_t focus = back ? buy_node_ : at;
     show_class(memory, node(focus).weapon_class, focus);
     if (back) {
         scroll_col_ = buy_scroll_col_;
@@ -583,76 +644,94 @@ bool SmithyTree::show_list_row(psprecomp::GuestMemory &memory, const WeaponNode 
 }
 
 // Moves the game's list to the weapon: on the forge list the weapon itself, on the improve list the weapon to upgrade.
+// Circle: the tree's own question, for the weapon at the cursor (forge it, or upgrade into it).
 void SmithyTree::jump(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
     if (cells_.empty()) return;
     const std::int16_t at = cells_[cursor_].node;
     if (names_[cursor_].empty()) return toast("Not discovered yet", now_us);
     const WeaponNode &w = node(at);
-    const bool improve = improve_.load(std::memory_order_relaxed);
-    const WeaponNode &target = improve && w.parent != kNoNode && !progress_.owns(static_cast<std::size_t>(at))
-                                   ? node(w.parent)
-                                   : w;
-    if (show_list_row(memory, target)) return buy(memory, target, now_us);
-    if (improve) return toast("Upgrading needs the weapon before it in your box", now_us);
-    if (!w.forgeable) return toast("Can't be forged: upgrade it on the improve list", now_us);
-    if (!extra_row_allowed(w)) return toast("Can be forged in G rank", now_us);
-    // The extra row is on its way (the game thread adds it); the list highlights it once it is there.
-    extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge_recipe,
-                      std::memory_order_release);
-    buy(memory, w, now_us);
+    if (improve_.load(std::memory_order_relaxed)) {
+        if (progress_.owns(static_cast<std::size_t>(at))) return toast("Pick the upgrade, not the weapon you have", now_us);
+        if (w.parent == kNoNode) return toast("Not made by upgrading", now_us);
+        if (!list_row_of(memory, node(w.parent))) return toast("Upgrading needs the weapon before it in your box", now_us);
+    } else {
+        if (!w.forgeable) return toast("Can't be forged: upgrade it on the improve list", now_us);
+        if (!list_row_of(memory, w) && !extra_row_allowed(w)) return toast("Can be forged in G rank", now_us);
+    }
+    view_ = View::kConfirm;
 }
 
-// The tree steps aside: the list shows the row, the game thread presses decide on it, and the game asks (forge) or
-// lists the upgrades (improve) as usual. poll_buy brings the tree back once the list is browsed again.
-void SmithyTree::buy(psprecomp::GuestMemory &memory, const WeaponNode &row, std::uint64_t now_us) {
-    buy_want_.store(1ull << 48u | std::uint64_t{row.type} << 32u | std::uint64_t{row.id} << 16u,
+SmithyTree::BuyCheck SmithyTree::buy_check(const psprecomp::GuestMemory &memory, const WeaponNode &w) const {
+    BuyCheck c;
+    c.cost = w.price;
+    c.zenny = zenny(memory);
+    if (improve_.load(std::memory_order_relaxed)) {
+        c.materials = SmithyCatalog::materials_in_hand(w.upgrade, progress_);
+    } else {
+        c.materials = catalog_->forge_status(w, progress_) == ForgeStatus::kReady;
+    }
+    return c;
+}
+
+// Yes on the tree's question: the game thread drives the game's own buy (buy_frame); the tree stays up.
+void SmithyTree::buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
+    const std::int16_t at = cells_[cursor_].node;
+    const WeaponNode &w = node(at);
+    const BuyCheck c = buy_check(memory, w);
+    if (!c.materials) return toast("Not enough materials", now_us);
+    if (c.zenny < c.cost) return toast("Not enough zenny", now_us);
+    const bool improve = improve_.load(std::memory_order_relaxed);
+    const WeaponNode &box = improve ? node(w.parent) : w;
+    if (!improve && !list_row_of(memory, w)) {
+        extra_want_.store(kExtraPlace | std::uint64_t{w.type} << 32u | std::uint64_t{w.id} << 16u | w.forge_recipe,
+                          std::memory_order_release);
+    }
+    buy_seq_ = (buy_seq_ + 1u) & 0x7Fu;
+    buy_result_.store(0u, std::memory_order_release);
+    buy_want_.store(kBuyValid | std::uint64_t{buy_seq_} << 56u | std::uint64_t{w.type} << 40u |
+                        std::uint64_t{w.id} << 24u | std::uint64_t{box.type} << 16u | box.id,
                     std::memory_order_release);
     buying_ = true;
-    buy_left_list_ = false;
-    buy_node_ = cells_[cursor_].node;
+    view_ = View::kTree;
+    buy_node_ = at;
     buy_scroll_col_ = scroll_col_;
     buy_scroll_row_ = scroll_row_;
-    buy_zenny_ = zenny(memory);
-    buy_last_state_ = improve_.load(std::memory_order_relaxed) ? kStateImproveList : kStateCreateList;
+    buy_zenny_ = c.zenny;
     buy_since_us_ = now_us;
-    close(memory, true);
 }
 
 void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
-    const std::uint32_t state = menu_state_.load(std::memory_order_relaxed);
-    const std::uint64_t seen = menu_state_us_.load(std::memory_order_acquire);
-    const bool fresh = seen >= buy_since_us_;
-    if (!fresh) return;
-    if (state != buy_last_state_) {
-        std::fprintf(stderr, "[smithy-tree] buying: smithy state %u -> %u\n", buy_last_state_, state);
-        buy_last_state_ = state;
-    }
-    const bool on_list = state == kStateCreateList || state == kStateImproveList;
-    if (!on_list) buy_left_list_ = true;
-    const auto stop = [&] {
-        buying_ = false;
+    auto result = static_cast<BuyResult>(buy_result_.load(std::memory_order_acquire));
+    if (result == BuyResult::kRunning) {
+        if (now_us - buy_since_us_ < kBuyGiveUpUs) return;
         buy_want_.store(0u, std::memory_order_release);
-    };
-    // Out of the weapon smith, or nothing for too long: the player went elsewhere.
-    if (state < kStateWeaponChoice || now_us - buy_since_us_ >= kBuyGiveUpUs) return stop();
-    // The game went back to its menus after the buy: go through them again, as a SELECT hold does.
-    if (buy_left_list_ && (state == kStateWeaponChoice || state == kStateWeaponType)) {
-        stop();
+        result = BuyResult::kRefused;
+    }
+    buying_ = false;
+    buy_result_.store(0u, std::memory_order_release);
+    if (result == BuyResult::kLeft) { // the game went back to its menus: through them again, as a SELECT hold does
+        open_ = false;
+        model_open_.store(false, std::memory_order_release);
         open_pending_ = reopen_back_ = true;
         open_pending_until_us_ = now_us + kOpenPendingUs;
         menu_through_.store(true, std::memory_order_release);
         menu_decide_.store(true, std::memory_order_release);
         return;
     }
-    // Back on a list once the game's question is done (or it refused at once).
-    if (!on_list || !list_live(now_us) || !(buy_left_list_ || now_us - buy_since_us_ >= kBuyAnswerUs)) return;
-    if (!selected_row(memory)) return; // the list is being rebuilt
-    stop();
     const bool had = progress_.owns(static_cast<std::size_t>(buy_node_));
-    open_ = open(memory, true);
+    open_ = list_live(now_us) && open(memory, true);
+    if (!open_) {
+        model_open_.store(false, std::memory_order_release);
+        release_guard_ = true;
+        return;
+    }
     last_poll_us_ = now_us;
-    std::fprintf(stderr, "[smithy-tree] back from the smithy: zenny %u -> %u, weapon owned %s -> %s\n", buy_zenny_,
-                 zenny(memory), had ? "yes" : "no", progress_.owns(static_cast<std::size_t>(buy_node_)) ? "yes" : "no");
+    const bool owns = progress_.owns(static_cast<std::size_t>(buy_node_));
+    std::fprintf(stderr, "[smithy-tree] bought: zenny %u -> %u, weapon owned %s -> %s\n", buy_zenny_, zenny(memory),
+                 had ? "yes" : "no", owns ? "yes" : "no");
+    const std::string name = names_.empty() ? std::string{} : names_[cursor_];
+    if (owns && !had) toast((improve_.load(std::memory_order_relaxed) ? "Upgraded to " : "Forged ") + name, now_us);
+    else toast("The smithy couldn't make it", now_us);
 }
 
 // Discovered weapons only, on the forge list, and the G rank ones from G rank on.
@@ -690,7 +769,7 @@ std::uint64_t SmithyTree::ui_key(std::uint64_t now_us) const noexcept {
            bit(model_zoom_.load(std::memory_order_relaxed), 59u) | (static_cast<std::uint64_t>(zoom_ & 3) << 56u) |
            (static_cast<std::uint64_t>(class_ & 0xFu) << 48u) | (static_cast<std::uint64_t>(cursor_ & 0xFFFFu) << 32u) |
            (static_cast<std::uint64_t>(scroll_col_ & 0xFF) << 24u) | (static_cast<std::uint64_t>(scroll_row_ & 0xFFFF) << 8u) |
-           bit(menu_up_, 7u) | hold_steps(now_us);
+           bit(menu_up_, 7u) | bit(view_ == View::kConfirm, 6u) | bit(buying_, 5u) | hold_steps(now_us);
 }
 
 void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint64_t now_us) {
@@ -745,7 +824,14 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
         const float tw = painter.measure(why, 6.8f);
         painter.text(kHoleX + (kHoleW - tw) * 0.5f, kHoleY + kHoleH * 0.5f, why, 6.8f, kMhDimText, 0.95f);
     }
+    if (buying_) { // the game's question and messages show in the model box: the tree covers them
+        painter.rect(kHoleX, kHoleY, kHoleW, kHoleH, kMhPanelBg, 1.0f);
+        const char *what = improve_.load(std::memory_order_relaxed) ? "Upgrading..." : "Forging...";
+        const float tw = painter.measure(what, 8.0f, true);
+        painter.text(kHoleX + (kHoleW - tw) * 0.5f, kHoleY + kHoleH * 0.5f, what, 8.0f, kMhHeaderYellow, 1.0f, true);
+    }
     draw_help(painter, kHelpY);
+    if (view_ == View::kConfirm) draw_confirm(painter, memory);
 
     if (now_us < toast_until_us_) {
         const float tw = painter.measure(toast_, 7.0f) + 12.0f;
@@ -763,6 +849,12 @@ void SmithyTree::draw_help(mhf::overlay::Painter &painter, float y) {
         x += painter.text(x, y + 9.5f, action, 6.6f, kMhWhite, 0.95f) + 7.0f;
     };
     const bool improve = improve_.load(std::memory_order_relaxed);
+    if (view_ == View::kConfirm || buying_) {
+        if (buying_) return;
+        hint("O", 10.0f, kBtnCircle, true, "Yes");
+        hint("X", 10.0f, kBtnCross, true, "No");
+        return;
+    }
     if (view_ == View::kModel) {
         hint("Stick", 22.0f, kMhWhite, false, "Move");
         hint("L/R", 18.0f, kMhWhite, false, "Turn");
@@ -950,6 +1042,40 @@ float SmithyTree::draw_materials(mhf::overlay::Painter &painter, const psprecomp
     return y;
 }
 
+// The tree's question: the weapon, what it costs and what is left.
+void SmithyTree::draw_confirm(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory) {
+    if (cells_.empty()) return;
+    const WeaponNode &w = node(cells_[cursor_].node);
+    const bool improve = improve_.load(std::memory_order_relaxed);
+    const BuyCheck c = buy_check(memory, w);
+    constexpr float bw = 220.0f, bh = 92.0f, bx = (480.0f - bw) * 0.5f, by = 80.0f;
+    painter.fill_all(kMhPanelBg, 0.35f);
+    draw_mh_window(painter, bx, by, bw, bh, 0.97f);
+    draw_mh_ribbon(painter, bx + 6.0f, by + 6.0f, bw - 12.0f, 15.0f);
+    painter.text(bx + 12.0f, by + 17.0f, improve ? "Upgrade?" : "Forge?", 8.0f, kMhHeaderYellow, 1.0f, true);
+    float y = by + 34.0f;
+    painter.text(bx + 12.0f, y, fit_text(painter, names_[cursor_], 8.0f, bw - 24.0f), 8.0f, rarity_color(w.rarity), 1.0f,
+                 true);
+    if (improve && w.parent != kNoNode) {
+        y += 10.0f;
+        painter.text(bx + 12.0f, y, fit_text(painter, "from " + weapon_name(memory, node(w.parent)), 6.6f, bw - 24.0f),
+                     6.6f, kMhDimText, 0.95f);
+    }
+    const bool rich = c.zenny >= c.cost;
+    y += 13.0f;
+    painter.text(bx + 12.0f, y, "Cost", 7.0f, kMhWhite, 0.95f);
+    painter.text(bx + 70.0f, y, std::to_string(c.cost) + "z", 7.0f, kMhWhite, 0.95f, true);
+    y += 10.0f;
+    painter.text(bx + 12.0f, y, "Zenny", 7.0f, kMhWhite, 0.95f);
+    const std::string after = rich ? std::to_string(c.zenny) + "z  >  " + std::to_string(c.zenny - c.cost) + "z"
+                                   : std::to_string(c.zenny) + "z  (not enough)";
+    painter.text(bx + 70.0f, y, after, 7.0f, rich ? kMhWhite : kMhErrText, 0.95f);
+    y += 10.0f;
+    painter.text(bx + 12.0f, y, "Materials", 7.0f, kMhWhite, 0.95f);
+    painter.text(bx + 70.0f, y, c.materials ? "Ready" : "Missing", 7.0f, c.materials ? kMhArrowGreen : kMhErrText, 0.95f,
+                 true);
+}
+
 // The weapon at the cursor: name, rarity, price, stats.
 void SmithyTree::draw_info(mhf::overlay::Painter &painter) {
     const float x = kInfoX + 8.0f, w = kInfoW - 16.0f;
@@ -967,6 +1093,7 @@ void SmithyTree::draw_info(mhf::overlay::Painter &painter) {
     float y = kInfoY + 34.0f;
     painter.text(x, y, "Rare " + std::to_string(n.rarity + 1u), 6.8f, rarity_color(n.rarity), 0.95f);
     painter.text(x + 46.0f, y, std::to_string(n.price) + "z", 6.8f, kMhWhite, 0.95f);
+    painter.text(x + 96.0f, y, "You have " + std::to_string(zenny_shown_) + "z", 6.8f, kMhDimText, 0.95f);
     if (progress_.owns(static_cast<std::size_t>(at))) painter.text(x + w - 30.0f, y, "Owned", 6.8f, kMhBrassLight, 0.95f, true);
     y += 11.0f;
     draw_stats(painter, n, x, y, w);

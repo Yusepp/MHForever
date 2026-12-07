@@ -42,7 +42,7 @@ public:
     [[nodiscard]] bool mark_menu(bool weapon_choice, bool weapon_type, std::uint64_t now_us) noexcept;
     // Game thread, every smithy menu frame (List*, its state u8): true when Circle in the tree asked to buy the weapon
     // the list now shows, so the caller presses the game's decide button and the game asks as usual.
-    [[nodiscard]] bool buy_frame(const psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
+    [[nodiscard]] bool buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
                                  std::uint64_t now_us) noexcept;
     // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the tree is
     // up, its turn and zoom go to the model, and in model control its stick too.
@@ -82,17 +82,24 @@ public:
     [[nodiscard]] std::uint32_t game_button_clear_mask() const noexcept;
 
 private:
-    enum class View : std::uint8_t { kTree, kModel };
+    enum class View : std::uint8_t { kTree, kModel, kConfirm };
+    enum class BuyResult : std::uint8_t { kRunning, kDone, kRefused, kLeft };
+    struct BuyCheck {
+        std::uint32_t cost{0}, zenny{0};
+        bool materials{false};
+    };
 
     [[nodiscard]] bool list_live(std::uint64_t now_us) const noexcept;
     [[nodiscard]] bool menu_live(std::uint64_t now_us) const noexcept;
     void poll_menu(std::uint32_t buttons, std::uint64_t now_us);
     void poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us);
-    void buy(psprecomp::GuestMemory &memory, const WeaponNode &row, std::uint64_t now_us);
+    void buy(psprecomp::GuestMemory &memory, std::uint64_t now_us);
+    [[nodiscard]] BuyCheck buy_check(const psprecomp::GuestMemory &memory, const WeaponNode &w) const;
+    void draw_confirm(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory);
     [[nodiscard]] std::uint64_t hold_steps(std::uint64_t now_us) const noexcept;
     [[nodiscard]] std::optional<WeaponNode> selected_row(const psprecomp::GuestMemory &memory) const noexcept;
     // `back`: the tree as it was before a buy (class, cursor and scroll), else on the list's weapon.
-    bool open(const psprecomp::GuestMemory &memory, bool back = false);
+    bool open(psprecomp::GuestMemory &memory, bool back = false);
     [[nodiscard]] std::uint32_t zenny(const psprecomp::GuestMemory &memory) const noexcept;
     void close(psprecomp::GuestMemory &memory, bool keep_list);
     void show_class(const psprecomp::GuestMemory &memory, std::uint8_t weapon_class, std::int16_t focus);
@@ -127,8 +134,15 @@ private:
     std::atomic<std::uint64_t> menu_seen_us_{0}; // when Create Weapon / Improve Weapon was last up
     std::atomic<bool> menu_decide_{false};       // the game's menu takes its highlighted choice
     std::atomic<bool> menu_through_{false};      // and the weapon type menu after it too
-    // Circle: buy through the game's own question, then the tree comes back.
-    std::atomic<std::uint64_t> buy_want_{0};       // 1 << 48 | type << 32 | id << 16: decide once the list shows it
+    // A buy: kBuyValid | seq << 56 | weapon type << 40 | id << 24 | box weapon type << 16 | id (the box weapon is the
+    // one upgraded from, else the weapon again). The game thread drives the game's own buy and posts the result.
+    static constexpr std::uint64_t kBuyValid = 1ull << 63;
+    std::atomic<std::uint64_t> buy_want_{0};
+    std::atomic<std::uint8_t> buy_result_{0};      // BuyResult
+    // Game thread only: the buy being driven.
+    std::uint64_t g_buy_want_{0}, g_buy_decided_us_{0}, g_buy_since_us_{0};
+    std::uint32_t g_buy_state_{0};
+    bool g_buy_asked_{false};
     std::atomic<std::uint32_t> menu_state_{0};     // the smithy's state, as the menu hook last saw it
     std::atomic<std::uint64_t> menu_state_us_{0};
 
@@ -159,9 +173,9 @@ private:
     bool select_holding_{false};
     std::uint64_t select_hold_start_us_{0};
     bool open_pending_{false}; // the menu took the choice: open on the list once it is up
-    bool buying_{false};       // the game's question is up (or about to be): the tree comes back after it
-    bool buy_left_list_{false};
-    std::uint32_t buy_last_state_{0};
+    bool buying_{false};       // the game is making the weapon under the tree
+    std::uint32_t buy_seq_{0};
+    std::uint32_t zenny_shown_{0}; // read when the tree opens
     bool reopen_back_{false};  // the pending open is the tree coming back after a buy
     std::uint64_t buy_since_us_{0};
     std::int16_t buy_node_{kNoNode}; // the tree's cursor when Circle bought, and its view
