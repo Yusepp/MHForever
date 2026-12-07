@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 
@@ -44,7 +45,7 @@ constexpr double kTurnPerSecond = 65536.0 / 3.0;          // a full turn in thre
 constexpr std::uint64_t kListHeartbeatUs = 80'000u;
 constexpr std::uint64_t kOpenHeartbeatUs = 500'000u; // a slow first draw is not the list closing
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u;
-constexpr std::uint64_t kOpenPendingUs = 3'000'000u;  // the game's way from its menu into the list
+constexpr std::uint64_t kOpenPendingUs = 5'000'000u;  // the game's way from its menu into the list
 constexpr std::uint64_t kRepeatDelayUs = 300'000u, kRepeatUs = 80'000u;
 constexpr std::uint64_t kToastUs = 2'000'000u;
 constexpr float kStickDeadzone = 0.5f;
@@ -188,7 +189,8 @@ bool SmithyTree::list_live(std::uint64_t now_us) const noexcept {
     return seen != 0u && now_us >= seen && now_us - seen <= allowance;
 }
 
-bool SmithyTree::mark_menu(bool weapon_choice, std::uint64_t now_us) noexcept {
+bool SmithyTree::mark_menu(bool weapon_choice, bool weapon_type, std::uint64_t now_us) noexcept {
+    if (weapon_type) return menu_through_.load(std::memory_order_acquire);
     if (!weapon_choice) return false;
     menu_seen_us_.store(now_us, std::memory_order_release);
     return menu_decide_.exchange(false, std::memory_order_acquire);
@@ -225,7 +227,9 @@ void SmithyTree::poll_menu(std::uint32_t buttons, std::uint64_t now_us) {
     release_guard_ = true;
     open_pending_ = true;
     open_pending_until_us_ = now_us + kOpenPendingUs;
+    menu_through_.store(true, std::memory_order_release);
     menu_decide_.store(true, std::memory_order_release);
+    std::fprintf(stderr, "[smithy-tree] SELECT held on the menu: going into the list\n");
 }
 
 const WeaponNode &SmithyTree::node(std::int16_t index) const {
@@ -257,7 +261,11 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     else if (repeat) repeat_at_us_ = now_us + kRepeatUs;
     prev_buttons_ = buttons;
     if (release_guard_ && input.buttons == 0u) release_guard_ = false;
-    if (open_pending_ && (!enabled || now_us >= open_pending_until_us_)) open_pending_ = false;
+    if (open_pending_ && (!enabled || now_us >= open_pending_until_us_)) {
+        open_pending_ = false;
+        std::fprintf(stderr, "[smithy-tree] no weapon list came up from the menu\n");
+    }
+    if (!open_pending_) menu_through_.store(false, std::memory_order_release);
 
     menu_up_ = enabled && !open_ && menu_live(now_us);
     if (menu_up_) return poll_menu(buttons, now_us);
@@ -274,7 +282,9 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
         // SELECT opens the tree (the list never sees it, see game_button_clear_mask), or the list came from the menu.
         if (weapon_list_ && (open_pending_ || (!release_guard_ && (pressed & kSelect) != 0u))) {
             open_pending_ = false;
+            menu_through_.store(false, std::memory_order_release);
             open_ = open(memory);
+            std::fprintf(stderr, "[smithy-tree] %s\n", open_ ? "opened" : "could not open (game tables not read)");
             last_poll_us_ = now_us;
         }
         return;

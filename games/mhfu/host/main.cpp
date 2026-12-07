@@ -685,12 +685,16 @@ void on_smithy_menu_update(Runtime &rt, Context &ctx) {
             !village_overlay_at(rt, *region::mh_smithy_create_info_setup)) {
             return;
         }
-        constexpr std::uint32_t kState = 33u, kGoods = 36u, kWeaponChoiceState = 2u, kDecide = 0x2000u;
+        // States: 2 Create/Improve (cursor u8 at +37), 3 the weapon type (cursor u8 at +38).
+        constexpr std::uint32_t kState = 33u, kGoods = 36u, kWeaponChoiceState = 2u, kWeaponTypeState = 3u;
+        constexpr std::uint32_t kDecide = 0x2000u;
         psprecomp::GuestMemory &memory = rt.memory();
         const std::uint32_t list = ctx.gpr[4];
         if (!memory.contains(list, kGoods + 1u)) return;
-        const bool weapon_choice = memory.load8(list + kState) == kWeaponChoiceState && memory.load8(list + kGoods) == 0u;
-        if (g_smithy_tree.mark_menu(weapon_choice, rt.now_us())) {
+        const std::uint8_t state = memory.load8(list + kState);
+        const bool weapons = memory.load8(list + kGoods) == 0u;
+        if (g_smithy_tree.mark_menu(weapons && state == kWeaponChoiceState, weapons && state == kWeaponTypeState,
+                                    rt.now_us())) {
             memory.store32(*region::mh_pad_pressed, memory.load32(*region::mh_pad_pressed) | kDecide);
         }
     } else {

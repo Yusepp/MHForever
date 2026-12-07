@@ -35,9 +35,11 @@ public:
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
-    // Game thread, from the smithy menu's update: whether Create Weapon / Improve Weapon is up. True when the tree wants
-    // the game's menu to take the highlighted choice this frame (the caller presses the game's decide button).
-    [[nodiscard]] bool mark_menu(bool weapon_choice, std::uint64_t now_us) noexcept;
+    // Game thread, from the smithy menu's update: `weapon_choice`, Create Weapon / Improve Weapon is up; `weapon_type`,
+    // the weapon type menu after it. True when the tree wants the menu to take its highlighted choice this frame (the
+    // caller presses the game's decide button): on the first after a SELECT hold, then on the second, so the game goes
+    // on into the list.
+    [[nodiscard]] bool mark_menu(bool weapon_choice, bool weapon_type, std::uint64_t now_us) noexcept;
     // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the tree is
     // up, its turn and zoom go to the model, and in model control its stick too.
     void drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept;
@@ -116,6 +118,7 @@ private:
     std::atomic<std::uint64_t> list_seen_us_{0};
     std::atomic<std::uint64_t> menu_seen_us_{0}; // when Create Weapon / Improve Weapon was last up
     std::atomic<bool> menu_decide_{false};       // the game's menu takes its highlighted choice
+    std::atomic<bool> menu_through_{false};      // and the weapon type menu after it too
 
     // The model's requests to the game thread.
     std::atomic<bool> model_open_{false};    // the tree is up
