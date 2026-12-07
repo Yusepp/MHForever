@@ -30,7 +30,7 @@ constexpr std::uint32_t kObjectiveDelivery = 0x02, kObjectiveActive = 0x10, kObj
 constexpr std::uint32_t kNodeId = 16, kNodeRemaining = 18, kNodeType = 20;
 constexpr std::uint32_t kDynamicNodes = 20, kDynamicNodeSize = 32, kStaticNodeSize = 24;
 constexpr std::uint32_t kInventorySlots = 25, kCircle = 0x2000;
-constexpr std::uint8_t kRunAction = 0x1f, kGatherAction = 0x47, kCarveAction = 0x4a, kFishingAction = 0x4f, kMiningAction = 0x51, kBugAction = 0x52;
+constexpr std::uint8_t kGatherAction = 0x47, kCarveAction = 0x4a, kFishingAction = 0x4f, kMiningAction = 0x51, kBugAction = 0x52;
 constexpr std::uint16_t kFishingSpotKind = 23, kSupplyBoxKind = 24, kDeliveryBoxKind = 33;
 constexpr std::uint64_t kHintLifetimeUs = 150'000;
 
@@ -178,6 +178,7 @@ std::optional<Target> read_target(psp::Runtime &rt, const psp::Context &ctx, std
 // hunter touches, or a ledge whose top is 60 to 300 units over the feet just ahead. Read-only: the wall check turns
 // the hunter to face the wall it finds, which is put back.
 enum class Climb { none, wall, ledge };
+// Unused where the caller's region has no climb routines mapped.
 [[maybe_unused]] Climb read_climb(psp::Runtime &rt, const psp::Context &ctx, std::uint32_t player, std::uint32_t scratch) {
     if constexpr (region::mh_climb_wall_check && region::mh_climb_ledge_probe) {
         auto &m = rt.memory();
@@ -358,7 +359,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         if (!target) {
             tool_repeat_ = {};
             // Free on foot (idle, walking or running) with nothing to gather: show where Circle climbs.
-            const bool on_foot = m.load8(player + kPlayerGroup) == 0 && (action == 0 || action == 1 || action == kRunAction);
+            const bool on_foot = hunter_free_on_foot(m.load8(player + kPlayerGroup), action);
             if (indicators && on_foot && (m.load32(player + kPlayerMoveFlags) & 8u) == 0u) {
                 if (const auto climb = read_climb(rt, ctx, player, scratch_); climb != Climb::none) {
                     const auto &text = kHints[language >= 0 && static_cast<std::size_t>(language) < kHints.size()

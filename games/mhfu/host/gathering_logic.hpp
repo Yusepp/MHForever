@@ -32,13 +32,17 @@ struct GatheringDecision {
 };
 GatheringDecision decide_gathering(const GatheringInput &input);
 
+// The hunter on foot and free: group 0 (on foot) standing (0), walking (1) or running (0x1f).
+[[nodiscard]] constexpr bool hunter_free_on_foot(std::uint8_t group, std::uint8_t action) noexcept {
+    return group == 0u && (action == 0u || action == 1u || action == 0x1fu);
+}
+
 // The Start menu's gestures, numbered 1 to 12 as the menu lists them. The menu starts one by writing its number to the
 // hunter's request byte, which the movement routine turns into the gesture's action; a wheel slot does the same, but
-// only while the hunter is on foot and free (group 0: standing, walking or running) and no request is waiting.
+// only while the hunter is free on foot and no request is waiting.
 inline constexpr std::uint8_t kGestureCount = 12;
 [[nodiscard]] constexpr bool gesture_request_allowed(std::uint8_t gesture, std::uint8_t group, std::uint8_t action,
                                                      std::uint8_t pending) noexcept {
-    return gesture >= 1u && gesture <= kGestureCount && group == 0u && (action == 0u || action == 1u || action == 0x1fu) &&
-           pending == 0u;
+    return gesture >= 1u && gesture <= kGestureCount && hunter_free_on_foot(group, action) && pending == 0u;
 }
 } // namespace mhf::mhfu

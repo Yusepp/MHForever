@@ -1091,6 +1091,46 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
     }
 }
 
+void ItemLoadouts::fill_picker(const psprecomp::GuestMemory &memory) {
+    // What this set's kind can hold: the usable items (or ammo and coatings) the hunter has, pouch first, each once, then
+    // the quest-only ones; every combination, those the hunter holds both parts of first; or the twelve gestures.
+    const RadialKind kind = radial_kind_of_set(radial_set_);
+    std::vector<std::uint16_t> held;
+    if (const std::uint32_t gs = valid_game_sys(memory, symbols_); gs != 0u) {
+        const auto add = [&](std::uint32_t base, std::size_t count) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const ItemSlot s = read_slot(memory, base, i);
+                if (s.id != 0u && s.count > 0u && std::ranges::find(held, s.id) == held.end()) held.push_back(s.id);
+            }
+        };
+        add(gs + kGameSysPouchBase, kItemPouchSlots);
+        add(gs + kGameSysBoxBase, kItemBoxSlots);
+    }
+    const auto holds = [&](std::uint16_t id) { return std::ranges::find(held, id) != held.end(); };
+    picker_.clear();
+    if (kind == RadialKind::combine && live_.recipes) {
+        const auto &recipes = live_.recipes();
+        for (const bool first : {true, false}) {
+            for (std::size_t i = 0; i < recipes.size(); ++i) {
+                if (recipes[i].result == 0u) continue;
+                const bool both = holds(recipes[i].a) && holds(recipes[i].b);
+                if (both != first) continue;
+                picker_.push_back({static_cast<std::uint16_t>(i), both});
+            }
+        }
+    } else if (kind == RadialKind::gesture) {
+        for (std::uint16_t g = 1; g <= kGestureCount; ++g) picker_.push_back({g, true});
+    } else if (symbols_.item_table) {
+        const std::uint32_t table = *symbols_.item_table;
+        for (const std::uint16_t id : held)
+            if (radial_takes_item(kind, item_use(memory, table, id))) picker_.push_back({id, true});
+        // Then what only quests hand out (First-Aid Med, Mini Whetstone, ...), which the box never holds.
+        for (std::uint16_t id = 1; id < kRadialItemIdLimit; ++id)
+            if (!holds(id) && item_quest_only(memory, table, id) && radial_takes_item(kind, item_use(memory, table, id)))
+                picker_.push_back({id, true});
+    }
+}
+
 void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::uint32_t pressed, LoadoutStick stick) {
     using namespace mhf::psp::buttons;
     switch (radial_mode_) {
@@ -1114,64 +1154,16 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
         else if ((pressed & kSelect) != 0u) set_radial_slot(radial_set_, radial_slot_, {});
         else if ((pressed & (kCross | kStart)) != 0u) radial_mode_ = RadialMode::sets;
         else if ((pressed & kCircle) != 0u) {
-            // What this set's kind can hold: the usable items (or ammo and coatings) the hunter has, pouch first,
-            // each once; or every combination, those the hunter holds both parts of first.
-            const RadialKind kind = radial_kind_of_set(radial_set_);
-            std::vector<std::uint16_t> held;
-            if (const std::uint32_t gs = valid_game_sys(memory, symbols_); gs != 0u) {
-                const auto add = [&](std::uint32_t base, std::size_t count) {
-                    for (std::size_t i = 0; i < count; ++i) {
-                        const ItemSlot s = read_slot(memory, base, i);
-                        if (s.id != 0u && s.count > 0u && std::ranges::find(held, s.id) == held.end()) held.push_back(s.id);
-                    }
-                };
-                add(gs + kGameSysPouchBase, kItemPouchSlots);
-                add(gs + kGameSysBoxBase, kItemBoxSlots);
-            }
-            const auto holds = [&](std::uint16_t id) { return std::ranges::find(held, id) != held.end(); };
-            picker_ids_.clear();
-            picker_held_.clear();
-            if (kind == RadialKind::combine && live_.recipes) {
-                const auto &recipes = live_.recipes();
-                for (const bool first : {true, false}) {
-                    for (std::size_t i = 0; i < recipes.size(); ++i) {
-                        if (recipes[i].result == 0u) continue;
-                        const bool both = holds(recipes[i].a) && holds(recipes[i].b);
-                        if (both != first) continue;
-                        picker_ids_.push_back(static_cast<std::uint16_t>(i));
-                        picker_held_.push_back(both);
-                    }
-                }
-            } else if (kind == RadialKind::gesture) {
-                for (std::uint16_t g = 1; g <= kGestureCount; ++g) {
-                    picker_ids_.push_back(g);
-                    picker_held_.push_back(true);
-                }
-            } else if (symbols_.item_table) {
-                const std::uint32_t table = *symbols_.item_table;
-                for (const std::uint16_t id : held) {
-                    if (!radial_takes_item(kind, item_use(memory, table, id))) continue;
-                    picker_ids_.push_back(id);
-                    picker_held_.push_back(true);
-                }
-                // Then what only quests hand out (First-Aid Med, Mini Whetstone, ...), which the box never holds.
-                for (std::uint16_t id = 1; id < kRadialItemIdLimit; ++id) {
-                    if (holds(id) || !item_quest_only(memory, table, id) ||
-                        !radial_takes_item(kind, item_use(memory, table, id)))
-                        continue;
-                    picker_ids_.push_back(id);
-                    picker_held_.push_back(true);
-                }
-            }
+            fill_picker(memory);
             const RadialSlot &current = radial_sets_[radial_set_][radial_slot_];
-            const auto at = std::ranges::find(picker_ids_, current.id);
-            picker_pos_ = !current.empty() && at != picker_ids_.end() ? static_cast<std::size_t>(at - picker_ids_.begin())
+            const auto at = std::ranges::find(picker_, current.id, &PickerEntry::id);
+            picker_pos_ = !current.empty() && at != picker_.end() ? static_cast<std::size_t>(at - picker_.begin())
                                                                       : 0u;
-            if (!picker_ids_.empty()) radial_mode_ = RadialMode::picker;
+            if (!picker_.empty()) radial_mode_ = RadialMode::picker;
         }
         break;
     case RadialMode::picker: {
-        const std::size_t n = picker_ids_.size();
+        const std::size_t n = picker_.size();
         if (n == 0u || (pressed & (kCross | kStart)) != 0u) {
             radial_mode_ = RadialMode::ring;
         } else if ((pressed & kUp) != 0u) {
@@ -1183,7 +1175,7 @@ void ItemLoadouts::poll_radial_tab(const psprecomp::GuestMemory &memory, std::ui
         } else if ((pressed & (kRight | kRTrigger)) != 0u) {
             picker_pos_ = std::min(picker_pos_ + 8u, n - 1u);
         } else if ((pressed & kCircle) != 0u) {
-            set_radial_slot(radial_set_, radial_slot_, {radial_kind_of_set(radial_set_), picker_ids_[picker_pos_]});
+            set_radial_slot(radial_set_, radial_slot_, {radial_kind_of_set(radial_set_), picker_[picker_pos_].id});
             radial_mode_ = RadialMode::ring;
         }
         break;
@@ -1796,26 +1788,26 @@ void ItemLoadouts::render_radial_tab(mhf::overlay::Painter &painter, const pspre
     if (radial_mode_ == RadialMode::picker) {
         painter.text(x, y + 16.5f, "[Slot " + std::to_string(radial_slot_ + 1) + ": " + kRadialSetNames[radial_set_] + "]",
                      8.6f, kMhHeaderYellow, 0.98f, false);
-        const std::string pos = std::to_string(picker_pos_ + 1) + " / " + std::to_string(picker_ids_.size());
+        const std::string pos = std::to_string(picker_pos_ + 1) + " / " + std::to_string(picker_.size());
         const float pw = painter.font_ok() ? painter.measure(pos, 7.6f, false) : 24.0f;
         painter.text(x + w - pw, y + 16.5f, pos, 7.6f, kMhWhite, 0.95f, false);
         painter.rect(x, y + 22.0f, w, 1.3f, kMhRuleGreen, 0.92f);
         constexpr std::size_t kRows = 8u;
         const std::size_t first = picker_pos_ >= kRows / 2u
-            ? std::min(picker_pos_ - kRows / 2u, picker_ids_.size() > kRows ? picker_ids_.size() - kRows : 0u) : 0u;
-        for (std::size_t r = 0; r < kRows && first + r < picker_ids_.size(); ++r) {
+            ? std::min(picker_pos_ - kRows / 2u, picker_.size() > kRows ? picker_.size() - kRows : 0u) : 0u;
+        for (std::size_t r = 0; r < kRows && first + r < picker_.size(); ++r) {
             const std::size_t i = first + r;
             const float ry = y + 28.0f + static_cast<float>(r) * 21.0f;
             const bool sel = i == picker_pos_;
-            const bool held = i < picker_held_.size() && picker_held_[i];
+            const bool held = picker_[i].held;
             if (sel) draw_mh_select_bar(painter, x - 2.0f, ry, w + 4.0f, 18.5f);
             else painter.rect(x, ry, w, 18.5f, kMhCellBg, 0.55f);
-            std::uint16_t item = picker_ids_[i];
+            std::uint16_t item = picker_[i].id;
             std::string right;
             if (kind == RadialKind::combine) {
-                const CombineRecipe *rec = recipe(picker_ids_[i]);
+                const CombineRecipe *rec = recipe(picker_[i].id);
                 item = rec ? rec->result : 0u;
-                right = rate_text(picker_ids_[i]);
+                right = rate_text(picker_[i].id);
             }
             const float rw = right.empty() ? 0.0f : (painter.font_ok() ? painter.measure(right, 7.6f, false) : 18.0f);
             if (kind == RadialKind::gesture) {
@@ -1835,8 +1827,8 @@ void ItemLoadouts::render_radial_tab(mhf::overlay::Painter &painter, const pspre
                 painter.text(x + w - 4.0f - rw, ry + 12.6f, right, 7.6f, held ? kMhHeaderYellow : kMhDimText, 0.95f, false);
         }
         // What the chosen combination takes.
-        if (kind == RadialKind::combine && picker_pos_ < picker_ids_.size())
-            if (const CombineRecipe *rec = recipe(picker_ids_[picker_pos_])) {
+        if (kind == RadialKind::combine && picker_pos_ < picker_.size())
+            if (const CombineRecipe *rec = recipe(picker_[picker_pos_].id)) {
                 painter.rect(x, y + h - 26.0f, w, 1.0f, kMhRuleGreen, 0.7f);
                 painter.text(x, y + h - 14.5f, fit_text(painter, ingredients(*rec), 7.6f, w), 7.6f, kMhDimText, 0.95f, false);
             }
@@ -1904,10 +1896,10 @@ void ItemLoadouts::render_radial_wheel(mhf::overlay::Painter &painter, const psp
     }
     // Under it, the chosen slot's name, or the set's.
     const bool named = chosen && !radial_sets_[set][*chosen].empty();
-    const std::string name = named                                    ? radial_slot_name(memory, text_res, radial_sets_[set][*chosen])
-                             : filled_slots(radial_sets_[set]) == 0u ? std::string{kRadialSetNames[set]} +
-                                                                           ": empty, fill it on the Loadouts Radial tab"
-                                                                     : std::string{kRadialSetNames[set]} + "  (R3)";
+    const std::string set_name = kRadialSetNames[set];
+    const std::string name = named ? radial_slot_name(memory, text_res, radial_sets_[set][*chosen])
+                             : filled_slots(radial_sets_[set]) == 0u ? set_name + ": empty, fill it on the Loadouts Radial tab"
+                                                                     : set_name + "  (R3)";
     const std::string shown = fit_text(painter, name, 7.6f, named ? 150.0f : 260.0f);
     const float nw = painter.font_ok() ? painter.measure(shown, 7.6f, named) : 60.0f;
     draw_plate(painter, kCx, plate_y, nw + 16.0f, 14.0f, open);

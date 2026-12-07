@@ -146,6 +146,8 @@ public:
 private:
     [[nodiscard]] std::string armor_storage_path() const;
     [[nodiscard]] std::string radial_storage_path() const;
+    // The Radial tab picker's choices for the chosen set's kind.
+    void fill_picker(const psprecomp::GuestMemory &memory);
     void poll_radial_tab(const psprecomp::GuestMemory &memory, std::uint32_t pressed, LoadoutStick stick = {});
     void render_radial_tab(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint32_t text_res,
                            float x, float y, float w, float h) const;
@@ -176,8 +178,11 @@ private:
     RadialMode radial_mode_{RadialMode::sets};
     std::size_t radial_set_{0};
     std::size_t radial_slot_{0};
-    std::vector<std::uint16_t> picker_ids_; // item ids, or recipe indices in the combinations set
-    std::vector<bool> picker_held_;         // the hunter holds the item, or both ingredients
+    struct PickerEntry {
+        std::uint16_t id; // an item id, a recipe index in the combinations set, or a gesture number
+        bool held;        // the hunter holds the item, or both ingredients
+    };
+    std::vector<PickerEntry> picker_;
     std::size_t picker_pos_{0};
     RadialLive live_;
     std::uint64_t box_seen_us_{0};

@@ -49,7 +49,8 @@ public:
     // The game's recipes, read on the first update in the field.
     [[nodiscard]] const std::vector<CombineRecipe> &combine_recipes() const noexcept { return recipes_; }
     // The game's own success rate (0..100) of a recipe, with the hunter's skills and books and the combo books
-    // option, read once a second in the field; -1 when the game would not make it, nullopt before the first read.
+    // option, read when the wheel opens and each second while it is up; -1 when the game would not make it, nullopt
+    // before the first read.
     [[nodiscard]] std::optional<int> combine_rate(std::size_t recipe) const noexcept;
     // The last combination the menu made, for a moment's notice: its result, and whether it worked.
     struct CombineOutcome {
