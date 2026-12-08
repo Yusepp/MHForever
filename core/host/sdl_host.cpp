@@ -346,14 +346,14 @@ void SdlHost::window_pixel_size(int &width, int &height) const {
     if (impl_->window != nullptr) SDL_GetWindowSizeInPixels(impl_->window, &width, &height);
 }
 
-GamepadState SdlHost::input() const {
+GamepadState SdlHost::input(bool keyboard) const {
     GamepadState s;
     static const bool kNoKeys[SDL_SCANCODE_COUNT] = {};
     // While text is being typed, letters are text, not buttons.
-    const bool *down = impl_->text_input ? kNoKeys : SDL_GetKeyboardState(nullptr);
+    const bool *down = impl_->text_input || !keyboard ? kNoKeys : SDL_GetKeyboardState(nullptr);
     const KeyScancodes &k = impl_->bindings; // the player's bindings (docs/07-launcher-ux.md section 5)
     // A mouse button bound to a pad button counts while the mouse is over the window (or held by it).
-    const SDL_MouseButtonFlags mouse = !impl_->text_input && impl_->window != nullptr && SDL_GetMouseFocus() == impl_->window
+    const SDL_MouseButtonFlags mouse = keyboard && !impl_->text_input && impl_->window != nullptr && SDL_GetMouseFocus() == impl_->window
                                            ? SDL_GetMouseState(nullptr, nullptr)
                                            : 0;
     const auto held = [&](SDL_Scancode code) {

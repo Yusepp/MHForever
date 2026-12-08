@@ -82,7 +82,7 @@ public:
     // Shows one frame. `pixels` holds width*height ABGR8888 values (R in the low byte), `stride` pixels per row.
     void present(const std::uint32_t *pixels, int width, int height, int stride);
 
-    [[nodiscard]] GamepadState input() const;
+    [[nodiscard]] GamepadState input(bool keyboard = true) const; // keyboard false: the pads only (the menu reads keys as events)
 
     // Key events since the last call (collected by poll()).
     [[nodiscard]] std::vector<KeyEvent> take_key_events();

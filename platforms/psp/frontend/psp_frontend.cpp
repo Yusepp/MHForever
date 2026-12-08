@@ -2746,7 +2746,9 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
         // What is held when the capture ends (the button just assigned) must not act in the menu.
         if (impl.capture_id == 0) pad_state.accept = pad_state.back = pad_state.prev = pad_state.next = pad_state.up = pad_state.down = pad_state.left = pad_state.right = true;
     } else {
-        menu_pad_keys(pad_state, impl.host.input(), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(since).count()), keys);
+        // The pads only: the keyboard's keys arrive as key events, and its bindings (arrows on the D-pad, Enter on
+        // Start) would act a second time.
+        menu_pad_keys(pad_state, impl.host.input(false), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(since).count()), keys);
     }
     if (!keys.empty()) { // the hints and the way to type a code follow the last thing used
         const bool pad = keys.size() > from_keyboard;
