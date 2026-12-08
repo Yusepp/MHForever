@@ -1,6 +1,6 @@
 #pragma once
 
-// Every control on one page (a development aid): launcher_ui_gallery saves it as a PNG, MHForever-native --gallery
+// Every control on one page (a development aid): launcher_ui_gallery saves it as a PNG, MHForever --gallery
 // opens it in the window.
 
 #include "layout.hpp"

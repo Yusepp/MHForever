@@ -1,5 +1,5 @@
-// The Friends drawer and what it keeps from the friends network (launcher/ui/src/Friends.tsx; the network itself is
-// friends/network.hpp, run behind the Backend): the friend code, adding by code, requests, who is online and where,
+// The Friends drawer and what it keeps from the friends network (the network itself is friends/network.hpp, run
+// behind the Backend): the friend code, adding by code, requests, who is online and where,
 // invites and joining, and the game's Online tab while it runs.
 
 #include "shell.hpp"

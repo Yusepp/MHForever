@@ -1,6 +1,6 @@
 #pragma once
 
-// The launcher's stroke icons (launcher/ui/src/icons.tsx): 24-unit SVGs drawn `size` px wide, stroked `width` units
+// The launcher's stroke icons: 24-unit SVGs drawn `size` px wide, stroked `width` units
 // with round caps and joins, or filled (play).
 
 #include "canvas.hpp"
@@ -10,7 +10,7 @@ namespace mhf::launcher::ui {
 
 enum class Icon : std::uint8_t { Home, Library, Friends, Sliders, Play, Check, Copy, Chevron, Plus, Close, Alert, Folder };
 
-// icons.tsx's defaults for each icon.
+// Each icon's size and stroke width.
 struct IconStyle {
     float size;
     float width; // stroke width in the 24-unit box (unused for filled icons)

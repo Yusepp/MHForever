@@ -1,9 +1,8 @@
 #pragma once
 
 // The launcher's command-line modes: `--install`, `--list`, `--set`, `--play`, `--check-update`, `--update`, `--version`.
-// They run without a window, so the window program (MHForever) hands them to CLI mode, and MHForever-cli, a program that
-// links no web view (and, on Linux, no GTK), offers all of them. The Steam Deck's SteamOS has no WebKitGTK: there the
-// launcher's window cannot even start, and this program installs a copy, sets it up and starts the game.
+// They run without a window: MHForever runs them when given one of these options, and MHForever-cli, which opens no
+// window, offers all of them where there is no display (a terminal, a server, Steam's game mode).
 
 #include <string>
 #include <vector>

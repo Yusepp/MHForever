@@ -1,6 +1,6 @@
 #pragma once
 
-// SVG paths for the native launcher's icons and scenery (icons.tsx, the hero's and the cards' landscapes): the `d`
+// SVG paths for the native launcher's icons and scenery (the hero's and the cards' landscapes): the `d`
 // syntax (M L H V C S Q T A Z, absolute and relative), rect with rx and circle, flattened into polylines.
 
 #include <string_view>

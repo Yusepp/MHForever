@@ -22,7 +22,7 @@ constexpr int kMenuScope = 1, kVerifyScope = 3, kLaunchScope = 4, kUpdateScope =
 constexpr int kMenuLayer = 40, kOverlayLayer = 50, kToastLayer = 60;
 // Transition slots of the frame's own ids.
 constexpr int kSlotA = 0, kSlotB = 1, kSlotC = 2, kSlotD = 3;
-// motion's spring for the frame (App.tsx: stiffness 420, damping 32).
+// motion's spring for the frame (stiffness 420, damping 32).
 constexpr float kStiffness = 420, kDamping = 32;
 
 const char *title_of(Screen s) {
@@ -212,7 +212,7 @@ void Shell::back() {
 }
 
 void Shell::set_settings(const Json &partial) {
-    // As App.tsx: shown at once, then what the launcher kept.
+    // Shown at once, then what the launcher kept.
     for (const auto &[key, value] : partial.as_object()) state_["settings"][key] = value;
     state_ = backend_.set_settings(partial);
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-// The launcher's frame and what it keeps (launcher/ui/src/App.tsx): the rail, the top bar with the profile menu, the
+// The launcher's frame and what it keeps: the rail, the top bar with the profile menu, the
 // update bar, the pages and their transitions, the toast, and the overlays for adding a copy, playing and updating.
 // The launcher itself is behind a Backend (the Service with the window's dialogs and clipboard; a fake in tests).
 
@@ -67,7 +67,7 @@ public:
     virtual Json import_saves() = 0; // SaveImportResult
     // {started}: false while a game runs or a copy is being added.
     virtual Json install_update() = 0;
-    // Friends (Friends.tsx; friends::Port, hub.hpp): the list is the launcher's, the network runs behind the backend
+    // Friends (friends::Port, hub.hpp): the list is the launcher's, the network runs behind the backend
     // and its events reach Shell::event as {type: "friends", event}.
     // A new private room code: 8 characters of Crockford base32.
     [[nodiscard]] virtual std::string new_room_code() = 0;
@@ -206,7 +206,7 @@ private:
     // (the blur is not drawn).
     void rise(Layout &layout, int box, double delay) const;
 
-    // Actions (App.tsx's).
+    // Actions.
     void set_settings(const Json &partial);
     void add_copy();
     void locate_executable();

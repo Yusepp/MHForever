@@ -1,6 +1,6 @@
 #pragma once
 
-// The PSP ad hoc servers offered (launcher/ui/src/servers.ts): community servers from PPSSPP's list, all speaking the
+// The PSP ad hoc servers offered (the game's menu has the same list: psp_frontend.cpp kServers): community servers from PPSSPP's list, all speaking the
 // aemu postoffice protocol the game uses.
 
 #include <string>

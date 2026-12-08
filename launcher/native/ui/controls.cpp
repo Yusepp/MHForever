@@ -1,4 +1,4 @@
-// Game settings > Controls (launcher/ui/src/SettingsPage.tsx, Controls; keys.ts, pad.ts): the keyboard's and the
+// Game settings > Controls: the keyboard's and the
 // controller's bindings. Pick an action, then press what should do it; two actions never share a key or a pad source
 // (the other one takes what this one had), Backspace or Delete leaves it unset, Esc cancels (docs/07-launcher-ux.md
 // section 5). While recording, the window hands the input to the page instead of the launcher (Ui::capture).

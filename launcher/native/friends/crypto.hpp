@@ -1,6 +1,6 @@
 #pragma once
 
-// The cryptography of Friends (launcher/ui/src/friendNetwork.ts, nostr-tools): Nostr events signed with BIP-340
+// The cryptography of Friends (as the web launcher had it with nostr-tools): Nostr events signed with BIP-340
 // Schnorr signatures, NIP-44 v2 encryption between two keys, the pair keys friends sign with, and friend codes. The wire
 // format is the web launcher's to the byte: old and new launchers must stay friends.
 

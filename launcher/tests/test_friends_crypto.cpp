@@ -102,7 +102,7 @@ void test_nip44(Crypto &c) {
     }
 }
 
-// From launcher/ui with nostr-tools: secrets 7f×32 and 2a×31 01; day 20430; nonce 11×32.
+// From the web launcher with nostr-tools: secrets 7f×32 and 2a×31 01; day 20430; nonce 11×32.
 void test_web_values(Crypto &c) {
     const Key a = key(repeat("7f", 32));
     const Key b = key(repeat("2a", 31) + "01");

@@ -1,6 +1,6 @@
 #pragma once
 
-// Friends over Nostr (docs/14-rooms-and-friends.md section 4.3; the port of launcher/ui/src/friendNetwork.ts, whose
+// Friends over Nostr (docs/14-rooms-and-friends.md section 4.3; the web launcher's friendNetwork.ts ported, whose
 // wire format it keeps to the byte): no accounts and no servers of ours. Each launcher has a key pair derived from its
 // identity seed; the friend code is a hash of the public key. Public relays carry small signed events that they forward
 // and never store (ephemeral kinds), so a friend's presence and invites live only while both launchers are open, and

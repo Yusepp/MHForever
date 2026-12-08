@@ -1,4 +1,4 @@
-// Library (launcher/ui/src/Library.tsx): a card for each copy the player has added, and the card that adds one.
+// Library: a card for each copy the player has added, and the card that adds one.
 
 #include "shell.hpp"
 

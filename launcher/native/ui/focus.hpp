@@ -1,6 +1,6 @@
 #pragma once
 
-// Keyboard and gamepad navigation (the port of launcher/ui/src/gamepad.ts): the focus moves spatially between the
+// Keyboard and gamepad navigation: the focus moves spatially between the
 // focusable boxes of the topmost scope (an open menu, drawer or dialog traps it), A activates, B goes back, and held
 // directions repeat.
 

@@ -1024,7 +1024,8 @@ constexpr int kGameActionBase = 5000; // the QoL tab's interactive actions: kGam
 // The Friends tab's rows: a friend (an index into Impl::friends), a request (Impl::requests), a search (Impl::searches).
 constexpr int kFriendsTabBase = 6000, kRequestBase = 7000, kSearchBase = 8000;
 
-// The ad hoc servers the Online section offers: the launcher's list (launcher/ui/src/servers.ts, keep the two alike).
+// The ad hoc servers the Online section offers: the launcher's list (launcher/native/ui/servers.hpp, keep the
+// two alike).
 struct AdhocServerChoice {
     std::string_view host, name, location;
 };

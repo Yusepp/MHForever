@@ -176,7 +176,7 @@ void test_anim() {
     fade.set(0.0f, 10.1); // from where it is
     MHF_CHECK(std::fabs(fade.value(10.1) - 0.5f) < 1e-3f && std::fabs(fade.value(10.2) - 0.25f) < 1e-3f);
 
-    // App.tsx's badge: stiffness 260, damping 15 overshoots, then rests on the target.
+    // The badge's spring: stiffness 260, damping 15 overshoots, then rests on the target.
     ui::Spring badge(0.4f, 260, 15);
     badge.set(1.0f, 0.0);
     float top = 0.0f;
@@ -398,7 +398,7 @@ void test_focus() {
 
 bool point_is(const ui::Point &p, float x, float y) { return std::fabs(p.x - x) < 0.01f && std::fabs(p.y - y) < 0.01f; }
 
-// SVG paths as icons.tsx writes them, filled and stroked; CSS transforms move and scale what is drawn.
+// SVG paths as the web launcher's icons.tsx wrote them, filled and stroked; CSS transforms move and scale what is drawn.
 void test_paths() {
     const auto home = ui::Path::parse("M3 11 12 4l9 7");
     MHF_CHECK(home.subpaths().size() == 1 && home.subpaths()[0].points.size() == 3);

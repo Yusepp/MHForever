@@ -15,7 +15,7 @@ struct stbtt_fontinfo;
 
 namespace mhf::overlay {
 
-// Palette (the launcher's: launcher/ui/src/styles.css).
+// Palette (the launcher's: launcher/native/ui/theme.hpp).
 struct Color {
     float r, g, b;
 };

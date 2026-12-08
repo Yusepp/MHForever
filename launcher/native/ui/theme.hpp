@@ -1,6 +1,6 @@
 #pragma once
 
-// The web launcher's design tokens (launcher/ui/src/styles.css, :root), for the native one.
+// The launcher's design tokens: colours, radii, shadows and springs.
 
 #include "anim.hpp"
 #include "canvas.hpp"

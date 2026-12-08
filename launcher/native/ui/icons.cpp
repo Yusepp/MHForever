@@ -8,7 +8,7 @@ namespace {
 
 constexpr std::size_t kIcons = static_cast<std::size_t>(Icon::Folder) + 1;
 
-// icons.tsx, element for element.
+// The web launcher's icons.tsx, element for element.
 Path build(Icon icon) {
     Path p;
     switch (icon) {

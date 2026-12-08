@@ -1,6 +1,6 @@
 #pragma once
 
-// CPU drawing for the native launcher, with the CSS model the web launcher was drawn with (launcher/ui/src/styles.css):
+// CPU drawing for the native launcher, with the CSS model the web launcher was drawn with:
 // rounded boxes with a radius per corner, borders inside the box, linear and radial gradients, blurred box shadows,
 // images, rounded clips, and text in Sora and Manrope by weight with kerning and letter spacing.
 //

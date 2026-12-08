@@ -1,6 +1,6 @@
 #pragma once
 
-// How the launcher writes times and sizes (launcher/ui/src/format.ts).
+// How the launcher writes times and sizes.
 
 #include <algorithm>
 #include <cmath>

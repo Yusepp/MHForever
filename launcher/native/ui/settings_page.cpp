@@ -1,4 +1,4 @@
-// The launcher's Settings (launcher/ui/src/SettingsPage.tsx, SettingsPage, and OnlineSettings.tsx): the profile, the
+// The launcher's Settings: the profile, the
 // ad hoc server, storage and updates. Each game's own settings are Game settings (phase 5).
 
 #include "shell.hpp"
@@ -120,7 +120,7 @@ void Shell::settings(Ui &ui, Layout &l, int page) {
     const int parent = l.add(page, std::move(column));
     const Json &s = state_["settings"];
     const std::string server = s["adhocServer"].as_string();
-    // What the page's React state starts from each time it opens (useState), and follows (useEffect).
+    // What the page starts from each time it opens, and follows while open.
     if (settings_mounted_ != page_mounted_) {
         settings_mounted_ = page_mounted_;
         name_seen_.clear();
@@ -259,7 +259,7 @@ void Shell::settings(Ui &ui, Layout &l, int page) {
     }
 }
 
-// Settings > Online (OnlineSettings.tsx): Offline, one of the community servers, or another one typed in, each with how
+// Settings > Online: Offline, one of the community servers, or another one typed in, each with how
 // long it takes to connect to it from here. Measuring contacts every server, so it waits until the player is online or
 // asks for it.
 void Shell::online_section(Ui &ui, Layout &l, int sec) {

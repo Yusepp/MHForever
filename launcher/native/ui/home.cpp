@@ -1,4 +1,4 @@
-// Home (launcher/ui/src/Home.tsx): the hero with the selected copy and Play, the room card and the activity card.
+// Home: the hero with the selected copy and Play, the room card and the activity card.
 
 #include "shell.hpp"
 

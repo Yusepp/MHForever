@@ -1,5 +1,4 @@
-// Game settings (launcher/ui/src/SettingsPage.tsx, GameSettingsPage; Upscaling.tsx, TexturePack.tsx, FdxOptions.tsx,
-// FucOptions.tsx): one copy's settings in tabs. Controls are in controls.cpp.
+// Game settings: one copy's settings in tabs. Controls are in controls.cpp.
 
 #include "shell.hpp"
 
@@ -287,7 +286,7 @@ void Shell::percent_row(Ui &ui, Layout &l, int parent, const std::string &key, s
 // ------------------------------------------------------------------ the page
 
 void Shell::game_settings(Ui &ui, Layout &l, int page) {
-    // What the page's React state starts from each time it opens.
+    // What the page starts from each time it opens.
     if (game_mounted_ != page_mounted_) {
         game_mounted_ = page_mounted_;
         game_tab_ = GameTab::Graphics;

@@ -1,7 +1,7 @@
 #pragma once
 
-// What the launcher's window does, without the window: every request of the UI (launcher/ui/src/bridge.ts documents
-// them) and the long work behind them (verifying a copy, playing, copying a texture pack, installing HelixSR or the
+// What the launcher's window does, without the window: every request of the UI (the shell's Backend,
+// ui/service_backend.cpp) and the long work behind them (verifying a copy, playing, copying a texture pack, installing HelixSR or the
 // sensor service, updating). The UI keeps what is its own: file dialogs, the clipboard and how replies reach it.
 //
 // Replies and events are the bridge's JSON objects. Events (`{type: ...}`) come from any thread through `Events`.

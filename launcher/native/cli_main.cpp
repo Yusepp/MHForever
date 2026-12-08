@@ -1,5 +1,4 @@
-// MHForever-cli: the launcher without a window. It links no web view and, on Linux, no GTK, so it starts on the Steam
-// Deck's SteamOS, where WebKitGTK is missing and the launcher's window cannot start. See cli.hpp.
+// MHForever-cli: the launcher without a window, for where there is no display. See cli.hpp.
 
 #include "cli.hpp"
 
