@@ -36,7 +36,10 @@ struct KeyEvent {
 struct MouseEvent {
     enum class Kind { Move, Down, Up, Wheel } kind = Kind::Move;
     float x{}, y{};
-    int wheel{}; // Wheel: +1 up, -1 down
+    int wheel{};        // Wheel: +1 up, -1 down
+    float amount{};     // Wheel: how far, in notches (+ up); a touchpad gives fractions
+    bool touch{};       // a finger on a touch screen, not the mouse
+    double time{};      // when, in seconds (SDL's clock)
 };
 
 // A key or controller button pressed while the host is capturing input to rebind it (set_capture): a UI Events code
