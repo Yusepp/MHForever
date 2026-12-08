@@ -325,6 +325,27 @@ int main() {
         MHF_CHECK(pacer.present_deadline(now + 1ms) == now + 11'111us);
         MHF_CHECK(pacer.present_deadline(now + 20ms) == now + 20ms);
     }
+    {
+        // Auto: no cap on a fixed or unknown refresh; refresh - refresh^2/3600 under VRR (171 fps at 180 Hz).
+        using namespace std::chrono_literals;
+        const auto now = FramePacer::TimePoint{} + 1s;
+        FramePacer pacer(FramePacer::kAutoFps);
+        MHF_CHECK(pacer.fps_limit() == FramePacer::kAutoFps && !pacer.capped());
+        pacer.on_present(now);
+        MHF_CHECK(pacer.present_deadline(now + 1ms) == now + 1ms);
+        pacer.set_display(false, 180.0);
+        MHF_CHECK(!pacer.capped() && pacer.cap_fps() == 0.0);
+        pacer.set_display(true, 180.0);
+        MHF_CHECK(pacer.capped() && std::abs(pacer.cap_fps() - 171.0) < 0.01);
+        MHF_CHECK(std::abs(std::chrono::duration<double, std::micro>(pacer.present_deadline(now) - now).count() - 5847.95) < 1.0);
+        // The render starts its measured cost before the deadline, never in the past.
+        MHF_CHECK(pacer.render_start_due(now, 2ms) > now + 3800us && pacer.render_start_due(now, 2ms) < now + 3900us);
+        MHF_CHECK(pacer.render_start_due(now + 5ms, 2ms) == now + 5ms);
+        pacer.set_fps_limit(0);
+        MHF_CHECK(!pacer.capped() && pacer.render_start_due(now, 2ms) == now);
+        pacer.set_fps_limit(120);
+        MHF_CHECK(pacer.capped() && pacer.cap_fps() == 120.0);
+    }
 
     return mhf::test::finish("frame_matching");
 }

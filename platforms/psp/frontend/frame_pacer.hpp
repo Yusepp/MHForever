@@ -1,7 +1,7 @@
 #pragma once
 
 // The host's frame clocks: the game's own 30 Hz tick (`sim_tick_id`, with its measured period), a counter of
-// presented frames (`render_seq_id`) and the host FPS limit (0 = uncapped, 60..360 = cap). Native frames take their
+// presented frames (`render_seq_id`) and the host FPS limit (1 = Auto, 0 = uncapped, 60..360 = cap). Native frames take their
 // position between two ticks from the render worker's camera window, not from here. `on_sim_tick()` never blocks on
 // presentation, so gameplay keeps 29.97 Hz through GPU stalls.
 
@@ -19,6 +19,7 @@ public:
 
     static constexpr int kNativeFps = 30;
     static constexpr int kUncappedFps = 0;
+    static constexpr int kAutoFps = 1; // VRR: a cap just under the refresh; a fixed or unknown refresh: uncapped
     static constexpr int kMinFpsLimit = 60, kMaxFpsLimit = 360;
     static constexpr long long kDefaultTickUs = 33367; // 29.97 Hz (2 PSP VBlanks)
     static constexpr long long kMinTickUs = 16000;
@@ -26,18 +27,33 @@ public:
 
     explicit FramePacer(int fps_limit = kUncappedFps) noexcept { set_fps_limit(fps_limit); }
 
-    // The FPS limit on native frames: 0 = Uncapped (VRR / full speed), 60..360 = cap.
+    // The FPS limit on native frames: 1 = Auto, 0 = Uncapped (full speed), 60..360 = cap.
     void set_fps_limit(int fps) noexcept {
-        if (fps <= 0) {
-            fps_limit_ = kUncappedFps;
-            limit_period_ = Duration::zero();
-        } else {
-            fps_limit_ = std::clamp(fps, kMinFpsLimit, kMaxFpsLimit);
-            limit_period_ = std::chrono::microseconds(1'000'000LL / fps_limit_);
-        }
+        fps_limit_ = fps == kAutoFps ? kAutoFps : fps <= 0 ? kUncappedFps : std::clamp(fps, kMinFpsLimit, kMaxFpsLimit);
+        update_period();
     }
 
+    // The display, for Auto: under VRR it caps at refresh - refresh^2/3600 (NVIDIA Reflex's margin: 171 fps at
+    // 180 Hz, 138 at 144 Hz), so frames stay inside the VRR range and never queue behind V-Sync.
+    void set_display(bool vrr, double refresh_hz) noexcept {
+        auto_cap_fps_ = vrr && refresh_hz >= 30.0 ? refresh_hz - refresh_hz * refresh_hz / 3600.0 : 0.0;
+        update_period();
+    }
+
+    // The setting (Auto, Uncapped or a cap) and the cap in force (0 = none; Auto's depends on the display).
     [[nodiscard]] int fps_limit() const noexcept { return fps_limit_; }
+    [[nodiscard]] double cap_fps() const noexcept {
+        return fps_limit_ == kAutoFps ? auto_cap_fps_ : static_cast<double>(fps_limit_);
+    }
+    [[nodiscard]] bool capped() const noexcept { return limit_period_ > Duration::zero(); }
+
+    // When to start rendering the next frame so it is done just as the cap lets it show: the deadline less the
+    // measured render time. Sampling the camera that late, rather than rendering early and holding the finished frame,
+    // keeps the shown frame as new as possible (the latency NVIDIA Reflex removes). Uncapped: now.
+    [[nodiscard]] TimePoint render_start_due(TimePoint now, Duration render_cost) const noexcept {
+        if (!capped() || !has_present_time_) return now;
+        return std::max(now, last_present_at_ + limit_period_ - render_cost);
+    }
 
     [[nodiscard]] TimePoint present_deadline(TimePoint now) const noexcept {
         return has_present_time_ ? std::max(now, last_present_at_ + limit_period_) : now;
@@ -72,7 +88,18 @@ public:
     void reset() noexcept { has_tick_time_ = false; }
 
 private:
+    void update_period() noexcept {
+        if (fps_limit_ >= kMinFpsLimit) {
+            limit_period_ = std::chrono::microseconds(1'000'000LL / fps_limit_);
+        } else {
+            const double fps = cap_fps();
+            limit_period_ = fps > 0.0 ? std::chrono::duration_cast<Duration>(std::chrono::duration<double>(1.0 / fps))
+                                      : Duration::zero();
+        }
+    }
+
     int fps_limit_{kUncappedFps};
+    double auto_cap_fps_{0.0};
     Duration limit_period_{Duration::zero()};
     TimePoint tick_time_{};
     TimePoint last_present_at_{};
