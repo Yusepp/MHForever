@@ -63,6 +63,7 @@ bool Hub::friend_online(const std::string &key) const {
 }
 
 void Hub::event(const Json &e) {
+    changed_ = true;
     const std::string type = e["type"].as_string();
     if (type == "ready") {
         ready_ = true;
@@ -117,10 +118,20 @@ void Hub::event(const Json &e) {
     }
 }
 
-void Hub::save(const Json &friends, const Json &blocked) { state_ = port_.set_friends(friends, blocked); }
+void Hub::save(const Json &friends, const Json &blocked) {
+    state_ = port_.set_friends(friends, blocked);
+    changed_ = true;
+}
 
 void Hub::frame(bool playing, const Json *game) {
-    if (add_until_ != 0 && now_ms() >= add_until_) add_until_ = 0;
+    // ponytail: the lists are compared as text, so they are rebuilt when something changed here and otherwise a few
+    // times a second (settings, presence going stale, the add window closing), not every frame.
+    const double now = now_ms();
+    if (!changed_ && playing == was_playing_ && now < next_frame_ms_) return;
+    changed_ = false;
+    was_playing_ = playing;
+    next_frame_ms_ = now + 250;
+    if (add_until_ != 0 && now >= add_until_) add_until_ = 0;
     const Json &settings = state_["settings"];
     const std::string server = settings["adhocServer"].as_string();
     Json status;
@@ -216,6 +227,7 @@ void Hub::accept_request(const std::string &key) {
     if (it == requests_.end()) return;
     const std::string name = (*it)["name"].as_string();
     requests_.erase(it);
+    changed_ = true;
     port_.friends_accept(key);
     const Json &friends = state_["friends"];
     if (has_key(friends, key)) return;
@@ -229,6 +241,7 @@ void Hub::accept_request(const std::string &key) {
 }
 
 void Hub::decline_request(const std::string &key) {
+    changed_ = true;
     std::erase_if(requests_, [&](const Json &x) { return x["key"].as_string() == key; });
 }
 
@@ -254,16 +267,19 @@ void Hub::add_friend(const std::string &text) {
 }
 
 void Hub::cancel_search(const std::string &code) {
+    changed_ = true;
     port_.friends_cancel_search(code);
     std::erase_if(searches_, [&](const Search &x) { return x.code == code; });
 }
 
 void Hub::set_add_window(bool open) {
+    changed_ = true;
     port_.friends_add_window(open);
     add_until_ = open ? now_ms() + kHubAddWindowMs : 0;
 }
 
 void Hub::dismiss_invite(const std::string &from) {
+    changed_ = true;
     std::erase_if(invites_, [&](const Json &i) { return i["from"].as_string() == from; });
 }
 

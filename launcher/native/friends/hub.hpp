@@ -100,6 +100,8 @@ private:
     double add_until_ = 0;
     std::vector<std::string> together_; // friends in the player's private room (one coming in is said)
     std::string synced_, game_friends_; // what the network and the game were last given
+    bool changed_ = true, was_playing_ = false; // frame() rebuilds at once
+    double next_frame_ms_ = 0;
 };
 
 } // namespace mhf::launcher::friends
