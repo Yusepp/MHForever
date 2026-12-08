@@ -10,6 +10,9 @@
 #include <mbedtls/sha1.h>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX // windows.h min/max macros break std::max
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
