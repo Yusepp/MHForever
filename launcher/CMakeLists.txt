@@ -2,6 +2,7 @@
 # system web view and does the real work: identifying the player's copy, settings, launching the game, play time.
 
 include(${PROJECT_SOURCE_DIR}/cmake/webview.cmake)
+include(${PROJECT_SOURCE_DIR}/cmake/friends.cmake)
 include(GNUInstallDirs)
 
 # ------------------------------------------------------------------ UI bundle (one self-contained HTML file)
@@ -185,6 +186,12 @@ add_dependencies(mhf_launcher mhf_launcher_cli)
 # The native launcher being built (docs/superpowers/plans/2026-12-08-native-launcher.md): an SDL window drawn with the
 # overlay painter, in place of the web view. MHForever-native until it replaces MHForever.
 # The toolkit (drawing, layout, animation, widgets), shared with its tests.
+# Friends over Nostr (docs/14-rooms-and-friends.md section 4.3): the port of launcher/ui/src/friendNetwork.ts.
+add_library(mhf_launcher_friends STATIC native/friends/crypto.cpp)
+target_include_directories(mhf_launcher_friends PUBLIC native)
+target_link_libraries(mhf_launcher_friends PUBLIC mbedtls mbedx509 mbedcrypto secp256k1)
+mhf_target_warnings(mhf_launcher_friends)
+
 add_library(mhf_launcher_ui STATIC native/ui/anim.cpp native/ui/background.cpp native/ui/canvas.cpp native/ui/focus.cpp native/ui/gallery.cpp native/ui/icons.cpp native/ui/layout.cpp native/ui/path.cpp native/ui/rows.cpp native/ui/ui.cpp native/ui/widgets.cpp)
 target_include_directories(mhf_launcher_ui PUBLIC native/ui)
 target_link_libraries(mhf_launcher_ui PUBLIC mhf_core_host PRIVATE mhf_stb_truetype)
@@ -354,6 +361,13 @@ if(MHF_BUILD_TESTS)
     target_compile_definitions(test_launcher_shell PRIVATE MHF_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
     mhf_target_warnings(test_launcher_shell)
     add_test(NAME launcher_shell COMMAND test_launcher_shell)
+    # Friends' cryptography against the BIP-340 and NIP-44 vectors and the web launcher's values.
+    add_executable(test_friends_crypto tests/test_friends_crypto.cpp native/json.cpp)
+    target_include_directories(test_friends_crypto PRIVATE native ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_friends_crypto PRIVATE mhf_launcher_friends)
+    target_compile_definitions(test_friends_crypto PRIVATE MHF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    mhf_target_warnings(test_friends_crypto)
+    add_test(NAME launcher_friends_crypto COMMAND test_friends_crypto)
     # Not a test: draws the controls to a PNG to compare with the web launcher by eye.
     add_executable(launcher_ui_gallery tests/ui_gallery.cpp)
     target_link_libraries(launcher_ui_gallery PRIVATE mhf_launcher_ui mhf_stb_image)
