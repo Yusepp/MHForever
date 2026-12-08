@@ -190,9 +190,32 @@ target_include_directories(mhf_launcher_ui PUBLIC native/ui)
 target_link_libraries(mhf_launcher_ui PUBLIC mhf_core_host PRIVATE mhf_stb_truetype)
 mhf_target_warnings(mhf_launcher_ui)
 
-add_executable(mhf_launcher_native native/ui/main.cpp native/ui/app.cpp)
+# The rail's logo, embedded.
+set(_logo_cpp ${CMAKE_CURRENT_BINARY_DIR}/launcher_logo.cpp)
+add_custom_command(
+    OUTPUT ${_logo_cpp}
+    COMMAND ${CMAKE_COMMAND} -DINPUT=${PROJECT_SOURCE_DIR}/assets/branding/icon-128.png -DOUTPUT=${_logo_cpp}
+            -DSYMBOL=kLauncherLogoPng "-DCOMMENT=assets/branding/icon-128.png" -P ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
+    DEPENDS ${PROJECT_SOURCE_DIR}/assets/branding/icon-128.png ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
+    COMMENT "Embedding the launcher's logo"
+    VERBATIM)
+# The launcher without its window (service.hpp), for the native launcher: no GTK, the dialogs are SDL's.
+add_library(mhf_launcher_service STATIC native/service.cpp ${_launcher_sources})
+target_include_directories(mhf_launcher_service PUBLIC native ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(mhf_launcher_service PUBLIC mhf_core mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS})
+target_compile_definitions(mhf_launcher_service PUBLIC MHF_VERSION_STRING="${PROJECT_VERSION}" MHF_NO_GTK)
+if(WIN32)
+    target_link_libraries(mhf_launcher_service PUBLIC comdlg32 dwmapi bcrypt shell32 ole32 ws2_32)
+endif()
+mhf_target_warnings(mhf_launcher_service)
+# The launcher's frame and pages, over a Backend (tested with a fake one).
+add_library(mhf_launcher_shell STATIC native/ui/shell.cpp native/ui/home.cpp)
+target_link_libraries(mhf_launcher_shell PUBLIC mhf_launcher_ui mhf_launcher_service)
+mhf_target_warnings(mhf_launcher_shell)
+
+add_executable(mhf_launcher_native native/ui/main.cpp native/ui/app.cpp native/ui/service_backend.cpp ${_logo_cpp})
 target_include_directories(mhf_launcher_native PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(mhf_launcher_native PRIVATE mhf_launcher_ui mhf_core_host mhf_overlay)
+target_link_libraries(mhf_launcher_native PRIVATE mhf_launcher_shell mhf_core_host mhf_overlay mhf_stb_image)
 set_target_properties(mhf_launcher_native PROPERTIES OUTPUT_NAME MHForever-native)
 if(WIN32)
     set_target_properties(mhf_launcher_native PROPERTIES WIN32_EXECUTABLE ON)
@@ -324,6 +347,13 @@ if(MHF_BUILD_TESTS)
     target_compile_definitions(test_launcher_ui PRIVATE MHF_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
     mhf_target_warnings(test_launcher_ui)
     add_test(NAME launcher_ui COMMAND test_launcher_ui)
+    # The frame and Home over a fake launcher.
+    add_executable(test_launcher_shell tests/test_launcher_shell.cpp)
+    target_include_directories(test_launcher_shell PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_launcher_shell PRIVATE mhf_launcher_shell)
+    target_compile_definitions(test_launcher_shell PRIVATE MHF_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
+    mhf_target_warnings(test_launcher_shell)
+    add_test(NAME launcher_shell COMMAND test_launcher_shell)
     # Not a test: draws the controls to a PNG to compare with the web launcher by eye.
     add_executable(launcher_ui_gallery tests/ui_gallery.cpp)
     target_link_libraries(launcher_ui_gallery PRIVATE mhf_launcher_ui mhf_stb_image)
