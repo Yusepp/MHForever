@@ -185,6 +185,26 @@ int bio_recv(void *ctx, unsigned char *buf, std::size_t len) {
     return would_block() ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_NET_RECV_FAILED;
 }
 
+// The client configuration every connection shares, with its randomness.
+struct TlsConfig {
+    mbedtls_entropy_context entropy{};
+    mbedtls_ctr_drbg_context drbg{};
+    mbedtls_ssl_config conf{};
+
+    TlsConfig() {
+        mbedtls_entropy_init(&entropy);
+        mbedtls_ctr_drbg_init(&drbg);
+        mbedtls_ssl_config_init(&conf);
+    }
+    ~TlsConfig() {
+        mbedtls_ssl_config_free(&conf);
+        mbedtls_ctr_drbg_free(&drbg);
+        mbedtls_entropy_free(&entropy);
+    }
+    TlsConfig(const TlsConfig &) = delete;
+    TlsConfig &operator=(const TlsConfig &) = delete;
+};
+
 struct Tls {
     mbedtls_ssl_context ssl{};
     Native fd = kNoSocket; // the bio's context: the Relay's socket
@@ -262,42 +282,26 @@ struct Pool::Impl {
     OnEvent on_event;
     Timing t;
     Winsock winsock;
-    mbedtls_entropy_context entropy{};
-    mbedtls_ctr_drbg_context drbg{};
-    mbedtls_ssl_config conf{};
+    TlsConfig config;
     Roots roots;
     Socket waker;
     sockaddr_in waker_at{};
     std::map<std::string, Json> subs;
-    std::vector<std::unique_ptr<Relay>> relays;
+    std::vector<std::unique_ptr<Relay>> relays; // last: their TLS contexts use config
 
     Impl(OnEvent e, Timing timing) : on_event(std::move(e)), t(timing) {
-        mbedtls_entropy_init(&entropy);
-        mbedtls_ctr_drbg_init(&drbg);
-        mbedtls_ssl_config_init(&conf);
         static constexpr unsigned char kPersonal[] = "mhf-relays";
         if (psa_crypto_init() != PSA_SUCCESS || // TLS 1.3 needs it
-            mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, kPersonal, sizeof kPersonal - 1) != 0 ||
-            mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
-            free_tls();
+            mbedtls_ctr_drbg_seed(&config.drbg, mbedtls_entropy_func, &config.entropy, kPersonal, sizeof kPersonal - 1) != 0 ||
+            mbedtls_ssl_config_defaults(&config.conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
             throw std::runtime_error("friends: TLS setup");
         }
-        mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-        mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+        mbedtls_ssl_conf_authmode(&config.conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_rng(&config.conf, mbedtls_ctr_drbg_random, &config.drbg);
         open_waker();
-    }
-    ~Impl() {
-        relays.clear(); // their TLS contexts use conf
-        free_tls();
     }
     Impl(const Impl &) = delete;
     Impl &operator=(const Impl &) = delete;
-
-    void free_tls() {
-        mbedtls_ssl_config_free(&conf);
-        mbedtls_ctr_drbg_free(&drbg);
-        mbedtls_entropy_free(&entropy);
-    }
 
     // A UDP socket on the loopback that wake() sends a byte to, so that select() returns.
     void open_waker() {
@@ -314,7 +318,7 @@ struct Pool::Impl {
 
     std::string random_bytes(std::size_t n) {
         std::string s(n, '\0');
-        mbedtls_ctr_drbg_random(&drbg, reinterpret_cast<unsigned char *>(s.data()), n);
+        mbedtls_ctr_drbg_random(&config.drbg, reinterpret_cast<unsigned char *>(s.data()), n);
         return s;
     }
 
@@ -340,7 +344,7 @@ struct Pool::Impl {
             r.next_try = now + t.retry_most;
             return;
         }
-        if (r.where.secure) mbedtls_ssl_conf_ca_chain(&conf, roots.chain(), nullptr);
+        if (r.where.secure) mbedtls_ssl_conf_ca_chain(&config.conf, roots.chain(), nullptr);
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -387,7 +391,7 @@ struct Pool::Impl {
         }
         r.tls = std::make_unique<Tls>();
         r.tls->fd = r.sock.get();
-        if (mbedtls_ssl_setup(&r.tls->ssl, &conf) != 0 || mbedtls_ssl_set_hostname(&r.tls->ssl, r.where.host.c_str()) != 0) {
+        if (mbedtls_ssl_setup(&r.tls->ssl, &config.conf) != 0 || mbedtls_ssl_set_hostname(&r.tls->ssl, r.where.host.c_str()) != 0) {
             fail(r, now);
             return;
         }
@@ -731,8 +735,13 @@ void Pool::publish(const std::string &event_json) {
     const std::string text = "[\"EVENT\"," + event_json + "]";
     const auto now = Clock::now();
     for (const auto &r : impl_->relays) {
-        if (r->stage == Stage::Open) impl_->send_text(*r, text);
-        else r->unsent.emplace_back(now, text);
+        if (r->stage == Stage::Open) {
+            impl_->send_text(*r, text);
+            continue;
+        }
+        // A relay that stays down (no certificates, no network) keeps only what it could still send.
+        while (!r->unsent.empty() && now - r->unsent.front().first > impl_->t.keep_unsent) r->unsent.pop_front();
+        r->unsent.emplace_back(now, text);
     }
 }
 

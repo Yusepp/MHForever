@@ -169,6 +169,9 @@ void Network::tick() {
         it = searches_.erase(it);
         if (on_.search) on_.search(code, Search::Expired);
     }
+    // Strangers' requests leave entries behind: keep only those of friends and of the requests still answered.
+    std::erase_if(rate_, [&](const auto &e) { return e.second.empty() || t - e.second.back() >= 60000; });
+    std::erase_if(conversations_, [&](const auto &e) { return !friends_.contains(e.first) && !outgoing_.contains(e.first); });
     if (day() != day_) subscribe(); // the pair keys of the new day
     if (t - last_presence_ >= kPresenceEveryMs) send_presence(false);
     if (on_.relays) on_.relays(pool_.connected());
