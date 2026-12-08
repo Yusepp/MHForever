@@ -100,7 +100,7 @@ std::int16_t SmithyTree::armor_at() const noexcept {
 std::uint8_t SmithyTree::armor_mask() const noexcept { return armor_gunner_ ? kArmorGunner : kArmorBlademaster; }
 
 // Rows of one rarity, or with a skill search the sets of every rarity with points in it, the most first.
-void SmithyTree::show_armor(const psprecomp::GuestMemory &memory, std::int16_t focus) {
+void SmithyTree::show_armor(std::int16_t focus) {
     const auto &sets = armor_sets_;
     armor_rows_.clear();
     for (std::size_t s = 0; s < sets.size(); ++s) {
@@ -111,7 +111,7 @@ void SmithyTree::show_armor(const psprecomp::GuestMemory &memory, std::int16_t f
         row.set = s;
         for (std::size_t c = 0; c < kArmorParts; ++c) {
             const std::int16_t piece = set.pieces[static_cast<std::size_t>(kColumnParts[c])];
-            if (armor_known(piece)) row.names[c] = armor_name(memory, piece);
+            if (armor_known(piece)) row.names[c] = armor_name(piece);
         }
         set_skills(row);
         if (armor_search_ != 0u && row.searched <= 0) continue;
@@ -175,7 +175,7 @@ void SmithyTree::set_skills(ArmorRow &row) const {
 }
 
 // The tab and class of the focused piece's set (else the hunter's weapon), then its rows.
-void SmithyTree::show_armor_on(const psprecomp::GuestMemory &memory, std::int16_t focus) {
+void SmithyTree::show_armor_on(std::int16_t focus) {
     armor_gunner_ = progress_.weapon_type == kGunnerType;
     armor_row_ = armor_col_ = 0u;
     armor_scroll_ = 0;
@@ -185,8 +185,8 @@ void SmithyTree::show_armor_on(const psprecomp::GuestMemory &memory, std::int16_
         if ((set.flags & armor_mask()) == 0u) armor_gunner_ = !armor_gunner_;
         break;
     }
-    show_armor(memory, focus);
-    if (armor_rows_.empty()) step_armor_rarity(memory, 1);
+    show_armor(focus);
+    if (armor_rows_.empty()) step_armor_rarity(1);
 }
 
 // Triangle: the trees with points on a discovered piece this class and gender can wear, by name.
@@ -212,7 +212,7 @@ void SmithyTree::open_search() {
     search_open_ = true;
 }
 
-void SmithyTree::poll_search(const psprecomp::GuestMemory &memory, std::uint32_t pressed, std::uint32_t moved) {
+void SmithyTree::poll_search(std::uint32_t pressed, std::uint32_t moved) {
     if ((pressed & (kCross | kTriangle | kSelect)) != 0u) {
         search_open_ = false;
         return;
@@ -223,8 +223,8 @@ void SmithyTree::poll_search(const psprecomp::GuestMemory &memory, std::uint32_t
         armor_search_ = search_trees_[search_cursor_];
         armor_row_ = 0u;
         armor_scroll_ = 0;
-        show_armor(memory, at);
-        if (armor_search_ == 0u && armor_rows_.empty()) step_armor_rarity(memory, 1);
+        show_armor(at);
+        if (armor_search_ == 0u && armor_rows_.empty()) step_armor_rarity(1);
         return;
     }
     const int last = static_cast<int>(search_trees_.size()) - 1;
@@ -239,7 +239,7 @@ void SmithyTree::poll_search(const psprecomp::GuestMemory &memory, std::uint32_t
 }
 
 // L/R while searching: the next tree in the search list.
-void SmithyTree::step_search(const psprecomp::GuestMemory &memory, int step) {
+void SmithyTree::step_search(int step) {
     if (search_trees_.size() < 2u) return;
     const auto at = std::find(search_trees_.begin() + 1, search_trees_.end(), armor_search_);
     const auto n = static_cast<std::ptrdiff_t>(search_trees_.size() - 1u);
@@ -247,11 +247,11 @@ void SmithyTree::step_search(const psprecomp::GuestMemory &memory, int step) {
     armor_search_ = search_trees_[static_cast<std::size_t>((i + step + n) % n + 1)];
     armor_row_ = 0u;
     armor_scroll_ = 0;
-    show_armor(memory, kNoNode);
+    show_armor(kNoNode);
 }
 
 // L/R: the next rarity with sets for this class.
-void SmithyTree::step_armor_rarity(const psprecomp::GuestMemory &memory, int step) {
+void SmithyTree::step_armor_rarity(int step) {
     const auto has_sets = [&](std::uint8_t rarity) {
         return std::any_of(armor_sets_.begin(), armor_sets_.end(), [&](const ArmorSet &set) {
             return set.rarity == rarity && (set.flags & armor_mask()) != 0u && (set.flags & progress_.gender) != 0u;
@@ -263,7 +263,7 @@ void SmithyTree::step_armor_rarity(const psprecomp::GuestMemory &memory, int ste
         armor_rarity_ = rarity;
         armor_row_ = 0u;
         armor_scroll_ = 0;
-        return show_armor(memory, kNoNode);
+        return show_armor(kNoNode);
     }
 }
 
@@ -294,15 +294,24 @@ std::optional<std::string> SmithyTree::game_text(const psprecomp::GuestMemory &m
     return std::nullopt;
 }
 
-std::string SmithyTree::armor_name(const psprecomp::GuestMemory &memory, std::int16_t piece) const {
-    if (static_cast<std::size_t>(piece) < armor_names_.size()) return armor_names_[static_cast<std::size_t>(piece)];
-    const ArmorPiece &a = catalog_->armor()[static_cast<std::size_t>(piece)];
-    return game_text(memory, armor_text_group(a.part), a.id).value_or("Armor " + std::to_string(a.id));
+// Every piece's name, read once (the sets are made from them).
+void SmithyTree::read_armor_names(const psprecomp::GuestMemory &memory) {
+    armor_names_.clear();
+    armor_names_.reserve(catalog_->armor().size());
+    for (const ArmorPiece &a : catalog_->armor()) {
+        armor_names_.push_back(game_text(memory, armor_text_group(a.part), a.id).value_or("Armor " + std::to_string(a.id)));
+    }
 }
+
+const std::string &SmithyTree::armor_name(std::int16_t piece) const { return armor_names_[static_cast<std::size_t>(piece)]; }
 
 // The skill tree names and the names of the skills they turn on, read once with the sets.
 void SmithyTree::read_skill_names(const psprecomp::GuestMemory &memory) {
-    const std::size_t trees = catalog_->skill_trees() != 0u ? catalog_->skill_trees() : 256u;
+    // Without the activation table: as far as the trees the armor uses.
+    std::size_t trees = catalog_->skill_trees();
+    for (const ArmorPiece &a : catalog_->armor()) {
+        for (const SkillPoints &s : a.skills) trees = std::max<std::size_t>(trees, s.tree + 1u);
+    }
     tree_names_.assign(trees, {});
     skill_names_.assign(256u, {});
     for (std::size_t t = 1; t < trees; ++t) {

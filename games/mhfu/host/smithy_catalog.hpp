@@ -126,7 +126,7 @@ struct HunterProgress {
     std::vector<std::uint32_t> acquired; // bitfield per item id: obtained at least once
     std::vector<bool> owned;             // per node index: in the equipment box or equipped
     std::vector<bool> owned_armor;       // per armor index, the same way
-    std::uint8_t gender{kArmorMale | kArmorFemale}; // from owned one-gender pieces; both when none tells
+    std::uint8_t gender{kArmorMale | kArmorFemale}; // owned one-gender pieces tell; the tree reads the game's own
     std::uint8_t weapon_type{kBlademasterType};       // of the equipped weapon
     bool g_rank{false};
 
@@ -175,10 +175,11 @@ public:
     // Spoiler rule: shown when owned, after an owned weapon, before an owned weapon, or listed by the forge.
     [[nodiscard]] bool known(std::int16_t node, const HunterProgress &progress) const noexcept;
 
-    // Tests build catalogs by hand.
     // The skill a tree's points turn on (an index into the skill names), or 0 when none does.
     [[nodiscard]] std::uint8_t skill(std::uint8_t tree, int points) const noexcept;
     [[nodiscard]] std::size_t skill_trees() const noexcept { return skills_.size(); }
+
+    // Tests build catalogs by hand.
 
     explicit SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor = {},
                            std::vector<SkillTiers> skills = {}) noexcept

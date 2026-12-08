@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -186,11 +187,12 @@ private:
     [[nodiscard]] std::int16_t armor_at() const noexcept; // the piece at the cursor, kNoNode on a set without it
     [[nodiscard]] std::uint8_t armor_mask() const noexcept;
     // Rows of armor_rarity_ for the hunter's class and gender, the cursor on `focus` when it is among them.
-    void show_armor(const psprecomp::GuestMemory &memory, std::int16_t focus);
-    void show_armor_on(const psprecomp::GuestMemory &memory, std::int16_t focus); // its tab and class first
-    void step_armor_rarity(const psprecomp::GuestMemory &memory, int step);
+    void show_armor(std::int16_t focus);
+    void show_armor_on(std::int16_t focus); // its tab and class first
+    void step_armor_rarity(int step);
     void move_armor(std::uint32_t buttons);
-    [[nodiscard]] std::string armor_name(const psprecomp::GuestMemory &memory, std::int16_t piece) const;
+    void read_armor_names(const psprecomp::GuestMemory &memory);
+    [[nodiscard]] const std::string &armor_name(std::int16_t piece) const;
     [[nodiscard]] const std::string &tree_name(std::uint8_t tree) const;
     [[nodiscard]] const std::string &skill_text(std::uint8_t skill) const;
     void read_skill_names(const psprecomp::GuestMemory &memory);
@@ -198,8 +200,8 @@ private:
     void set_skills(ArmorRow &row) const;
     // Triangle: the skill search list, of the trees on discovered pieces for this class.
     void open_search();
-    void poll_search(const psprecomp::GuestMemory &memory, std::uint32_t pressed, std::uint32_t moved);
-    void step_search(const psprecomp::GuestMemory &memory, int step);
+    void poll_search(std::uint32_t pressed, std::uint32_t moved);
+    void step_search(int step);
     void draw_armor(mhf::overlay::Painter &painter);
     void draw_search(mhf::overlay::Painter &painter);
     void draw_armor_info(mhf::overlay::Painter &painter);
@@ -277,13 +279,12 @@ private:
 
     std::uint8_t class_{0};
     int zoom_{1};
-    std::vector<TreeCell> cells_;
+    std::span<const TreeCell> cells_; // the class's layout in class_cells_
     std::vector<std::string> names_;              // per cell, empty while undiscovered
     std::vector<bool> ready_;                     // per cell: can be made now
     int max_col_{0};                              // the class's last column
     std::array<std::vector<TreeCell>, kWeaponClasses> class_cells_; // each class's layout, made once
     std::vector<std::string> weapon_names_, item_names_;            // read once, by node and item id
-    const std::string names_none_;
     std::vector<std::vector<std::size_t>> rows_;  // cells per row
     std::vector<std::int32_t> cell_of_;           // per node, its cell in this class or -1
     std::size_t cursor_{0};

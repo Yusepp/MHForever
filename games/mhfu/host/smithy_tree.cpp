@@ -468,7 +468,7 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
         else if ((pressed & (kCross | kSelect)) != 0u) view_ = View::kTree;
         return;
     }
-    if (search_open_) return poll_search(memory, pressed, repeat ? buttons : pressed);
+    if (search_open_) return poll_search(pressed, repeat ? buttons : pressed);
     if ((pressed & kCircle) != 0u) return jump(memory, now_us);
     if (view_ == View::kModel) {
         if ((pressed & (kStart | kCross)) != 0u) {
@@ -491,13 +491,13 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     } else if (armor_) {
         if ((pressed & (kLTrigger | kRTrigger)) != 0u) {
             const int step = (pressed & kLTrigger) != 0u ? -1 : 1;
-            if (armor_search_ != 0u) step_search(memory, step);
-            else step_armor_rarity(memory, step);
+            if (armor_search_ != 0u) step_search(step);
+            else step_armor_rarity(step);
         } else if ((pressed & kTriangle) != 0u) {
             open_search();
         } else if ((pressed & kSquare) != 0u) {
             armor_gunner_ = !armor_gunner_;
-            show_armor(memory, armor_at());
+            show_armor(armor_at());
         } else {
             move_armor(repeat ? buttons : pressed);
         }
@@ -608,20 +608,18 @@ bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
     }
     armor_ = armor;
     if (armor && armor_sets_.empty()) {
-        std::vector<std::string> names(catalog_->armor().size());
-        for (std::size_t i = 0; i < names.size(); ++i) names[i] = armor_name(memory, static_cast<std::int16_t>(i));
-        armor_sets_ = group_armor_sets(catalog_->armor(), names);
-        armor_names_ = std::move(names);
+        read_armor_names(memory);
+        armor_sets_ = group_armor_sets(catalog_->armor(), armor_names_);
         read_skill_names(memory);
     }
     if (armor) {
         const std::int16_t at = row ? SmithyCatalog::armor_index(row->type, row->id) : kNoNode;
         if (back) {
-            show_armor(memory, buy_armor_);
+            show_armor(buy_armor_);
             armor_scroll_ = buy_scroll_row_;
             move_armor(0u);
         } else {
-            show_armor_on(memory, at);
+            show_armor_on(at);
         }
     } else {
         const std::int16_t at = row ? SmithyCatalog::node_index(row->type, row->id) : kNoNode;
@@ -888,7 +886,8 @@ bool SmithyTree::extra_row_allowed(const Pick &p) const noexcept {
 // Names are read from the game's text once, then kept.
 const std::string &SmithyTree::weapon_name(const psprecomp::GuestMemory &memory, const WeaponNode &w) {
     const std::int16_t at = SmithyCatalog::node_index(w.type, w.id);
-    if (at == kNoNode) return names_none_;
+    static const std::string kNone;
+    if (at == kNoNode) return kNone;
     weapon_names_.resize(catalog_->weapons().size());
     std::string &name = weapon_names_[static_cast<std::size_t>(at)];
     if (name.empty()) name = game_text(memory, text_group(w.type), w.id).value_or("Weapon " + std::to_string(w.id));
