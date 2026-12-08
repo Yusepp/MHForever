@@ -377,6 +377,36 @@ int main() {
         MHF_CHECK(layouter.layout(m.view()).scroll == lay.scroll);
     }
 
+    // A finger, a touchpad or the scroll bar move the rows by any amount (scroll_by), within both ends; the scroll bar's
+    // thumb is at the panel's edge, beside the rows, where the pointer can hold it.
+    {
+        MenuView v;
+        MenuTab longer{"Long", {}};
+        for (int i = 0; i < 30; ++i) longer.items.push_back(item(MenuItem::Kind::Button, 100 + i, "Row"));
+        v.tabs = {longer};
+        Menu m;
+        m.set(v);
+        MenuRenderer layouter(MHF_FONT_DIR);
+        MenuLayout lay = layouter.layout(m.view());
+        MHF_CHECK(lay.scrollbar.w > 0 && lay.scroll_travel > 0 && lay.scrollbar.x >= lay.content.x + lay.content.w);
+        const auto bar = lay.hit(lay.scrollbar.x + lay.scrollbar.w / 2, lay.scrollbar.y + 2.0f);
+        MHF_CHECK(bar.kind == MenuLayout::Hit::Kind::Scrollbar);
+        m.scroll_by(7.5f, lay);
+        lay = layouter.layout(m.view());
+        MHF_CHECK(lay.scroll == 7.5f && selected_id(m) == 100 && lay.scrollbar.y > lay.content.y);
+        m.scroll_by(-100.0f, lay);
+        lay = layouter.layout(m.view());
+        MHF_CHECK(lay.scroll == 0.0f);
+        m.scroll_by(1.0e6f, lay);
+        lay = layouter.layout(m.view());
+        MHF_CHECK(lay.scroll == lay.max_scroll && lay.scrollbar.y + lay.scrollbar.h <= lay.content.y + lay.content.h + 0.01f);
+        // A short section: no scroll bar.
+        MenuView few;
+        few.tabs = {MenuTab{"Short", {item(MenuItem::Kind::Button, 1, "One")}}};
+        m.set(few);
+        MHF_CHECK(layouter.layout(m.view()).scrollbar.w == 0);
+    }
+
     // Nothing to navigate: no crash.
     Menu empty;
     empty.set(MenuView{});

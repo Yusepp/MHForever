@@ -1,12 +1,18 @@
 #include "cli.hpp"
 
+#include "friends/crypto.hpp"
+#include "friends/hub.hpp"
 #include "launcher.hpp"
 #include "platform.hpp"
 #include "updater.hpp"
 #include "vulkan_effects.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <csignal>
+#include <ctime>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -58,7 +64,12 @@ void usage() {
                  "              analogCameraTurnSpeed 50-200, analogCameraTiltSpeed 50-200, mouseCameraSpeed 25-300,\n"
                  "              anisotropy 1/2/4/8/16, shadowQuality 0-2, shadowDarkness 0-100, upscaler 0/2, fsrQuality 0-5\n"
                  "  --font <font file> | default [--disc <id>]    a copy's text font (.ttf or .otf), or the default\n"
-                 "  --play [<disc id>]                            start the game and wait until it ends\n"
+                 "  --play [<disc id>]                            start the game and wait until it ends (friends show in\n"
+                 "                                                its menu while it runs)\n"
+                 "  --friends                                     your friend code and your friends\n"
+                 "  --add-friend <code>                           ask a friend to be friends (they open Let friends add me)\n"
+                 "  --let-friends-add-me                          for ten minutes, answer whoever adds your code\n"
+                 "  --remove-friend <name | code>                 remove a friend\n"
                  "  --check-update                                check GitHub releases for a newer version\n"
                  "  --update [--check]                            update MHForever (keeps saves, paths and settings)\n"
                  "  --version\n\n"
@@ -285,6 +296,209 @@ int font(const std::vector<std::string> &args) {
     return 0;
 }
 
+// The copy played, as the window's Shell::selected_game: the chosen one, else the first that can be played.
+const Json *chosen_game(const Json &state) {
+    const Json &games = state["games"];
+    if (!games.is_array()) return nullptr;
+    const Json *first = nullptr;
+    for (const Json &g : games.as_array()) {
+        if (!g["supported"].as_bool()) continue;
+        if (g["discId"].as_string() == state["selectedDisc"].as_string()) return &g;
+        if (first == nullptr) first = &g;
+    }
+    return first;
+}
+
+// The player's friend code, from the identity in the launcher's state; '' before there is one.
+// The friends network while the command line runs: the friends::Hub the window's Friends drawer draws, so the game's
+// Friends tab works from `--play` (Steam's game mode) as from the window, and the friends commands below.
+class FriendsSession final : public friends::Port {
+public:
+    explicit FriendsSession(Launcher &launcher)
+        : launcher_(launcher), state_(launcher.state()),
+          hub_(*this, state_, [](std::string text) { std::fprintf(stderr, "Friends: %s\n", text.c_str()); }),
+          link_(state_, [] {}) {} // step() takes the news
+
+    [[nodiscard]] bool running() const { return link_.running(); }
+    friends::Hub &hub() { return hub_; }
+    [[nodiscard]] const Json &state() const { return state_; } // as the hub last saved it
+    // The launcher's state again (the game changed a setting, such as its room).
+    void reload() { state_ = launcher_.state(); }
+    // Takes the network's news and keeps the network (and, while `playing`, the game's menu) in step.
+    void step(bool playing) {
+        if (!link_.running()) return;
+        for (const Json &e : link_.take()) hub_.event(e);
+        hub_.frame(playing, chosen_game(state_));
+    }
+
+    Json set_friends(const Json &friends, const Json &blocked) override {
+        launcher_.set_friends(friends, blocked);
+        return launcher_.state();
+    }
+    bool set_game_friends(const Json &entries) override { return launcher_.write_game_friends(entries); }
+    void friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) override {
+        link_.sync(relays, friends, blocked, status);
+    }
+    void friends_add_window(bool open) override { link_.add_window(open); }
+    void friends_add(const std::string &code) override { link_.add(code); }
+    void friends_cancel_search(const std::string &code) override { link_.cancel_search(code); }
+    void friends_accept(const std::string &key) override { link_.accept(key); }
+    void friends_invite(const std::string &key, const std::string &server, const std::string &room) override {
+        link_.invite(key, server, room);
+    }
+    std::string friend_code() override { return link_.code(); }
+    double unix_now() override { return static_cast<double>(std::time(nullptr)); }
+
+private:
+    Launcher &launcher_;
+    Json state_;
+    friends::Hub hub_;
+    friends::Link link_; // last: it says goodbye to the friends first
+};
+
+// A friend's code, from their key; '' when the key is not one.
+std::string code_of_key(const std::string &key) {
+    const auto k = friends::key_of(key);
+    return k ? friends::format_friend_code(friends::friend_code_of(*k)) : std::string();
+}
+
+std::string lower(std::string s) {
+    for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// Ctrl-C ends the waiting commands (the friends are told goodbye).
+volatile std::sig_atomic_t g_stop = 0;
+void on_stop(int) { g_stop = 1; }
+
+// `--friends`.
+int list_friends() {
+    Launcher launcher(platform::executable_dir());
+    const Json state = launcher.state();
+    const std::string code = friends::own_code(state);
+    std::printf("Your friend code: %s\n", code.empty() ? "(none yet)" : code.c_str());
+    const auto &list = state["friends"].as_array();
+    if (list.empty()) {
+        std::printf("No friends yet: add one with --add-friend <code> while they use Let friends add me.\n");
+        return 0;
+    }
+    std::printf("\nFriends:\n");
+    for (const Json &f : list) std::printf("  %-20s %s\n", f["name"].as_string().c_str(), code_of_key(f["key"].as_string()).c_str());
+    return 0;
+}
+
+// `--add-friend <code>`: looks for the code (its owner has Let friends add me open), sends the request, and waits for
+// the answer, ten minutes at most.
+int add_friend(const std::vector<std::string> &args) {
+    if (args.size() < 3 || friends::friend_code(args[2]).empty()) {
+        std::fprintf(stderr, "usage: MHForever --add-friend XXXX-XXXX-XXXX-XXXX\n");
+        return 2;
+    }
+    const std::string code = friends::friend_code(args[2]);
+    Launcher launcher(platform::executable_dir());
+    FriendsSession session(launcher);
+    if (!session.running()) {
+        std::fprintf(stderr, "error: no friends identity yet (open the launcher once)\n");
+        return 1;
+    }
+    if (friends::format_friend_code(code) == session.friend_code()) {
+        std::fprintf(stderr, "error: that is your own code\n");
+        return 2;
+    }
+    std::signal(SIGINT, on_stop);
+    session.step(false);
+    session.hub().add_friend(code);
+    std::fprintf(stderr, "Looking for %s (they open Let friends add me)... Ctrl-C stops.\n", friends::format_friend_code(code).c_str());
+    const std::size_t had = session.state()["friends"].as_array().size();
+    std::string said;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    while (g_stop == 0 && std::chrono::steady_clock::now() < until) {
+        session.step(false);
+        if (session.state()["friends"].as_array().size() > had) return 0; // accepted: the hub saved them and said so
+        std::string state;
+        for (const auto &s : session.hub().searches()) {
+            if (s.code == code) state = s.state;
+        }
+        if (state != said) {
+            said = state;
+            if (state == "sent") std::fprintf(stderr, "Request sent: waiting for them to accept.\n");
+            if (state == "expired") {
+                std::fprintf(stderr, "Not found: they need Let friends add me open, then try again.\n");
+                return 1;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    std::fprintf(stderr, said == "sent" ? "They have not answered yet.\n" : "Stopped.\n");
+    return 1;
+}
+
+// `--let-friends-add-me`: for ten minutes the player's code can be found; each request is answered on the terminal.
+int let_friends_add() {
+    Launcher launcher(platform::executable_dir());
+    FriendsSession session(launcher);
+    if (!session.running()) {
+        std::fprintf(stderr, "error: no friends identity yet (open the launcher once)\n");
+        return 1;
+    }
+    std::signal(SIGINT, on_stop);
+    session.step(false);
+    session.hub().set_add_window(true);
+    std::fprintf(stderr, "For ten minutes, friends can add %s. Ctrl-C stops.\n", session.friend_code().c_str());
+    while (g_stop == 0 && session.hub().add_until() != 0) {
+        session.step(false);
+        if (!session.hub().requests().empty()) {
+            const Json request = session.hub().requests().front();
+            const std::string key = request["key"].as_string();
+            std::printf("%s (%s) wants to be your friend. Accept, decline or block? [a/d/b] ", request["name"].as_string().c_str(),
+                        friends::format_friend_code(request["code"].as_string()).c_str());
+            std::fflush(stdout);
+            char line[32] = {};
+            const char answer = std::fgets(line, sizeof line, stdin) != nullptr ? static_cast<char>(std::tolower(line[0])) : 'd';
+            if (answer == 'a') session.hub().accept_request(key);
+            else if (answer == 'b') session.hub().block_request(key);
+            else session.hub().decline_request(key);
+            std::printf(answer == 'a' ? "Added.\n" : answer == 'b' ? "Blocked.\n" : "Declined.\n");
+            std::fflush(stdout);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    session.hub().set_add_window(false);
+    return 0;
+}
+
+// `--remove-friend <name | code>`.
+int remove_friend(const std::vector<std::string> &args) {
+    if (args.size() < 3) {
+        std::fprintf(stderr, "usage: MHForever --remove-friend <name | XXXX-XXXX-XXXX-XXXX>\n");
+        return 2;
+    }
+    Launcher launcher(platform::executable_dir());
+    const Json state = launcher.state();
+    const std::string code = friends::friend_code(args[2]);
+    std::vector<std::string> matches;
+    for (const Json &f : state["friends"].as_array()) {
+        const std::string key = f["key"].as_string();
+        const bool by_code = !code.empty() && code_of_key(key) == friends::format_friend_code(code);
+        if (by_code || lower(f["name"].as_string()) == lower(args[2])) matches.push_back(key);
+    }
+    if (matches.empty()) {
+        std::fprintf(stderr, "error: no friend %s (see --friends)\n", args[2].c_str());
+        return 1;
+    }
+    if (matches.size() > 1) {
+        std::fprintf(stderr, "error: more than one friend is called %s: give their code (see --friends)\n", args[2].c_str());
+        return 1;
+    }
+    Json::Array list;
+    for (const Json &f : state["friends"].as_array()) {
+        if (f["key"].as_string() != matches.front()) list.push_back(f);
+    }
+    launcher.set_friends(Json(std::move(list)), state["blocked"]);
+    std::printf("Removed.\n");
+    return 0;
+}
+
 // `--play [<disc id>]`: starts the game as the launcher's Play button does, and stays until it ends (a launcher entry in
 // Steam's game mode needs the program it started to keep running). What the player changes in the game's menu is kept.
 int play(const std::vector<std::string> &args) {
@@ -311,6 +525,8 @@ int play(const std::vector<std::string> &args) {
         return 1;
     }
     std::fprintf(stderr, "Playing. The game's log is %s\n", platform::to_utf8(plan.log).c_str());
+    // Friends in the game's menu, as the window's launcher keeps them while the game runs.
+    FriendsSession friends(launcher);
     const auto started = std::chrono::steady_clock::now();
     auto looked = started;
     int code = 0;
@@ -322,10 +538,16 @@ int play(const std::vector<std::string> &args) {
         if (std::chrono::steady_clock::now() - looked > std::chrono::seconds(2)) {
             looked = std::chrono::steady_clock::now();
             std::error_code ec;
-            if (fs::exists(launcher.controls_file(), ec)) launcher.import_game_controls();
+            if (fs::exists(launcher.controls_file(), ec)) {
+                launcher.import_game_controls();
+                friends.reload(); // the game may have changed its room
+            }
         }
+        for (const auto &[action, key] : launcher.take_friend_actions()) friends.hub().game_action(action, key);
+        friends.step(true);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
+    friends.step(false);
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
     if (code != 0 && seconds < 10) {
         std::fprintf(stderr, "The game closed right away (code %d). Its log is in %s\n", code, platform::to_utf8(plan.log).c_str());
@@ -341,7 +563,9 @@ int play(const std::vector<std::string> &args) {
 bool handles(const std::string &first_argument) {
     return first_argument == "--install" || first_argument == "--check-update" || first_argument == "--update" ||
            first_argument == "--list" || first_argument == "--set" || first_argument == "--font" ||
-           first_argument == "--play" || first_argument == "--version" || first_argument == "--help" ||
+           first_argument == "--play" || first_argument == "--friends" || first_argument == "--add-friend" ||
+           first_argument == "--let-friends-add-me" || first_argument == "--remove-friend" || first_argument == "--version" ||
+           first_argument == "--help" ||
            first_argument == "-h";
 }
 
@@ -358,6 +582,10 @@ int run(const std::vector<std::string> &args) {
     if (mode == "--set") return set(args);
     if (mode == "--font") return font(args);
     if (mode == "--play") return play(args);
+    if (mode == "--friends") return list_friends();
+    if (mode == "--add-friend") return add_friend(args);
+    if (mode == "--let-friends-add-me") return let_friends_add();
+    if (mode == "--remove-friend") return remove_friend(args);
     if (mode == "--version") {
         std::printf("MHForever %s\n", MHF_VERSION_STRING);
         return 0;

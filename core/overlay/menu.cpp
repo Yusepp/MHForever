@@ -288,6 +288,10 @@ MenuLayout::Hit MenuLayout::hit(float x, float y) const {
             return h;
         }
     }
+    if (scrollbar.contains(x, y)) {
+        h.kind = Hit::Kind::Scrollbar;
+        return h;
+    }
     if (!content.contains(x, y)) return h; // above or below the rows: the header, the hints
     for (std::size_t i = 0; i < rows.size(); ++i) {
         if (!rows[i].contains(x, y)) continue;
@@ -406,13 +410,18 @@ Menu::Event Menu::scroll(int direction, int row, const MenuLayout &layout) {
         }
     }
     constexpr float kWheelStep = 28.0f; // about a row a notch
-    const float to = std::clamp(layout.scroll - static_cast<float>(direction) * kWheelStep, 0.0f, layout.max_scroll);
+    scroll_by(-static_cast<float>(direction) * kWheelStep, layout);
+    return {};
+}
+
+void Menu::scroll_by(float units, const MenuLayout &layout) {
+    if (view_.tabs.empty()) return;
+    const float to = std::clamp(layout.scroll + units, 0.0f, layout.max_scroll);
     if (to != view_.scroll || view_.follow) {
         view_.scroll = to;
         view_.follow = false;
         view_.version = ++version_;
     }
-    return {};
 }
 
 // ---------------------------------------------------------------- drawing
@@ -520,6 +529,11 @@ struct MenuRenderer::Impl : Painter {
         p.layout.content = c;
         p.layout.scroll = p.scroll;
         p.layout.max_scroll = max_scroll;
+        if (max_scroll > 0.5f) { // more rows than room: a thin scroll bar at the panel's edge
+            const float thumb = std::max(12.0f, c.h * c.h / (c.h + max_scroll));
+            p.layout.scroll_travel = c.h - thumb;
+            p.layout.scrollbar = {p.panels.main.x + p.panels.main.w - 9.0f, c.y + p.scroll / max_scroll * (c.h - thumb), 7.0f, thumb};
+        }
         for (std::size_t i = 0; i < rows.size(); ++i) {
             const MenuItem &item = rows[i];
             const float h = row_height(item, c.w);
@@ -833,12 +847,7 @@ struct MenuRenderer::Impl : Painter {
         }
         unclip();
         if (p.layout.keypad_row >= 0) keypad(p, rows[static_cast<std::size_t>(p.layout.keypad_row)], v);
-        const auto &c = p.panels.content;
-        if (p.total > c.h + 0.5f) { // more rows than room: a thin scroll bar
-            const float thumb = std::max(12.0f, c.h * c.h / p.total);
-            const float at = p.scroll / std::max(p.total - c.h, 1.0f) * (c.h - thumb);
-            rrect(main.x + main.w - 6.0f, c.y + at, 1.4f, thumb, 0.7f, kWhite, 0.3f);
-        }
+        if (const auto &bar = p.layout.scrollbar; bar.w > 0) rrect(main.x + main.w - 6.0f, bar.y, 1.4f, bar.h, 0.7f, kWhite, 0.3f);
         if (!v.pointer && !v.hint.empty()) {
             const float hw = measure(v.hint, 4.6f, false, 0.3f);
             text(main.x + (main.w - hw) * 0.5f, main.y + main.h - 6.0f, v.hint, 4.6f, kDim, 0.9f, false, 0.3f);

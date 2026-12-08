@@ -50,7 +50,7 @@ Dependency rule: `games → platforms → core`. Never the other way. `core` and
 ├─ CONTRIBUTING.md  README.md  BUILDING.md  THIRD_PARTY.md  LICENSE (GPL-3.0-or-later)
 ├─ CMakeLists.txt            root; option -DMHF_GAMES="mhfu"
 ├─ CMakePresets.json
-├─ cmake/                    SDL3 and webview helpers
+├─ cmake/                    SDL3, FFmpeg, fonts and the launcher's libraries
 ├─ core/                     app/ (entry point), base/ (version), host/ (SDL3 window, input, audio)
 ├─ platforms/psp/
 │  ├─ tools/                 ISO9660 and PARAM.SFO readers
@@ -66,7 +66,7 @@ Dependency rule: `games → platforms → core`. Never the other way. `core` and
 │  ├─ host/                  game-specific host (command line, overlay hook, integration)
 │  ├─ tools/                 DATA.BIN reader, overlay extractor, prepare.py
 │  └─ tests/
-├─ launcher/                 native/ (+ install/), ui/ (React), tests/
+├─ launcher/                 native/ (+ install/, friends/, ui/: the SDL window), tests/
 ├─ homebrew/                 our own PSP programs (pspdev) used by tests
 ├─ tests/                    repository-level tests; support/check.hpp
 ├─ scripts/                  content guard, NID extraction, release packaging

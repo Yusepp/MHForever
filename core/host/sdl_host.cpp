@@ -186,13 +186,15 @@ void SdlHost::set_mouse_events(bool on) {
 bool SdlHost::poll() {
     SDL_Event e;
     bool keep_running = true;
-    const auto push_mouse = [this](MouseEvent::Kind kind, float x, float y, int wheel) {
+    const auto push_mouse = [this](MouseEvent::Kind kind, float x, float y, int wheel, float amount, SDL_MouseID which,
+                                   Uint64 timestamp) {
         if (!impl_->mouse_events || impl_->window == nullptr) return;
         int w = 0, h = 0;
         SDL_GetWindowSize(impl_->window, &w, &h);
         if (w <= 0 || h <= 0) return;
         if (impl_->mouse.size() > 256) impl_->mouse.erase(impl_->mouse.begin());
-        impl_->mouse.push_back({kind, x / static_cast<float>(w), y / static_cast<float>(h), wheel});
+        impl_->mouse.push_back({kind, x / static_cast<float>(w), y / static_cast<float>(h), wheel, amount,
+                                which == SDL_TOUCH_MOUSEID, static_cast<double>(timestamp) * 1e-9});
     };
     while (SDL_PollEvent(&e)) {
         switch (e.type) {
@@ -233,7 +235,7 @@ bool SdlHost::poll() {
                 impl_->mouse_x += e.motion.xrel;
                 impl_->mouse_y += e.motion.yrel;
             }
-            push_mouse(MouseEvent::Kind::Move, e.motion.x, e.motion.y, 0);
+            push_mouse(MouseEvent::Kind::Move, e.motion.x, e.motion.y, 0, 0.0f, e.motion.which, e.motion.timestamp);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -242,11 +244,16 @@ bool SdlHost::poll() {
                 if (!code.empty()) impl_->captured.push_back({false, code});
             }
             if (e.button.button == SDL_BUTTON_LEFT) {
-                push_mouse(e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? MouseEvent::Kind::Down : MouseEvent::Kind::Up, e.button.x, e.button.y, 0);
+                push_mouse(e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? MouseEvent::Kind::Down : MouseEvent::Kind::Up, e.button.x,
+                           e.button.y, 0, 0.0f, e.button.which, e.button.timestamp);
             }
             break;
         case SDL_EVENT_MOUSE_WHEEL:
-            if (e.wheel.y != 0.0f) push_mouse(MouseEvent::Kind::Wheel, e.wheel.mouse_x, e.wheel.mouse_y, e.wheel.y > 0.0f ? 1 : -1);
+            if (e.wheel.y != 0.0f) {
+                const float amount = e.wheel.y; // already as the system's scrolling direction would have it
+                push_mouse(MouseEvent::Kind::Wheel, e.wheel.mouse_x, e.wheel.mouse_y, amount > 0.0f ? 1 : -1, amount, e.wheel.which,
+                           e.wheel.timestamp);
+            }
             break;
         case SDL_EVENT_TEXT_INPUT:
             if (impl_->text_input && e.text.text != nullptr) impl_->keys.push_back({KeyEvent::Kind::Text, e.text.text});
@@ -339,14 +346,14 @@ void SdlHost::window_pixel_size(int &width, int &height) const {
     if (impl_->window != nullptr) SDL_GetWindowSizeInPixels(impl_->window, &width, &height);
 }
 
-GamepadState SdlHost::input() const {
+GamepadState SdlHost::input(bool keyboard) const {
     GamepadState s;
     static const bool kNoKeys[SDL_SCANCODE_COUNT] = {};
     // While text is being typed, letters are text, not buttons.
-    const bool *down = impl_->text_input ? kNoKeys : SDL_GetKeyboardState(nullptr);
+    const bool *down = impl_->text_input || !keyboard ? kNoKeys : SDL_GetKeyboardState(nullptr);
     const KeyScancodes &k = impl_->bindings; // the player's bindings (docs/07-launcher-ux.md section 5)
     // A mouse button bound to a pad button counts while the mouse is over the window (or held by it).
-    const SDL_MouseButtonFlags mouse = !impl_->text_input && impl_->window != nullptr && SDL_GetMouseFocus() == impl_->window
+    const SDL_MouseButtonFlags mouse = keyboard && !impl_->text_input && impl_->window != nullptr && SDL_GetMouseFocus() == impl_->window
                                            ? SDL_GetMouseState(nullptr, nullptr)
                                            : 0;
     const auto held = [&](SDL_Scancode code) {

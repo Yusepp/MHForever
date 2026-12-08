@@ -79,6 +79,9 @@ Each milestone has verifiable acceptance criteria. Mark `[x]` when done with dat
 
 - [x] Gamepad-first launcher (`07` §3b, 2026-10-17): React/Motion UI in the system web view, add copy with SHA-1
   verification, settings passed to the game, play time; friends/rooms UI waits for online play.
+- [x] Native launcher (`07` §3b, 2026-12-08): the web view UI rewritten in C++ on SDL3 with the same look, Friends over
+  Mbed TLS + libsecp256k1, screen readers through AccessKit; no WebKitGTK, WebView2 or Node.js left, so the window opens
+  on SteamOS.
 - [x] Installer scaffolding (`07` §3b, 2026-10-19): per-user data folder, image checks, optional image copy, `MHForever --install`,
   executable identity gate (size + SHA-1 in, SHA-1 out). Tests on a synthetic image, no game data.
 - [x] Executable preparation module: the decryption step behind `builtin_decryptor()` (PPSSPP's PRX decrypter, GPL), validated

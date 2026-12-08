@@ -6,6 +6,7 @@
 #include "backends/vulkan/vk_backend.hpp"
 #include "game_overlay_policy.hpp"
 #include "perf_monitor.hpp"
+#include "base/resolution.hpp"
 #include "host/keymap.hpp"
 #include "host/padmap.hpp"
 #include "host/sdl_host.hpp"
@@ -102,6 +103,17 @@ struct Frontend::Impl {
     overlay::MenuLayout menu_layout;
     std::uint64_t menu_layout_version{~0ull}, menu_shown_version{~0ull};
     int menu_dragging{-1}, menu_pointer_row{-1};
+    // Touch and the scroll bar in the menu (step_menu): a finger taps a row when it lifts, but once it moves it scrolls
+    // the rows, and a flick goes on scrolling and slows down. Positions are the menu's logical units.
+    struct MenuTouch {
+        bool down = false, panning = false, on_bar = false;
+        float down_x = 0, down_y = 0, last_y = 0;
+        double last_time = 0; // the last move's time (MouseEvent::time)
+        float speed = 0;      // the flick: logical units a second, positive down
+        std::chrono::steady_clock::time_point fling_at;
+    } menu_touch;
+    bool menu_bar_dragging{}; // the scroll bar's thumb is held
+    float menu_bar_y{};       // where the pointer holding it was
     MenuPad menu_pad;
     std::vector<std::uint32_t> soft_menu; // software path: the menu's picture, 480x272
     int music_volume{100}, sfx_volume{100};
@@ -117,7 +129,30 @@ struct Frontend::Impl {
     };
     std::filesystem::path friends_file, friend_actions_file;
     std::vector<Friend> friends;
+    // The Friends section (the launcher's drawer, in the game): the player's code and whether friends can add them now
+    // (`me`, known once the launcher writes it), requests to be friends, and the codes the player is looking for.
+    struct Me {
+        bool known{};
+        std::string code;      // 16 characters
+        std::int64_t add_until{}; // Unix seconds: "Let friends add me" lasts until then; 0 off
+        int relays{};          // relays connected
+    };
+    struct Request {
+        std::string key, code, name;
+    };
+    struct Search {
+        std::string code, state; // "searching", "sent" or "notfound"
+    };
+    Me me;
+    std::vector<Request> requests;
+    std::vector<Search> searches;
+    std::string friend_typed;    // the Friends section's code field
+    int typing_field{};          // the field the keyboard types into: kJoinRoom or kAddFriend
+    std::string friend_removing; // the friend whose row asks "Remove?"
+    std::string friends_note;    // what the last action in the Friends section did
     bool friends_expanded{}; // the Online tab shows every friend online, not five
+    // Friends invited lately (by key): their row says so and its button waits, so one invite goes out per press.
+    std::map<std::string, std::chrono::steady_clock::time_point> invited;
     // The hall the game is in (Runtime::adhoc_hall), looked at once a second while the menu is open, and the player's name.
     Runtime::AdhocHall hall;
     std::string nickname;
@@ -127,6 +162,7 @@ struct Frontend::Impl {
     // The Online tab (docs/14-rooms-and-friends.md section 3.4): the private room, read from the runtime when the menu
     // opens. `last_room` brings a code back when the player returns to private halls.
     bool online{}, room_known{};
+    bool can_go_online{}; // the game has ad hoc play (its product code): the Online tab is shown, offline too
     std::string room, last_room, room_note, server;
     // Whose room is whose, as far as this session knows: the codes the player made are theirs on any server (nobody
     // else has them); a friend's room is theirs only on the server it was joined on (room_key), as elsewhere the same
@@ -732,6 +768,8 @@ template void Frontend::set_bindings<host::KeyBindings, host::PadBindings>(const
 
 namespace {
 
+constexpr auto kInviteWait = std::chrono::seconds(30); // an invited friend's row says so this long
+
 std::uint32_t expand(std::uint32_t v, unsigned bits) {
     return bits == 5 ? (v << 3u) | (v >> 2u) : bits == 6 ? (v << 2u) | (v >> 4u) : v | (v << 4u);
 }
@@ -978,13 +1016,16 @@ enum MenuId {
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx,
-    kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity
+    kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
 constexpr int kFriendBase = 4000; // the Online tab's friend rows: kFriendBase + an index into Impl::friends
 constexpr int kGameActionBase = 5000; // the QoL tab's interactive actions: kGameActionBase + an index into Impl::game_actions
+// The Friends tab's rows: a friend (an index into Impl::friends), a request (Impl::requests), a search (Impl::searches).
+constexpr int kFriendsTabBase = 6000, kRequestBase = 7000, kSearchBase = 8000;
 
-// The ad hoc servers the Online section offers: the launcher's list (launcher/ui/src/servers.ts, keep the two alike).
+// The ad hoc servers the Online section offers: the launcher's list (launcher/native/ui/servers.hpp, keep the
+// two alike).
 struct AdhocServerChoice {
     std::string_view host, name, location;
 };
@@ -1017,42 +1058,72 @@ std::string server_name(const std::string &host) {
 
 // The friends the launcher wrote: "friend|invite <tab> key <tab> state <tab> server <tab> room <tab> name" per line.
 // Anything that does not read as one is skipped.
-std::vector<Frontend::Impl::Friend> read_friends(const std::filesystem::path &file) {
-    std::vector<Frontend::Impl::Friend> out;
+// What the launcher writes for the game (Launcher::write_game_friends), a line each, fields split by tabs:
+//   friend|invite  key  state  server  room  name
+//   me             code  add-until (Unix seconds, 0 off)  relays connected
+//   request        key  code  name
+//   search         code  state
+// Older launchers write only the first kind; older games skip the others.
+struct FriendsFile {
+    std::vector<Frontend::Impl::Friend> friends;
+    Frontend::Impl::Me me;
+    std::vector<Frontend::Impl::Request> requests;
+    std::vector<Frontend::Impl::Search> searches;
+};
+
+bool hex_key(const std::string &key) {
+    return key.size() == 64 && std::all_of(key.begin(), key.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+}
+
+FriendsFile read_friends(const std::filesystem::path &file) {
+    FriendsFile out;
     std::ifstream in(file, std::ios::binary);
-    for (std::string line; std::getline(in, line) && out.size() < 64;) {
+    int lines = 0;
+    for (std::string line; std::getline(in, line) && ++lines <= 256;) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         std::vector<std::string> field;
-        std::size_t start = 0;
-        for (int n = 0; n < 5; ++n) {
+        for (std::size_t start = 0;;) {
             const std::size_t tab = line.find('\t', start);
-            if (tab == std::string::npos) break;
-            field.push_back(line.substr(start, tab - start));
+            field.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+            if (tab == std::string::npos || field.size() == 6) break;
             start = tab + 1;
         }
-        if (field.size() != 5) continue;
-        Frontend::Impl::Friend f;
-        f.invite = field[0] == "invite";
-        f.key = field[1];
-        f.state = field[2];
-        f.server = field[3];
-        f.room = field[4];
-        f.name = line.substr(start, 48);
-        const bool key_ok = f.key.size() == 64 && std::all_of(f.key.begin(), f.key.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
-        const bool server_ok = f.server.size() <= 253 && std::all_of(f.server.begin(), f.server.end(), [](char c) {
-            return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '-' || c == '_' || c == ':';
-        });
-        const bool room_ok = f.room.empty() || adhoc_room_code(f.room) == f.room;
-        const bool state_ok = f.state == "offline" || f.state == "launcher" || f.state == "playing";
-        if ((field[0] == "friend" || f.invite) && key_ok && server_ok && room_ok && state_ok) out.push_back(std::move(f));
+        const std::string &kind = field[0];
+        if ((kind == "friend" || kind == "invite") && field.size() == 6 && out.friends.size() < 64) {
+            Frontend::Impl::Friend f;
+            f.invite = kind == "invite";
+            f.key = field[1];
+            f.state = field[2];
+            f.server = field[3];
+            f.room = field[4];
+            f.name = field[5].substr(0, 48);
+            const bool server_ok = f.server.size() <= 253 && std::all_of(f.server.begin(), f.server.end(), [](char c) {
+                return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '-' || c == '_' || c == ':';
+            });
+            const bool room_ok = f.room.empty() || adhoc_room_code(f.room) == f.room;
+            const bool state_ok = f.state == "offline" || f.state == "launcher" || f.state == "playing";
+            if (hex_key(f.key) && server_ok && room_ok && state_ok) out.friends.push_back(std::move(f));
+        } else if (kind == "me" && field.size() >= 4 && mhf::net::normalize_friend_code(field[1]) == field[1]) {
+            out.me.known = true;
+            out.me.code = field[1];
+            out.me.add_until = std::strtoll(field[2].c_str(), nullptr, 10);
+            out.me.relays = std::atoi(field[3].c_str());
+        } else if (kind == "request" && field.size() >= 4 && hex_key(field[1]) && out.requests.size() < 16) {
+            out.requests.push_back({field[1], mhf::net::normalize_friend_code(field[2]), field[3].substr(0, 48)});
+        } else if (kind == "search" && field.size() >= 3 && mhf::net::normalize_friend_code(field[1]) == field[1] && out.searches.size() < 16 &&
+                   (field[2] == "searching" || field[2] == "sent" || field[2] == "notfound")) {
+            out.searches.push_back({field[1], field[2]});
+        }
     }
     return out;
 }
 
-// Tells the launcher what the player did with a friend ("invite" or "dismiss").
-void friend_action(const std::filesystem::path &file, const char *action, const std::string &key) {
+// Tells the launcher what the player did in the menu: "invite", "dismiss", "accept", "decline", "block" or "remove" a
+// key; "add" or "cancel" a code; "open" or "close" (with "-") the time friends can add the player.
+void friend_action(const std::filesystem::path &file, const char *action, const std::string &arg) {
     if (file.empty()) return;
     std::ofstream out(file, std::ios::binary | std::ios::app);
-    out << action << ' ' << key << '\n';
+    out << action << ' ' << arg << '\n';
 }
 
 // The Controls tab: one Binding row per key action (ids from kKeyBase, in the order of host::kKeyActions) and per pad button
@@ -1091,15 +1162,161 @@ void menu_heading(overlay::MenuView &v, const Frontend::Impl &impl) {
     const std::size_t dash = impl.title.find(" - ");
     v.subtitle = dash == std::string::npos ? std::string() : impl.title.substr(dash + 3);
     if (impl.capture_id != 0) v.hint = "Press the new key or button  |  Backspace removes it  |  Esc cancels";
-    else if (impl.code_keyboard) v.hint = "A types  |  B closes the keyboard  |  Join when the code is complete";
-    else if (impl.code_typing) v.hint = "Type the code  |  Enter joins  |  Esc stops typing";
+    else if (impl.code_keyboard) v.hint = impl.typing_field == kAddFriend ? "A types  |  B closes the keyboard  |  Add when the code is complete"
+                                                                            : "A types  |  B closes the keyboard  |  Join when the code is complete";
+    else if (impl.code_typing) v.hint = impl.typing_field == kAddFriend ? "Type the code  |  Enter adds  |  Esc stops typing"
+                                                                        : "Type the code  |  Enter joins  |  Esc stops typing";
     else if (impl.menu_pad_used) v.hint = "A choose  |  B back  |  LB RB sections";
     else v.hint = "Arrows move  |  Enter choose  |  Q E sections  |  Esc back to the game";
 }
 
+// A friend's row (Online and Friends sections): where they are, and Join, Invite or their invite's answers.
+overlay::MenuItem friend_row(const Frontend::Impl &impl, std::size_t i, int id) {
+    using Kind = overlay::MenuItem::Kind;
+    const Frontend::Impl::Friend &f = impl.friends[i];
+    const std::string place = f.server.empty() ? "offline, on their own"
+                                               : (f.room.empty() ? "public halls on " : "private room " + format_adhoc_room_code(f.room) + " on ") +
+                                                     server_name(f.server);
+    overlay::MenuItem row = menu_item(Kind::Person, id, f.name.empty() ? "Friend" : f.name, f.invite || f.state != "offline" ? 1 : 0);
+    if (f.invite) {
+        row.detail = "Invites you: " + place;
+        if (impl.online) row.actions.push_back("Join");
+        row.actions.push_back("Not now");
+        row.primary_action = 0;
+    } else if (f.state == "offline") {
+        row.detail = "Offline";
+    } else {
+        const bool here = f.server == impl.server && f.room == impl.room;
+        row.detail = f.state == "launcher" ? "In the launcher" : here ? "Playing, with you: " + place : "Playing, " + place;
+        if (impl.online && f.state == "playing" && !f.server.empty() && !here) row.actions.push_back("Join");
+        const auto sent = impl.invited.find(f.key);
+        const bool waiting = sent != impl.invited.end() && std::chrono::steady_clock::now() - sent->second < kInviteWait;
+        if (waiting) row.detail = "Invite sent · " + row.detail;
+        if (!impl.server.empty() && !here) row.actions.push_back(waiting ? "Invited" : "Invite");
+    }
+    return row;
+}
+
+// Unix seconds now (the launcher's add window ends at one).
+std::int64_t unix_now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// The Friends section: the launcher's Friends drawer in the game (docs/14-rooms-and-friends.md section 4.3). The
+// launcher keeps the connection to the relays; the game shows what it writes and tells it what the player does.
+overlay::MenuTab menu_friends(const Frontend::Impl &impl) {
+    using Kind = overlay::MenuItem::Kind;
+    std::size_t waiting = impl.requests.size();
+    for (const auto &f : impl.friends) waiting += f.invite ? 1 : 0;
+    overlay::MenuTab tab{"Friends", {}, "Add friends, answer them and see where they play.", waiting > 0 ? std::to_string(waiting) : ""};
+    if (!impl.me.known) {
+        tab.items.push_back(menu_item(Kind::Info, 0, "Adding friends here needs the launcher of this version. Your friends are below."));
+    } else {
+        const std::int64_t left = impl.me.add_until - unix_now();
+        overlay::MenuItem code = menu_item(Kind::Banner, kFriendCode, "Your friend code");
+        code.text = mhf::net::format_friend_code(impl.me.code);
+        code.actions = {"Copy", left > 0 ? "Stop" : "Let friends add me"};
+        code.primary_action = left > 0 ? 0 : 1;
+        tab.items.push_back(code);
+        if (left > 0) {
+            char time[16];
+            std::snprintf(time, sizeof time, "%d:%02d", static_cast<int>(left / 60), static_cast<int>(left % 60));
+            tab.items.push_back(menu_item(Kind::Info, 0, std::string("Friends can add you with your code for ") + time + "."));
+        }
+        if (impl.me.relays == 0) tab.items.push_back(menu_item(Kind::Info, 0, "Not connected to the friends network yet."));
+
+        const std::string typed = mhf::net::normalize_friend_code(impl.friend_typed);
+        const bool own = !typed.empty() && typed == impl.me.code;
+        const bool typing = (impl.code_typing || impl.code_keyboard) && impl.typing_field == kAddFriend;
+        overlay::MenuItem add = menu_item(Kind::Text, kAddFriend, "Add a friend", typing ? 1 : 0);
+        add.text = impl.friend_typed;
+        add.placeholder = impl.menu_pad_used ? "Press A to enter their code" : "Type or paste their code, like 0V0A-XKBA-SJZ1-VV98";
+        if (typing && impl.code_keyboard) {
+            for (const char c : kCodeAlphabet) add.keys.emplace_back(1, c);
+            add.keys.emplace_back("Delete");
+            add.keys.emplace_back("Add");
+        }
+        add.actions = {"Paste", "Add"};
+        add.primary_action = typed.empty() || own ? -1 : 1;
+        tab.items.push_back(add);
+        tab.items.push_back(menu_item(Kind::Info, 0, own ? "That is your own code."
+                                                         : "Your friend chooses \"Let friends add me\" first, then you add their code."));
+        for (std::size_t i = 0; i < impl.searches.size(); ++i) {
+            const auto &s = impl.searches[i];
+            overlay::MenuItem row = menu_item(Kind::Person, kSearchBase + static_cast<int>(i), mhf::net::format_friend_code(s.code));
+            row.detail = s.state == "searching" ? "Looking for them…"
+                       : s.state == "sent"      ? "Request sent, waiting for them to accept"
+                                                : "Not found: ask them to choose \"Let friends add me\"";
+            row.actions = {s.state == "searching" ? "Cancel" : "OK"};
+            tab.items.push_back(row);
+        }
+    }
+    if (!impl.friends_note.empty()) tab.items.push_back(menu_item(Kind::Info, 0, impl.friends_note));
+
+    if (!impl.requests.empty()) {
+        tab.items.push_back(menu_item(Kind::Heading, 0, "Requests"));
+        for (std::size_t i = 0; i < impl.requests.size(); ++i) {
+            const auto &r = impl.requests[i];
+            overlay::MenuItem row = menu_item(Kind::Person, kRequestBase + static_cast<int>(i),
+                                              (r.name.empty() ? std::string("Someone") : r.name) + " wants to be your friend", 1);
+            row.detail = mhf::net::format_friend_code(r.code);
+            row.actions = {"Accept", "Decline", "Block"};
+            row.primary_action = 0;
+            tab.items.push_back(row);
+        }
+    }
+
+    // Invites first, then who is online, then the rest.
+    tab.items.push_back(menu_item(Kind::Heading, 0, "Your friends"));
+    for (const int pass : {0, 1, 2}) {
+        for (std::size_t i = 0; i < impl.friends.size(); ++i) {
+            const auto &f = impl.friends[i];
+            if ((pass == 0) != f.invite || (pass == 1 && f.state == "offline") || (pass == 2 && f.state != "offline")) continue;
+            overlay::MenuItem row = friend_row(impl, i, kFriendsTabBase + static_cast<int>(i));
+            if (!f.invite && f.key == impl.friend_removing) {
+                row.detail = "Remove " + (f.name.empty() ? std::string("them") : f.name) + " from your friends?";
+                row.actions = {"Remove", "Keep"};
+                row.primary_action = 1;
+            } else if (!f.invite) {
+                row.actions.push_back("Remove…");
+            }
+            tab.items.push_back(row);
+        }
+    }
+    if (std::none_of(impl.friends.begin(), impl.friends.end(), [](const auto &f) { return !f.invite; })) {
+        tab.items.push_back(menu_item(Kind::Info, 0, impl.me.known ? "No friends yet: add one with their code above." : "No friends yet."));
+    }
+    return tab;
+}
+
+// The Online section's server: Offline (the halls stay on this computer), one of kServers, or one typed in the launcher.
+overlay::MenuItem server_row(const Frontend::Impl &impl) {
+    overlay::MenuItem server = menu_item(overlay::MenuItem::Kind::Choice, kServer, "Server", impl.server.empty() ? 0 : -1);
+    server.options.emplace_back("Offline");
+    for (std::size_t i = 0; i < std::size(kServers); ++i) {
+        server.options.emplace_back(kServers[i].name);
+        if (kServers[i].host == impl.server) {
+            server.value = static_cast<int>(i) + 1;
+            server.detail = std::string(kServers[i].location);
+        }
+    }
+    if (server.value < 0) { // one typed in the launcher
+        server.value = static_cast<int>(server.options.size());
+        server.options.push_back(impl.server);
+    }
+    return server;
+}
+
 // The Online section: public halls (everyone on the server, PPSSPP and PSP players too) or a private room's halls.
+// Offline, only the server to go online with.
 overlay::MenuTab menu_online(const Frontend::Impl &impl) {
     using Kind = overlay::MenuItem::Kind;
+    if (!impl.online) {
+        overlay::MenuTab tab{"Online", {}, "Choose a server to meet other players in the Gathering Hall.", "Offline"};
+        tab.items.push_back(server_row(impl));
+        if (!impl.room_note.empty()) tab.items.push_back(menu_item(Kind::Info, 0, impl.room_note));
+        return tab;
+    }
     const bool private_room = !impl.room.empty();
     overlay::MenuTab tab{"Online", {}, "Choose who you meet in the Gathering Hall.", private_room ? "Private" : "Public"};
     overlay::MenuItem halls = menu_item(Kind::Choice, kHalls, "", private_room ? 1 : 0);
@@ -1118,21 +1335,7 @@ overlay::MenuTab menu_online(const Frontend::Impl &impl) {
                 ++offline;
                 continue;
             }
-            const std::string place = f.server.empty() ? "offline, on their own"
-                                                       : (f.room.empty() ? "public halls on " : "private room " + format_adhoc_room_code(f.room) + " on ") +
-                                                             server_name(f.server);
-            overlay::MenuItem row = menu_item(Kind::Person, kFriendBase + static_cast<int>(i), f.name.empty() ? "Friend" : f.name, 1);
-            if (f.invite) {
-                row.detail = "Invites you: " + place;
-                row.actions = {"Join", "Not now"};
-                row.primary_action = 0;
-            } else {
-                const bool here = f.server == impl.server && f.room == impl.room;
-                row.detail = f.state == "launcher" ? "In the launcher" : here ? "Playing, with you: " + place : "Playing, " + place;
-                if (f.state == "playing" && !f.server.empty() && !here) row.actions.push_back("Join");
-                if (!impl.server.empty() && !here) row.actions.push_back("Invite");
-            }
-            rows.push_back(std::move(row));
+            rows.push_back(friend_row(impl, i, kFriendBase + static_cast<int>(i)));
         }
         constexpr std::size_t kShown = 5;
         for (std::size_t i = 0; i < rows.size() && (impl.friends_expanded || i < kShown); ++i) tab.items.push_back(rows[i]);
@@ -1141,7 +1344,7 @@ overlay::MenuTab menu_online(const Frontend::Impl &impl) {
             tab.items.push_back(more);
         }
         if (impl.friends.empty()) {
-            tab.items.push_back(menu_item(Kind::Info, 0, "Add friends in the launcher (Friends): here you see where they play, join them and invite them."));
+            tab.items.push_back(menu_item(Kind::Info, 0, "Add friends in the Friends section: here you see where they play, join them and invite them."));
         } else if (offline > 0) {
             tab.items.push_back(menu_item(Kind::Info, 0, std::to_string(offline) + (offline == 1 ? " friend is" : " friends are") + " offline."));
         }
@@ -1195,10 +1398,11 @@ overlay::MenuTab menu_online(const Frontend::Impl &impl) {
         if (!impl.room_note.empty() && impl.room_note.find("halls of room") == std::string::npos) {
             tab.items.push_back(menu_item(Kind::Info, 0, impl.room_note));
         }
-        overlay::MenuItem join = menu_item(Kind::Text, kJoinRoom, "Join another room", impl.code_typing || impl.code_keyboard ? 1 : 0);
+        const bool typing = (impl.code_typing || impl.code_keyboard) && impl.typing_field == kJoinRoom;
+        overlay::MenuItem join = menu_item(Kind::Text, kJoinRoom, "Join another room", typing ? 1 : 0);
         join.text = impl.code_typed;
         join.placeholder = impl.menu_pad_used ? "Press A to enter a room code" : "Type or paste a code, like K7QF-29XM";
-        if (impl.code_keyboard) {
+        if (typing && impl.code_keyboard) {
             for (const char c : kCodeAlphabet) join.keys.emplace_back(1, c);
             join.keys.emplace_back("Delete");
             join.keys.emplace_back("Join");
@@ -1211,19 +1415,7 @@ overlay::MenuTab menu_online(const Frontend::Impl &impl) {
     }
 
     tab.items.push_back(menu_item(Kind::Heading, 0, ""));
-    overlay::MenuItem server = menu_item(Kind::Choice, kServer, "Server", -1);
-    for (std::size_t i = 0; i < std::size(kServers); ++i) {
-        server.options.emplace_back(kServers[i].name);
-        if (kServers[i].host == impl.server) {
-            server.value = static_cast<int>(i);
-            server.detail = std::string(kServers[i].location);
-        }
-    }
-    if (server.value < 0) { // one typed in the launcher
-        server.value = static_cast<int>(server.options.size());
-        server.options.push_back(impl.server);
-    }
-    tab.items.push_back(server);
+    tab.items.push_back(server_row(impl));
     return tab;
 }
 
@@ -1310,7 +1502,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
                            "Changes apply immediately.", {}};
 
     overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
-    for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(std::to_string(n) + "x");
+    for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(resolution_name(n));
     scale.detail = std::to_string(480 * impl.render_scale) + " x " + std::to_string(272 * impl.render_scale);
     overlay::MenuItem fg = menu_item(Kind::Choice, kFrameGen, "Frame generation");
     int fg_index = 0;
@@ -1565,7 +1757,8 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     }
     if (!perf_tab.items.empty()) v.tabs.push_back(std::move(perf_tab));
     v.tabs.push_back(controls);
-    if (impl.online) v.tabs.push_back(menu_online(impl));
+    if (impl.can_go_online) v.tabs.push_back(menu_online(impl));
+    if (!impl.friends_file.empty()) v.tabs.push_back(menu_friends(impl));
     return v;
 }
 
@@ -1685,17 +1878,26 @@ void change_room(Frontend::Impl &impl, Runtime &rt, const std::string &room) {
     refresh_menu(impl);
 }
 
-// Reads the launcher's friends file again when it changed (at most once a second). True when the list changed.
+// Reads the launcher's friends file again when it changed (at most once a second). True when the list changed, or
+// when an invite's wait ended (the row shows Invite again).
 bool look_at_friends(Frontend::Impl &impl) {
     if (impl.friends_file.empty()) return false;
     const auto now = std::chrono::steady_clock::now();
     if (now - impl.friends_looked < std::chrono::seconds(1)) return false;
     impl.friends_looked = now;
+    // An invite's wait running out, or the time friends can add the player counting down, shows in the menu.
+    const bool waited = std::erase_if(impl.invited, [&](const auto &i) { return now - i.second >= kInviteWait; }) > 0 ||
+                        impl.me.add_until > 0;
+    if (impl.me.add_until > 0 && impl.me.add_until <= unix_now()) impl.me.add_until = 0;
     std::error_code ec;
     const auto time = std::filesystem::last_write_time(impl.friends_file, ec);
-    if (ec || time == impl.friends_time) return false;
+    if (ec || time == impl.friends_time) return waited;
     impl.friends_time = time;
-    impl.friends = read_friends(impl.friends_file);
+    FriendsFile file = read_friends(impl.friends_file);
+    impl.friends = std::move(file.friends);
+    impl.me = std::move(file.me);
+    impl.requests = std::move(file.requests);
+    impl.searches = std::move(file.searches);
     return true;
 }
 
@@ -1714,9 +1916,17 @@ bool look_at_hall(Frontend::Impl &impl, Runtime &rt) {
 void change_server(Frontend::Impl &impl, Runtime &rt, const std::string &host) {
     impl.server = host;
     rt.set_adhoc_server(host);
-    const std::string name = server_name(host);
+    if (!impl.online && !host.empty()) { // going online: the room the game keeps (the public halls unless one was set)
+        impl.room = rt.adhoc_room();
+        if (!impl.room.empty()) impl.last_room = impl.room;
+        impl.room_known = true;
+        impl.hall_looked = {};
+    }
+    impl.online = !host.empty();
+    const std::string name = host.empty() ? "offline play" : server_name(host);
+    const std::string where = host.empty() ? "the Gathering Hall stays on this computer" : "you meet the players on " + name;
     impl.room_note = rt.adhoc_server_pending() ? "You are in a hall or a quest now: you move to " + name + " once you leave it."
-                                               : "Next time you enter the Gathering Hall you meet the players on " + name + ".";
+                                               : "Next time you enter the Gathering Hall " + where + ".";
     apply_bindings(impl);
 }
 
@@ -1735,7 +1945,12 @@ void friend_pressed(Frontend::Impl &impl, Runtime &rt, std::size_t index, const 
         if (rt.adhoc_server_pending()) impl.room_note = server_note;
         impl.room_note = "Joining " + name + ". " + impl.room_note;
         std::erase_if(impl.friends, [&](const Frontend::Impl::Friend &x) { return x.invite && x.key == f.key; });
-    } else if (action == "Invite") {
+    } else if (action == "Invite" || action == "Invited") {
+        // A press on "Invited" sends again only once the wait is over (the row was drawn before it ended).
+        const auto now = std::chrono::steady_clock::now();
+        const auto sent = impl.invited.find(f.key);
+        if (sent != impl.invited.end() && now - sent->second < kInviteWait) return;
+        impl.invited[f.key] = now;
         friend_action(impl.friend_actions_file, "invite", f.key);
         impl.room_note = "Invite sent to " + name + ".";
     } else if (action == "Not now") {
@@ -1745,8 +1960,57 @@ void friend_pressed(Frontend::Impl &impl, Runtime &rt, std::size_t index, const 
     refresh_menu(impl);
 }
 
-void set_code_typing(Frontend::Impl &impl, bool on) {
-    if (impl.code_typing == on && !impl.code_keyboard) return;
+// The code field the keyboard types into: the room's (Online) or a friend's (Friends).
+std::string &typed_code(Frontend::Impl &impl) { return impl.typing_field == kAddFriend ? impl.friend_typed : impl.code_typed; }
+std::size_t code_length(const Frontend::Impl &impl) { return impl.typing_field == kAddFriend ? 16 : 8; }
+
+// A row of the Friends section: a friend's (as in Online, and Remove), a request's or a search's.
+void friends_tab_pressed(Frontend::Impl &impl, Runtime &rt, int id, const std::string &action) {
+    if (id >= kSearchBase) {
+        const auto i = static_cast<std::size_t>(id - kSearchBase);
+        if (i >= impl.searches.size()) return;
+        friend_action(impl.friend_actions_file, "cancel", impl.searches[i].code);
+        impl.searches.erase(impl.searches.begin() + static_cast<std::ptrdiff_t>(i));
+    } else if (id >= kRequestBase) {
+        const auto i = static_cast<std::size_t>(id - kRequestBase);
+        if (i >= impl.requests.size()) return;
+        const Frontend::Impl::Request r = impl.requests[i];
+        const std::string name = r.name.empty() ? "them" : r.name;
+        if (action == "Accept") {
+            friend_action(impl.friend_actions_file, "accept", r.key);
+            impl.friends_note = "You and " + name + " are friends now.";
+        } else if (action == "Block") {
+            friend_action(impl.friend_actions_file, "block", r.key);
+            impl.friends_note = "Blocked: " + name + " can no longer ask you.";
+        } else {
+            friend_action(impl.friend_actions_file, "decline", r.key);
+            impl.friends_note.clear();
+        }
+        impl.requests.erase(impl.requests.begin() + static_cast<std::ptrdiff_t>(i));
+    } else {
+        const auto i = static_cast<std::size_t>(id - kFriendsTabBase);
+        if (i >= impl.friends.size()) return;
+        const std::string key = impl.friends[i].key;
+        if (action == "Remove…") {
+            impl.friend_removing = key;
+        } else if (action == "Keep") {
+            impl.friend_removing.clear();
+        } else if (action == "Remove") {
+            friend_action(impl.friend_actions_file, "remove", key);
+            impl.friends_note = (impl.friends[i].name.empty() ? std::string("Your friend") : impl.friends[i].name) + " is no longer your friend.";
+            impl.friend_removing.clear();
+            std::erase_if(impl.friends, [&](const Frontend::Impl::Friend &f) { return f.key == key; });
+        } else {
+            return friend_pressed(impl, rt, i, action); // Join, Invite, Not now
+        }
+    }
+    refresh_menu(impl);
+}
+
+// Typing into a code field (`field`: kJoinRoom or kAddFriend) with the keyboard, or not.
+void set_code_typing(Frontend::Impl &impl, bool on, int field = kJoinRoom) {
+    if (impl.code_typing == on && !impl.code_keyboard && (!on || impl.typing_field == field)) return;
+    if (on) impl.typing_field = field;
     impl.code_typing = on;
     impl.code_keyboard = false;
     impl.host.set_text_input(on);
@@ -1754,7 +2018,8 @@ void set_code_typing(Frontend::Impl &impl, bool on) {
 }
 
 // The on-screen keyboard under the code field, for a controller; the keyboard types meanwhile too.
-void set_code_keyboard(Frontend::Impl &impl, bool on) {
+void set_code_keyboard(Frontend::Impl &impl, bool on, int field = kJoinRoom) {
+    if (on) impl.typing_field = field;
     impl.code_keyboard = on;
     impl.code_typing = false;
     impl.host.set_text_input(on);
@@ -1776,11 +2041,40 @@ void join_typed_room(Frontend::Impl &impl, Runtime &rt) {
     change_room(impl, rt, code);
 }
 
-// One more character of a code: the dash comes by itself after four.
-void type_code_char(std::string &typed, char c) {
-    if (typed.size() >= 9) return;
-    if (c != '-' && typed.size() == 4 && typed.find('-') == std::string::npos) typed.push_back('-');
+// One more character of a code `length` characters long: a dash comes by itself after every four (typed ones are
+// skipped).
+void type_code_char(std::string &typed, char c, std::size_t length) {
+    const auto chars = static_cast<std::size_t>(std::count_if(typed.begin(), typed.end(), [](char x) { return x != '-'; }));
+    if (c == '-' || chars >= length) return;
+    if (chars > 0 && chars % 4 == 0 && typed.back() != '-') typed.push_back('-');
     typed.push_back(c);
+}
+
+// Asks the launcher to look for the friend whose code was typed or picked.
+void add_typed_friend(Frontend::Impl &impl) {
+    const std::string code = mhf::net::normalize_friend_code(impl.friend_typed);
+    impl.code_typing = false;
+    impl.code_keyboard = false;
+    impl.host.set_text_input(false);
+    if (code.empty()) {
+        impl.friends_note = "That is not a friend code: 16 letters and digits, like 0V0A-XKBA-SJZ1-VV98.";
+    } else if (code == impl.me.code) {
+        impl.friends_note = "That is your own code.";
+    } else {
+        friend_action(impl.friend_actions_file, "add", code);
+        if (std::none_of(impl.searches.begin(), impl.searches.end(), [&](const auto &x) { return x.code == code; })) {
+            impl.searches.push_back({code, "searching"}); // until the launcher says more
+        }
+        impl.friend_typed.clear();
+        impl.friends_note.clear();
+    }
+    refresh_menu(impl);
+}
+
+// The code typed or picked: Enter or the keyboard's last key.
+void submit_code(Frontend::Impl &impl, Runtime &rt) {
+    if (impl.typing_field == kAddFriend) add_typed_friend(impl);
+    else join_typed_room(impl, rt);
 }
 
 // One character less, and the dash with it.
@@ -1923,13 +2217,49 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             } else if (e.action == 1) {
                 join_typed_room(impl, rt);
             } else if (impl.menu_pad_used && !impl.menu.view().pointer) { // the field, with a controller: a keyboard pops up
-                set_code_keyboard(impl, !impl.code_keyboard);
+                set_code_keyboard(impl, !(impl.code_keyboard && impl.typing_field == kJoinRoom), kJoinRoom);
             } else { // with the keyboard or the mouse: type into it
-                set_code_typing(impl, !impl.code_typing);
+                set_code_typing(impl, !(impl.code_typing && impl.typing_field == kJoinRoom), kJoinRoom);
             }
             return true;
+        case kAddFriend:
+            if (e.action == 0) { // Paste
+                const std::string clip = impl.host.clipboard_text();
+                const std::string code = mhf::net::normalize_friend_code(clip);
+                impl.friend_typed = code.empty() ? clip.substr(0, 19) : mhf::net::format_friend_code(code);
+                impl.friends_note = code.empty() ? "The clipboard holds no friend code (16 letters and digits)." : "";
+                refresh_menu(impl);
+            } else if (e.action == 1) {
+                add_typed_friend(impl);
+            } else if (impl.menu_pad_used && !impl.menu.view().pointer) {
+                set_code_keyboard(impl, !(impl.code_keyboard && impl.typing_field == kAddFriend), kAddFriend);
+            } else {
+                set_code_typing(impl, !(impl.code_typing && impl.typing_field == kAddFriend), kAddFriend);
+            }
+            return true;
+        case kFriendCode:
+            if (e.action == 0 || e.action < 0) { // Copy (the card itself too)
+                impl.host.set_clipboard_text(mhf::net::format_friend_code(impl.me.code));
+                impl.friends_note = "Copied your friend code " + mhf::net::format_friend_code(impl.me.code) + ".";
+            } else if (impl.me.add_until > unix_now()) { // Stop
+                friend_action(impl.friend_actions_file, "close", "-");
+                impl.me.add_until = 0;
+                impl.friends_note.clear();
+            } else { // Let friends add me, for ten minutes (the launcher's window)
+                friend_action(impl.friend_actions_file, "open", "-");
+                impl.me.add_until = unix_now() + 600;
+                impl.friends_note = "Give your friend your code: they add it within ten minutes.";
+            }
+            refresh_menu(impl);
+            return true;
         default:
-            if (e.id >= kFriendBase && e.id < kFriendBase + 1000 && e.action >= 0) {
+            if (e.id >= kFriendsTabBase && e.id < kSearchBase + 1000 && e.action >= 0) {
+                const auto &rows = impl.menu.view().items();
+                const auto row = std::find_if(rows.begin(), rows.end(), [&](const overlay::MenuItem &m) { return m.id == e.id; });
+                if (row != rows.end() && e.action < static_cast<int>(row->actions.size())) {
+                    friends_tab_pressed(impl, rt, e.id, row->actions[static_cast<std::size_t>(e.action)]);
+                }
+            } else if (e.id >= kFriendBase && e.id < kFriendBase + 1000 && e.action >= 0) {
                 const auto &rows = impl.menu.view().items();
                 const auto row = std::find_if(rows.begin(), rows.end(), [&](const overlay::MenuItem &m) { return m.id == e.id; });
                 if (row != rows.end() && e.action < static_cast<int>(row->actions.size())) {
@@ -1949,13 +2279,13 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             }
             return true;
         }
-    case overlay::Menu::Event::Kind::Key: // the on-screen keyboard of the code field
+    case overlay::Menu::Event::Kind::Key: // the on-screen keyboard of a code field
         if (e.value == kCodeJoin) {
-            join_typed_room(impl, rt);
+            submit_code(impl, rt);
             return true;
         }
-        if (e.value == kCodeDelete) erase_code_char(impl.code_typed);
-        else if (e.value >= 0 && e.value < kCodeDelete) type_code_char(impl.code_typed, kCodeAlphabet[static_cast<std::size_t>(e.value)]);
+        if (e.value == kCodeDelete) erase_code_char(typed_code(impl));
+        else if (e.value >= 0 && e.value < kCodeDelete) type_code_char(typed_code(impl), kCodeAlphabet[static_cast<std::size_t>(e.value)], code_length(impl));
         refresh_menu(impl);
         return true;
     case overlay::Menu::Event::Kind::Changed:
@@ -2148,9 +2478,9 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             refresh_menu(impl);                  // the size shown beside the label follows
             break;
         case kServer:
-            if (e.value >= 0 && e.value < static_cast<int>(std::size(kServers))) {
-                change_server(impl, rt, std::string(kServers[static_cast<std::size_t>(e.value)].host));
-                if (!impl.room.empty()) impl.room_note += " Your friends have to choose " + server_name(impl.server) + " too.";
+            if (e.value >= 0 && e.value <= static_cast<int>(std::size(kServers))) { // 0 Offline, then kServers
+                change_server(impl, rt, e.value == 0 ? std::string() : std::string(kServers[static_cast<std::size_t>(e.value) - 1].host));
+                if (impl.online && !impl.room.empty()) impl.room_note += " Your friends have to choose " + server_name(impl.server) + " too.";
                 refresh_menu(impl);
             }
             break;
@@ -2233,10 +2563,13 @@ void open_menu(Frontend::Impl &impl, Runtime &rt) {
     if (impl.font_directory.empty()) impl.font_directory = rt.options().font_directory;
     if (impl.gpu_state == 1) impl.ensure_dialog_thread(rt);
     impl.menu_confirming_quit = false;
-    impl.online = !rt.options().adhoc_server.empty();
+    impl.can_go_online = !rt.options().adhoc_product_code.empty();
     impl.server = rt.adhoc_server();
+    impl.online = !impl.server.empty();
     impl.code_keyboard = false;
     impl.code_typing = false;
+    impl.friends_note.clear();
+    impl.friend_removing.clear();
     if (impl.online) {
         impl.room = rt.adhoc_room();
         if (!impl.room.empty()) impl.last_room = impl.room;
@@ -2266,6 +2599,8 @@ void open_menu(Frontend::Impl &impl, Runtime &rt) {
     impl.menu_shown_version = ~0ull;
     impl.menu_dragging = -1;
     impl.menu_pointer_row = -1;
+    impl.menu_touch = {};
+    impl.menu_bar_dragging = false;
     impl.menu_pad = MenuPad{};
     impl.menu_pad.accept = impl.menu_pad.back = impl.menu_pad.prev = impl.menu_pad.next = true; // what is held now must not act in the menu
 }
@@ -2394,18 +2729,18 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
     for (const auto &k : impl.host.take_key_events()) {
         if (capturing) continue;
         using K = host::KeyEvent::Kind;
-        if (impl.code_typing || impl.code_keyboard) { // typing a room code: the keyboard writes, Enter joins, Esc stops
+        if (impl.code_typing || impl.code_keyboard) { // typing a code: the keyboard writes, Enter joins or adds, Esc stops
             if (k.kind == K::Text) {
                 for (const char raw : k.text) {
                     const char c = static_cast<char>(std::toupper(static_cast<unsigned char>(raw)));
-                    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') type_code_char(impl.code_typed, c);
+                    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) type_code_char(typed_code(impl), c, code_length(impl));
                 }
                 typed = true;
             } else if (k.kind == K::Backspace) {
-                erase_code_char(impl.code_typed);
+                erase_code_char(typed_code(impl));
                 typed = true;
             } else if (k.kind == K::Enter) {
-                join_typed_room(impl, rt);
+                submit_code(impl, rt);
             } else if (k.kind == K::Escape) {
                 set_code_typing(impl, false);
             }
@@ -2433,7 +2768,9 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
         // What is held when the capture ends (the button just assigned) must not act in the menu.
         if (impl.capture_id == 0) pad_state.accept = pad_state.back = pad_state.prev = pad_state.next = pad_state.up = pad_state.down = pad_state.left = pad_state.right = true;
     } else {
-        menu_pad_keys(pad_state, impl.host.input(), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(since).count()), keys);
+        // The pads only: the keyboard's keys arrive as key events, and its bindings (arrows on the D-pad, Enter on
+        // Start) would act a second time.
+        menu_pad_keys(pad_state, impl.host.input(false), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(since).count()), keys);
     }
     if (!keys.empty()) { // the hints and the way to type a code follow the last thing used
         const bool pad = keys.size() > from_keyboard;
@@ -2448,23 +2785,91 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
             break;
         }
     }
-    // The mouse: hover selects, a click acts, a held button drags a slider, the wheel moves a slider or the selection.
+    // The mouse: hover selects, a click acts, a held button drags a slider, the wheel scrolls; the scroll
+    // bar's thumb drags the rows. A finger: see Impl::MenuTouch.
     const auto mouse = impl.host.take_mouse_events();
+    overlay::MenuLayout &layout = impl.menu_layout;
+    const auto fresh_layout = [&impl, &layout] {
+        if (impl.menu.view().version == impl.menu_layout_version) return;
+        layout = impl.menu_layouter->layout(impl.menu.view());
+        impl.menu_layout_version = impl.menu.view().version;
+    };
+    auto &touch = impl.menu_touch;
+    if (open && touch.speed != 0 && !touch.down) { // a flick going on
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::clamp(std::chrono::duration<float>(now - touch.fling_at).count(), 0.0f, 0.1f);
+        touch.fling_at = now;
+        fresh_layout();
+        impl.menu.scroll_by(touch.speed * dt, layout);
+        touch.speed *= std::exp(-4.0f * dt);
+        if (std::abs(touch.speed) < 8.0f) touch.speed = 0;
+    }
     if (open && !mouse.empty()) {
-        overlay::MenuLayout &layout = impl.menu_layout;
         if (impl.menu.view().version != impl.menu_layout_version) {
-            layout = impl.menu_layouter->layout(impl.menu.view());
-            impl.menu_layout_version = impl.menu.view().version;
+            fresh_layout();
             impl.menu.sync_scroll(layout.scroll);
         }
         const host::SdlHost::WindowRect window = impl.host.window_rect();
+        using Hit = overlay::MenuLayout::Hit;
+        // A click, or a tap when the finger lifts.
+        const auto press = [&](const Hit &hit) {
+            const auto &rows = impl.menu.view().items();
+            const bool on_field = hit.kind == Hit::Kind::Row && hit.index >= 0 && hit.index < static_cast<int>(rows.size()) &&
+                                  rows[static_cast<std::size_t>(hit.index)].kind == overlay::MenuItem::Kind::Text;
+            const bool on_keypad = hit.kind == Hit::Kind::Key || hit.kind == Hit::Kind::Keypad;
+            if ((impl.code_typing || impl.code_keyboard) && !on_field && !on_keypad && hit.kind != Hit::Kind::Action) {
+                set_code_typing(impl, false); // a click elsewhere stops typing
+            }
+            bool still = true;
+            switch (hit.kind) {
+            case Hit::Kind::Key: still = menu_handle(impl, rt, impl.menu.click_key(hit.sub)); break;
+            case Hit::Kind::Keypad:
+            case Hit::Kind::Scrollbar: break;
+            case Hit::Kind::Resume:
+            case Hit::Kind::Close: still = false; break;
+            case Hit::Kind::Tab: impl.menu.click_tab(hit.index); break;
+            case Hit::Kind::Option: still = menu_handle(impl, rt, impl.menu.click_option(hit.index, hit.sub)); break;
+            case Hit::Kind::Action: still = menu_handle(impl, rt, impl.menu.click_action(hit.index, hit.sub)); break;
+            case Hit::Kind::Row:
+                if (on_field && (impl.code_typing || impl.code_keyboard)) break; // already typing there
+                still = menu_handle(impl, rt, impl.menu.click_row(hit.index, hit.along, hit.on_bar));
+                if (hit.on_bar) impl.menu_dragging = hit.index;
+                break;
+            case Hit::Kind::None: break;
+            }
+            return still;
+        };
         for (const auto &m : mouse) {
             float x = 0.0f, y = 0.0f;
             menu_point(window, m.x, m.y, x, y);
-            using Hit = overlay::MenuLayout::Hit;
             const Hit hit = layout.hit(x, y);
             if (m.kind == host::MouseEvent::Kind::Move) {
                 impl.menu.set_pointer(true);
+                if (impl.menu_bar_dragging) {
+                    if (layout.scroll_travel > 0) impl.menu.scroll_by((y - impl.menu_bar_y) * layout.max_scroll / layout.scroll_travel, layout);
+                    impl.menu_bar_y = y;
+                    fresh_layout();
+                    continue;
+                }
+                if (m.touch && touch.down && !touch.on_bar) {
+                    constexpr float kSlop = 3.0f; // about 8 px at 1280 px wide: a tap's wobble
+                    if (!touch.panning && std::hypot(x - touch.down_x, y - touch.down_y) > kSlop) {
+                        touch.panning = true;
+                        touch.last_y = y;
+                        touch.last_time = m.time;
+                        touch.speed = 0;
+                    }
+                    if (touch.panning) {
+                        const float dy = touch.last_y - y; // the rows follow the finger
+                        impl.menu.scroll_by(dy, layout);
+                        fresh_layout();
+                        const double dt = std::max(m.time - touch.last_time, 1e-3);
+                        touch.speed = 0.6f * touch.speed + 0.4f * static_cast<float>(dy / dt);
+                        touch.last_y = y;
+                        touch.last_time = m.time;
+                        continue;
+                    }
+                }
                 impl.menu_pointer_row = hit.kind == Hit::Kind::Row || hit.kind == Hit::Kind::Option || hit.kind == Hit::Kind::Action ? hit.index : -1;
                 if (hit.kind == Hit::Kind::Key) impl.menu.hover_key(hit.sub);
                 if (impl.menu_dragging >= 0 && impl.menu_dragging < static_cast<int>(layout.bars.size())) {
@@ -2477,38 +2882,42 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
                 }
             } else if (m.kind == host::MouseEvent::Kind::Down) {
                 impl.menu.set_pointer(true);
+                touch.speed = 0; // a finger on moving rows stops them
                 if (impl.capture_id != 0) { // a click elsewhere gives up the assignment
                     end_capture(impl);
                     continue;
                 }
-                const auto &rows = impl.menu.view().items();
-                const bool on_field = hit.kind == Hit::Kind::Row && hit.index >= 0 && hit.index < static_cast<int>(rows.size()) &&
-                                      rows[static_cast<std::size_t>(hit.index)].kind == overlay::MenuItem::Kind::Text;
-                const bool on_keypad = hit.kind == Hit::Kind::Key || hit.kind == Hit::Kind::Keypad;
-                if ((impl.code_typing || impl.code_keyboard) && !on_field && !on_keypad && hit.kind != Hit::Kind::Action) {
-                    set_code_typing(impl, false); // a click elsewhere stops typing
+                if (hit.kind == Hit::Kind::Scrollbar) {
+                    impl.menu_bar_dragging = true;
+                    impl.menu_bar_y = y;
+                    continue;
                 }
-                switch (hit.kind) {
-                case Hit::Kind::Key: open = menu_handle(impl, rt, impl.menu.click_key(hit.sub)) && open; break;
-                case Hit::Kind::Keypad: break;
-                case Hit::Kind::Resume:
-                case Hit::Kind::Close: open = false; break;
-                case Hit::Kind::Tab: impl.menu.click_tab(hit.index); break;
-                case Hit::Kind::Option: open = menu_handle(impl, rt, impl.menu.click_option(hit.index, hit.sub)) && open; break;
-                case Hit::Kind::Action: open = menu_handle(impl, rt, impl.menu.click_action(hit.index, hit.sub)) && open; break;
-                case Hit::Kind::Row:
-                    if (on_field && (impl.code_typing || impl.code_keyboard)) break; // already typing there
-                    open = menu_handle(impl, rt, impl.menu.click_row(hit.index, hit.along, hit.on_bar)) && open;
-                    if (hit.on_bar) impl.menu_dragging = hit.index;
-                    break;
-                case Hit::Kind::None: break;
+                if (m.touch) { // the finger acts when it lifts, unless it moves; a slider's track follows it at once
+                    touch = {.down = true, .panning = false, .on_bar = hit.kind == Hit::Kind::Row && hit.on_bar, .down_x = x,
+                             .down_y = y, .last_y = y, .last_time = m.time, .speed = 0, .fling_at = {}};
+                    if (hit.kind == Hit::Kind::Row || hit.kind == Hit::Kind::Option) impl.menu.hover_row(hit.index);
+                    if (touch.on_bar) open = press(hit) && open;
+                    continue;
                 }
+                open = press(hit) && open;
             } else if (m.kind == host::MouseEvent::Kind::Up) {
                 impl.menu_dragging = -1;
+                impl.menu_bar_dragging = false;
+                if (m.touch && touch.down) {
+                    touch.down = false;
+                    if (touch.panning) { // too slow, or held still before lifting: no flick
+                        touch.panning = false;
+                        if (std::abs(touch.speed) < 60.0f || m.time - touch.last_time > 0.1) touch.speed = 0;
+                        touch.fling_at = std::chrono::steady_clock::now();
+                    } else if (!touch.on_bar) {
+                        open = press(layout.hit(touch.down_x, touch.down_y)) && open;
+                    }
+                }
             } else if (m.kind == host::MouseEvent::Kind::Wheel) {
-                open = menu_handle(impl, rt, impl.menu.scroll(m.wheel, impl.menu_pointer_row, layout)) && open;
-                layout = impl.menu_layouter->layout(impl.menu.view()); // the next notch scrolls from here
-                impl.menu_layout_version = impl.menu.view().version;
+                // The wheel always scrolls (as in a browser): a slider passing under the pointer is not changed.
+                constexpr float kNotch = 28.0f; // about a row a notch, as Menu::scroll
+                impl.menu.scroll_by(-m.amount * kNotch, layout);
+                fresh_layout(); // the next notch scrolls from here
             }
             if (!open) break;
         }

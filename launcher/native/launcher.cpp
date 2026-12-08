@@ -976,12 +976,30 @@ std::string printable(const std::string &text, std::size_t bytes) {
 
 } // namespace
 
-void Launcher::write_game_friends(const Json &entries) {
+bool Launcher::write_game_friends(const Json &entries) {
     std::string out;
     std::size_t lines = 0;
     for (const auto &e : entries.as_array()) {
-        if (lines >= 64) break; // the menu shows far fewer
+        if (lines >= 128) break; // the menu shows far fewer
         const std::string kind = e["kind"].as_string(), key = e["key"].as_string(), state = e["state"].as_string();
+        // The Friends section's own lines (psp_frontend.cpp, read_friends): the player's code, requests, searches.
+        const std::string code = net::normalize_friend_code(e["code"].as_string());
+        if (kind == "me" && !code.empty()) {
+            out += "me\t" + code + "\t" + std::to_string(static_cast<long long>(e["addUntil"].as_number())) + "\t" +
+                   std::to_string(static_cast<int>(e["relays"].as_number())) + "\n";
+            ++lines;
+            continue;
+        }
+        if (kind == "request" && public_key(key)) {
+            out += "request\t" + key + "\t" + code + "\t" + printable(e["name"].as_string(), 48) + "\n";
+            ++lines;
+            continue;
+        }
+        if (kind == "search" && !code.empty() && (state == "searching" || state == "sent" || state == "notfound")) {
+            out += "search\t" + code + "\t" + state + "\n";
+            ++lines;
+            continue;
+        }
         const std::string server = e["server"].as_string(), room = e["room"].as_string();
         if ((kind != "friend" && kind != "invite") || !public_key(key)) continue;
         if (state != "offline" && state != "launcher" && state != "playing") continue;
@@ -994,9 +1012,10 @@ void Launcher::write_game_friends(const Json &entries) {
     {
         std::ofstream f(temp, std::ios::binary | std::ios::trunc);
         f << out;
-        if (!f) return;
+        if (!f) return false;
     }
-    fs::rename(temp, file, ec); // in one step: the game never reads half a file
+    fs::rename(temp, file, ec); // in one step: the game never reads half a file (Windows refuses while it reads)
+    return !ec;
 }
 
 std::vector<std::pair<std::string, std::string>> Launcher::take_friend_actions() {
@@ -1012,7 +1031,12 @@ std::vector<std::pair<std::string, std::string>> Launcher::take_friend_actions()
         const std::size_t space = line.find(' ');
         if (space == std::string::npos) continue;
         const std::string action = line.substr(0, space), key = line.substr(space + 1);
-        if ((action == "invite" || action == "dismiss") && public_key(key)) actions.emplace_back(action, key);
+        const bool on_key = action == "invite" || action == "dismiss" || action == "accept" || action == "decline" ||
+                            action == "block" || action == "remove";
+        const bool on_code = action == "add" || action == "cancel";
+        if (on_key && public_key(key)) actions.emplace_back(action, key);
+        else if (on_code && !net::normalize_friend_code(key).empty()) actions.emplace_back(action, net::normalize_friend_code(key));
+        else if ((action == "open" || action == "close") && key == "-") actions.emplace_back(action, key);
     }
     in.close();
     fs::remove(taking, ec);
@@ -1441,13 +1465,14 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
             plan.args.push_back("--adhoc-room");
             plan.args.push_back(room);
         }
-        // Friends in the game's Online tab (the launcher keeps the first file current while the game runs).
-        fs::remove(friend_actions_file(), ec);
-        plan.args.push_back("--friends-file");
-        plan.args.push_back(platform::to_utf8(game_friends_file()));
-        plan.args.push_back("--friend-actions-file");
-        plan.args.push_back(platform::to_utf8(friend_actions_file()));
     }
+    // Friends in the game's Online and Friends tabs, online or not: they meet through the relays, not the ad hoc server
+    // (the launcher, or `--play`, keeps the first file current while the game runs).
+    fs::remove(friend_actions_file(), ec);
+    plan.args.push_back("--friends-file");
+    plan.args.push_back(platform::to_utf8(game_friends_file()));
+    plan.args.push_back("--friend-actions-file");
+    plan.args.push_back(platform::to_utf8(friend_actions_file()));
     fs::create_directories(stick, ec);
     return plan;
 }

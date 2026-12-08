@@ -11,11 +11,6 @@ of the game.
 What you need
 -------------
 * A 64-bit Linux distribution (glibc) with a graphics driver that supports OpenGL 3.3, on X11 or Wayland.
-* WebKitGTK 4.1 and GTK 3, which the launcher uses to show its window (SteamOS does not include WebKitGTK: see
-  "Without the launcher's window" below).
-  Debian/Ubuntu: libwebkit2gtk-4.1-0 libgtk-3-0
-  Fedora:        webkit2gtk4.1 gtk3
-  Arch:          webkit2gtk-4.1 gtk3
   SDL3 is linked into the programs, so it does not need to be installed.
   FFmpeg (the movies and the music) is linked into the programs too, so it does not need to be installed either.
 * A plain (uncompressed) .iso image of your own copy of Monster Hunter Freedom Unite,
@@ -54,11 +49,10 @@ Prepared game data and your library are stored in the same MHForever folder. Rem
 deletes only its prepared data (never your original .iso or your saves).
 
 
-Without the launcher's window (Steam Deck)
-------------------------------------------
-The launcher's window needs WebKitGTK, which SteamOS does not include: there MHForever cannot open its window. MHForever-cli
-is the same launcher without a window and needs nothing besides the C library. Open a terminal in this folder (Desktop
-Mode) and:
+Without the launcher's window (terminal, Steam Deck's Game Mode)
+-----------------------------------------------------------------
+MHForever opens its window on SteamOS too. MHForever-cli is the same launcher without a window, for a terminal or Steam's
+Game Mode. Open a terminal in this folder and:
     ./MHForever-cli --install "/path/to/your game.iso"      add your copy (once; --copy keeps a copy of the image)
     ./MHForever-cli --set fullscreen=true                    settings: fullscreen, scale (1-10), fps (30-180), hudSize (50-100),
                                                              smoothTextures, trueWeaponValues, fastSupplyBox, smithyBrowse,
@@ -70,13 +64,11 @@ Mode) and:
 To play from Game Mode, add MHForever-cli to Steam as a non-Steam game (Desktop Mode > Add a Game > Add a Non-Steam
 Game) and set its launch options to --play: it stays running while the game does. The controls, the volume and the rest of
 the game's menu (Escape, or the controller's guide button) work as on any other system. The maintainers have no Deck to
-test on: this was checked to start without WebKitGTK, and reports from a Deck are welcome (Discord or GitHub).
+test on: reports from a Deck are welcome (Discord or GitHub).
 
 
 If something does not start
 ---------------------------
-* "The launcher needs WebKitGTK (libwebkit2gtk-4.1)": install the WebKitGTK 4.1 package listed above, or use
-  MHForever-cli (see "Without the launcher's window").
 * "Cannot create the window" or a black window: update your graphics driver, or try the X11 session instead of Wayland.
 * The game closes right away: its log is in game.log next to MHForever; the launcher shows its last lines.
 * Missing system libraries: run the program in a terminal to see which one the dynamic loader reports.

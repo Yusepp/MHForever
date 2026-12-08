@@ -55,7 +55,7 @@ The first five rows work today (online play is experimental). The others are pla
 | **Playable game** | **Monster Hunter Freedom Unite** (PSP), European (`ULES01213`, v1.01) and North American (`ULUS10391`, v1.01) releases. Each release has its own video, audio and control settings in the launcher. |
 | **Frame rate** | The game logic keeps its original 30 fps; with the Vulkan renderer the picture runs **as fast as your GPU allows** (native render clock: camera, monsters and the hunter move between game ticks), with an optional frame rate limit. **Frame generation** (Auto, ×2, ×3, ×4) adds frames between real ones, and **FSR4** upscales (installed from the launcher). See [FRAMEGEN.md](FRAMEGEN.md). |
 | **Online play** | **Experimental (0.6).** Quests together on the PSP ad hoc servers PPSSPP uses, with other copies of MHForever and with PPSSPP players; pick the server in the launcher under Settings → Online. Private rooms with a code and friends (added by code, who is online, invites) shipped in 0.8.0. |
-| **Platforms** | Windows (64-bit) and Linux (64-bit). The launcher needs WebKitGTK 4.1, which SteamOS (Steam Deck) does not include: there use `MHForever-cli`, the same launcher without a window (`--install`, `--set`, `--play`), which needs nothing besides the C library. The maintainers have no Deck to test on; reports are welcome. |
+| **Platforms** | Windows (64-bit) and Linux (64-bit). The launcher is native (SDL3), so it also opens on SteamOS (Steam Deck); `MHForever-cli` is the same launcher without a window (`--install`, `--set`, `--play`) for a terminal or Steam's game mode. The maintainers have no Deck to test on; reports are welcome. |
 | **Controllers** | Gamepads work out of the box. **Tested with a PS5 DualSense**; other pads recognized by SDL should work too. Keyboard and controller buttons are changed in Game settings (Home) or from the in-game menu. |
 | **Saves** | Kept in `Documents\MHForever\saves` on Windows and `~/.local/share/MHForever/saves` on Linux, one folder per game; settings in `%APPDATA%\MHForever` or `$XDG_DATA_HOME/MHForever`. Updating never loses them. Saves use the PSP format: import them from a PSP or PPSSPP in Game settings (your own version of the game: a European save only works with the European release, and a North American one with the North American release), or copy MHForever's into PPSSPP. |
 | **Resolution** | Up to several times the original 480x272, with an optional smoother texture filter. |
@@ -71,8 +71,8 @@ It is early software: according to the maintainer's testing, single player can b
 
 ## How it works for a player
 
-1. Download MHForever from the [Releases](../../releases) page and unzip it anywhere. On Linux the launcher needs
-   WebKitGTK 4.1 and GTK 3 (see [BUILDING.md](BUILDING.md#running-on-linux)).
+1. Download MHForever from the [Releases](../../releases) page and unzip it anywhere (on Linux see
+   [BUILDING.md](BUILDING.md#running-on-linux)).
 2. Open `MHForever.exe` on Windows or `MHForever` on Linux, and add **your own** `.iso` of Freedom Unite or Freedom (a plain,
    uncompressed image of your UMD).
 3. The launcher checks your copy and prepares everything it needs from it on your PC. You can also let it keep a copy

@@ -1,7 +1,7 @@
 #pragma once
 
-// Operating-system services the launcher needs: paths, file dialogs, clipboard, processes, randomness.
-// Windows uses Win32; Linux uses GTK 3 for the dialogs and the clipboard (the same toolkit as WebKitGTK).
+// Operating-system services the launcher needs: paths, processes, randomness, window chrome. The window, its dialogs and
+// the clipboard are SDL's (ui/app.cpp, ui/service_backend.cpp).
 
 #include <cstdint>
 #include <filesystem>
@@ -13,21 +13,10 @@ namespace mhf::launcher::platform {
 
 std::filesystem::path executable_dir();
 
-// Native file dialogs, modal to `parent` (a native window handle, may be null). `filter_name`/`patterns` like
-// "Disc images" / {"*.iso"}. Return nothing when cancelled.
-std::optional<std::filesystem::path> open_file(void *parent, const std::string &title, const std::string &filter_name,
-                                               const std::vector<std::string> &patterns);
-std::optional<std::filesystem::path> save_file(void *parent, const std::string &title, const std::string &default_name);
-// A folder chooser, modal to `parent`. Nothing when cancelled.
-std::optional<std::filesystem::path> open_folder(void *parent, const std::string &title);
-
-bool copy_to_clipboard(void *parent, const std::string &utf8);
-
 void random_bytes(std::uint8_t *out, std::size_t size);
 
-// Window chrome: dark title bar and minimum size (Windows), application icon/name where supported.
+// Windows: a dark title bar in the launcher's ground colour and the program's icon on `window` (an HWND). Elsewhere nothing.
 void style_window(void *window);
-void show_error(const std::string &title, const std::string &message);
 
 class Process {
 public:

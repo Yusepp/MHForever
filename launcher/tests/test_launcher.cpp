@@ -8,6 +8,7 @@
 #include "launcher.hpp"
 #include "param_sfo.hpp"
 #include "platform.hpp"
+#include "service.hpp"
 #include "updater.hpp"
 
 #include <algorithm>
@@ -17,6 +18,12 @@
 #include <fstream>
 #include <iterator>
 #include <regex>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <vector>
 #include <string>
 
 using namespace mhf::launcher;
@@ -949,6 +956,51 @@ int main(int argc, char **argv) {
         CHECK(l.take_friend_actions().empty() && !fs::exists(l.friend_actions_file()));
     }
 
+    // The game's Friends tab: the player's code, requests and searches are written; adding by code, answering and the
+    // add window come back, codes normalized, anything malformed dropped.
+    {
+        const fs::path g = dir / "game_friends_tab";
+        fs::create_directories(g);
+        Launcher l(g, g);
+        Json entries(Json::Array{});
+        Json me;
+        me["kind"] = "me";
+        me["code"] = "0v0a-xkba-sjz1-vv98";
+        me["addUntil"] = 1800000000.0;
+        me["relays"] = 2.0;
+        entries.array().push_back(me);
+        Json request;
+        request["kind"] = "request";
+        request["key"] = std::string(64, 'd');
+        request["code"] = "PEPX-M27Q-92JR-4R1V";
+        request["name"] = "Nargacuga";
+        entries.array().push_back(request);
+        Json search;
+        search["kind"] = "search";
+        search["code"] = "PEPXM27Q92JR4R1V";
+        search["state"] = "sent";
+        entries.array().push_back(search);
+        Json odd = search;
+        odd["state"] = "hacked";
+        entries.array().push_back(odd);
+        l.write_game_friends(entries);
+        std::ifstream in(l.game_friends_file());
+        std::string line;
+        std::vector<std::string> lines;
+        while (std::getline(in, line)) lines.push_back(line);
+        CHECK(lines.size() == 3);
+        CHECK(lines.size() == 3 && lines[0] == "me\t0V0AXKBASJZ1VV98\t1800000000\t2");
+        CHECK(lines.size() == 3 && lines[1] == "request\t" + std::string(64, 'd') + "\tPEPXM27Q92JR4R1V\tNargacuga");
+        CHECK(lines.size() == 3 && lines[2] == "search\tPEPXM27Q92JR4R1V\tsent");
+        in.close();
+        std::ofstream(l.friend_actions_file()) << "add pepx-m27q-92jr-4r1v\naccept " << std::string(64, 'd') << "\nopen -\nadd short\n"
+                                               << "open now\nremove " << std::string(64, 'e') << "\n";
+        const auto actions = l.take_friend_actions();
+        CHECK(actions.size() == 4);
+        CHECK(actions.size() == 4 && actions[0].first == "add" && actions[0].second == "PEPXM27Q92JR4R1V");
+        CHECK(actions.size() == 4 && actions[1].first == "accept" && actions[2].first == "open" && actions[3].first == "remove");
+    }
+
     // An identity seed that is not 64 hex digits (a launcher.json edited by hand) is replaced, never read as one.
     {
         const fs::path broken = dir / "broken_seed";
@@ -1065,6 +1117,10 @@ int main(int argc, char **argv) {
             const auto plan = l.plan_launch("mhfu");
             CHECK(plan.error.empty());
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--language") == plan.args.end());
+            // Offline (no ad hoc server), friends still show in the game's menu: they meet through the relays.
+            CHECK(std::find(plan.args.begin(), plan.args.end(), "--adhoc-server") == plan.args.end());
+            CHECK(std::find(plan.args.begin(), plan.args.end(), "--friends-file") != plan.args.end());
+            CHECK(std::find(plan.args.begin(), plan.args.end(), "--friend-actions-file") != plan.args.end());
         }
     }
 
@@ -1385,6 +1441,88 @@ int main(int argc, char **argv) {
     }
 
     fs::remove_all(dir);
+
+    // The Service: replies and events in the bridge's shapes, on a data folder of its own.
+    {
+        const fs::path data = dir / "service";
+        std::mutex mutex;
+        std::vector<Json> events;
+        const auto events_of = [&](const std::string &type) {
+            std::lock_guard lock(mutex);
+            return static_cast<int>(std::count_if(events.begin(), events.end(),
+                                                  [&](const Json &e) { return e["type"].as_string() == type; }));
+        };
+        const auto wait_idle = [](const mhf::launcher::Service &service) {
+            for (int i = 0; i < 500 && service.busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        };
+        auto service = std::make_unique<mhf::launcher::Service>(dir, data, [&](const Json &e) {
+            std::lock_guard lock(mutex);
+            events.push_back(e);
+        }, [] {});
+        CHECK(!service->busy());
+        Json patch;
+        patch["checkUpdates"] = false;
+        CHECK(!service->set_settings(patch)["settings"]["checkUpdates"].as_bool());
+
+        // No copy of the game: requests that need one say so, and ask for nothing.
+        Json scan = service->scan_saves("mhfu", data);
+        CHECK(!scan["picked"].as_bool() && scan["error"].as_string() == "Add your copy of the game first.");
+        CHECK(service->import_saves()["imported"].as_number() == 0);
+        Json pack = service->texture_pack("review", data);
+        CHECK(pack["error"].as_string() == "Add your copy of the game first." && pack["state"].is_object());
+        CHECK(service->texture_pack("cancel", std::nullopt)["error"].as_string().empty());
+        CHECK(service->cpu_sensor("bogus")["error"].as_string() == "Unknown request.");
+        CHECK(!service->fdx_data(std::nullopt).has("picked"));
+        CHECK(service->text_font("choose", std::nullopt)["state"].is_object());
+        CHECK(!service->saves_folder(std::nullopt, false)["picked"].as_bool());
+        CHECK(service->update_info().is_null());
+        CHECK(!service->install_update()["started"].as_bool());
+
+        // A missing disc image fails verification: verifyFailed, then the state, and the service is free again.
+        CHECK(service->add_game(data / "missing.iso"));
+        CHECK(!service->play("mhfu")); // one at a time
+        wait_idle(*service);
+        CHECK(!service->busy());
+        CHECK(events_of("verifyFailed") == 1 && events_of("verified") == 0 && events_of("state") >= 1);
+
+        // A game without a copy fails to launch.
+        CHECK(service->play("mhfu"));
+        wait_idle(*service);
+        CHECK(events_of("launchFailed") == 1 && events_of("launch") >= 1);
+
+        // An empty server is never probed; the reply comes from another thread.
+        std::mutex probe_mutex;
+        std::optional<Json> probed;
+        service->probe_server("", [&](const Json &ms) {
+            std::lock_guard lock(probe_mutex);
+            probed = ms;
+        });
+        for (int i = 0; i < 200; ++i) {
+            {
+                std::lock_guard lock(probe_mutex);
+                if (probed) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        {
+            std::lock_guard lock(probe_mutex);
+            CHECK(probed && probed->is_null());
+        }
+
+        // Work still running when the service goes reports to no one.
+        CHECK(service->add_game(data / "missing.iso"));
+        service.reset();
+        const std::size_t after_reset = [&] {
+            std::lock_guard lock(mutex);
+            return events.size();
+        }();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        {
+            std::lock_guard lock(mutex);
+            CHECK(events.size() == after_reset);
+        }
+    }
+
     if (failures == 0) std::printf("launcher tests passed\n");
     return failures == 0 ? 0 : 1;
 }
