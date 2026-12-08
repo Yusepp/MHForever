@@ -1464,13 +1464,14 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
             plan.args.push_back("--adhoc-room");
             plan.args.push_back(room);
         }
-        // Friends in the game's Online tab (the launcher keeps the first file current while the game runs).
-        fs::remove(friend_actions_file(), ec);
-        plan.args.push_back("--friends-file");
-        plan.args.push_back(platform::to_utf8(game_friends_file()));
-        plan.args.push_back("--friend-actions-file");
-        plan.args.push_back(platform::to_utf8(friend_actions_file()));
     }
+    // Friends in the game's Online and Friends tabs, online or not: they meet through the relays, not the ad hoc server
+    // (the launcher, or `--play`, keeps the first file current while the game runs).
+    fs::remove(friend_actions_file(), ec);
+    plan.args.push_back("--friends-file");
+    plan.args.push_back(platform::to_utf8(game_friends_file()));
+    plan.args.push_back("--friend-actions-file");
+    plan.args.push_back(platform::to_utf8(friend_actions_file()));
     fs::create_directories(stick, ec);
     return plan;
 }

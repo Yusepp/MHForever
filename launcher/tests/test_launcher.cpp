@@ -1117,6 +1117,10 @@ int main(int argc, char **argv) {
             const auto plan = l.plan_launch("mhfu");
             CHECK(plan.error.empty());
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--language") == plan.args.end());
+            // Offline (no ad hoc server), friends still show in the game's menu: they meet through the relays.
+            CHECK(std::find(plan.args.begin(), plan.args.end(), "--adhoc-server") == plan.args.end());
+            CHECK(std::find(plan.args.begin(), plan.args.end(), "--friends-file") != plan.args.end());
+            CHECK(std::find(plan.args.begin(), plan.args.end(), "--friend-actions-file") != plan.args.end());
         }
     }
 
