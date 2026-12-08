@@ -422,6 +422,7 @@ void Client::loop(Key secret, std::vector<std::string> relays, Timing timing) {
         e["key"] = f.key;
         e["name"] = f.name;
         e["added"] = f.added;
+        e["code"] = friend_code_of(*key_of(f.key)); // the search it answers
         emit(std::move(e));
     };
     on.invite = [&](const Invite &i) {

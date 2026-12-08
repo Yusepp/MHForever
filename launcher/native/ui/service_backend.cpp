@@ -40,10 +40,88 @@ ServiceBackend::ServiceBackend(App &app, std::function<void(const Json &)> event
           gate->app = &app;
           return gate;
       }()),
+      events_(std::move(events)),
       service_(
           platform::executable_dir(),
-          [&app, events = std::move(events)](const Json &e) { app.post([events, e] { events(e); }); },
+          [&app, events = events_](const Json &e) { app.post([events, e] { events(e); }); },
           [&app] { app.post([&app] { app.quit(); }); }) {}
+
+void ServiceBackend::start() {
+    service_.start();
+    const Json state = service_.state();
+    const auto secret = friends::key_of(state["nostrKey"].as_string());
+    if (!secret) return;
+    {
+        const friends::Crypto crypto;
+        const auto pub = crypto.public_key(*secret);
+        if (!pub) return;
+        friend_code_ = friends::format_friend_code(friends::friend_code_of(*pub));
+    }
+    std::vector<std::string> relays;
+    for (const Json &r : state["settings"]["friendRelays"].as_array()) relays.push_back(r.as_string());
+    // The network's events come to the window's thread, drained there in one go.
+    friends_ = std::make_unique<friends::Client>(*secret, std::move(relays), [this, gate = gate_] {
+        const std::lock_guard lock(gate->mutex);
+        if (gate->app == nullptr) return;
+        gate->app->post([this] {
+            for (Json &e : friends_->take()) {
+                Json wrapped;
+                wrapped["type"] = "friends";
+                wrapped["event"] = std::move(e);
+                events_(wrapped);
+            }
+        });
+    });
+}
+
+void ServiceBackend::to_network(std::function<void(friends::Network &)> command) {
+    if (friends_) friends_->post(std::move(command));
+}
+
+void ServiceBackend::friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) {
+    std::vector<std::string> urls, keys;
+    for (const Json &r : relays.as_array()) urls.push_back(r.as_string());
+    for (const Json &b : blocked.as_array()) keys.push_back(b.as_string());
+    std::vector<friends::Friend> list;
+    for (const Json &f : friends.as_array()) {
+        list.push_back({f["key"].as_string(), f["name"].as_string(), static_cast<std::int64_t>(f["added"].as_number())});
+    }
+    friends::Status s;
+    s.name = status["name"].as_string();
+    s.playing = status["playing"].as_bool();
+    s.game = status["game"].as_string();
+    s.region = status["region"].as_string();
+    s.server = status["server"].as_string();
+    s.room = status["room"].as_string();
+    to_network([urls = std::move(urls), keys = std::move(keys), list = std::move(list), s = std::move(s)](friends::Network &n) {
+        n.set_relays(urls);
+        n.set_friends(list, keys);
+        n.set_status(s);
+    });
+}
+
+void ServiceBackend::friends_add_window(bool open) {
+    to_network([open](friends::Network &n) {
+        if (open) n.open_add_window();
+        else n.close_add_window();
+    });
+}
+
+void ServiceBackend::friends_add(const std::string &code) {
+    to_network([code](friends::Network &n) { n.add(code); });
+}
+
+void ServiceBackend::friends_cancel_search(const std::string &code) {
+    to_network([code](friends::Network &n) { n.cancel_search(code); });
+}
+
+void ServiceBackend::friends_accept(const std::string &key) {
+    to_network([key](friends::Network &n) { n.accept(key); });
+}
+
+void ServiceBackend::friends_invite(const std::string &key, const std::string &server, const std::string &room) {
+    to_network([key, server, room](friends::Network &n) { n.invite(key, server, room); });
+}
 
 ServiceBackend::~ServiceBackend() {
     const std::lock_guard lock(gate_->mutex);

@@ -4,6 +4,7 @@
 // shell on the window's thread (App::post).
 
 #include "app.hpp"
+#include "friends/network.hpp"
 #include "service.hpp"
 #include "shell.hpp"
 
@@ -23,7 +24,8 @@ public:
     // Replies still on their way (a ping, an update check) are dropped from here on.
     ~ServiceBackend() override;
 
-    void start() { service_.start(); }
+    // The service's work, and the friends network (with the identity's key and the relays in the settings).
+    void start();
 
     [[nodiscard]] Json state() override { return service_.state(); }
     Json set_settings(const Json &partial) override { return service_.set_settings(partial); }
@@ -47,7 +49,15 @@ public:
     void fdx_data(std::function<void(Json)> done) override;
     void scan_saves(const std::string &game, std::function<void(Json)> done) override;
     Json import_saves() override { return service_.import_saves(); }
-    [[nodiscard]] std::string friend_code() override { return {}; } // the friends identity comes with phase 6
+    Json set_friends(const Json &friends, const Json &blocked) override { return service_.set_friends(friends, blocked); }
+    void set_game_friends(const Json &entries) override { service_.set_game_friends(entries); }
+    void friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) override;
+    void friends_add_window(bool open) override;
+    void friends_add(const std::string &code) override;
+    void friends_cancel_search(const std::string &code) override;
+    void friends_accept(const std::string &key) override;
+    void friends_invite(const std::string &key, const std::string &server, const std::string &room) override;
+    [[nodiscard]] std::string friend_code() override { return friend_code_; }
     [[nodiscard]] std::string new_room_code() override;
     [[nodiscard]] double unix_now() override;
 
@@ -57,6 +67,8 @@ private:
     void open_file(const char *title, const char *filter_name, const char *patterns, Chosen chosen);
     void save_file(const char *default_name, Chosen chosen);
     void open_folder(const char *title, Chosen chosen);
+    // A command for the friends network, on its thread (dropped when there is no network).
+    void to_network(std::function<void(friends::Network &)> command);
     // A Service reply, from its own thread, brought to the window's thread while the backend lives.
     [[nodiscard]] Service::Reply later(std::function<void(Json)> done);
 
@@ -68,7 +80,11 @@ private:
 
     App &app_;
     std::shared_ptr<Gate> gate_;
+    std::function<void(const Json &)> events_;
     Service service_;
+    std::string friend_code_;
+    // Last: it says goodbye to the friends (up to 1.5 s) before the rest goes.
+    std::unique_ptr<friends::Client> friends_;
 };
 
 } // namespace mhf::launcher::ui

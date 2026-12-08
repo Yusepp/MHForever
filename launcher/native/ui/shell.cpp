@@ -17,7 +17,7 @@ using namespace theme;
 namespace {
 
 // Navigation scopes (data-nav-scope): the topmost one present takes the pad.
-constexpr int kMenuScope = 1, kVerifyScope = 2, kLaunchScope = 3, kUpdateScope = 4;
+constexpr int kMenuScope = 1, kVerifyScope = 3, kLaunchScope = 4, kUpdateScope = 5; // 2: the Friends drawer
 // Layers (z-index).
 constexpr int kMenuLayer = 40, kOverlayLayer = 50, kToastLayer = 60;
 // Transition slots of the frame's own ids.
@@ -179,6 +179,18 @@ void Shell::event(const Json &e) {
         } else {
             say("Sensor service and PawnIO removed");
         }
+    } else if (type == "friends") {
+        friends_event(e["event"]);
+    } else if (type == "gameFriend") {
+        // The game's Online tab: Invite sends the player's place; Not now drops the friend's invite.
+        const std::string key = e["key"].as_string();
+        if (e["action"].as_string() == "invite") {
+            const Json &settings = state_["settings"];
+            const std::string server = settings["adhocServer"].as_string();
+            if (!server.empty()) backend_.friends_invite(key, server, settings["adhocRoom"].as_string());
+        } else {
+            std::erase_if(invites_, [&](const Json &i) { return i["from"].as_string() == key; });
+        }
     } else if (type == "cpuSensorFailed") {
         sensor_busy_.reset();
         if (e["message"].as_string() != "Cancelled.") say(e["message"].as_string());
@@ -201,6 +213,7 @@ void Shell::back() {
     if (verify_.live && (verify_.live->phase == "done" || verify_.live->phase == "failed")) verify_.set(std::nullopt);
     else if (launch_.live && (launch_.live->phase == "failed" || launch_.live->phase == "exited")) launch_.set(std::nullopt);
     else if (profile_open_) profile_open_ = false;
+    else if (friends_open_) friends_open_ = false;
     else if (joining_ && screen_ == Screen::Home) joining_ = false; // the room code field's Escape
     else if (screen_ != Screen::Home) screen_ = Screen::Home;
 }
@@ -264,6 +277,7 @@ void Shell::build(Ui &ui, Layout &l, int root) {
     }
     if (toast_.serial > 0 && !toast_.leaving && now_ >= toast_.until) toast_.leaving = true;
     ui.on_back([this] { back(); });
+    friends_frame();
 
     Box app = row_box(0, Align::Stretch);
     app.grow = 1;
@@ -284,8 +298,9 @@ void Shell::build(Ui &ui, Layout &l, int root) {
     const float wheel = ui.take_wheel();
     const Rect area = ui.rect_of(Ui::id_of("main"));
     const float most = std::max(0.0f, ui.content_height(Ui::id_of("main")) - (area.h - 2 * pad));
-    if (!verify_.shown && !launch_.shown && !updating_.shown && ui.pointer_in(Ui::id_of("main"))) scroll_ += wheel;
-    if (ui.focused() >= 0 && ui.state(ui.focused()).focus_visible && area.h > 0) {
+    if (friends_open_) drawer_scroll_ += wheel;
+    else if (!verify_.shown && !launch_.shown && !updating_.shown && ui.pointer_in(Ui::id_of("main"))) scroll_ += wheel;
+    if (!friends_open_ && ui.focused() >= 0 && ui.state(ui.focused()).focus_visible && area.h > 0) {
         const Rect f = ui.rect_of(ui.focused());
         if (f.h > 0 && f.bottom() > area.bottom() - pad) scroll_ += f.bottom() - (area.bottom() - pad);
         else if (f.h > 0 && f.y < area.y + pad && f.y >= 0) scroll_ -= area.y + pad - f.y;
@@ -297,6 +312,7 @@ void Shell::build(Ui &ui, Layout &l, int root) {
     update_bar(ui, l, body_box);
     page(ui, l, body_box);
 
+    friends_drawer(ui, l, frame);
     overlays(ui, l, frame);
     toast_layer(ui, l, frame);
     if (ui.pad_used()) pad_hint(ui, l, frame);
@@ -321,7 +337,7 @@ void Shell::rail(Ui &ui, Layout &l, int parent) {
     // button is this frame, offset by how far the spring still has to go from where it was.
     const char *active = nullptr;
     for (const Item &it : kItems)
-        if (!it.friends && it.screen == screen_) active = it.key;
+        if (friends_open_ ? it.friends : !it.friends && it.screen == screen_) active = it.key;
     const Rect at = active != nullptr ? ui.rect_of(Ui::id_of(active)) : Rect{};
     const float lag = at.w > 0 ? ui.spring(Ui::id_of("rail.pill"), kSlotA, at.y, kStiffness, kDamping, at.y) - at.y : 0.0f;
     auto pill_box = std::make_shared<int>(-1); // the active button's box, known once it is added
@@ -359,7 +375,7 @@ void Shell::rail(Ui &ui, Layout &l, int parent) {
     for (const Item &it : kItems) {
         const bool on = active == it.key;
         const int button = rail_button(ui, l, r, it.key, it.icon, it.label, on,
-                                       it.friends ? Action([this] { say("Friends are not in this build yet"); })
+                                       it.friends ? Action([this] { open_friends(); })
                                                   : Action([this, s = it.screen] { go(s); }),
                                        0, false);
         if (on) *pill_box = button;
@@ -402,8 +418,23 @@ void Shell::top_bar(Ui &ui, Layout &l, int parent) {
     }
 
     const int actions = l.add(b, row_box(10));
-    ghost_button(ui, l, actions, "top.friends", "Friends", [this] { say("Friends are not in this build yet"); },
-                 {.icon = Icon::Friends, .icon_size = 18}, GhostSize::Top);
+    const int fb = ghost_button(ui, l, actions, "top.friends", "Friends", [this] { open_friends(); },
+                                {.icon = Icon::Friends, .icon_size = 18}, GhostSize::Top);
+    // .friends-btn .badge: what waits for the player (.hot), else who is online (.live).
+    const std::size_t waiting = requests_.size() + invites_.size();
+    int online = 0;
+    for (const Json &f : state_["friends"].as_array()) online += friend_online(f["key"].as_string()) ? 1 : 0;
+    if (waiting > 0 || online > 0) {
+        const bool hot = waiting > 0;
+        Box badge = row_box(6);
+        badge.height = 24;
+        badge.padding = Insets(0, 9);
+        badge.shrink = 0;
+        badge.paint = [hot](Canvas &c, const Rect &r) { c.fill(r, r.h / 2, hot ? kAccent : hex(0x6fd18b, 0.16f)); };
+        const int bb = l.add(fb, std::move(badge));
+        text(ui, l, bb, hot ? std::to_string(waiting) : std::to_string(online) + " online", body(800, 11, hot ? 0.06f : 0),
+             hot ? kOnAccent : kOk);
+    }
 
     // .profile and its menu.
     Box holder;

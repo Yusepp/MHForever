@@ -109,6 +109,26 @@ public:
         r["started"] = true;
         return r;
     }
+    // Friends: what the shell gives the network and the launcher.
+    Json synced_status, game_friends;
+    int syncs = 0;
+    Json set_friends(const Json &friends, const Json &blocked) override {
+        st["friends"] = friends;
+        st["blocked"] = blocked;
+        return st;
+    }
+    void set_game_friends(const Json &entries) override { game_friends = entries; }
+    void friends_sync(const Json &, const Json &, const Json &, const Json &status) override {
+        ++syncs;
+        synced_status = status;
+    }
+    void friends_add_window(bool open) override { calls.emplace_back(open ? "add window" : "close window"); }
+    void friends_add(const std::string &code) override { calls.push_back("add " + code); }
+    void friends_cancel_search(const std::string &code) override { calls.push_back("cancel " + code); }
+    void friends_accept(const std::string &key) override { calls.push_back("accept " + key); }
+    void friends_invite(const std::string &key, const std::string &server, const std::string &room) override {
+        calls.push_back("invite " + key + " " + server + " " + room);
+    }
     std::string friend_code() override { return "ABCD-EFGH-JKMN-PQRS"; }
     std::string new_room_code() override { return "K7QF29XM"; }
     double unix_now() override { return 1.0e9; }
@@ -163,6 +183,7 @@ struct Harness {
     [[nodiscard]] bool shown(const char *key) const { return u.rect_of(ui::Ui::id_of(key)).w > 0; }
     void click(ui::Shell &shell, const char *key) {
         const ui::Rect r = u.rect_of(ui::Ui::id_of(key));
+        if (r.w <= 0) std::fprintf(stderr, "not shown: %s\n", key);
         MHF_CHECK(r.w > 0);
         u.pointer_down(r.x + r.w / 2, r.y + r.h / 2);
         u.pointer_up(r.x + r.w / 2, r.y + r.h / 2);
@@ -505,6 +526,101 @@ void test_controls() {
 
 } // namespace
 
+// Friends: the drawer from an empty list to a request accepted, a friend online, an invite and joining them.
+void test_friends() {
+    const std::string alice(64, 'a'), bob(64, 'b');
+    FakeBackend backend;
+    backend.st["games"] = Json(Json::Array{parse(kGame)});
+    backend.st["friends"] = Json(Json::Array{});
+    backend.st["blocked"] = Json(Json::Array{});
+    backend.st["settings"]["friendRelays"] = parse(R"(["wss://relay.example"])");
+    ui::Shell shell(backend);
+    Harness h;
+    h.height = 1100;
+    h.settle(shell);
+    MHF_CHECK(backend.syncs == 1 && backend.synced_status["name"].as_string() == "Hunter" &&
+              !backend.synced_status["playing"].as_bool() && backend.synced_status["game"].as_string() == "Test Game");
+    h.click(shell, "top.friends");
+    h.settle(shell, 0.6);
+    MHF_CHECK(shell.friends_open() && h.shown("friends.copy"));
+    h.shot("friends-empty");
+
+    // "Let friends add me" waits for the network, then counts down ten minutes.
+    shell.event(event(R"({"type":"friends","event":{"type":"ready","key":"","code":""}})"));
+    shell.event(event(R"({"type":"friends","event":{"type":"relays","connected":1}})"));
+    h.frame(shell);
+    h.click(shell, "friends.open");
+    MHF_CHECK(backend.calls.back() == "add window" && h.shown("friends.stop"));
+
+    // Adding by code: the own code is refused; another is sent normalized.
+    h.click(shell, "friends.code");
+    h.u.type("abcd efgh jkmn pqrs");
+    h.frame(shell);
+    MHF_CHECK(!h.shown("friends.add")); // disabled
+    h.u.edit_key(ui::EditKey::Enter, false);
+    MHF_CHECK(backend.calls.back() == "add window");
+    h.u.edit_key(ui::EditKey::SelectAll, false);
+    h.u.type("bd4v-seet-qwvb-aq4y");
+    h.frame(shell);
+    h.u.edit_key(ui::EditKey::Enter, false);
+    MHF_CHECK(backend.calls.back() == "add BD4VSEETQWVBAQ4Y");
+    shell.event(event(R"({"type":"friends","event":{"type":"search","code":"BD4VSEETQWVBAQ4Y","state":"searching"}})"));
+    h.frame(shell);
+    MHF_CHECK(h.shown("friends.search.BD4VSEETQWVBAQ4Y"));
+
+    // Bob accepts; a request from Alice comes in and is accepted.
+    shell.event(event(("{\"type\":\"friends\",\"event\":{\"type\":\"accepted\",\"key\":\"" + bob +
+                       "\",\"name\":\"Bob\",\"added\":5,\"code\":\"BD4VSEETQWVBAQ4Y\"}}").c_str()));
+    MHF_CHECK(shell.toast() == "Bob accepted your request" && backend.st["friends"].as_array().size() == 1);
+    shell.event(event(("{\"type\":\"friends\",\"event\":{\"type\":\"request\",\"key\":\"" + alice +
+                       "\",\"name\":\"Alice\",\"code\":\"EP6KJ9C7W3CFBRC2\"}}").c_str()));
+    h.settle(shell, 0.5);
+    MHF_CHECK(!h.shown("friends.search.BD4VSEETQWVBAQ4Y"));
+    h.shot("friends-request");
+    h.click(shell, ("friends.request." + alice + ".accept").c_str());
+    MHF_CHECK(backend.calls.back() == "accept " + alice && backend.st["friends"].as_array().size() == 2);
+
+    // Alice plays in a private room: she can be joined. With a server of his own, Bob can be invited.
+    backend.st["settings"]["adhocServer"] = "socom.cc";
+    Json st;
+    st["type"] = "state";
+    st["state"] = backend.st;
+    shell.event(st);
+    shell.event(event(("{\"type\":\"friends\",\"event\":{\"type\":\"presence\",\"key\":\"" + alice +
+                       "\",\"presence\":{\"name\":\"Alice\",\"playing\":true,\"game\":\"Freedom Unite\",\"region\":\"Europe\","
+                       "\"server\":\"psp.mgn.pub\",\"room\":\"K7QF29XM\",\"seen\":1e12}}}").c_str()));
+    shell.event(event(("{\"type\":\"friends\",\"event\":{\"type\":\"presence\",\"key\":\"" + bob +
+                       "\",\"presence\":{\"name\":\"Bob\",\"playing\":false,\"game\":\"\",\"region\":\"\","
+                       "\"server\":\"\",\"room\":\"\",\"seen\":1e12}}}").c_str()));
+    shell.event(event(("{\"type\":\"friends\",\"event\":{\"type\":\"invite\",\"from\":\"" + alice +
+                       "\",\"server\":\"psp.mgn.pub\",\"room\":\"K7QF29XM\",\"seen\":1e12}}").c_str()));
+    MHF_CHECK(shell.toast() == "Alice invites you to play");
+    h.settle(shell, 0.5);
+    h.shot("friends");
+    MHF_CHECK(h.shown(("friends.row." + alice + ".join").c_str()) && h.shown(("friends.row." + bob + ".invite").c_str()));
+    h.click(shell, ("friends.row." + bob + ".invite").c_str());
+    MHF_CHECK(backend.calls.back() == "invite " + bob + " socom.cc ");
+
+    // Remove asks first.
+    h.click(shell, ("friends.row." + bob + ".more").c_str());
+    h.click(shell, ("friends.row." + bob + ".keep").c_str());
+    MHF_CHECK(backend.st["friends"].as_array().size() == 2);
+
+    // Joining from the invite: the drawer closes and the game starts in Alice's room.
+    h.click(shell, ("friends.invite." + alice + std::to_string(1e12) + ".join").c_str());
+    MHF_CHECK(!shell.friends_open() && backend.settings_sent["adhocServer"].as_string() == "psp.mgn.pub" &&
+              backend.settings_sent["adhocRoom"].as_string() == "K7QF29XM" && backend.calls.back() == "play mhfu");
+
+    // While the game runs, its Online tab gets the friends; its Invite comes back here.
+    shell.event(event(R"({"type":"launch","phase":"running"})"));
+    h.frame(shell);
+    MHF_CHECK(backend.synced_status["playing"].as_bool() && backend.game_friends.as_array().size() == 2);
+    shell.event(event(("{\"type\":\"gameFriend\",\"action\":\"invite\",\"key\":\"" + bob + "\"}").c_str()));
+    MHF_CHECK(backend.calls.back() == "invite " + bob + " psp.mgn.pub K7QF29XM");
+    shell.back();
+    MHF_CHECK(!shell.friends_open());
+}
+
 int main() {
     test_add_copy();
     test_play();
@@ -515,5 +631,6 @@ int main() {
     test_settings();
     test_game_settings();
     test_controls();
+    test_friends();
     return mhf::test::finish("launcher_shell");
 }

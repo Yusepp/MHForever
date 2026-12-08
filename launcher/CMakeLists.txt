@@ -220,8 +220,8 @@ if(WIN32)
 endif()
 mhf_target_warnings(mhf_launcher_service)
 # The launcher's frame and pages, over a Backend (tested with a fake one).
-add_library(mhf_launcher_shell STATIC native/ui/shell.cpp native/ui/home.cpp native/ui/library.cpp native/ui/settings_page.cpp native/ui/game_settings.cpp native/ui/controls.cpp)
-target_link_libraries(mhf_launcher_shell PUBLIC mhf_launcher_ui mhf_launcher_service)
+add_library(mhf_launcher_shell STATIC native/ui/shell.cpp native/ui/home.cpp native/ui/library.cpp native/ui/settings_page.cpp native/ui/game_settings.cpp native/ui/controls.cpp native/ui/friends.cpp)
+target_link_libraries(mhf_launcher_shell PUBLIC mhf_launcher_ui mhf_launcher_service mhf_launcher_friends)
 mhf_target_warnings(mhf_launcher_shell)
 
 add_executable(mhf_launcher_native native/ui/main.cpp native/ui/app.cpp native/ui/service_backend.cpp ${_logo_cpp})
