@@ -59,6 +59,8 @@ constexpr std::uint64_t kListHeartbeatUs = 80'000u;
 constexpr std::uint64_t kOpenHeartbeatUs = 500'000u; // a slow first draw is not the list closing
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u;
 constexpr std::uint64_t kWishHoldUs = 500'000u; // Square held this long wishes for a whole line or set
+constexpr std::uint64_t kWishCheckUs = 1'000'000u, kWishNoticeUs = 4'000'000u;
+constexpr std::uint64_t kWishSettleUs = 2'500'000u, kWishReturnNoticeUs = 6'000'000u; // back in town after a quest
 constexpr std::uint64_t kOpenPendingUs = 5'000'000u;
 // The smithy's states (List* +33): its menus, then the lists the player browses.
 constexpr std::uint32_t kStateWeaponChoice = 2u, kStateWeaponType = 3u, kStateCreateList = 6u, kStateImproveList = 7u;
@@ -785,6 +787,63 @@ bool SmithyTree::show_list_row(psprecomp::GuestMemory &memory, const Pick &p) {
 
 // Moves the game's list to the weapon: on the forge list the weapon itself, on the improve list the weapon to upgrade.
 // Circle: the tree's own question, for the weapon at the cursor (forge it, or upgrade into it).
+const std::string &SmithyTree::wish_name(const psprecomp::GuestMemory &memory, const Wish &wish) {
+    if (wish.type >= kArmorParts) return weapon_name(memory, node(SmithyCatalog::node_index(wish.type, wish.id)));
+    if (armor_names_.empty()) read_armor_names(memory);
+    return armor_name(SmithyCatalog::armor_index(wish.type, wish.id));
+}
+
+void SmithyTree::watch_wishes(const psprecomp::GuestMemory &memory, WishWatch where, std::uint64_t now_us) {
+    if (where == WishWatch::kElsewhere) return;
+    if (where == WishWatch::kQuest) {
+        quested_ = true;
+        settling_ = false;
+    } else if (quested_ && !settling_) {
+        settling_ = true; // back from a quest: check once the town is up
+        wish_check_us_ = now_us + kWishSettleUs;
+    }
+    if (now_us < wish_check_us_ || wishlist_.wishes().empty()) return;
+    wish_check_us_ = now_us + kWishCheckUs;
+    if (!catalog_) catalog_ = SmithyCatalog::read(memory, symbols_);
+    if (!catalog_ || catalog_->armor().empty()) return;
+    const auto progress = read_hunter_progress(memory, symbols_, *catalog_);
+    if (!progress) return;
+    const std::vector<Wish> &wishes = wishlist_.wishes();
+    std::vector<bool> ready(wishes.size());
+    for (std::size_t i = 0; i < wishes.size(); ++i) {
+        const Materials *cost = wish_cost(*catalog_, wishes[i], wishes, *progress);
+        ready[i] = cost && SmithyCatalog::materials_in_hand(*cost, *progress);
+    }
+    // Back in town after a quest: every wish that can be made. Otherwise those that just came together (the first
+    // check, or one after the list changed, only notes what is ready already).
+    const bool returned = where == WishWatch::kTown && quested_;
+    const bool compare = wish_ready_.size() == ready.size() && wish_ready_version_ == wishlist_.version();
+    std::size_t first = ready.size(), count = 0;
+    for (std::size_t i = 0; i < ready.size(); ++i) {
+        if (!ready[i] || (!returned && (!compare || wish_ready_[i]))) continue;
+        if (count++ == 0u) first = i;
+    }
+    if (count != 0u) {
+        text_res_ = find_master_text_resource(memory, resource_manager_);
+        notice_ = wish_name(memory, wishes[first]);
+        if (count > 1u) notice_ += " and " + std::to_string(count - 1u) + " more";
+        notice_ += returned ? " can be made at the smithy" : " can be made";
+        notice_until_us_ = now_us + (returned ? kWishReturnNoticeUs : kWishNoticeUs);
+    }
+    if (returned) quested_ = settling_ = false;
+    wish_ready_ = std::move(ready);
+    wish_ready_version_ = wishlist_.version();
+}
+
+void SmithyTree::render_wish_notice(mhf::overlay::Painter &painter) const {
+    const std::string &text = notice_;
+    const float tw = painter.measure(text, 7.6f, true);
+    const float w = tw + 62.0f, x = (480.0f - w) * 0.5f, y = 34.0f;
+    draw_mh_window(painter, x, y, w, 20.0f, 0.9f);
+    painter.text(x + 9.0f, y + 13.5f, "Wishlist", 7.0f, kMhHeaderYellow, 1.0f, true);
+    painter.text(x + 53.0f, y + 13.5f, text, 7.6f, kMhOkText, 1.0f, true);
+}
+
 WishView SmithyTree::wishlist_view(const psprecomp::GuestMemory &memory) {
     WishView view;
     if (wishlist_.wishes().empty()) return view;
@@ -799,14 +858,11 @@ WishView SmithyTree::wishlist_view(const psprecomp::GuestMemory &memory) {
         if (w.type < kArmorParts) {
             const std::int16_t piece = SmithyCatalog::armor_index(w.type, w.id);
             if (static_cast<std::size_t>(piece) >= catalog_->armor().size()) continue;
-            if (armor_names_.empty()) read_armor_names(memory);
-            e.name = armor_name(piece);
             e.rarity = catalog_->armor()[static_cast<std::size_t>(piece)].rarity;
         } else {
-            const WeaponNode &n = node(SmithyCatalog::node_index(w.type, w.id));
-            e.name = weapon_name(memory, n);
-            e.rarity = n.rarity;
+            e.rarity = node(SmithyCatalog::node_index(w.type, w.id)).rarity;
         }
+        e.name = wish_name(memory, w);
         const Materials *cost = wish_cost(*catalog_, w, wishes, *progress);
         e.ready = cost && SmithyCatalog::materials_in_hand(*cost, *progress);
         view.entries.push_back(std::move(e));

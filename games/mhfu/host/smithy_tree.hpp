@@ -46,6 +46,13 @@ public:
     // Frontend thread: the wishlist as the item box shows it, read from the game now (empty without its tables).
     [[nodiscard]] WishView wishlist_view(const psprecomp::GuestMemory &memory);
     void remove_wish(const Wish &wish) { wishlist_.remove(wish); }
+    // Frontend thread, every host poll: in a quest or in town, a wish whose materials have just come together gets a
+    // moment's notice (checked once a second), and back in town after a quest, every wish that can be made. Elsewhere
+    // (loading, menus between) nothing is read.
+    enum class WishWatch : std::uint8_t { kElsewhere, kQuest, kTown };
+    void watch_wishes(const psprecomp::GuestMemory &memory, WishWatch where, std::uint64_t now_us);
+    [[nodiscard]] bool wish_notice_up(std::uint64_t now_us) const noexcept { return now_us < notice_until_us_; }
+    void render_wish_notice(mhf::overlay::Painter &painter) const;
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
@@ -170,6 +177,7 @@ private:
     void wish_one(std::uint64_t now_us);
     void wish_many(std::uint64_t now_us);
     [[nodiscard]] bool wished(std::uint8_t type, std::uint16_t id) const noexcept { return wishlist_.contains({type, id}); }
+    [[nodiscard]] const std::string &wish_name(const psprecomp::GuestMemory &memory, const Wish &wish);
     void toast(std::string text, std::uint64_t now_us);
     // An entry of the master text: the live one, else the copy read from disk.
     [[nodiscard]] std::optional<std::string> game_text(const psprecomp::GuestMemory &memory, std::uint32_t group,
@@ -324,6 +332,15 @@ private:
     Wishlist wishlist_;
     std::uint64_t square_since_us_{0}; // when Square went down, 0 while it is up
     bool square_held_{false};          // and it was held long enough for a line or set
+    // The notice: which wishes were ready at the last check (empty: none made yet), for which version of the list,
+    // when to check next, whether there was a quest since the last check in town (and the wait for the town to come
+    // up has begun), and what the notice says until when.
+    std::vector<bool> wish_ready_;
+    bool quested_{false}, settling_{false};
+    std::uint32_t wish_ready_version_{0};
+    std::uint64_t wish_check_us_{0};
+    std::string notice_;
+    std::uint64_t notice_until_us_{0};
 
     std::string toast_;
     std::uint64_t toast_until_us_{0};

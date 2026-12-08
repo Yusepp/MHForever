@@ -2355,6 +2355,9 @@ int main(int argc, char **argv) {
                         g_monster_tracker.poll(rt->memory(),
                                                g_quest_start_tracker.load(std::memory_order_relaxed),
                                                g_capturable_indicator.load(std::memory_order_relaxed));
+                        if (g_smithy_trees.load(std::memory_order_relaxed)) {
+                            g_smithy_tree.watch_wishes(rt->memory(), mhf::mhfu::SmithyTree::WishWatch::kQuest, now);
+                        }
                         // The radial menu. While it is up the d-pad (the right stick's camera presses among it) is
                         // kept from the game; L itself still reaches it, so L with Square or Circle works as ever.
                         using namespace mhf::psp::buttons;
@@ -2393,6 +2396,11 @@ int main(int argc, char **argv) {
                         frontend.set_game_button_overrides(g_radial_steering ? kUp | kDown | kLeft | kRight : 0u, 0u);
                         frontend.set_game_text_input(false);
                     } else {
+                        if (kSmithyBrowseMapped && g_smithy_trees.load(std::memory_order_relaxed)) {
+                            using Watch = mhf::mhfu::SmithyTree::WishWatch;
+                            const bool town = village_overlay_at(*rt, region::mh_smithy_create_info_setup.value_or(0));
+                            g_smithy_tree.watch_wishes(rt->memory(), town ? Watch::kTown : Watch::kElsewhere, now);
+                        }
                         g_radial_wheel.step({});
                         g_gathering.radial_open = g_radial_steering = false;
                         // A pick still waiting for an update when the quest ended is dropped, not used in the next one.
@@ -2627,8 +2635,12 @@ int main(int argc, char **argv) {
                 }
                 const bool show_skip = g_skip_quest_clear_timer.load(std::memory_order_relaxed) && g_quest_timer_skip.can_skip();
                 const auto &combined = g_gathering.combine_outcome();
+                // The wishlist's notice draws with the radial menu, sharp.
+                // Not over the item box or the smithy tree, which draw alone.
+                const bool show_wish = g_smithy_tree.wish_notice_up(now) && !g_item_loadouts.box_shown(now) &&
+                                       !g_smithy_tree.shown(now);
                 const bool show_radial = g_radial_wheel.visible() ||
-                                         (combined.at_us != 0u && now - combined.at_us < kCombineNoticeUs);
+                                         (combined.at_us != 0u && now - combined.at_us < kCombineNoticeUs) || show_wish;
                 if (g_monster_tracker.in_active_quest() || show_skip || show_radial) {
                     const bool show_dmg = g_damage_numbers_enabled.load(std::memory_order_relaxed) && g_damage_numbers.active_count() > 0u;
                     if (!show_dmg && !show_skip && !show_radial) {
@@ -2637,7 +2649,8 @@ int main(int argc, char **argv) {
                             image.reset();
                             frontend.set_game_overlay(nullptr);
                         }
-                    } else if (const std::uint64_t radial_key = show_radial ? radial_overlay_key(now) : 0u;
+                    } else if (const std::uint64_t radial_key =
+                                   show_radial ? radial_overlay_key(now) ^ (std::uint64_t{show_wish} << 63u) : 0u;
                                show_radial ? radial_key != radial_drawn || !image : now - hud_drawn_at >= 33'000u) {
                         // The radial menu is drawn again only when something on it changes.
                         hud_drawn_at = now;
@@ -2649,6 +2662,7 @@ int main(int argc, char **argv) {
                             qol_painter->begin(*buf, ow, oh, static_cast<float>(ow) / 480.0f);
                             if (show_skip) g_quest_timer_skip.render_card(*qol_painter, g_gathering.language);
                             if (show_radial) g_item_loadouts.render_radial_wheel(*qol_painter, rt->memory(), g_radial_wheel, now);
+                            if (show_wish) g_smithy_tree.render_wish_notice(*qol_painter);
                             qol_painter->end();
                             image = buf;
                             qol_overlay_active = true;
