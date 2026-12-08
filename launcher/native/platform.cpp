@@ -12,23 +12,12 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
-#include <commdlg.h>
 #include <dwmapi.h>
-#include <shobjidl.h>
 #else
 #include <fcntl.h>
-#if !defined(MHF_NO_GTK)
-#include <gtk/gtk.h>
-#endif
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#endif
-
-#if !defined(_WIN32)
-// The application icon, embedded by launcher/embed.cmake from assets/branding/icon-256.png.
-extern const unsigned char kAppIconPng[];
-extern const std::size_t kAppIconPngSize;
 #endif
 
 namespace mhf::launcher::platform {
@@ -79,24 +68,6 @@ std::wstring quote(const std::wstring &arg) {
     return out;
 }
 
-std::wstring filter_string(const std::string &name, const std::vector<std::string> &patterns) {
-    std::wstring joined;
-    for (const auto &p : patterns) {
-        if (!joined.empty()) joined += L";";
-        joined += widen(p);
-    }
-    std::wstring f = widen(name) + L" (" + joined + L")";
-    f.push_back(L'\0');
-    f += joined;
-    f.push_back(L'\0');
-    f += L"All files (*.*)";
-    f.push_back(L'\0');
-    f += L"*.*";
-    f.push_back(L'\0');
-    f.push_back(L'\0');
-    return f;
-}
-
 } // namespace
 
 fs::path executable_dir() {
@@ -110,87 +81,6 @@ fs::path executable_dir() {
         buf.resize(buf.size() * 2);
     }
     return fs::path(buf).parent_path();
-}
-
-std::optional<fs::path> open_file(void *parent, const std::string &title, const std::string &filter_name,
-                                  const std::vector<std::string> &patterns) {
-    wchar_t file[4096] = {};
-    const std::wstring filter = filter_string(filter_name, patterns);
-    const std::wstring wtitle = widen(title);
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = static_cast<HWND>(parent);
-    ofn.lpstrFilter = filter.c_str();
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = static_cast<DWORD>(std::size(file));
-    ofn.lpstrTitle = wtitle.c_str();
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return std::nullopt;
-    return fs::path(file);
-}
-
-std::optional<fs::path> open_folder(void *parent, const std::string &title) {
-    // The UI thread already runs COM (the web view needs it); this only makes sure.
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    IFileOpenDialog *dialog = nullptr;
-    std::optional<fs::path> result;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-        DWORD options = 0;
-        dialog->GetOptions(&options);
-        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        const std::wstring wtitle = widen(title);
-        dialog->SetTitle(wtitle.c_str());
-        if (SUCCEEDED(dialog->Show(static_cast<HWND>(parent)))) {
-            IShellItem *item = nullptr;
-            if (SUCCEEDED(dialog->GetResult(&item))) {
-                PWSTR path = nullptr;
-                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-                    result = fs::path(path);
-                    CoTaskMemFree(path);
-                }
-                item->Release();
-            }
-        }
-        dialog->Release();
-    }
-    if (SUCCEEDED(com)) CoUninitialize();
-    return result;
-}
-
-std::optional<fs::path> save_file(void *parent, const std::string &title, const std::string &default_name) {
-    wchar_t file[4096] = {};
-    const std::wstring name = widen(default_name);
-    wcsncpy(file, name.c_str(), std::size(file) - 1);
-    const std::wstring wtitle = widen(title);
-    const wchar_t filter[] = L"Identity backup (*.json)\0*.json\0\0";
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = static_cast<HWND>(parent);
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = static_cast<DWORD>(std::size(file));
-    ofn.lpstrTitle = wtitle.c_str();
-    ofn.lpstrDefExt = L"json";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
-    if (!GetSaveFileNameW(&ofn)) return std::nullopt;
-    return fs::path(file);
-}
-
-bool copy_to_clipboard(void *parent, const std::string &utf8) {
-    const std::wstring w = widen(utf8);
-    if (!OpenClipboard(static_cast<HWND>(parent))) return false;
-    EmptyClipboard();
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
-    bool ok = false;
-    if (mem != nullptr) {
-        auto *dst = static_cast<wchar_t *>(GlobalLock(mem));
-        std::memcpy(dst, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
-        GlobalUnlock(mem);
-        ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
-        if (!ok) GlobalFree(mem);
-    }
-    CloseClipboard();
-    return ok;
 }
 
 void random_bytes(std::uint8_t *out, std::size_t size) {
@@ -209,10 +99,6 @@ void style_window(void *window) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
     }
-}
-
-void show_error(const std::string &title, const std::string &message) {
-    MessageBoxW(nullptr, widen(message).c_str(), widen(title).c_str(), MB_OK | MB_ICONERROR);
 }
 
 std::optional<Process> Process::start(const fs::path &program, const std::vector<std::string> &args, const fs::path &cwd,
@@ -302,83 +188,6 @@ fs::path executable_dir() {
     return ec ? fs::current_path() : self.parent_path();
 }
 
-#if !defined(MHF_NO_GTK)
-std::optional<fs::path> open_file(void *parent, const std::string &title, const std::string &filter_name,
-                                  const std::vector<std::string> &patterns) {
-    GtkFileChooserNative *dialog = gtk_file_chooser_native_new(title.c_str(), parent ? GTK_WINDOW(parent) : nullptr,
-                                                               GTK_FILE_CHOOSER_ACTION_OPEN, "_Open", "_Cancel");
-    GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, filter_name.c_str());
-    for (const auto &p : patterns) {
-        gtk_file_filter_add_pattern(filter, p.c_str());
-        std::string upper = p;
-        for (auto &c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        gtk_file_filter_add_pattern(filter, upper.c_str());
-    }
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
-    GtkFileFilter *all = gtk_file_filter_new();
-    gtk_file_filter_set_name(all, "All files");
-    gtk_file_filter_add_pattern(all, "*");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), all);
-    std::optional<fs::path> result;
-    if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-        char *name = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        if (name != nullptr) {
-            result = fs::path(name);
-            g_free(name);
-        }
-    }
-    g_object_unref(dialog);
-    return result;
-}
-
-std::optional<fs::path> open_folder(void *parent, const std::string &title) {
-    GtkFileChooserNative *dialog = gtk_file_chooser_native_new(title.c_str(), parent ? GTK_WINDOW(parent) : nullptr,
-                                                               GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "_Choose", "_Cancel");
-    std::optional<fs::path> result;
-    if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-        char *name = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        if (name != nullptr) {
-            result = fs::path(name);
-            g_free(name);
-        }
-    }
-    g_object_unref(dialog);
-    return result;
-}
-
-std::optional<fs::path> save_file(void *parent, const std::string &title, const std::string &default_name) {
-    GtkFileChooserNative *dialog = gtk_file_chooser_native_new(title.c_str(), parent ? GTK_WINDOW(parent) : nullptr,
-                                                               GTK_FILE_CHOOSER_ACTION_SAVE, "_Save", "_Cancel");
-    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
-    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), default_name.c_str());
-    std::optional<fs::path> result;
-    if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-        char *name = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        if (name != nullptr) {
-            result = fs::path(name);
-            g_free(name);
-        }
-    }
-    g_object_unref(dialog);
-    return result;
-}
-
-bool copy_to_clipboard(void *, const std::string &utf8) {
-    GtkClipboard *clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-    gtk_clipboard_set_text(clipboard, utf8.c_str(), static_cast<gint>(utf8.size()));
-    gtk_clipboard_store(clipboard);
-    return true;
-}
-#else // MHForever-cli has no window: no dialogs, and the callers already handle "nothing chosen"
-std::optional<fs::path> open_file(void *, const std::string &, const std::string &, const std::vector<std::string> &) {
-    return std::nullopt;
-}
-std::optional<fs::path> open_folder(void *, const std::string &) { return std::nullopt; }
-std::optional<fs::path> save_file(void *, const std::string &, const std::string &) { return std::nullopt; }
-bool copy_to_clipboard(void *, const std::string &) { return false; }
-#endif
-
 void random_bytes(std::uint8_t *out, std::size_t size) {
     std::ifstream urandom("/dev/urandom", std::ios::binary);
     if (urandom) urandom.read(reinterpret_cast<char *>(out), static_cast<std::streamsize>(size));
@@ -387,37 +196,7 @@ void random_bytes(std::uint8_t *out, std::size_t size) {
     for (std::size_t i = 0; i < size; ++i) out[i] = static_cast<std::uint8_t>(fallback());
 }
 
-#if !defined(MHF_NO_GTK)
-void style_window(void *window) {
-    // The name and icon the desktop shows for the window (WM_CLASS, the task bar, alt-tab).
-    g_set_prgname("MHForever");
-    g_set_application_name("MHForever");
-    if (window == nullptr) return;
-    GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
-    if (gdk_pixbuf_loader_write(loader, kAppIconPng, static_cast<gsize>(kAppIconPngSize), nullptr)) {
-        gdk_pixbuf_loader_close(loader, nullptr);
-        if (GdkPixbuf *icon = gdk_pixbuf_loader_get_pixbuf(loader)) gtk_window_set_icon(GTK_WINDOW(window), icon);
-    }
-    g_object_unref(loader);
-}
-
-void show_error(const std::string &title, const std::string &message) {
-    std::fprintf(stderr, "%s: %s\n", title.c_str(), message.c_str());
-    if (gtk_init_check(nullptr, nullptr)) {
-        GtkWidget *d = gtk_message_dialog_new(nullptr, GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK, "%s",
-                                              message.c_str());
-        gtk_window_set_title(GTK_WINDOW(d), title.c_str());
-        gtk_dialog_run(GTK_DIALOG(d));
-        gtk_widget_destroy(d);
-    }
-}
-#else
-void style_window(void *) {}
-
-void show_error(const std::string &title, const std::string &message) {
-    std::fprintf(stderr, "%s: %s\n", title.c_str(), message.c_str());
-}
-#endif
+void style_window(void *) {} // the desktop draws the title bar; SDL sets the icon
 
 std::optional<Process> Process::start(const fs::path &program, const std::vector<std::string> &args, const fs::path &cwd,
                                       const fs::path &log_file, std::string &error, bool own_group) {
