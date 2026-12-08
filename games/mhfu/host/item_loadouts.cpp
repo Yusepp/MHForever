@@ -1,5 +1,6 @@
 #include "item_loadouts.hpp"
 #include "gathering_logic.hpp"
+#include "item_icons.hpp"
 #include "master_text.hpp"
 
 #include "mh_ui_style.hpp"
@@ -166,77 +167,6 @@ EquipMeta resolve_equip_meta(const psprecomp::GuestMemory &memory, const ItemLoa
         }
     }
     return meta;
-}
-
-// MHFU authentic ItemInfo::icon_color palette (0..10).
-mhf::overlay::Color item_palette_color(std::uint8_t color_id) noexcept {
-    switch (color_id) {
-        case 0u: return {0.95f, 0.95f, 0.93f}; // White
-        case 1u: return {0.95f, 0.35f, 0.35f}; // Red
-        case 2u: return {0.36f, 0.88f, 0.44f}; // Green
-        case 3u: return {0.38f, 0.64f, 0.98f}; // Blue
-        case 4u: return {0.96f, 0.88f, 0.32f}; // Yellow
-        case 5u: return {0.78f, 0.44f, 0.96f}; // Purple
-        case 6u: return {0.42f, 0.84f, 0.96f}; // Sky Blue / Cyan
-        case 7u: return {0.96f, 0.58f, 0.24f}; // Orange
-        case 8u: return {0.96f, 0.46f, 0.78f}; // Pink / Magenta
-        case 9u: return {0.68f, 0.68f, 0.68f}; // Gray
-        case 10u: return {0.82f, 0.60f, 0.36f}; // Brown / Tan
-        default: return {0.95f, 0.95f, 0.93f};
-    }
-}
-
-struct ItemMeta {
-    std::optional<std::uint8_t> icon_id;
-    std::optional<std::uint8_t> icon_color;
-    std::uint8_t rarity{0u};
-};
-
-ItemMeta resolve_item_meta(const psprecomp::GuestMemory &memory, const ItemLoadoutsSymbols &symbols,
-                           std::uint16_t id) noexcept {
-    ItemMeta meta{};
-    if (id == 0u || id >= 1500u || !symbols.item_table) return meta;
-    constexpr std::uint32_t kItemStride = 24u;
-    const std::uint32_t entry = *symbols.item_table + static_cast<std::uint32_t>(id) * kItemStride;
-    if (!memory.contains(entry, 8u)) return meta;
-    meta.rarity = std::min<std::uint8_t>(memory.load8(entry + 2u), 9u);
-    const std::uint8_t ico = memory.load8(entry + 5u);
-    if (ico < 55u) meta.icon_id = ico;
-    meta.icon_color = memory.load8(entry + 6u);
-    return meta;
-}
-
-const LoadoutSprite *pick_item_icon(const LoadoutIcons &icons, std::uint16_t id,
-                                    std::optional<std::uint8_t> exact_icon_id) noexcept {
-    if (exact_icon_id && *exact_icon_id < icons.item_sprites.size() && icons.item_sprites[*exact_icon_id].valid()) {
-        return &icons.item_sprites[*exact_icon_id];
-    }
-    auto use = [](const LoadoutSprite &s) -> const LoadoutSprite * { return s.valid() ? &s : nullptr; };
-    if (id >= 1u && id <= 5u) return use(icons.book);
-    if (id >= 7u && id <= 28u) return use(icons.potion);
-    if (id == 64u) return use(icons.paintball);
-    if (id >= 60u && id <= 76u) return use(icons.bomb);
-    if (id >= 77u && id <= 84u) return use(icons.trap);
-    if (id == 135u || id == 867u) return use(icons.whetstone);
-    if (id >= 136u && id <= 165u) return use(icons.pickaxe);
-    if (id >= 85u && id <= 134u) return use(icons.ammo);
-    return use(icons.pouch);
-}
-
-mhf::overlay::Color item_icon_tint(std::uint16_t id) noexcept {
-    if (id >= 1u && id <= 5u) return {0.94f, 0.80f, 0.38f};   // Books of Combos: Gold
-    if (id == 7u || id == 8u) return {0.38f, 0.88f, 0.46f};   // Potion / Mega Potion: Green
-    if (id == 11u || id == 12u) return {0.96f, 0.86f, 0.34f}; // Max / Ancient Potion: Gold
-    if (id == 13u || id == 15u || id == 21u) return {0.38f, 0.74f, 0.96f}; // Antidote / Cool Drink: Sky Blue
-    if (id == 14u || id == 16u || id == 17u || id == 20u) return {0.95f, 0.38f, 0.38f}; // Hot Drink / Demondrug: Red
-    if (id >= 7u && id <= 28u) return {0.46f, 0.86f, 0.56f};  // Other consumables: Green
-    if (id == 64u) return {0.96f, 0.44f, 0.78f};              // Paintball: Magenta
-    if (id >= 60u && id <= 76u) return {0.96f, 0.56f, 0.26f}; // Bombs: Orange
-    if (id >= 77u && id <= 84u) return {0.94f, 0.84f, 0.36f}; // Traps: Yellow
-    if (id == 135u || id == 867u) return {0.58f, 0.82f, 0.96f}; // Whetstone: Steel Blue
-    if (id >= 136u && id <= 165u) return {0.68f, 0.84f, 0.96f}; // Gathering Tools: Light Blue
-    if (id >= 85u && id <= 134u) return {0.90f, 0.68f, 0.38f};  // Ammo / Coatings: Amber
-    return kMhWhite;
 }
 
 const LoadoutSprite *pick_equip_icon(const LoadoutIcons &icons, std::size_t raw_slot, const EquipPiece &piece,
@@ -1242,11 +1172,9 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
             painter.rect(cx + cell_w - 0.7f, cy, 0.7f, cell_h, kMhBrassDark, occupied ? 0.75f : 0.35f);
             if (!occupied) continue;
 
-            const ItemMeta imeta = resolve_item_meta(memory, symbols_, s.id);
+            const ItemMeta imeta = read_item_meta(memory, symbols_.item_table, s.id);
             const mhf::overlay::Color rare_col = rarity_color(imeta.rarity);
-            const mhf::overlay::Color icon_col = imeta.icon_color
-                ? ((*imeta.icon_color == 0u && imeta.rarity >= 3u) ? rare_col : item_palette_color(*imeta.icon_color))
-                : item_icon_tint(s.id);
+            const mhf::overlay::Color icon_col = item_tint(imeta, s.id);
 
             float name_x = cx + 4.0f;
             if (const LoadoutSprite *ico = pick_item_icon(icons_, s.id, imeta.icon_id)) {
@@ -1420,12 +1348,7 @@ std::string ItemLoadouts::radial_slot_name(const psprecomp::GuestMemory &memory,
 
 void ItemLoadouts::draw_slot_icon(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
                                   std::uint16_t item, float x, float y, float size, float opacity) const {
-    const ItemMeta meta = resolve_item_meta(memory, symbols_, item);
-    const mhf::overlay::Color tint = meta.icon_color
-        ? ((*meta.icon_color == 0u && meta.rarity >= 3u) ? rarity_color(meta.rarity) : item_palette_color(*meta.icon_color))
-        : item_icon_tint(item);
-    if (const LoadoutSprite *ico = pick_item_icon(icons_, item, meta.icon_id))
-        draw_tinted_icon(painter, x, y, size, *ico, tint, opacity);
+    draw_item_icon(painter, icons_, read_item_meta(memory, symbols_.item_table, item), item, x, y, size, opacity);
 }
 
 namespace {
@@ -1556,7 +1479,7 @@ void ItemLoadouts::render_radial_tab(mhf::overlay::Painter &painter, const pspre
                 continue;
             }
             if (item != 0u) draw_slot_icon(painter, memory, item, x + 4.0f, ry + 2.5f, 13.5f, held ? 1.0f : 0.5f);
-            const ItemMeta meta = resolve_item_meta(memory, symbols_, item);
+            const ItemMeta meta = read_item_meta(memory, symbols_.item_table, item);
             const std::string name = fit_text(painter, resolve_item_name(memory, text_res, text_archive_, item), 8.0f,
                                               w - 30.0f - rw - 6.0f);
             painter.text(x + 22.0f, ry + 12.6f, name, 8.0f, sel ? kMhWhite : held ? rarity_color(meta.rarity) : kMhDimText,
