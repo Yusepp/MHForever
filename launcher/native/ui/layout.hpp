@@ -58,6 +58,17 @@ struct Box {
     // Leaf content (text, an icon): its extent within a width. Containers leave it empty.
     std::function<Extent(float max_width)> measure;
 
+    // Drawing (draw() in widgets.hpp): `paint` before the children (background, border, content), `paint_over` after
+    // them (the focus ring). `clip` cuts the children to the box (overflow: hidden) with `clip_radius`; `dx`, `dy`,
+    // `scale` (about the centre) and `opacity` are the box's CSS transform and opacity, its children included.
+    std::function<void(Canvas &, const Rect &)> paint, paint_over;
+    bool clip = false;
+    Radii clip_radius;
+    float dx = 0, dy = 0, scale = 1, opacity = 1;
+    int target = -1;  // a focusable or clickable id (Ui), or -1
+    int scope = 0;    // its navigation scope (the topmost takes the focus)
+    bool nav_default = false;
+
     // Results
     Rect rect;               // border box, CSS px, in the page
     float baseline = 0;      // first baseline from rect.y

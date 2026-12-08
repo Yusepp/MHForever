@@ -24,8 +24,7 @@ inline constexpr Rgba kDanger = hex(0xe0684b); // .ghost.danger's border and was
 constexpr Rgba warm(float alpha) { return hex(0xffecd2, alpha); }
 constexpr Rgba black(float alpha) { return hex(0x000000, alpha); }
 
-inline constexpr CubicBezier kEase = ui::kEase;     // --ease
-inline constexpr CubicBezier kSpring = kSpringCurve; // --spring
+inline constexpr CubicBezier kSpring = kSpringCurve; // --spring (--ease is ui::kEase)
 
 // Fonts by role.
 constexpr Font display(int weight, float size, float tracking_em = 0) { return {Family::Display, weight, size, tracking_em * size}; }

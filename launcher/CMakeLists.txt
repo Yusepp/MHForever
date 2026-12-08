@@ -185,7 +185,7 @@ add_dependencies(mhf_launcher mhf_launcher_cli)
 # The native launcher being built (docs/superpowers/plans/2026-12-08-native-launcher.md): an SDL window drawn with the
 # overlay painter, in place of the web view. MHForever-native until it replaces MHForever.
 # The toolkit (drawing, layout, animation, widgets), shared with its tests.
-add_library(mhf_launcher_ui STATIC native/ui/anim.cpp native/ui/background.cpp native/ui/canvas.cpp native/ui/focus.cpp native/ui/icons.cpp native/ui/layout.cpp native/ui/path.cpp)
+add_library(mhf_launcher_ui STATIC native/ui/anim.cpp native/ui/background.cpp native/ui/canvas.cpp native/ui/focus.cpp native/ui/icons.cpp native/ui/layout.cpp native/ui/path.cpp native/ui/ui.cpp native/ui/widgets.cpp)
 target_include_directories(mhf_launcher_ui PUBLIC native/ui)
 target_link_libraries(mhf_launcher_ui PUBLIC mhf_core_host PRIVATE mhf_stb_truetype)
 mhf_target_warnings(mhf_launcher_ui)
@@ -306,4 +306,9 @@ if(MHF_BUILD_TESTS)
     target_compile_definitions(test_launcher_ui PRIVATE MHF_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
     mhf_target_warnings(test_launcher_ui)
     add_test(NAME launcher_ui COMMAND test_launcher_ui)
+    # Not a test: draws the controls to a PNG to compare with the web launcher by eye.
+    add_executable(launcher_ui_gallery tests/ui_gallery.cpp)
+    target_link_libraries(launcher_ui_gallery PRIVATE mhf_launcher_ui mhf_stb_image)
+    target_compile_definitions(launcher_ui_gallery PRIVATE MHF_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
+    mhf_target_warnings(launcher_ui_gallery)
 endif()

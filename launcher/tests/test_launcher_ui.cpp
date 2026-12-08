@@ -7,6 +7,8 @@
 #include "icons.hpp"
 #include "layout.hpp"
 #include "theme.hpp"
+#include "ui.hpp"
+#include "widgets.hpp"
 #include "check.hpp"
 
 #include <algorithm>
@@ -472,6 +474,99 @@ void test_icons() {
     MHF_CHECK(at(px, 32, 10, 10) == 0u); // a tile's middle stays empty
 }
 
+// A settings-like page: controls lay out, draw, answer the pointer and the pad, and run their transitions.
+void test_widgets() {
+    ui::Canvas canvas = make_canvas();
+    ui::Ui u(canvas);
+    bool vsync = false;
+    int mode = 0, played = 0;
+    float volume = 50;
+    std::vector<std::uint32_t> px;
+    ui::Layout layout;
+    int play_box = -1, toggle_box = -1;
+    const auto frame = [&](double now) {
+        layout.clear();
+        u.begin(now);
+        ui::Box root;
+        root.padding = 20;
+        root.gap = 16;
+        root.align = ui::Align::Start;
+        const int r = layout.add(-1, root);
+        play_box = ui::play_button(u, layout, r, "play", "Play", [&] { ++played; }, {.icon = ui::Icon::Play, .nav_default = true});
+        toggle_box = ui::toggle(u, layout, r, "vsync", vsync, [&] { vsync = !vsync; });
+        ui::segmented(u, layout, r, "mode", {{"Off"}, {"Auto"}, {"On"}}, mode, [&](int i) { mode = i; });
+        ui::Box line;
+        line.axis = ui::Axis::Row;
+        line.width = 400;
+        const int l = layout.add(r, line);
+        ui::slider(u, layout, l, "volume", volume, 0, 100, 1, [](float v) { return std::to_string(static_cast<int>(v)); },
+                   [&](float v) { volume = v; });
+        ui::chip(u, layout, r, "Online", false, ui::Icon::Check);
+        layout.run({0, 0, 640, 480});
+        u.finish(layout);
+        canvas.begin(px, 640, 480, 1.0f);
+        ui::draw(layout, canvas);
+        canvas.end();
+    };
+    frame(0);
+    const ui::Rect play = layout[play_box].rect, tog = layout[toggle_box].rect;
+    MHF_CHECK(play.h == 64 && play.w > 120 && tog.w == 56 && tog.h == 32 && tog.y == play.bottom() + 16);
+    MHF_CHECK(at(px, 640, static_cast<int>(play.x + 10), static_cast<int>(play.y + 32)) != 0u);
+
+    // Hover lifts the button over 0.45 s; a click on it plays.
+    u.pointer_move(play.x + 10, play.y + 30);
+    frame(0.01);
+    MHF_CHECK(u.state(ui::Ui::id_of("play")).hover && u.animating());
+    frame(1.0);
+    MHF_CHECK(std::fabs(layout[play_box].dy + 3) < 0.01f && std::fabs(layout[play_box].scale - 1.03f) < 0.001f && !u.animating());
+    u.pointer_down(play.x + 10, play.y + 30);
+    u.pointer_up(play.x + 10, play.y + 30);
+    MHF_CHECK(played == 1);
+    // Pressed on it but let go elsewhere: no click.
+    u.pointer_down(play.x + 10, play.y + 30);
+    u.pointer_up(600, 470);
+    MHF_CHECK(played == 1);
+
+    // The toggle, the segmented control and the slider.
+    u.pointer_down(tog.x + 5, tog.y + 5);
+    u.pointer_up(tog.x + 5, tog.y + 5);
+    MHF_CHECK(vsync);
+    frame(1.1);
+    int seg = -1, track = -1;
+    for (int i = 0; i < layout.size(); ++i) {
+        if (layout[i].target == ui::Ui::id_of("mode.2")) seg = i;
+        if (layout[i].target == ui::Ui::id_of("volume")) track = i;
+    }
+    MHF_CHECK(seg > 0 && track > 0);
+    const ui::Rect on = layout[seg].rect, tr = layout[track].rect;
+    u.pointer_down(on.x + 5, on.y + 5);
+    u.pointer_up(on.x + 5, on.y + 5);
+    MHF_CHECK(mode == 2);
+    u.pointer_down(tr.x + 11, tr.y + 5); // the thumb's centre at the left end is 0
+    u.pointer_move(tr.right() - 11, tr.y + 5);
+    u.pointer_up(tr.right() - 11, tr.y + 5);
+    MHF_CHECK(volume == 100.0f);
+    frame(1.2);
+    MHF_CHECK(u.animating()); // the pill and the toggle's knob are on their way
+
+    // The pad: the default first, down to the toggle, A toggles it back; Right on the slider steps it.
+    u.pointer_leave();
+    u.blur();
+    frame(3);
+    u.navigate(ui::Dir::Down);
+    MHF_CHECK(u.focused() == ui::Ui::id_of("play") && u.state(u.focused()).focus_visible);
+    u.navigate(ui::Dir::Down);
+    MHF_CHECK(u.focused() == ui::Ui::id_of("vsync"));
+    u.activate();
+    MHF_CHECK(!vsync);
+    frame(3.1);
+    u.navigate(ui::Dir::Down);
+    u.navigate(ui::Dir::Down);
+    MHF_CHECK(u.focused() == ui::Ui::id_of("volume"));
+    u.navigate(ui::Dir::Left);
+    MHF_CHECK(volume == 99.0f && u.focused() == ui::Ui::id_of("volume"));
+}
+
 } // namespace
 
 int main() {
@@ -487,5 +582,6 @@ int main() {
     test_focus();
     test_paths();
     test_icons();
+    test_widgets();
     return mhf::test::finish("launcher_ui");
 }
