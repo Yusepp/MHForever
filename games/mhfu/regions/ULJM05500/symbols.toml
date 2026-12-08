@@ -31,6 +31,7 @@ mh_smithy_create_list_update  = 0x09A9DD78 # (List*): the create lists (weapons,
 mh_smithy_improve_list_update = 0x09A9F8F8 # (List*): the improve list, once per frame
 mh_smithy_panel_draw          = 0x09A7ED60 # (List*): the panel the list shows (details, materials or Info)
 mh_smithy_model_update        = 0x09AB2060 # (Model*): the smithy's weapon model; the left stick turns it
+mh_smithy_menu_update         = 0x09A9CB08 # (List*): the smithy's menus and lists, once per frame; state u8 at +33 (2: Create/Improve, cursor u8 at +37), goods u8 at +36 (0 weapons)
 
 [data]
 # Original icon atlases in DATA.BIN (same images in stock 2nd G and FUComplete v1.4.0).
@@ -61,6 +62,14 @@ mh_dual_element_value_zero_ja   = 0x089CABE5 # u8
 mh_game_sys             = 0x089C7508 # GameSys*: the hunter's equipment, which player this machine plays
 mh_player_manager       = 0x09A4AE04 # PlayerManager*: the Player* of each player slot
 mh_blademaster_weapons  = 0x089574C8 # 24 bytes per blademaster weapon id: model id u16 at +0x00, a horn's note set u8 at +0x13
+mh_gunner_weapons       = 0x0895E098 # 28 bytes per gunner weapon id, the same header: model u16 at +0x00, rarity u8 at +0x02, price u32 at +0x04
+# Smithy trees (found 2026-12-07 from the forge list builder; the tables are the same in the four releases).
+mh_weapon_forge_recipes = 0x08946828 # 26 bytes per forge recipe, ends at type 0xFF (see smithy_catalog.cpp)
+mh_armor_forge_recipes  = 0x08938D14 # the same 26-byte records for armor, types 0-4 (legs, head, chest, arms, waist)
+mh_skill_activations    = 0x089B2CF2 # 7 bytes per skill tree: tree id, then the skill at -20 -15 -10 +10 +15 +20 points (0 none)
+mh_weapon_attack_multipliers = 0x08938104 # u32 per weapon class: displayed attack = raw attack * this / 100
+mh_blademaster_upgrades = 0x0894CEC0 # 28 bytes per blademaster weapon id: cost to upgrade into it, its upgrades
+mh_gunner_upgrades      = 0x08954C88 # 28 bytes per gunner weapon id, as mh_blademaster_upgrades
 mh_weapon_model_classes = 0x08975984 # u8 per weapon model id: its weapon class (8 = hunting horn)
 mh_item_table           = 0x0899A238 # 24 bytes per item id: u8 rarity at +0x02, u8 icon_id at +0x05, u8 icon_color at +0x06
 mh_sharpness_rows      = 0x08976508 # 40 rows of seven s16 cumulative tier limits
@@ -84,6 +93,14 @@ mh_smithy_question_box   = 0x09AFEF60 # the question box: position, size, then i
 mh_smithy_skill_info_hint = 0x09AFEFA0 # 1 pair: where the Skill Info hint ends (it is right-aligned)
 mh_smithy_model_scissor  = 0x09B03300 # first entry: the screen rectangle the weapon model is drawn in
 mh_smithy_panel_draw_entry = 0x09A7ED60 # mh_smithy_panel_draw, which the game program also calls (both panels at once)
+# The weapon tree's extra forge row (--smithy-trees): what the forge list builder fills in for each row.
+mh_smithy_forge_price = 0x09AA1540 # lobby_task.ovl: (List*, type, id) -> the row's price
+mh_smithy_armor_list_build = 0x09A9D950 # lobby_task.ovl: (List*) fills the create armor list for part u8 +38 and class u8 +48
+mh_equipment_name     = 0x0885C960 # (EquipSys*, type, id) -> the piece's name text
+mh_recipe_status      = 0x0885DF98 # (EquipSys*, table: 0 armor 1 weapons, recipe, 0) -> 0 hidden, 1 listed, 2 every material in hand
+mh_box_free_slot      = 0x088505E8 # (GameSys*) -> the first empty equipment box slot, 0xFFFF when the box is full
+mh_equipment_sys      = 0x08A5DD24 # EquipSys*: a0 of the three above
+mh_pad_pressed        = 0x08A5DD3C # u32: buttons pressed this frame as the menus read them (0x2000 decides)
 mh_pad_input             = 0x08A5DD34 # Pad*: this frame's buttons and sticks as the game reads them (s8 stick x at +2, y at +4)
 mh_draw_done             = 0x08A5DD15 # u8: set when the game's drawing for the frame is done (mh_draw_wait waits for it)
 # Dynamic Guild quest scaling: active quest header (+0x4C) and per-species scaling group (+0x14F).

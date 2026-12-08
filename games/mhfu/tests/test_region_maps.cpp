@@ -69,7 +69,8 @@ void check_release(const std::string &disc_id, const std::vector<std::string> &o
     const auto map = toml::parse_file(map_path.string());
     for (const char *hooked :
          {"mh_overlay_prepare", "mh_supply_box_update", "mh_smithy_create_list_update",
-          "mh_smithy_improve_list_update", "mh_smithy_panel_draw", "mh_smithy_model_update", "mh_draw_wait"}) {
+          "mh_smithy_improve_list_update", "mh_smithy_panel_draw", "mh_smithy_model_update", "mh_smithy_menu_update",
+          "mh_draw_wait"}) {
         MHF_CHECK(map["functions"][hooked].value<std::uint32_t>().has_value());
     }
     // --smithy-browse and --smithy-layout: their nine patches, all in the village overlay, the two Info functions and

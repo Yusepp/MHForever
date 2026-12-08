@@ -1,5 +1,6 @@
 #include "item_loadouts.hpp"
 #include "gathering_logic.hpp"
+#include "master_text.hpp"
 
 #include "mh_ui_style.hpp"
 #include "quest_player.hpp"
@@ -34,27 +35,8 @@ constexpr std::uint64_t kPanelHeartbeatUs = 500'000u; // with the loadout panel 
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u; // hold SELECT 0.35s to open Loadouts; tap SELECT to Sort
 constexpr std::uint64_t kSortPulseUs = 50'000u;       // brief SELECT pulse forwarded to MHFU for native Sort
 
-// Loadouts-specific palette additions (shared brass/ribbon/ink colors come from mh_ui_style.hpp).
-constexpr mhf::overlay::Color kMhPanelBg{0.075f, 0.070f, 0.062f};
-constexpr mhf::overlay::Color kMhCellBg{0.032f, 0.032f, 0.032f};
-constexpr mhf::overlay::Color kMhSelectGreen{0.110f, 0.635f, 0.220f};
-constexpr mhf::overlay::Color kMhArrowGreen{0.180f, 0.880f, 0.240f};
-constexpr mhf::overlay::Color kMhRuleGreen{0.455f, 0.678f, 0.420f};
-constexpr mhf::overlay::Color kMhRibbonEdge{0.278f, 0.420f, 0.180f};
-constexpr mhf::overlay::Color kMhRibbonTribal{0.235f, 0.392f, 0.145f};
-constexpr mhf::overlay::Color kMhDimText{0.620f, 0.612f, 0.576f};
-constexpr mhf::overlay::Color kMhEquippedBlue{0.118f, 0.361f, 0.620f};
-constexpr mhf::overlay::Color kMhOkText{0.640f, 0.940f, 0.580f};
-constexpr mhf::overlay::Color kMhErrBg{0.340f, 0.110f, 0.100f};
-constexpr mhf::overlay::Color kMhErrText{1.0f, 0.680f, 0.640f};
 // The radial menu's sets, each holding one kind (radial_kind_of_set).
 constexpr const char *kRadialSetNames[kRadialSets] = {"Items", "Combinations", "Ammo & Coatings", "Gestures"};
-constexpr mhf::overlay::Color kBtnCapBg{0.130f, 0.130f, 0.130f};
-constexpr mhf::overlay::Color kBtnCapBorder{0.580f, 0.575f, 0.545f};
-constexpr mhf::overlay::Color kBtnCircle{0.930f, 0.350f, 0.350f};
-constexpr mhf::overlay::Color kBtnTriangle{0.280f, 0.860f, 0.480f};
-constexpr mhf::overlay::Color kBtnSquare{0.930f, 0.480f, 0.760f};
-constexpr mhf::overlay::Color kBtnCross{0.430f, 0.670f, 0.960f};
 constexpr std::size_t kMaxLoadoutNameLen = 16u;
 
 constexpr std::array<std::array<const char *, 3>, 3> kOskPages{{
@@ -136,130 +118,6 @@ std::size_t count_non_empty_armor(const ArmorLoadoutPreset &p) noexcept {
     return n;
 }
 
-void draw_rect_border(mhf::overlay::Painter &painter, float x, float y, float w, float h, float thickness,
-                      mhf::overlay::Color color, float alpha) {
-    painter.rect(x, y, w, thickness, color, alpha);
-    painter.rect(x, y + h - thickness, w, thickness, color, alpha);
-    painter.rect(x, y, thickness, h, color, alpha);
-    painter.rect(x + w - thickness, y, thickness, h, color, alpha);
-}
-
-// Draws MHFU's signature translucent charcoal window with notched antique-brass borders and 4 corner clasps.
-void draw_mh_window(mhf::overlay::Painter &painter, float x, float y, float w, float h, float bg_alpha = 0.80f) {
-    // Smoked translucent interior
-    painter.rect(x + 2.0f, y + 2.0f, w - 4.0f, h - 4.0f, kMhPanelBg, bg_alpha);
-
-    // Outer dark ink outline, antique-brass rails, and inner dark hairline.
-    draw_rect_border(painter, x, y, w, h, 1.0f, kMhFrameInk, 0.96f);
-    draw_rect_border(painter, x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, 2.0f, kMhBrassLight, 0.96f);
-    draw_rect_border(painter, x + 3.0f, y + 3.0f, w - 6.0f, h - 6.0f, 0.75f, kMhFrameInk, 0.92f);
-
-    // Repeating dark square notches along all 4 rails (iconic MHFU riveted border)
-    constexpr float kStep = 6.5f;
-    for (float nx = x + 6.5f; nx < x + w - 8.5f; nx += kStep) {
-        painter.rect(nx, y + 1.0f, 2.2f, 2.0f, kMhFrameInk, 0.90f);
-        painter.rect(nx, y + h - 3.0f, 2.2f, 2.0f, kMhFrameInk, 0.90f);
-    }
-    for (float ny = y + 6.5f; ny < y + h - 8.5f; ny += kStep) {
-        painter.rect(x + 1.0f, ny, 2.0f, 2.2f, kMhFrameInk, 0.90f);
-        painter.rect(x + w - 3.0f, ny, 2.0f, 2.2f, kMhFrameInk, 0.90f);
-    }
-
-    // 4-corner square brass clasps
-    auto draw_clasp = [&](float cx, float cy) {
-        painter.rect(cx, cy, 4.6f, 4.6f, kMhFrameInk, 0.98f);
-        painter.rect(cx + 0.7f, cy + 0.7f, 3.2f, 3.2f, kMhBrassLight, 0.98f);
-        painter.rect(cx + 1.6f, cy + 1.6f, 1.4f, 1.4f, kMhBrassDark, 0.98f);
-    };
-    draw_clasp(x - 0.5f, y - 0.5f);
-    draw_clasp(x + w - 4.1f, y - 0.5f);
-    draw_clasp(x - 0.5f, y + h - 4.1f);
-    draw_clasp(x + w - 4.1f, y + h - 4.1f);
-}
-
-// Draws MHFU's dark forest-green prompt ribbon with geometric tribal right-end cap and optional hold fill.
-void draw_mh_ribbon(mhf::overlay::Painter &painter, float x, float y, float w, float h, float progress = 0.0f) {
-    painter.rect(x, y, w, h, kMhRibbonBg, 0.92f);
-    painter.rect(x, y, w, 0.85f, kMhRibbonEdge, 0.92f);
-    painter.rect(x, y + h - 0.85f, w, 0.85f, kMhRibbonEdge, 0.92f);
-    painter.rect(x, y, 0.85f, h, kMhRibbonEdge, 0.92f);
-
-    if (progress > 0.001f) {
-        const float fw = std::clamp(progress, 0.0f, 1.0f) * (w - 14.0f);
-        painter.rect(x + 1.0f, y + 1.0f, fw, h - 2.0f, kMhSelectGreen, 0.88f);
-    }
-
-    // Geometric tribal motif on the right edge (matching Pokke House / Smithy green bars)
-    const float tx = x + w - 12.0f;
-    painter.rect(tx, y + 1.5f, 1.2f, h - 3.0f, kMhRibbonTribal, 0.90f);
-    painter.rect(tx + 2.5f, y + 2.2f, 7.0f, 1.2f, kMhRibbonTribal, 0.90f);
-    painter.rect(tx + 2.5f, y + h - 3.4f, 7.0f, 1.2f, kMhRibbonTribal, 0.90f);
-    painter.rect(tx + 5.2f, y + 4.5f, 3.2f, h - 9.0f, kMhRibbonTribal, 0.85f);
-    painter.rect(x + w - 1.5f, y + 3.0f, 1.5f, h - 6.0f, kMhRibbonEdge, 0.78f);
-}
-
-// Draws MHFU's iconic emerald-green horizontal selection glow (strong on the left, fading right).
-void draw_mh_select_bar(mhf::overlay::Painter &painter, float x, float y, float w, float h) {
-    constexpr int kBands = 14;
-    const float bw = w / static_cast<float>(kBands);
-    for (int i = 0; i < kBands; ++i) {
-        const float t = static_cast<float>(i) / static_cast<float>(kBands - 1);
-        const float alpha = 0.86f * (1.0f - 0.72f * t * t);
-        painter.rect(x + static_cast<float>(i) * bw, y, bw + 0.35f, h, kMhSelectGreen, alpha);
-    }
-    painter.rect(x, y, w, 0.65f, kMhArrowGreen, 0.55f);
-    painter.rect(x, y + h - 0.65f, w, 0.65f, kMhArrowGreen, 0.45f);
-}
-
-// Draws a PSP-style dark keycap ("SELECT", "L1", "R1") or colored PlayStation face-button badge ("O", "△", "X").
-void draw_ps_button(mhf::overlay::Painter &painter, float x, float y, float w, float h, const std::string &label,
-                    mhf::overlay::Color fg, bool round_badge) {
-    const float rad = round_badge ? h * 0.5f : 1.8f;
-    painter.rrect(x, y, w, h, rad, kBtnCapBg, 0.96f);
-    painter.rrect(x, y, w, h, rad, round_badge ? fg : kBtnCapBorder, 0.92f, 0.8f);
-    const float fsize = round_badge ? 6.8f : 5.8f;
-    const float tw = painter.font_ok() ? painter.measure(label, fsize, true, 0.15f) : w * 0.6f;
-    painter.text(x + (w - tw) * 0.5f, y + h * 0.74f, label, fsize, fg, 0.98f, true, 0.15f);
-}
-
-// MHFU authentic rarity color palette (0-based rarity 0..9 -> Rare 1..10).
-mhf::overlay::Color rarity_color(std::uint8_t rarity) noexcept {
-    switch (rarity) {
-        case 0u:
-        case 1u:
-        case 2u: return {0.95f, 0.95f, 0.93f}; // Rare 1-3: White / Light Gray
-        case 3u: return {0.34f, 0.88f, 0.44f}; // Rare 4: Green
-        case 4u: return {0.96f, 0.52f, 0.78f}; // Rare 5: Pink
-        case 5u: return {0.36f, 0.64f, 0.98f}; // Rare 6: Blue
-        case 6u: return {0.96f, 0.58f, 0.24f}; // Rare 7: Orange
-        case 7u: return {0.94f, 0.30f, 0.30f}; // Rare 8: Red
-        case 8u: return {0.96f, 0.88f, 0.30f}; // Rare 9: Yellow
-        default: return {0.74f, 0.40f, 0.96f}; // Rare 10: Purple
-    }
-}
-
-// Draws a premultiplied RGBA sprite tinted by `tint` while keeping alpha and dark outlines crisp.
-void draw_tinted_icon(mhf::overlay::Painter &painter, float x, float y, float draw_size,
-                      const LoadoutSprite &sprite, mhf::overlay::Color tint, float opacity = 1.0f) {
-    if (!sprite.valid()) return;
-    if (tint.r >= 0.94f && tint.g >= 0.94f && tint.b >= 0.92f) {
-        painter.image(x, y, draw_size, sprite.pixels->data(), sprite.size, opacity);
-        return;
-    }
-    const auto &src = *sprite.pixels;
-    std::vector<std::uint32_t> tinted(src.size());
-    for (std::size_t i = 0; i < src.size(); ++i) {
-        const std::uint32_t px = src[i];
-        const std::uint32_t a = (px >> 24u) & 0xFFu;
-        if (a == 0u) continue;
-        const std::uint32_t r = static_cast<std::uint32_t>(std::clamp(static_cast<float>(px & 0xFFu) * tint.r, 0.0f, 255.0f));
-        const std::uint32_t g = static_cast<std::uint32_t>(std::clamp(static_cast<float>((px >> 8u) & 0xFFu) * tint.g, 0.0f, 255.0f));
-        const std::uint32_t b = static_cast<std::uint32_t>(std::clamp(static_cast<float>((px >> 16u) & 0xFFu) * tint.b, 0.0f, 255.0f));
-        tinted[i] = r | (g << 8u) | (b << 16u) | (a << 24u);
-    }
-    painter.image(x, y, draw_size, tinted.data(), sprite.size, opacity);
-}
-
 struct EquipMeta {
     std::optional<std::uint8_t> weapon_class;
     std::uint8_t rarity{0u};
@@ -272,18 +130,18 @@ EquipMeta resolve_equip_meta(const psprecomp::GuestMemory &memory, const ItemLoa
     const std::uint16_t piece_id = static_cast<std::uint16_t>(piece[2]) | (static_cast<std::uint16_t>(piece[3]) << 8u);
     constexpr std::uint32_t kBlademasterCount = 1150u;
     constexpr std::uint32_t kBlademasterStride = 24u;
+    constexpr std::uint32_t kGunnerCount = 354u;
     constexpr std::uint32_t kGunnerStride = 28u;
     constexpr std::uint32_t kWeaponModels = 553u;
     constexpr std::uint32_t kArmorStride = 40u;
 
     if (raw_slot == 0u) {
-        if (!symbols.blademaster_weapons || !symbols.weapon_model_classes) return meta;
+        if (!symbols.weapon_model_classes) return meta;
         std::uint32_t entry = 0u;
-        if (piece[1] == 5u && piece_id < kBlademasterCount) {
+        if (piece[1] == 5u && symbols.blademaster_weapons && piece_id < kBlademasterCount) {
             entry = *symbols.blademaster_weapons + static_cast<std::uint32_t>(piece_id) * kBlademasterStride;
-        } else if (piece[1] == 6u && piece_id < 512u) {
-            entry = *symbols.blademaster_weapons + kBlademasterCount * kBlademasterStride +
-                    static_cast<std::uint32_t>(piece_id) * kGunnerStride;
+        } else if (piece[1] == 6u && symbols.gunner_weapons && piece_id < kGunnerCount) {
+            entry = *symbols.gunner_weapons + static_cast<std::uint32_t>(piece_id) * kGunnerStride;
         }
         if (entry != 0u && memory.contains(entry, 4u)) {
             const std::uint16_t model = memory.load16(entry);
@@ -399,128 +257,8 @@ const LoadoutSprite *pick_equip_icon(const LoadoutIcons &icons, std::size_t raw_
     }
 }
 
-// Master localized text archive layout in ResourceManager (same format across EU, US, JP, FUComplete):
-// header: u32 num_groups (~23), u32 table_offset (8), u32 group_offsets[num_groups].
-// Each group starts with an array of (possibly unaligned) u32 offsets from the group base to UTF-8 strings.
-constexpr std::uint32_t kResourceTable = 0x83C030u;
-constexpr std::uint32_t kResourceEntry = 12u;
-constexpr std::uint32_t kResources = 512u;
-constexpr std::uint32_t kGroupItems = 1u;
-constexpr std::uint32_t kGroupBlademaster = 3u;
-constexpr std::uint32_t kGroupGunner = 5u;
-constexpr std::uint32_t kGroupHead = 7u;
-constexpr std::uint32_t kGroupChest = 9u;
-constexpr std::uint32_t kGroupArms = 11u;
-constexpr std::uint32_t kGroupWaist = 13u;
-constexpr std::uint32_t kGroupLegs = 15u;
 constexpr std::uint8_t kEquipTypeBlademaster = 5u;
 
-std::uint32_t load_u32_unaligned(const psprecomp::GuestMemory &memory, std::uint32_t addr) noexcept {
-    return static_cast<std::uint32_t>(memory.load8(addr)) |
-           (static_cast<std::uint32_t>(memory.load8(addr + 1u)) << 8u) |
-           (static_cast<std::uint32_t>(memory.load8(addr + 2u)) << 16u) |
-           (static_cast<std::uint32_t>(memory.load8(addr + 3u)) << 24u);
-}
-
-bool printable_utf8(std::string_view text) noexcept {
-    if (text.empty()) return false;
-    for (std::size_t i = 0; i < text.size();) {
-        const auto c = static_cast<unsigned char>(text[i]);
-        const std::size_t len = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
-        if (len == 0 || i + len > text.size() || (len == 1 && c < 0x20)) return false;
-        for (std::size_t k = 1; k < len; ++k) {
-            if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) return false;
-        }
-        i += len;
-    }
-    return true;
-}
-
-std::optional<std::string> read_text_entry(const psprecomp::GuestMemory &memory, std::uint32_t res,
-                                           std::uint32_t group_idx, std::uint32_t entry_id) {
-    if (res == 0u || !memory.contains(res, 16u)) return std::nullopt;
-    const std::uint32_t num_groups = load_u32_unaligned(memory, res);
-    if (group_idx >= num_groups || !memory.contains(res + (group_idx + 2u) * 4u, 4u)) return std::nullopt;
-    const std::uint32_t group_off = load_u32_unaligned(memory, res + (group_idx + 2u) * 4u);
-    if (group_off == 0u) return std::nullopt;
-    const std::uint32_t group = res + group_off;
-    if (!memory.contains(group + entry_id * 4u, 4u)) return std::nullopt;
-    const std::uint32_t str_off = load_u32_unaligned(memory, group + entry_id * 4u);
-    if (str_off == 0xFFFFFFFFu || str_off == 0u || str_off > 0x200000u) return std::nullopt;
-    const std::uint32_t str_addr = group + str_off;
-    if (!memory.contains(str_addr, 2u)) return std::nullopt;
-
-    std::string out;
-    out.reserve(32);
-    for (std::uint32_t i = 0; i < 64u && memory.contains(str_addr + i, 1u); ++i) {
-        const char ch = static_cast<char>(memory.load8(str_addr + i));
-        if (ch == '\0' || ch == '\n' || ch == '\r') break;
-        out.push_back(ch);
-    }
-    return printable_utf8(out) ? std::optional(std::move(out)) : std::nullopt;
-}
-
-// Finds the resident master text archive (Items, Weapons, Armor) in ResourceManager.
-std::uint32_t find_master_text_resource(const psprecomp::GuestMemory &memory, ItemLoadoutsSymbols symbols) noexcept {
-    if (!symbols.resource_manager || !readable_word_address(memory, *symbols.resource_manager)) return 0u;
-    const std::uint32_t mgr = memory.load32(*symbols.resource_manager);
-    if (mgr == 0u || !memory.contains(mgr + kResourceTable, kResources * kResourceEntry)) return 0u;
-    for (std::uint32_t i = 0; i < kResources; ++i) {
-        const std::uint32_t id = memory.load32(mgr + kResourceTable + i * kResourceEntry);
-        if (id == 0xFFFFFFFFu) continue;
-        const std::uint32_t data = memory.load32(mgr + kResourceTable + i * kResourceEntry + 4u);
-        if (data == 0u || !memory.contains(data, 72u)) continue;
-        const std::uint32_t num_groups = load_u32_unaligned(memory, data);
-        const std::uint32_t table_off = load_u32_unaligned(memory, data + 4u);
-        if (num_groups >= 16u && num_groups <= 40u && table_off == 8u) {
-            if (read_text_entry(memory, data, kGroupItems, 1u).has_value() &&
-                read_text_entry(memory, data, kGroupBlademaster, 1u).has_value()) {
-                return data;
-            }
-        }
-    }
-    return 0u;
-}
-
-std::string fit_text(mhf::overlay::Painter &painter, std::string text, float fsize, float max_w) {
-    if (!painter.font_ok() || max_w <= 8.0f || painter.measure(text, fsize, false) <= max_w) return text;
-    while (text.size() > 2u) {
-        // Pop one UTF-8 codepoint at a time so we never split a multibyte character.
-        do {
-            text.pop_back();
-        } while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0u) == 0x80u);
-        if (painter.measure(text + "..", fsize, false) <= max_w) return text + "..";
-    }
-    return text;
-}
-
-std::optional<std::string> read_text_entry_from_bytes(const std::vector<std::uint8_t> &buf,
-                                                      std::uint32_t group_idx, std::uint32_t entry_id) {
-    if (buf.size() < 16u) return std::nullopt;
-    auto u32 = [&](std::size_t off) -> std::uint32_t {
-        return static_cast<std::uint32_t>(buf[off]) | (static_cast<std::uint32_t>(buf[off + 1u]) << 8u) |
-               (static_cast<std::uint32_t>(buf[off + 2u]) << 16u) | (static_cast<std::uint32_t>(buf[off + 3u]) << 24u);
-    };
-    const std::uint32_t num_groups = u32(0u);
-    if (group_idx >= num_groups || (group_idx + 3u) * 4u > buf.size()) return std::nullopt;
-    const std::uint32_t group_off = u32((group_idx + 2u) * 4u);
-    if (group_off == 0u || static_cast<std::size_t>(group_off) + static_cast<std::size_t>(entry_id) * 4u + 4u > buf.size()) {
-        return std::nullopt;
-    }
-    const std::uint32_t str_off = u32(static_cast<std::size_t>(group_off) + static_cast<std::size_t>(entry_id) * 4u);
-    if (str_off == 0xFFFFFFFFu || str_off == 0u) return std::nullopt;
-    const std::size_t str_pos = static_cast<std::size_t>(group_off) + static_cast<std::size_t>(str_off);
-    if (str_pos >= buf.size()) return std::nullopt;
-
-    std::string out;
-    out.reserve(32);
-    for (std::size_t i = 0; i < 64u && str_pos + i < buf.size(); ++i) {
-        const char ch = static_cast<char>(buf[str_pos + i]);
-        if (ch == '\0' || ch == '\n' || ch == '\r') break;
-        out.push_back(ch);
-    }
-    return printable_utf8(out) ? std::optional(std::move(out)) : std::nullopt;
-}
 
 std::string resolve_item_name(const psprecomp::GuestMemory &memory, std::uint32_t text_res,
                               const std::vector<std::uint8_t> &fallback, std::uint16_t id) {
@@ -1266,7 +1004,7 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
     const bool on_items = tab_ == Tab::Items;
     const bool on_radial = tab_ == Tab::Radial;
     const std::uint32_t gs = valid_game_sys(memory, symbols_);
-    const std::uint32_t text_res = find_master_text_resource(memory, symbols_);
+    const std::uint32_t text_res = find_master_text_resource(memory, symbols_.resource_manager);
 
     // Two-window native MHFU layout (matching Equipment Box & Smithy screens).
     const float win_y = 14.0f;
@@ -1867,7 +1605,7 @@ void ItemLoadouts::render_radial_wheel(mhf::overlay::Painter &painter, const psp
                                       const RadialWheel &wheel, std::uint64_t now_us) const {
     constexpr float kCx = 240.0f, kCy = 128.0f;
     const float plate_y = kCy + kWheelRing + kWheelSlot * 0.5f + 5.0f;
-    const std::uint32_t text_res = find_master_text_resource(memory, symbols_);
+    const std::uint32_t text_res = find_master_text_resource(memory, symbols_.resource_manager);
     if (!wheel.visible()) {
         // A moment's notice of the combination just made or missed.
         const auto [result, made] = live_.combine_notice ? live_.combine_notice(now_us) : std::pair<std::uint16_t, bool>{};
