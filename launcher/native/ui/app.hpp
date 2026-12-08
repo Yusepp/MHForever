@@ -1,17 +1,30 @@
 #pragma once
 
-// The native launcher's window: one SDL window and renderer, drawn only when something changed or moves.
+// The native launcher's window: one SDL window and renderer, drawn only when something changed or moves. The backdrop
+// is drawn by the renderer; the page over it by the Canvas, into one streaming texture.
 
 #include "background.hpp"
+#include "canvas.hpp"
+#include "layout.hpp"
 #include "sdl.hpp"
+#include "ui.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <vector>
 
 namespace mhf::launcher::ui {
 
 class App {
 public:
+    // Builds the page's boxes into the layout's root (already added, the size of the window) each frame.
+    using Page = std::function<void(Ui &, Layout &, int root)>;
+
+    explicit App(std::vector<std::filesystem::path> font_dirs) : canvas_(std::move(font_dirs)), ui_(canvas_) {}
+    [[nodiscard]] bool fonts_ok() const { return canvas_.fonts_ok(); }
+    void set_page(Page page) { page_ = std::move(page); }
+
     // Opens the window; false (with SDL's error printed) when it cannot.
     bool open();
     // Runs until the window is closed; returns the exit code.
@@ -21,11 +34,20 @@ public:
     bool screenshot(const std::filesystem::path &file, int width, int height, float density, double seconds);
 
 private:
-    void draw(SDL_Renderer *renderer, float density, double seconds);
+    // Lays the page out at `width` x `height` CSS px.
+    void build(float width, float height, double seconds);
+    void draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int height, float density, double seconds);
+    void handle(const SDL_Event &e);
 
     WindowPtr window_;
     RendererPtr renderer_;
     Background background_;
+    Canvas canvas_;
+    Ui ui_;
+    Layout layout_;
+    Page page_;
+    std::vector<std::uint32_t> pixels_;
+    TexturePtr page_texture_;
 };
 
 } // namespace mhf::launcher::ui

@@ -185,7 +185,7 @@ add_dependencies(mhf_launcher mhf_launcher_cli)
 # The native launcher being built (docs/superpowers/plans/2026-12-08-native-launcher.md): an SDL window drawn with the
 # overlay painter, in place of the web view. MHForever-native until it replaces MHForever.
 # The toolkit (drawing, layout, animation, widgets), shared with its tests.
-add_library(mhf_launcher_ui STATIC native/ui/anim.cpp native/ui/background.cpp native/ui/canvas.cpp native/ui/focus.cpp native/ui/icons.cpp native/ui/layout.cpp native/ui/path.cpp native/ui/ui.cpp native/ui/widgets.cpp)
+add_library(mhf_launcher_ui STATIC native/ui/anim.cpp native/ui/background.cpp native/ui/canvas.cpp native/ui/focus.cpp native/ui/gallery.cpp native/ui/icons.cpp native/ui/layout.cpp native/ui/path.cpp native/ui/ui.cpp native/ui/widgets.cpp)
 target_include_directories(mhf_launcher_ui PUBLIC native/ui)
 target_link_libraries(mhf_launcher_ui PUBLIC mhf_core_host PRIVATE mhf_stb_truetype)
 mhf_target_warnings(mhf_launcher_ui)
@@ -199,6 +199,24 @@ if(WIN32)
 endif()
 mhf_target_warnings(mhf_launcher_native)
 add_dependencies(mhf_launcher mhf_launcher_native)
+# Its fonts, next to it in fonts/ (as the games' are): Sora and Manrope, Liberation Sans and Noto Sans JP after them.
+add_custom_command(TARGET mhf_launcher_native POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:mhf_launcher_native>/fonts
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/sora/Sora-400.ttf ${PROJECT_SOURCE_DIR}/third_party/fonts/sora/Sora-600.ttf
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/sora/Sora-700.ttf ${PROJECT_SOURCE_DIR}/third_party/fonts/sora/Sora-800.ttf
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/sora/LICENSE-Sora
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/manrope/Manrope-400.ttf
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/manrope/Manrope-500.ttf
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/manrope/Manrope-600.ttf
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/manrope/Manrope-700.ttf
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/manrope/Manrope-800.ttf
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/manrope/LICENSE-Manrope
+            ${PROJECT_SOURCE_DIR}/third_party/fonts/liberation-sans/LiberationSans-Regular.ttf
+            $<TARGET_FILE_DIR:mhf_launcher_native>/fonts/
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MHF_NOTO_SANS_JP}
+            $<TARGET_FILE_DIR:mhf_launcher_native>/fonts/NotoSansJP-Regular.otf
+    VERBATIM)
 
 # Windows: the sensor service (sensors/mhf_sensors.cpp, perf/cpu_sensor.hpp), the CPU temperature through PawnIO. The
 # launcher runs it elevated to install it when the player turns the kernel driver metrics on.
