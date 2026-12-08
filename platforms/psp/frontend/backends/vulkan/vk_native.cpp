@@ -427,7 +427,7 @@ bool VkBackend::activate_native_scene() {
 void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) {
     if (!native_camera_window_ || now >= native_camera_window_->expires || now < present_retry_ ||
         !gpu_frame_slot_ready(true)) return;
-    const auto cpu_start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto cpu_start = std::chrono::steady_clock::now();
     if (native_frames_[0].cmd != VK_NULL_HANDLE) native_slot_ = native_next_slot();
     if (recording_on_native_worker_ && native_gpu_sample_seq_[native_slot_] != 0u) {
         // The slot's last frame has retired (gpu_frame_slot_ready), so its timestamps are there.
@@ -445,8 +445,13 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                 return ticks * native_gpu_ns_per_tick_ / 1000.0;
             };
             const auto seq = static_cast<unsigned long long>(native_gpu_sample_seq_[native_slot_]);
-            std::fprintf(stderr, "[vk][native-gpu] seq=%llu draw_us=%.2f placement_us=%.2f\n",
-                         seq, elapsed_us(kGpuFrameBegin, kGpuFrameEnd), elapsed_us(kGpuPlacementBegin, kGpuPlacementEnd));
+            const double draw_us = elapsed_us(kGpuFrameBegin, kGpuFrameEnd);
+            if (draw_us > 0.0 && draw_us < 100'000.0) {
+                native_gpu_busy_us_ = native_gpu_busy_us_ == 0.0 ? draw_us : native_gpu_busy_us_ * 0.9 + draw_us * 0.1;
+            }
+            if (frame_trace_)
+                std::fprintf(stderr, "[vk][native-gpu] seq=%llu draw_us=%.2f placement_us=%.2f\n",
+                             seq, draw_us, elapsed_us(kGpuPlacementBegin, kGpuPlacementEnd));
             if (native_pass_timing_) {
                 const auto post_end = elapsed_us(kGpuFrameBegin, kGpuPostEnd);
                 const auto scene_end = elapsed_us(kGpuFrameBegin, kGpuSceneEnd);
@@ -508,11 +513,14 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             const bool waits_for_refresh = mode != VK_PRESENT_MODE_MAILBOX_KHR && mode != VK_PRESENT_MODE_IMMEDIATE_KHR;
             const int limit = pacer_.fps_limit();
             std::fprintf(stderr, "[vk][rate] native %.1f fps, display %.1f Hz, present=%s vrr=%s limit=%s cap=%.1f "
-                                 "render=%.2f ms%s\n",
+                                 "render=%.2f ms gpu=%.2f ms cpu=%.2f ms (can reach %.0f fps)%s\n",
                          fps, hz, vk::present_mode_name(mode),
                          swapchain_.timing.vrr == 1 ? "yes" : swapchain_.timing.vrr == 0 ? "no" : "unknown",
                          limit == FramePacer::kAutoFps ? "auto" : limit == 0 ? "uncapped" : std::to_string(limit).c_str(),
                          pacer_.cap_fps(), std::chrono::duration<double, std::milli>(native_render_cost_).count(),
+                         native_gpu_busy_us_ / 1000.0, native_cpu_busy_us_ / 1000.0,
+                         std::max(native_gpu_busy_us_, native_cpu_busy_us_) > 0.0
+                             ? 1e6 / std::max(native_gpu_busy_us_, native_cpu_busy_us_) : 0.0,
                          pacer_.capped() && fps >= pacer_.cap_fps() * 0.95 ? " (at the cap)"
                          : waits_for_refresh && fps >= hz * 0.9          ? " (held at the refresh rate)"
                                                                           : "");
@@ -569,6 +577,11 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         if (recording_on_native_worker_ && native_gpu_queries_) native_gpu_sample_seq_[native_slot_] = submit_sequence_;
         const bool held = window.stationary || phase == window.last_phase;
         window.last_phase = phase;
+        if (const double record_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
+                                                                               cpu_start).count();
+            record_us > 0.0 && record_us < 100'000.0) {
+            native_cpu_busy_us_ = native_cpu_busy_us_ == 0.0 ? record_us : native_cpu_busy_us_ * 0.9 + record_us * 0.1;
+        }
         if (frame_trace_) {
             std::fprintf(stderr, "[vk][native-camera] seq=%llu scene=%llu source_flip=%llu phase=%.5f held=%d "
                                  "past_window=%d visual_sec=%.6f sample_age_us=%lld visual_delay_us=%lld "

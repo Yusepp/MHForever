@@ -130,7 +130,7 @@ bool VkBackend::init() {
         native_pass_timing_ = trace_enabled("passes");
         native_lighting_timing_ = trace_enabled("lighting");
         native_pass_timing_ |= native_lighting_timing_;
-        if (frame_trace_ || native_pass_timing_) {
+        { // a real frame's GPU time for the [vk][rate] line (two timestamps a frame), and the traces
             std::uint32_t count = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
             std::vector<VkQueueFamilyProperties> families(count);

@@ -774,6 +774,7 @@ private:
     std::uint64_t native_gpu_mask_{};
     double native_gpu_ns_per_tick_{};
     std::array<std::uint64_t, kFramesInFlight> native_gpu_sample_seq_{}; // per native slot: the frame its queries time
+    double native_gpu_busy_us_ = 0.0, native_cpu_busy_us_ = 0.0;          // smoothed, for the [vk][rate] line
     [[nodiscard]] std::uint32_t native_gpu_query_base() const noexcept {
         return static_cast<std::uint32_t>(native_slot_) * native_gpu_query_count();
     }
