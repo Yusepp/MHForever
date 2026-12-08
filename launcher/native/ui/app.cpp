@@ -234,12 +234,11 @@ void App::handle(const SDL_Event &e) {
         ui_.input_at(static_cast<double>(e.motion.timestamp - std::min(e.motion.timestamp, start_ns_)) * 1e-9);
         ui_.pointer_move(e.motion.x, e.motion.y, e.motion.which == SDL_TOUCH_MOUSEID);
         break;
-    case SDL_EVENT_MOUSE_WHEEL: {
-        // Chromium's step: 100 px a notch (SDL's y is positive away from the player: up).
-        const float notches = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
-        ui_.wheel(-notches * 100.0f);
+    case SDL_EVENT_MOUSE_WHEEL:
+        // Chromium's step: 100 px a notch (SDL's y is positive away from the player: up). A flipped wheel (natural
+        // scrolling) stays flipped, as in the browser and the game's menu.
+        ui_.wheel(-e.wheel.y * 100.0f);
         break;
-    }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         ui_.input_at(static_cast<double>(e.button.timestamp - std::min(e.button.timestamp, start_ns_)) * 1e-9);
         if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_down(e.button.x, e.button.y, e.button.which == SDL_TOUCH_MOUSEID);
