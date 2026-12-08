@@ -142,6 +142,13 @@ void Path::close() {
 
 Path Path::parse(std::string_view d) {
     Path path;
+    path.add(d);
+    return path;
+}
+
+void Path::add(std::string_view d) {
+    Path &path = *this;
+    const std::size_t first = subs_.size();
     Reader r(d);
     char cmd = 0;
     Point last_control;
@@ -153,35 +160,35 @@ Path Path::parse(std::string_view d) {
             break; // numbers without a command
         }
         const bool rel = std::islower(static_cast<unsigned char>(cmd)) != 0;
-        const Point at = path.current();
+        const Point at = subs_.size() > first ? path.current() : Point{};
         const auto pt = [&](float x, float y) { return rel ? Point{at.x + x, at.y + y} : Point{x, y}; };
         float a = 0, b = 0, c = 0, e = 0, f = 0, g = 0;
         bool large = false, sweep = false;
         switch (std::toupper(static_cast<unsigned char>(cmd))) {
         case 'M':
-            if (!r.number(a) || !r.number(b)) return path;
+            if (!r.number(a) || !r.number(b)) return;
             path.move_to(pt(a, b));
             cmd = rel ? 'l' : 'L'; // more pairs after M are lines
             break;
         case 'L':
-            if (!r.number(a) || !r.number(b)) return path;
+            if (!r.number(a) || !r.number(b)) return;
             path.line_to(pt(a, b));
             break;
         case 'H':
-            if (!r.number(a)) return path;
+            if (!r.number(a)) return;
             path.line_to({rel ? at.x + a : a, at.y});
             break;
         case 'V':
-            if (!r.number(a)) return path;
+            if (!r.number(a)) return;
             path.line_to({at.x, rel ? at.y + a : a});
             break;
         case 'C':
-            if (!r.number(a) || !r.number(b) || !r.number(c) || !r.number(e) || !r.number(f) || !r.number(g)) return path;
+            if (!r.number(a) || !r.number(b) || !r.number(c) || !r.number(e) || !r.number(f) || !r.number(g)) return;
             path.cubic_to(pt(a, b), pt(c, e), pt(f, g));
             last_control = pt(c, e);
             break;
         case 'S': {
-            if (!r.number(c) || !r.number(e) || !r.number(f) || !r.number(g)) return path;
+            if (!r.number(c) || !r.number(e) || !r.number(f) || !r.number(g)) return;
             const bool smooth = last_cmd == 'C' || last_cmd == 'S';
             const Point c1 = smooth ? Point{2 * at.x - last_control.x, 2 * at.y - last_control.y} : at;
             last_control = pt(c, e);
@@ -189,7 +196,7 @@ Path Path::parse(std::string_view d) {
             break;
         }
         case 'Q': {
-            if (!r.number(a) || !r.number(b) || !r.number(c) || !r.number(e)) return path;
+            if (!r.number(a) || !r.number(b) || !r.number(c) || !r.number(e)) return;
             const Point q = pt(a, b), p = pt(c, e);
             path.cubic_to({at.x + 2.0f / 3 * (q.x - at.x), at.y + 2.0f / 3 * (q.y - at.y)},
                           {p.x + 2.0f / 3 * (q.x - p.x), p.y + 2.0f / 3 * (q.y - p.y)}, p);
@@ -197,7 +204,7 @@ Path Path::parse(std::string_view d) {
             break;
         }
         case 'T': {
-            if (!r.number(a) || !r.number(b)) return path;
+            if (!r.number(a) || !r.number(b)) return;
             const bool smooth = last_cmd == 'Q' || last_cmd == 'T';
             const Point q = smooth ? Point{2 * at.x - last_control.x, 2 * at.y - last_control.y} : at, p = pt(a, b);
             path.cubic_to({at.x + 2.0f / 3 * (q.x - at.x), at.y + 2.0f / 3 * (q.y - at.y)},
@@ -207,18 +214,17 @@ Path Path::parse(std::string_view d) {
         }
         case 'A':
             if (!r.number(a) || !r.number(b) || !r.number(c) || !r.flag(large) || !r.flag(sweep) || !r.number(f) || !r.number(g))
-                return path;
+                return;
             path.arc_to(a, b, c, large, sweep, pt(f, g));
             break;
         case 'Z':
             path.close(); // a command after it starts a new subpath at this one's start (line_to)
             break;
         default:
-            return path;
+            return;
         }
         last_cmd = static_cast<char>(std::toupper(static_cast<unsigned char>(cmd)));
     }
-    return path;
 }
 
 void Path::add_rect(float x, float y, float w, float h, float rx) {

@@ -4,7 +4,9 @@
 #include "background.hpp"
 #include "canvas.hpp"
 #include "focus.hpp"
+#include "icons.hpp"
 #include "layout.hpp"
+#include "theme.hpp"
 #include "check.hpp"
 
 #include <algorithm>
@@ -444,6 +446,32 @@ void test_paths() {
     MHF_CHECK(channel(at(px, 40, 8, 18), 2) == 128u && channel(at(px, 40, 15, 25), 3) == 128u && at(px, 40, 16, 26) == 0u);
 }
 
+// Every icon draws inside its box; the play icon is filled, the others stroked.
+void test_icons() {
+    ui::Canvas canvas = make_canvas();
+    std::vector<std::uint32_t> px;
+    for (int i = 0; i <= static_cast<int>(ui::Icon::Folder); ++i) {
+        const auto icon = static_cast<ui::Icon>(i);
+        canvas.begin(px, 32, 32, 1.0f);
+        ui::draw_icon(canvas, icon, 4, 4, 24, ui::theme::kInk);
+        int inked = 0, outside = 0;
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                if (channel(at(px, 32, x, y), 3) == 0u) continue;
+                ++inked;
+                if (x < 4 || y < 4 || x >= 28 || y >= 28) ++outside;
+            }
+        }
+        MHF_CHECK(inked > 20 && outside == 0);
+    }
+    canvas.begin(px, 32, 32, 1.0f);
+    ui::draw_icon(canvas, ui::Icon::Play, 4, 4, 24, ui::theme::kInk);
+    MHF_CHECK(channel(at(px, 32, 14, 16), 3) == 255u); // inside the triangle
+    canvas.begin(px, 32, 32, 1.0f);
+    ui::draw_icon(canvas, ui::Icon::Library, 4, 4, 24, ui::theme::kInk);
+    MHF_CHECK(at(px, 32, 10, 10) == 0u); // a tile's middle stays empty
+}
+
 } // namespace
 
 int main() {
@@ -458,5 +486,6 @@ int main() {
     test_layout();
     test_focus();
     test_paths();
+    test_icons();
     return mhf::test::finish("launcher_ui");
 }

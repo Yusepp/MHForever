@@ -21,6 +21,8 @@ public:
 
     // The commands of an SVG `d` attribute; what it cannot read ends the path there.
     static Path parse(std::string_view d);
+    // Adds the subpaths of `d` (another <path> of the same SVG).
+    void add(std::string_view d);
     // <rect x y width height rx> and <circle cx cy r>, as SVG draws them (clockwise from the top left / the right).
     void add_rect(float x, float y, float w, float h, float rx = 0);
     void add_circle(float cx, float cy, float r);

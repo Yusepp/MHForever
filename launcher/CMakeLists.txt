@@ -185,7 +185,7 @@ add_dependencies(mhf_launcher mhf_launcher_cli)
 # The native launcher being built (docs/superpowers/plans/2026-12-08-native-launcher.md): an SDL window drawn with the
 # overlay painter, in place of the web view. MHForever-native until it replaces MHForever.
 # The toolkit (drawing, layout, animation, widgets), shared with its tests.
-add_library(mhf_launcher_ui STATIC native/ui/anim.cpp native/ui/background.cpp native/ui/canvas.cpp native/ui/focus.cpp native/ui/layout.cpp native/ui/path.cpp)
+add_library(mhf_launcher_ui STATIC native/ui/anim.cpp native/ui/background.cpp native/ui/canvas.cpp native/ui/focus.cpp native/ui/icons.cpp native/ui/layout.cpp native/ui/path.cpp)
 target_include_directories(mhf_launcher_ui PUBLIC native/ui)
 target_link_libraries(mhf_launcher_ui PUBLIC mhf_core_host PRIVATE mhf_stb_truetype)
 mhf_target_warnings(mhf_launcher_ui)
