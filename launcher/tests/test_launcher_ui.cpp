@@ -1,9 +1,11 @@
 // The native launcher's drawing, without a window: what it draws must match the web launcher's CSS.
 
+#include "anim.hpp"
 #include "background.hpp"
 #include "canvas.hpp"
 #include "check.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -149,6 +151,45 @@ void test_text() {
     MHF_CHECK(ui::upper("Room 3: ok") == "ROOM 3: OK");
 }
 
+
+// Motion: CSS curves end where they should and overshoot where --spring does; springs settle, keep their velocity
+// when retargeted, and reduce motion jumps.
+void test_anim() {
+    MHF_CHECK(ui::kEase(0.0f) == 0.0f && ui::kEase(1.0f) == 1.0f);
+    MHF_CHECK(std::fabs(ui::kLinear(0.3f) - 0.3f) < 1e-4f);
+    MHF_CHECK(std::fabs(ui::kEaseInOut(0.5f) - 0.5f) < 1e-3f);
+    MHF_CHECK(ui::kEase(0.5f) > 0.85f); // fast out, long settle
+    float peak = 0.0f;
+    for (int i = 0; i <= 100; ++i) peak = std::max(peak, ui::kSpringCurve(static_cast<float>(i) / 100.0f));
+    MHF_CHECK(peak > 1.05f && peak < 1.15f);
+
+    ui::Tween fade(0.0f, 0.2, ui::kLinear);
+    fade.set(1.0f, 10.0);
+    MHF_CHECK(std::fabs(fade.value(10.1) - 0.5f) < 1e-3f && fade.moving(10.1) && !fade.moving(10.3) && fade.value(10.3) == 1.0f);
+    fade.set(0.0f, 10.1); // from where it is
+    MHF_CHECK(std::fabs(fade.value(10.1) - 0.5f) < 1e-3f && std::fabs(fade.value(10.2) - 0.25f) < 1e-3f);
+
+    // App.tsx's badge: stiffness 260, damping 15 overshoots, then rests on the target.
+    ui::Spring badge(0.4f, 260, 15);
+    badge.set(1.0f, 0.0);
+    float top = 0.0f;
+    for (int i = 0; i < 200; ++i) top = std::max(top, badge.value(i / 100.0));
+    MHF_CHECK(top > 1.05f && badge.moving(0.1) && !badge.moving(5.0) && badge.value(5.0) == 1.0f);
+    // The rail's pill (420, 32) retargeted mid-way keeps moving the way it was going.
+    ui::Spring pill(0.0f, 420, 32);
+    pill.set(100.0f, 0.0);
+    const float v = pill.velocity(0.05), x = pill.value(0.05);
+    pill.set(0.0f, 0.05);
+    MHF_CHECK(std::fabs(pill.value(0.05) - x) < 1e-3f && std::fabs(pill.velocity(0.05) - v) < 1.0f && v > 0.0f);
+    MHF_CHECK(pill.value(0.06) > x); // still going up for a moment
+
+    ui::set_reduced_motion(true);
+    ui::Spring jump(0.0f, 300, 34);
+    jump.set(5.0f, 0.0);
+    MHF_CHECK(jump.value(0.0) == 5.0f && !jump.moving(0.0));
+    ui::set_reduced_motion(false);
+}
+
 } // namespace
 
 int main() {
@@ -159,5 +200,6 @@ int main() {
     test_shadows();
     test_clips();
     test_text();
+    test_anim();
     return mhf::test::finish("launcher_ui");
 }
