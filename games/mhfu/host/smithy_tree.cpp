@@ -785,8 +785,6 @@ bool SmithyTree::show_list_row(psprecomp::GuestMemory &memory, const Pick &p) {
     return true;
 }
 
-// Moves the game's list to the weapon: on the forge list the weapon itself, on the improve list the weapon to upgrade.
-// Circle: the tree's own question, for the weapon at the cursor (forge it, or upgrade into it).
 const std::string &SmithyTree::wish_name(const psprecomp::GuestMemory &memory, const Wish &wish) {
     if (wish.type >= kArmorParts) return weapon_name(memory, node(SmithyCatalog::node_index(wish.type, wish.id)));
     if (armor_names_.empty()) read_armor_names(memory);
@@ -810,10 +808,7 @@ void SmithyTree::watch_wishes(const psprecomp::GuestMemory &memory, WishWatch wh
     if (!progress) return;
     const std::vector<Wish> &wishes = wishlist_.wishes();
     std::vector<bool> ready(wishes.size());
-    for (std::size_t i = 0; i < wishes.size(); ++i) {
-        const Materials *cost = wish_cost(*catalog_, wishes[i], wishes, *progress);
-        ready[i] = cost && SmithyCatalog::materials_in_hand(*cost, *progress);
-    }
+    for (std::size_t i = 0; i < wishes.size(); ++i) ready[i] = wish_ready(*catalog_, wishes[i], wishes, *progress);
     // Back in town after a quest: every wish that can be made. Otherwise those that just came together (the first
     // check, or one after the list changed, only notes what is ready already).
     const bool returned = where == WishWatch::kTown && quested_;
@@ -863,8 +858,7 @@ WishView SmithyTree::wishlist_view(const psprecomp::GuestMemory &memory) {
             e.rarity = node(SmithyCatalog::node_index(w.type, w.id)).rarity;
         }
         e.name = wish_name(memory, w);
-        const Materials *cost = wish_cost(*catalog_, w, wishes, *progress);
-        e.ready = cost && SmithyCatalog::materials_in_hand(*cost, *progress);
+        e.ready = wish_ready(*catalog_, w, wishes, *progress);
         view.entries.push_back(std::move(e));
     }
     view.needs = wish_needs(*catalog_, wishes, *progress);
@@ -916,6 +910,8 @@ void SmithyTree::wish_many(std::uint64_t now_us) {
     toast(std::string(armor_ ? "Set" : "Line") + " on the wishlist (" + std::to_string(wishes.size()) + ")", now_us);
 }
 
+// Moves the game's list to the weapon: on the forge list the weapon itself, on the improve list the weapon to upgrade.
+// Circle: the tree's own question, for the weapon at the cursor (forge it, or upgrade into it).
 void SmithyTree::jump(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
     const auto p = pick();
     if (!p) return;
@@ -1009,7 +1005,9 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
     if (after && after->owned && !had) {
         wishlist_.remove({after->type, after->id});
         toast((upgraded ? "Upgraded to " : "Forged ") + pick_name(), now_us);
-    } else toast("The smithy couldn't make it", now_us);
+    } else {
+        toast("The smithy couldn't make it", now_us);
+    }
 }
 
 // Discovered equipment only, on a forge list, and the G rank ones from G rank on.

@@ -92,6 +92,12 @@ const Materials *wish_cost(const SmithyCatalog &catalog, const Wish &wish, std::
     return n.forge.exists ? &n.forge.materials : nullptr;
 }
 
+bool wish_ready(const SmithyCatalog &catalog, const Wish &wish, std::span<const Wish> wishes,
+                const HunterProgress &progress) noexcept {
+    const Materials *cost = wish_cost(catalog, wish, wishes, progress);
+    return cost && SmithyCatalog::materials_in_hand(*cost, progress);
+}
+
 std::vector<WishNeed> wish_needs(const SmithyCatalog &catalog, std::span<const Wish> wishes,
                                  const HunterProgress &progress) {
     std::vector<WishNeed> needs;

@@ -67,6 +67,11 @@ void test_costs_and_needs() {
     MHF_CHECK(needs[0].item == kOre && needs[0].need == 3u && needs[0].have == 5u);
     MHF_CHECK(needs[1].item == kBone && needs[1].need == 5u && needs[1].have == 1u);
     MHF_CHECK(needs[2].item == kScale && needs[2].need == 1u && needs[2].have == 0u);
+
+    // Ready: every material in hand for the cost that applies (2 ore yes; 1 scale no; 2 bone with 1 no).
+    MHF_CHECK(mhf::mhfu::wish_ready(catalog, w0, all, none));
+    MHF_CHECK(!mhf::mhfu::wish_ready(catalog, w1, just1, none));
+    MHF_CHECK(!mhf::mhfu::wish_ready(catalog, legs, all, none));
 }
 
 // The line stops at the first weapon the hunter owns.

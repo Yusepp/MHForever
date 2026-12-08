@@ -45,6 +45,10 @@ private:
 [[nodiscard]] const Materials *wish_cost(const SmithyCatalog &catalog, const Wish &wish, std::span<const Wish> wishes,
                                          const HunterProgress &progress) noexcept;
 
+// Whether the hunter holds everything `wish` takes now.
+[[nodiscard]] bool wish_ready(const SmithyCatalog &catalog, const Wish &wish, std::span<const Wish> wishes,
+                              const HunterProgress &progress) noexcept;
+
 // Everything the wishes take, per item in the order the wishes first need it, and how many the hunter holds.
 struct WishNeed {
     std::uint16_t item{0};
