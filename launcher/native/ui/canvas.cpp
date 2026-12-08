@@ -56,6 +56,8 @@ inline float rrect_distance(float px, float py, float cx, float cy, float hw, fl
     return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rad;
 }
 
+constexpr float kNoBound = 1e30f;
+
 inline float coverage_of(float distance) { return std::clamp(0.5f - distance, 0.0f, 1.0f); }
 
 // CSS scales every radius down by one factor when adjacent radii add up to more than a side.
@@ -77,8 +79,9 @@ struct Shape {
     Radii r;
     float corner; // the largest radius: outside the corner squares, coverage needs no distance
 
+    // `box` in device pixels; `radii` in CSS px, times `scale`.
     Shape(Rect box, Radii radii, float scale) {
-        const float x = box.x * scale, y = box.y * scale, w = std::max(0.0f, box.w * scale), h = std::max(0.0f, box.h * scale);
+        const float x = box.x, y = box.y, w = std::max(0.0f, box.w), h = std::max(0.0f, box.h);
         r = fitted({radii.tl * scale, radii.tr * scale, radii.br * scale, radii.bl * scale}, w, h);
         cx = x + w * 0.5f;
         cy = y + h * 0.5f;
@@ -97,12 +100,13 @@ struct Shape {
 // The colour of a paint over a box, sampled at device pixel centres.
 class Sampler {
 public:
-    Sampler(const Paint &paint, Rect box, float scale, float opacity) : kind_(paint.kind) {
+    // `box` in device pixels.
+    Sampler(const Paint &paint, Rect box, float opacity) : kind_(paint.kind) {
         if (kind_ == Paint::Kind::Solid) {
             solid_ = premul(paint.color, opacity);
             return;
         }
-        const float x = box.x * scale, y = box.y * scale, w = box.w * scale, h = box.h * scale;
+        const float x = box.x, y = box.y, w = box.w, h = box.h;
         if (kind_ == Paint::Kind::Linear) {
             // CSS: the gradient line passes through the centre at the angle; its length makes the corners 0 and 1.
             const float a = paint.angle_deg * 3.14159265358979f / 180.0f;
@@ -364,12 +368,12 @@ const Canvas::Glyph &Canvas::glyph(const Source &src, float pixel_size, int subp
 float Canvas::text(float x, float baseline, std::string_view str, const Font &font, Rgba color, float opacity) {
     const Face &main = face(font);
     if (!main.info || px_ == nullptr) return 0.0f;
-    const Premul c = premul(color, opacity);
-    const float pixel_size = font.size * scale_;
-    const int base_y = static_cast<int>(std::lround(baseline * scale_));
+    const Premul c = premul(color, opacity * xf_.alpha);
+    const float pixel_size = font.size * xf_.k;
+    const int base_y = static_cast<int>(std::lround(baseline * xf_.k + xf_.ty));
     const Bounds clip = clips_.back().bounds;
     const bool rounded = clips_.back().rounded > 0;
-    float pen = x * scale_;
+    float pen = x * xf_.k + xf_.tx;
     const float start = pen;
     const Face *prev_face = nullptr;
     int prev = 0;
@@ -395,11 +399,11 @@ float Canvas::text(float x, float baseline, std::string_view str, const Font &fo
         }
         int advance = 0, lsb = 0;
         stbtt_GetGlyphHMetrics(src.face->info.get(), src.index, &advance, &lsb);
-        pen += static_cast<float>(advance) * k + font.tracking * scale_;
+        pen += static_cast<float>(advance) * k + font.tracking * xf_.k;
         prev_face = src.face;
         prev = src.index;
     }
-    return (pen - start) / scale_;
+    return (pen - start) / xf_.k;
 }
 
 std::string Canvas::fit(std::string_view text, const Font &font, float max_width) const {
@@ -465,6 +469,23 @@ void Canvas::begin(std::vector<std::uint32_t> &pixels, int width, int height, fl
     px_ = &pixels;
     clips_.assign(1, Clip{{0, 0, width, height}, 0});
     rounded_.clear();
+    xf_ = {scale, 0, 0, 1};
+    transforms_.clear();
+}
+
+void Canvas::push_transform(float dx, float dy, float scale, float pivot_x, float pivot_y, float opacity) {
+    transforms_.push_back(xf_);
+    // p -> pivot + (p - pivot) * scale + d, then the transform before.
+    xf_.tx += xf_.k * (pivot_x * (1.0f - scale) + dx);
+    xf_.ty += xf_.k * (pivot_y * (1.0f - scale) + dy);
+    xf_.k *= scale;
+    xf_.alpha *= opacity;
+}
+
+void Canvas::pop_transform() {
+    if (transforms_.empty()) return;
+    xf_ = transforms_.back();
+    transforms_.pop_back();
 }
 
 Canvas::Bounds Canvas::bounds_of(Rect d) const {
@@ -474,12 +495,12 @@ Canvas::Bounds Canvas::bounds_of(Rect d) const {
 }
 
 void Canvas::push_clip(Rect area, Radii radii) {
-    const Rect d{area.x * scale_, area.y * scale_, area.w * scale_, area.h * scale_};
+    const Rect d = xf_.map(area);
     Clip next{bounds_of(d), clips_.back().rounded};
     next.bounds.x1 = std::max(next.bounds.x0, next.bounds.x1);
     next.bounds.y1 = std::max(next.bounds.y0, next.bounds.y1);
     if (radii.tl > 0 || radii.tr > 0 || radii.br > 0 || radii.bl > 0) {
-        const Shape s(area, radii, scale_);
+        const Shape s(d, radii, xf_.k);
         rounded_.resize(static_cast<std::size_t>(next.rounded));
         rounded_.push_back({s.cx, s.cy, s.hw, s.hh, s.r});
         ++next.rounded;
@@ -503,9 +524,10 @@ float Canvas::clip_coverage(float fx, float fy) const {
 
 void Canvas::fill(Rect box, Radii radii, const Paint &paint, float opacity) {
     if (px_ == nullptr || box.w <= 0 || box.h <= 0) return;
-    const Shape shape(box, radii, scale_);
-    const Sampler sample(paint, box, scale_, opacity);
-    const Bounds b = bounds_of({box.x * scale_, box.y * scale_, box.w * scale_, box.h * scale_});
+    const Rect d = xf_.map(box);
+    const Shape shape(d, radii, xf_.k);
+    const Sampler sample(paint, d, opacity * xf_.alpha);
+    const Bounds b = bounds_of(d);
     const bool rounded = clips_.back().rounded > 0;
     for (int y = b.y0; y < b.y1; ++y) {
         std::uint32_t *row = px_->data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width_);
@@ -522,11 +544,12 @@ void Canvas::fill(Rect box, Radii radii, const Paint &paint, float opacity) {
 
 void Canvas::stroke(Rect box, Radii radii, float width, const Paint &paint, float opacity) {
     if (px_ == nullptr || box.w <= 0 || box.h <= 0 || width <= 0) return;
-    const Shape outer(box, radii, scale_);
-    const Shape inner(box.inset(width), radii.grown(-width), scale_);
+    const Rect d = xf_.map(box);
+    const Shape outer(d, radii, xf_.k);
+    const Shape inner(xf_.map(box.inset(width)), radii.grown(-width), xf_.k);
     const bool hollow = box.w > 2 * width && box.h > 2 * width;
-    const Sampler sample(paint, box, scale_, opacity);
-    const Bounds b = bounds_of({box.x * scale_, box.y * scale_, box.w * scale_, box.h * scale_});
+    const Sampler sample(paint, d, opacity * xf_.alpha);
+    const Bounds b = bounds_of(d);
     const bool rounded = clips_.back().rounded > 0;
     // Rows and columns well inside the inner box hold nothing of the border: skip across them.
     const float pad = std::max({inner.r.tl, inner.r.tr, inner.r.br, inner.r.bl}) + 1.0f;
@@ -554,16 +577,17 @@ void Canvas::shadow(Rect box, Radii radii, const Shadow &s, float opacity) {
     if (px_ == nullptr || box.w <= 0 || box.h <= 0) return;
     const Rect cast{box.x + s.dx - s.spread, box.y + s.dy - s.spread, box.w + 2 * s.spread, box.h + 2 * s.spread};
     if (cast.w <= 0 || cast.h <= 0) return;
-    const Shape shape(cast, radii.grown(s.spread), scale_);
-    const Shape self(box, radii, scale_);
-    const Premul c = premul(s.color, opacity);
+    const Rect dc = xf_.map(cast);
+    const Shape shape(dc, radii.grown(s.spread), xf_.k);
+    const Shape self(xf_.map(box), radii, xf_.k);
+    const Premul c = premul(s.color, opacity * xf_.alpha);
     const bool rounded = clips_.back().rounded > 0;
     // CSS: a blur radius B is a Gaussian of standard deviation B / 2.
-    const float sigma = s.blur * 0.5f * scale_;
+    const float sigma = s.blur * 0.5f * xf_.k;
     const int pad = sigma > 0 ? static_cast<int>(std::ceil(sigma * 3.0f)) : 0;
-    const int mx0 = static_cast<int>(std::floor(cast.x * scale_)) - pad, my0 = static_cast<int>(std::floor(cast.y * scale_)) - pad;
-    const int mw = static_cast<int>(std::ceil(cast.right() * scale_)) + pad - mx0;
-    const int mh = static_cast<int>(std::ceil(cast.bottom() * scale_)) + pad - my0;
+    const int mx0 = static_cast<int>(std::floor(dc.x)) - pad, my0 = static_cast<int>(std::floor(dc.y)) - pad;
+    const int mw = static_cast<int>(std::ceil(dc.right())) + pad - mx0;
+    const int mh = static_cast<int>(std::ceil(dc.bottom())) + pad - my0;
     std::vector<float> mask(static_cast<std::size_t>(mw) * static_cast<std::size_t>(mh));
     for (int y = 0; y < mh; ++y) {
         for (int x = 0; x < mw; ++x) {
@@ -596,10 +620,11 @@ void Canvas::shadow(Rect box, Radii radii, const Shadow &s, float opacity) {
 
 void Canvas::inset_shadow(Rect box, Radii radii, const Shadow &s, float opacity) {
     if (px_ == nullptr || box.w <= 0 || box.h <= 0) return;
-    const Shape outer(box, radii, scale_);
-    const Shape hole(box.moved(s.dx, s.dy).inset(s.spread), radii.grown(-s.spread), scale_);
-    const Premul c = premul(s.color, opacity);
-    const Bounds b = bounds_of({box.x * scale_, box.y * scale_, box.w * scale_, box.h * scale_});
+    const Rect d = xf_.map(box);
+    const Shape outer(d, radii, xf_.k);
+    const Shape hole(xf_.map(box.moved(s.dx, s.dy).inset(s.spread)), radii.grown(-s.spread), xf_.k);
+    const Premul c = premul(s.color, opacity * xf_.alpha);
+    const Bounds b = bounds_of(d);
     const bool rounded = clips_.back().rounded > 0;
     for (int y = b.y0; y < b.y1; ++y) {
         std::uint32_t *row = px_->data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width_);
@@ -615,9 +640,141 @@ void Canvas::inset_shadow(Rect box, Radii radii, const Shadow &s, float opacity)
     }
 }
 
+// Signed-area accumulation (as font-rs and stb_truetype do): each edge adds the area it covers to the cells it
+// crosses; a running sum along each row is then the winding coverage of each pixel.
+void Canvas::fill_path(const Path &path, float x, float y, float scale, Rgba color, float opacity) {
+    if (px_ == nullptr || path.empty()) return;
+    const float k = scale * xf_.k, ox = x * xf_.k + xf_.tx, oy = y * xf_.k + xf_.ty;
+    float x0 = kNoBound, y0 = kNoBound, x1 = -kNoBound, y1 = -kNoBound;
+    for (const auto &sub : path.subpaths()) {
+        for (const Point &p : sub.points) {
+            x0 = std::min(x0, p.x * k + ox), x1 = std::max(x1, p.x * k + ox);
+            y0 = std::min(y0, p.y * k + oy), y1 = std::max(y1, p.y * k + oy);
+        }
+    }
+    const Bounds b = bounds_of({x0, y0, x1 - x0, y1 - y0});
+    if (b.empty()) return;
+    const int bw = b.x1 - b.x0, bh = b.y1 - b.y0, stride = bw + 2;
+    cover_.assign(static_cast<std::size_t>(stride) * static_cast<std::size_t>(bh), 0.0f);
+    const auto edge = [&](Point a, Point c) {
+        // Into the buffer's coordinates; x clamped to it (the area left of it still counts in column 0).
+        a = {std::clamp(a.x * k + ox - static_cast<float>(b.x0), 0.0f, static_cast<float>(bw)), a.y * k + oy - static_cast<float>(b.y0)};
+        c = {std::clamp(c.x * k + ox - static_cast<float>(b.x0), 0.0f, static_cast<float>(bw)), c.y * k + oy - static_cast<float>(b.y0)};
+        if (a.y == c.y) return;
+        float dir = 1.0f;
+        if (a.y > c.y) {
+            std::swap(a, c);
+            dir = -1.0f;
+        }
+        const float dxdy = (c.x - a.x) / (c.y - a.y);
+        float px = a.x;
+        int row = static_cast<int>(std::floor(a.y));
+        if (a.y < 0) {
+            px -= a.y * dxdy;
+            row = 0;
+        }
+        const int end = std::min(bh, static_cast<int>(std::ceil(c.y)));
+        for (; row < end; ++row) {
+            float *line = cover_.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(stride);
+            const float dy = std::min(static_cast<float>(row + 1), c.y) - std::max(static_cast<float>(row), a.y);
+            const float next = px + dxdy * dy, d = dy * dir;
+            const float lo = std::min(px, next), hi = std::max(px, next);
+            const float lo_floor = std::floor(lo);
+            const int i0 = static_cast<int>(lo_floor), i1 = static_cast<int>(std::ceil(hi));
+            if (i1 <= i0 + 1) {
+                const float mid = 0.5f * (px + next) - lo_floor;
+                line[i0] += d - d * mid;
+                line[i0 + 1] += d * mid;
+            } else {
+                const float s = 1.0f / (hi - lo);
+                const float f0 = lo - lo_floor;
+                const float a0 = 0.5f * s * (1.0f - f0) * (1.0f - f0);
+                const float f1 = hi - static_cast<float>(i1) + 1.0f;
+                const float am = 0.5f * s * f1 * f1;
+                line[i0] += d * a0;
+                if (i1 == i0 + 2) {
+                    line[i0 + 1] += d * (1.0f - a0 - am);
+                } else {
+                    const float a1 = s * (1.5f - f0);
+                    line[i0 + 1] += d * (a1 - a0);
+                    for (int i = i0 + 2; i < i1 - 1; ++i) line[i] += d * s;
+                    const float a2 = a1 + static_cast<float>(i1 - i0 - 3) * s;
+                    line[i1 - 1] += d * (1.0f - a2 - am);
+                }
+                line[i1] += d * am;
+            }
+            px = next;
+        }
+    };
+    for (const auto &sub : path.subpaths()) {
+        const auto &pts = sub.points;
+        for (std::size_t i = 1; i < pts.size(); ++i) edge(pts[i - 1], pts[i]);
+        if (pts.size() > 2) edge(pts.back(), pts.front()); // a fill closes every subpath
+    }
+    const Premul c = premul(color, opacity * xf_.alpha);
+    const bool rounded = clips_.back().rounded > 0;
+    for (int row = 0; row < bh; ++row) {
+        const float *line = cover_.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(stride);
+        std::uint32_t *dst = px_->data() + static_cast<std::size_t>(b.y0 + row) * static_cast<std::size_t>(width_);
+        float sum = 0.0f;
+        for (int col = 0; col < bw; ++col) {
+            sum += line[col];
+            float cov = std::min(std::fabs(sum), 1.0f);
+            if (cov <= 0.002f) continue;
+            if (rounded) cov *= clip_coverage(static_cast<float>(b.x0 + col) + 0.5f, static_cast<float>(b.y0 + row) + 0.5f);
+            blend(dst[b.x0 + col], c, cov);
+        }
+    }
+}
+
+// Coverage from the distance to the nearest segment: round caps and joins come free.
+void Canvas::stroke_path(const Path &path, float x, float y, float scale, float width, Rgba color, float opacity) {
+    if (px_ == nullptr || path.empty() || width <= 0) return;
+    const float k = scale * xf_.k, ox = x * xf_.k + xf_.tx, oy = y * xf_.k + xf_.ty;
+    const float half = width * k * 0.5f;
+    struct Segment {
+        Point a, b;
+    };
+    std::vector<Segment> segs;
+    float x0 = kNoBound, y0 = kNoBound, x1 = -kNoBound, y1 = -kNoBound;
+    for (const auto &sub : path.subpaths()) {
+        const auto &pts = sub.points;
+        const auto dev = [&](Point p) { return Point{p.x * k + ox, p.y * k + oy}; };
+        for (std::size_t i = 1; i < pts.size(); ++i) segs.push_back({dev(pts[i - 1]), dev(pts[i])});
+        if (sub.closed && pts.size() > 1) segs.push_back({dev(pts.back()), dev(pts.front())});
+        for (const Point &p : pts) {
+            const Point d = dev(p);
+            x0 = std::min(x0, d.x), x1 = std::max(x1, d.x), y0 = std::min(y0, d.y), y1 = std::max(y1, d.y);
+        }
+    }
+    const Bounds b = bounds_of({x0 - half - 1, y0 - half - 1, x1 - x0 + 2 * half + 2, y1 - y0 + 2 * half + 2});
+    const Premul c = premul(color, opacity * xf_.alpha);
+    const bool rounded = clips_.back().rounded > 0;
+    for (int py = b.y0; py < b.y1; ++py) {
+        std::uint32_t *row = px_->data() + static_cast<std::size_t>(py) * static_cast<std::size_t>(width_);
+        const float fy = static_cast<float>(py) + 0.5f;
+        for (int px = b.x0; px < b.x1; ++px) {
+            const float fx = static_cast<float>(px) + 0.5f;
+            float best = kNoBound;
+            for (const Segment &s : segs) {
+                const float vx = s.b.x - s.a.x, vy = s.b.y - s.a.y, wx = fx - s.a.x, wy = fy - s.a.y;
+                const float len = vx * vx + vy * vy;
+                const float t = len > 0 ? std::clamp((wx * vx + wy * vy) / len, 0.0f, 1.0f) : 0.0f;
+                const float dx = wx - t * vx, dy = wy - t * vy;
+                best = std::min(best, dx * dx + dy * dy);
+            }
+            float cov = std::clamp(half + 0.5f - std::sqrt(best), 0.0f, 1.0f);
+            if (cov <= 0.0f) continue;
+            if (rounded) cov *= clip_coverage(fx, fy);
+            blend(row[px], c, cov);
+        }
+    }
+}
+
 void Canvas::image(Rect dest, const std::uint32_t *source, int sw, int sh, float opacity) {
     if (px_ == nullptr || source == nullptr || sw <= 0 || sh <= 0 || dest.w <= 0 || dest.h <= 0) return;
-    const Rect d{dest.x * scale_, dest.y * scale_, dest.w * scale_, dest.h * scale_};
+    const Rect d = xf_.map(dest);
+    opacity *= xf_.alpha;
     const Bounds b = bounds_of(d);
     const bool rounded = clips_.back().rounded > 0;
     const float sx = static_cast<float>(sw) / d.w, sy = static_cast<float>(sh) / d.h;

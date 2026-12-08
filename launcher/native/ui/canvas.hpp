@@ -10,6 +10,8 @@
 // ponytail: separate from core/overlay's Painter, which keeps the game overlays' simpler model (one regular and one
 // bold face, vertical clips); the two share stb_truetype and nothing else.
 
+#include "path.hpp"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -74,6 +76,12 @@ struct Paint {
     static Paint radial(float cx, float cy, float rx, float ry, std::initializer_list<Stop> stops);
 };
 
+// Where CSS pixels land: device = css * k + (tx, ty), and how opaque drawing is (the group opacities multiplied).
+struct Transform {
+    float k = 1, tx = 0, ty = 0, alpha = 1;
+    [[nodiscard]] constexpr Rect map(Rect r) const { return {r.x * k + tx, r.y * k + ty, r.w * k, r.h * k}; }
+};
+
 // box-shadow: offset, blur radius, spread, colour.
 struct Shadow {
     float dx = 0, dy = 0, blur = 0, spread = 0;
@@ -116,6 +124,12 @@ public:
     [[nodiscard]] int width() const { return width_; }
     [[nodiscard]] int height() const { return height_; }
 
+    // CSS transform: translate(dx, dy) scale(scale) about (pivot_x, pivot_y), and opacity, until pop_transform().
+    // Opacity multiplies each thing drawn (not the group as one layer: overlaps inside show through).
+    void push_transform(float dx, float dy, float scale = 1.0f, float pivot_x = 0.0f, float pivot_y = 0.0f, float opacity = 1.0f);
+    void pop_transform();
+    [[nodiscard]] const Transform &transform() const { return xf_; }
+
     // Draws only inside `area` (rounded by `radii`), within the clips already pushed, until pop_clip(). A square clip
     // takes whole device pixels (overflow: hidden on boxes laid out on whole CSS pixels).
     void push_clip(Rect area, Radii radii = {});
@@ -130,6 +144,11 @@ public:
     void inset_shadow(Rect box, Radii radii, const Shadow &s, float opacity = 1.0f);
     // A premultiplied RGBA image of `source_w` x `source_h` pixels, scaled into `dest`.
     void image(Rect dest, const std::uint32_t *source, int source_w, int source_h, float opacity = 1.0f);
+
+    // An SVG path in its own units placed at (x, y) CSS px, `scale` CSS px per unit: filled (nonzero), or stroked
+    // `width` units wide with round caps and joins (the icons' stroke-linecap and stroke-linejoin).
+    void fill_path(const Path &path, float x, float y, float scale, Rgba color, float opacity = 1.0f);
+    void stroke_path(const Path &path, float x, float y, float scale, float width, Rgba color, float opacity = 1.0f);
 
     [[nodiscard]] LineMetrics metrics(const Font &font) const;
     // Width in CSS px, letter spacing and kerning included.
@@ -184,12 +203,15 @@ private:
     std::vector<std::uint32_t> *px_ = nullptr;
     int width_ = 0, height_ = 0;
     float scale_ = 1.0f;
+    Transform xf_;
+    std::vector<Transform> transforms_;
     struct Clip {
         Bounds bounds;
         int rounded; // entries of rounded_ in force
     };
     std::vector<Clip> clips_;
     std::vector<ClipShape> rounded_;
+    std::vector<float> cover_; // fill_path's accumulation buffer, kept between calls
 };
 
 constexpr Radii Radii::grown(float d) const {

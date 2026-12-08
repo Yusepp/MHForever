@@ -391,6 +391,59 @@ void test_focus() {
     MHF_CHECK(a.update(true, 0, false) && !a.update(true, 1000, false));
 }
 
+
+bool point_is(const ui::Point &p, float x, float y) { return std::fabs(p.x - x) < 0.01f && std::fabs(p.y - y) < 0.01f; }
+
+// SVG paths as icons.tsx writes them, filled and stroked; CSS transforms move and scale what is drawn.
+void test_paths() {
+    const auto home = ui::Path::parse("M3 11 12 4l9 7");
+    MHF_CHECK(home.subpaths().size() == 1 && home.subpaths()[0].points.size() == 3);
+    MHF_CHECK(point_is(home.subpaths()[0].points[2], 21, 11));
+    const auto box = ui::Path::parse("M5 10v10h14V10");
+    MHF_CHECK(box.subpaths().size() == 1 && point_is(box.subpaths()[0].points[3], 19, 10));
+    const auto arc = ui::Path::parse("M16 4.5a3.5 3.5 0 0 1 0 7");
+    const auto &ap = arc.subpaths()[0].points;
+    MHF_CHECK(point_is(ap.back(), 16, 11.5f));
+    float rightmost = 0;
+    for (const auto &p : ap) rightmost = std::max(rightmost, p.x);
+    MHF_CHECK(std::fabs(rightmost - 19.5f) < 0.05f); // a half circle bulging right (sweep 1)
+    MHF_CHECK(point_is(ui::Path::parse("M0 0a1 1 0 010 2").subpaths()[0].points.back(), 0, 2)); // run-together flags
+    const auto two = ui::Path::parse("M6 6l12 12M18 6 6 18");
+    MHF_CHECK(two.subpaths().size() == 2 && point_is(two.subpaths()[1].points[1], 6, 18));
+    const auto closed = ui::Path::parse("M12 3 2 20h20L12 3Z M12 10v4");
+    MHF_CHECK(closed.subpaths().size() == 2 && closed.subpaths()[0].closed && point_is(closed.subpaths()[1].points[0], 12, 10));
+    ui::Path circle;
+    circle.add_circle(10, 10, 5);
+    for (const auto &p : circle.subpaths()[0].points) MHF_CHECK(std::fabs(std::hypot(p.x - 10, p.y - 10) - 5) < 0.01f);
+
+    ui::Canvas canvas = make_canvas();
+    std::vector<std::uint32_t> px;
+    canvas.begin(px, 40, 40, 1.0f);
+    canvas.fill_path(ui::Path::parse("M10 10h10v10h-10Z"), 0, 0, 1, ui::hex(0xffffff));
+    MHF_CHECK(channel(at(px, 40, 10, 10), 3) == 255u && channel(at(px, 40, 19, 19), 3) == 255u);
+    MHF_CHECK(at(px, 40, 9, 15) == 0u && at(px, 40, 20, 15) == 0u);
+    canvas.begin(px, 40, 40, 1.0f);
+    canvas.fill_path(ui::Path::parse("M0 0L20 0L0 20Z"), 0, 0, 1, ui::hex(0xffffff));
+    MHF_CHECK(channel(at(px, 40, 2, 2), 3) == 255u && at(px, 40, 15, 15) == 0u);
+    const unsigned diagonal = channel(at(px, 40, 10, 9), 3); // the edge runs through this pixel's corner
+    MHF_CHECK(diagonal > 100u && diagonal < 155u);
+    canvas.begin(px, 40, 40, 1.0f);
+    canvas.stroke_path(ui::Path::parse("M10 20h20"), 0, 0, 1, 4, ui::hex(0xffffff));
+    MHF_CHECK(channel(at(px, 40, 20, 19), 3) == 255u && channel(at(px, 40, 20, 21), 3) == 255u && at(px, 40, 20, 23) == 0u);
+    MHF_CHECK(channel(at(px, 40, 8, 19), 3) > 200u && at(px, 40, 7, 19) == 0u); // the round cap: 2 units past the end
+
+    // translate(10px) then scale(2) about a box's centre.
+    canvas.begin(px, 40, 40, 1.0f);
+    canvas.push_transform(10, 0);
+    canvas.fill({0, 0, 4, 4}, 0, ui::hex(0xff0000));
+    canvas.push_transform(0, 0, 2, 2, 22, 0.5f);
+    canvas.fill({0, 20, 4, 4}, 0, ui::hex(0x0000ff));
+    canvas.pop_transform();
+    canvas.pop_transform();
+    MHF_CHECK(at(px, 40, 10, 0) == 0xFF0000FFu && at(px, 40, 0, 0) == 0u);
+    MHF_CHECK(channel(at(px, 40, 8, 18), 2) == 128u && channel(at(px, 40, 15, 25), 3) == 128u && at(px, 40, 16, 26) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -404,5 +457,6 @@ int main() {
     test_anim();
     test_layout();
     test_focus();
+    test_paths();
     return mhf::test::finish("launcher_ui");
 }
