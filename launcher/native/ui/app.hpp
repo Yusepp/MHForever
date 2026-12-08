@@ -46,11 +46,12 @@ public:
 private:
     // Lays the page out at `width` x `height` CSS px.
     void build(float width, float height, double seconds);
-    void draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int height, float density, double seconds);
+    // The backdrop, and the page over it: built and drawn again when `page` (else the last one, at the same size).
+    void draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int height, float density, double seconds, bool page = true);
     void handle(const SDL_Event &e);
     void key(const SDL_KeyboardEvent &k);
     // Reads the pads' directions, A and B (gamepad.ts's loop), at `now_ms`.
-    void poll_pads(double now_ms);
+    void poll_pads(double now_ms, bool &acted);
 
     struct Pad {
         GamepadPtr pad;

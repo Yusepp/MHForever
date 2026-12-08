@@ -14,6 +14,7 @@
 #include "focus.hpp"
 #include "layout.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -78,6 +79,9 @@ public:
     [[nodiscard]] bool animating() const { return animating_; }
     // For animations that never stop (a spinner, a pulse) while they are drawn.
     void keep_animating() { animating_ = true; }
+    // A page that changes by itself at `seconds` (a caret's blink) is drawn again then; 0: no such time.
+    void redraw_at(double seconds) { redraw_at_ = redraw_at_ == 0 ? seconds : std::min(redraw_at_, seconds); }
+    [[nodiscard]] double redraw_time() const { return redraw_at_; }
 
     // A control under `key` with what it does; the id to put in its box's `target`.
     int target(std::string_view key, Actions actions);
@@ -212,6 +216,7 @@ private:
     Canvas &canvas_;
     double now_ = 0;
     bool animating_ = false, paused_ = false, pad_used_ = false;
+    double redraw_at_ = 0;
     int hover_ = -1, pressed_ = -1, focus_ = -1;
     bool focus_visible_ = false;
     float pointer_x_ = -1, pointer_y_ = -1;

@@ -495,7 +495,9 @@ int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const s
     Ui::Edit *edit = s.focus ? &ui.edit(id) : nullptr;
     Canvas *canvas = &ui.canvas();
     // The caret blinks (on half a second, off half a second), lit while typing.
-    const bool caret = edit != nullptr && std::fmod(ui.now() - edit->typed, 1.0) < 0.5;
+    const double blink = edit != nullptr ? std::fmod(ui.now() - edit->typed, 1.0) : 0;
+    const bool caret = edit != nullptr && blink < 0.5;
+    if (edit != nullptr) ui.redraw_at(ui.now() + (blink < 0.5 ? 0.5 : 1.0) - blink);
 
     Box b;
     b.height = 46;

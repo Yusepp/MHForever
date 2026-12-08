@@ -40,6 +40,7 @@ int Ui::id_of(std::string_view key) { return static_cast<int>(std::hash<std::str
 void Ui::begin(double now) {
     now_ = now;
     animating_ = false;
+    redraw_at_ = 0;
     actions_.clear();
     back_ = nullptr;
     row_label_.clear();

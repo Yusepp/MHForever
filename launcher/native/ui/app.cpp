@@ -166,11 +166,15 @@ void App::build(float width, float height, double seconds) {
     ui_.finish(layout_);
 }
 
-void App::draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int height, float density, double seconds) {
+void App::draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int height, float density, double seconds, bool page) {
     background_.draw(renderer, density, seconds);
     if (!page_) return;
-    build(static_cast<float>(width), static_cast<float>(height), seconds);
     const int pw = static_cast<int>(static_cast<float>(width) * density), ph = static_cast<int>(static_cast<float>(height) * density);
+    if (!page && texture && texture->w == pw && texture->h == ph) {
+        SDL_RenderTexture(renderer, texture.get(), nullptr, nullptr);
+        return;
+    }
+    build(static_cast<float>(width), static_cast<float>(height), seconds);
     canvas_.begin(pixels_, pw, ph, density);
     ui::draw(layout_, canvas_);
     canvas_.end();
@@ -273,7 +277,7 @@ void App::handle(const SDL_Event &e) {
     }
 }
 
-void App::poll_pads(double now_ms) {
+void App::poll_pads(double now_ms, bool &acted) {
     constexpr auto kStick = static_cast<std::int16_t>(0.55 * 32767); // gamepad.ts: past 0.55 of the way
     for (Pad &p : pads_) {
         SDL_Gamepad *g = p.pad.get();
@@ -289,6 +293,7 @@ void App::poll_pads(double now_ms) {
             // While navigation is paused nothing is held (the key being recorded may be on the pad).
             const bool pressed = held[i] && !ui_.paused();
             if (!p.buttons[i].update(pressed, now_ms, i < 4)) continue;
+            acted = true;
             if (i < 4) ui_.navigate(kDirs[i], true);
             else if (i == 4) ui_.activate(true);
             else ui_.back();
@@ -309,11 +314,16 @@ void App::post(std::function<void()> work) {
 int App::run() {
     const std::uint64_t start = start_ns_ = SDL_GetTicksNS();
     bool shown = false;
+    double page_due = 0; // when an idle page is built again (what it shows may follow the clock)
     for (;;) {
         SDL_Event e;
         // The backdrop always drifts: wait at most one drift frame for input, none while a transition runs.
         const std::int32_t wait = ui_.animating() ? 0 : static_cast<std::int32_t>(kDriftFrameMs);
+        // The page is built and drawn again (on the CPU) only after input, posted work, a transition, or at page_due;
+        // in between, only the backdrop moves under the page drawn last.
+        bool page = ui_.animating();
         if (SDL_WaitEventTimeout(&e, wait)) {
+            page = true;
             do {
                 if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return 0;
                 handle(e);
@@ -327,12 +337,17 @@ int App::run() {
         for (auto &w : work) w();
         if (quit_) return 0;
         const double seconds = static_cast<double>(SDL_GetTicksNS() - start) * 1e-9;
-        poll_pads(seconds * 1000.0);
+        poll_pads(seconds * 1000.0, page);
+        page = page || !work.empty() || seconds >= page_due;
         int w = 0, h = 0;
         SDL_GetWindowSize(window_.get(), &w, &h);
-        draw(renderer_.get(), page_texture_, w, h, SDL_GetWindowPixelDensity(window_.get()), seconds);
+        draw(renderer_.get(), page_texture_, w, h, SDL_GetWindowPixelDensity(window_.get()), seconds, page);
         SDL_RenderPresent(renderer_.get());
-        if (access_) access_->update(SDL_GetWindowPixelDensity(window_.get()));
+        if (page) {
+            page_due = seconds + 1.0; // clocks on the page (a countdown, "seen 2 minutes ago") tick in seconds
+            if (ui_.redraw_time() > 0) page_due = std::min(page_due, ui_.redraw_time());
+            if (access_) access_->update(SDL_GetWindowPixelDensity(window_.get()));
+        }
         // The text input method (and the on-screen keyboard) only while a field has the focus.
         if (ui_.editing() != text_input_) {
             text_input_ = ui_.editing();
