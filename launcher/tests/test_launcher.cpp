@@ -189,7 +189,7 @@ int main(int argc, char **argv) {
         partial["scale"] = 11;
         partial["musicVolume"] = -5;
         partial["fullscreen"] = true;
-        partial["fps"] = 100; // any cap from 60 to 360, 1 for Auto or 0 for Uncapped
+        partial["fps"] = 100; // any cap from 30 to 360, 1 for Auto or 0 for Off
         l.set_settings(partial);
         const std::string prefix(45, 'a');
         l.set_pseudonym(prefix + "🐈");
@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
         Json uncapped;
         uncapped["fps"] = 0;
         l.set_settings(uncapped);
-        CHECK(l.state()["settings"]["fps"].as_number() == 0); // Uncapped chosen after Auto came stays Uncapped
+        CHECK(l.state()["settings"]["fps"].as_number() == 0); // Off chosen after Auto came stays Off
         Json automatic;
         automatic["fps"] = 1;
         l.set_settings(automatic);
@@ -220,7 +220,7 @@ int main(int argc, char **argv) {
         Json slow;
         slow["fps"] = 5;
         l.set_settings(slow);
-        CHECK(l.state()["settings"]["fps"].as_number() == 60);
+        CHECK(l.state()["settings"]["fps"].as_number() == 30);
         Json back;
         back["fps"] = 90;
         l.set_settings(back);
@@ -1249,6 +1249,10 @@ int main(int argc, char **argv) {
         CHECK(!st["settings"].has("nativeRender")); // the removed native render switch
         CHECK(st["settings"]["fps"].as_number() == 1); // the old 30 fps and Uncapped defaults become Auto
         CHECK(st["settings"]["fpsAuto"].as_bool());
+        // A 30 fps cap chosen since Auto came stays.
+        std::ofstream(mig_data / "launcher.json")
+            << R"({"identitySeed":")" << seed << R"(","settings":{"fps":30,"fpsAuto":true}})";
+        CHECK(Launcher(dir, mig_data).state()["settings"]["fps"].as_number() == 30);
         // Newly added defaults are populated without clobbering existing user values.
         CHECK(st["settings"]["checkUpdates"].as_bool() == true);
         CHECK(st["settings"]["itemPouchLoadouts"].is_bool());

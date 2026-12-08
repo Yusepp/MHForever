@@ -54,7 +54,7 @@ struct LiveSettings {
     std::atomic<bool> gpu_failed{false};
     std::atomic<bool> smooth_textures{false};
     // Requests for the drawing thread, taken at the start of the next picture:
-    // scale (0 = none, 1..10), fps (-1 = none, 0 = Uncapped/VRR, 60..360 = FPS cap),
+    // scale (0 = none, 1..10), fps (-1 = none, 0 = Off, 1 = Auto, 30..360 = FPS cap),
     // and frame_gen (-2 = none, 0 = Off, 1 = Auto: one frame per refresh, 2..4 = x2..x4 frames per real frame).
     std::atomic<int> scale{0};
     std::atomic<int> fps{-1};

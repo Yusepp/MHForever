@@ -396,15 +396,15 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
         std::string fps_help;
         if (fps == 1) fps_help = "Lowest latency for your display: on a G-SYNC/FreeSync (VRR) screen, a cap just under its refresh "
                                  "(171 FPS at 180 Hz) keeps every frame tear-free inside its range; otherwise as fast as your GPU allows.";
-        else if (fps == 0) fps_help = "Renders as fast as your GPU allows, past the refresh rate; each refresh shows the newest frame.";
+        else if (fps == 0) fps_help = "No limit: renders as fast as your GPU allows, past the refresh rate; each refresh shows the newest frame.";
         else if (fg >= 2) {
             fps_help = "Shows at most " + std::to_string(fps) + " FPS: " + std::to_string(static_cast<int>(std::lround(static_cast<double>(fps) / fg))) +
                        " real frames, each followed by generated ones.";
         } else if (fg == 1) fps_help = "Auto fills every refresh; real frames are held to " + std::to_string(fps) + " FPS.";
         else fps_help = "Shows at most " + std::to_string(fps) + " FPS.";
         choice_row(ui, l, sec, "fps", "Frame rate limit", fps_help,
-                   numbers<int>({1, 0, 60, 90, 120, 144, 165, 240}, [](int n) {
-                       return n == 1 ? std::string("Auto") : n == 0 ? std::string("Uncapped") : std::to_string(n);
+                   numbers<int>({0, 1, 30, 60, 90, 120, 144, 180, 200, 240, 360}, [](int n) {
+                       return n == 1 ? std::string("Auto") : n == 0 ? std::string("Off") : std::to_string(n);
                    }),
                    Json(1.0));
         toggle_row(ui, l, sec, "fullscreen", "Fullscreen",

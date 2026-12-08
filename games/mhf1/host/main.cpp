@@ -5,7 +5,7 @@
 // headless for tests.
 //
 // Usage: mhf1 --iso <image.iso> --exe <prepared executable> [--memstick <dir>] [--window] [--fullscreen] [--scale N]
-//             [--fps 0|60..360] [--seconds N] [--dump-frames <dir> [--dump-every N] [--dump-from S]]
+//             [--fps auto|0|30..360] [--seconds N] [--dump-frames <dir> [--dump-every N] [--dump-from S]]
 //             [--input "<seconds>:<button>,..."] [--name <text>] [--auto-dialogs] [--trace] [--quiet-overlays]
 
 #include "mhf/psp/abi.hpp"
@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
     double dump_from = 0.0;
     double seconds = 0;
     bool window = false, auto_dialogs = false, fullscreen = false, smooth_textures = false;
-    int render_scale = 4, target_fps = 0;
+    int render_scale = 4, target_fps = 1;
     std::vector<ScriptedPress> script;
     mhf::host::KeyBindings keyboard;   // --keymap: the launcher's keyboard bindings
     mhf::host::PadBindings controller; // --padmap: the launcher's controller bindings
@@ -184,9 +184,10 @@ int main(int argc, char **argv) {
         else if (a == "--window") window = true;
         else if (a == "--fullscreen") fullscreen = true;
         else if (a == "--scale" && i + 1 < argc) render_scale = std::clamp(std::stoi(argv[++i]), 1, 10);
-        else if (a == "--fps" && i + 1 < argc) { // 0 = Uncapped/VRR, or a 60..360 fps cap on native frames
-            const int v = std::stoi(argv[++i]);
-            target_fps = (v <= 0) ? 0 : std::clamp(v, 60, 360);
+        else if (a == "--fps" && i + 1 < argc) { // auto (1), 0 = Off (uncapped), or a 30..360 fps cap on native frames
+            const std::string_view value = argv[++i];
+            const int v = value == "auto" ? 1 : std::stoi(std::string(value));
+            target_fps = v == 1 ? 1 : (v <= 0) ? 0 : std::clamp(v, 30, 360);
         }
         else if (a == "--input" && i + 1 < argc) script = parse_input_script(argv[++i]);
         else if (a == "--name" && i + 1 < argc) options.osk_default_text = argv[++i];

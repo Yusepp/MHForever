@@ -20,14 +20,14 @@ Always on with the Vulkan renderer. The game's own 30 Hz frame is shown only whe
 - Effect clocks (draw animation, water, weather, lighting) run on the sampled visual time, not the frame count.
 - The guest's own frame is drawn unlit while native frames are shown: it is only kept for what the game reads back
   (render to texture, VRAM copies, the killcam).
-- **Frame rate limit**: Auto (the default), Uncapped, or a cap from 60 to 240 fps on the frames shown (`--fps
-  auto|0|60..360`; the launcher stores Auto as 1).
+- **Frame rate limit**: Off (no limit), Auto (the default), or a cap of 30, 60, 90, 120, 144, 180, 200, 240 or 360 fps
+  on the frames shown (`--fps auto|0|30..360`; the launcher stores Auto as 1 and Off as 0).
   - *Auto* picks for the display, from what `VK_EXT_present_timing` reports. Under VRR (G-SYNC, FreeSync:
     `refreshInterval` is `UINT64_MAX`) it caps at refresh − refresh²/3600, NVIDIA Reflex's margin (171 fps at 180 Hz,
     138 at 144 Hz), and presents with FIFO_LATEST_READY or FIFO: each frame is shown when it is done, inside the VRR
     range, without tearing and without queueing behind V-Sync (Blur Busters' G-SYNC 101 setup). On a fixed or unknown
-    refresh it is Uncapped. The last known VRR state survives swapchain recreates, so Auto cannot swing between modes.
-  - *Uncapped* presents with MAILBOX: rendering runs past the refresh and each refresh shows the newest frame, without
+    refresh it is Off. The last known VRR state survives swapchain recreates, so Auto cannot swing between modes.
+  - *Off* presents with MAILBOX: rendering runs past the refresh and each refresh shows the newest frame, without
     tearing. FIFO_LATEST_READY (NVIDIA offers it, RADV does not) would hold frames to the refresh rate instead.
   - *A cap* (and Auto's) starts each native frame late, at the cap's deadline less the measured render time (its mean
     plus twice its mean deviation), so the frame samples the camera as late as it can rather than waiting, finished,
