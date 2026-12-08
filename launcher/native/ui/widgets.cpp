@@ -378,7 +378,7 @@ int segmented(Ui &ui, Layout &layout, int parent, std::string_view key, const st
         sub += std::to_string(i);
         const int id = disabled ? Ui::id_of(sub) : ui.target(sub, std::function<void()>([select, i] { select(i); }));
         const Ui::State s = disabled ? Ui::State{} : ui.state(id);
-        const float on = ui.tween(id, kOn, i == selected && !disabled ? 1 : 0, 0.25, kCssEase);
+        const float on = ui.tween(id, kOn, i == selected && !disabled && !hide_pill ? 1 : 0, 0.25, kCssEase);
         Box o;
         o.axis = Axis::Row;
         o.align = Align::Center;
