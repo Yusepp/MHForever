@@ -176,6 +176,8 @@ float Layout::height_at(int i, float w) {
     const float inner_w = std::max(0.0f, w - pad_w(b));
     if (fixed(b.height)) {
         h = b.height;
+    } else if (b.scroll) {
+        h = pad_h(b); // overflow-y: auto: its content scrolls rather than sizes it; it takes its size from its parent
     } else if (b.aspect > 0) {
         h = w / b.aspect;
     } else if (!is_container(b)) {
