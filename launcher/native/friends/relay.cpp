@@ -11,6 +11,9 @@
 #include <psa/crypto.h>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX // std::min and std::max, not windows.h's macros
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
