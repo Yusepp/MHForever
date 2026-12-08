@@ -3,6 +3,7 @@
 // The native launcher's window: one SDL window and renderer, drawn only when something changed or moves. The backdrop
 // is drawn by the renderer; the page over it by the Canvas, into one streaming texture.
 
+#include "access.hpp"
 #include "background.hpp"
 #include "canvas.hpp"
 #include "layout.hpp"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -70,6 +72,7 @@ private:
     bool quit_ = false;
     std::mutex posted_mutex_;
     std::vector<std::function<void()>> posted_;
+    std::unique_ptr<Accessibility> access_; // last: gone before the Ui and the window it reads
 };
 
 } // namespace mhf::launcher::ui

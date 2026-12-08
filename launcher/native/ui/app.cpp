@@ -149,6 +149,7 @@ bool App::open() {
         return false;
     }
     SDL_SetRenderVSync(renderer_.get(), 1);
+    access_ = std::make_unique<Accessibility>(window_.get(), "MHForever", ui_, [this](std::function<void()> work) { post(std::move(work)); });
     return true;
 }
 
@@ -242,6 +243,17 @@ void App::handle(const SDL_Event &e) {
         if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_up(e.button.x, e.button.y);
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: ui_.pointer_leave(); break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        if (access_) access_->window_focus(e.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+        break;
+    case SDL_EVENT_WINDOW_MOVED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+    case SDL_EVENT_WINDOW_RESTORED:
+        if (access_) access_->window_moved();
+        break;
     case SDL_EVENT_KEY_DOWN: key(e.key); break;
     case SDL_EVENT_TEXT_INPUT: ui_.type(e.text.text); break;
     case SDL_EVENT_GAMEPAD_ADDED:
@@ -315,6 +327,7 @@ int App::run() {
         SDL_GetWindowSize(window_.get(), &w, &h);
         draw(renderer_.get(), page_texture_, w, h, SDL_GetWindowPixelDensity(window_.get()), seconds);
         SDL_RenderPresent(renderer_.get());
+        if (access_) access_->update(SDL_GetWindowPixelDensity(window_.get()));
         // The text input method (and the on-screen keyboard) only while a field has the focus.
         if (ui_.editing() != text_input_) {
             text_input_ = ui_.editing();

@@ -3,6 +3,7 @@
 
 include(${PROJECT_SOURCE_DIR}/cmake/webview.cmake)
 include(${PROJECT_SOURCE_DIR}/cmake/friends.cmake)
+include(${PROJECT_SOURCE_DIR}/cmake/accesskit.cmake)
 include(GNUInstallDirs)
 
 # ------------------------------------------------------------------ UI bundle (one self-contained HTML file)
@@ -224,7 +225,12 @@ add_library(mhf_launcher_shell STATIC native/ui/shell.cpp native/ui/home.cpp nat
 target_link_libraries(mhf_launcher_shell PUBLIC mhf_launcher_ui mhf_launcher_service mhf_launcher_friends)
 mhf_target_warnings(mhf_launcher_shell)
 
-add_executable(mhf_launcher_native native/ui/main.cpp native/ui/app.cpp native/ui/service_backend.cpp ${_logo_cpp})
+add_executable(mhf_launcher_native native/ui/main.cpp native/ui/app.cpp native/ui/access.cpp native/ui/service_backend.cpp
+    ${_logo_cpp})
+if(TARGET mhf_accesskit)
+    target_link_libraries(mhf_launcher_native PRIVATE mhf_accesskit)
+    target_compile_definitions(mhf_launcher_native PRIVATE MHF_ACCESSKIT)
+endif()
 target_include_directories(mhf_launcher_native PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(mhf_launcher_native PRIVATE mhf_launcher_shell mhf_core_host mhf_overlay mhf_stb_image)
 set_target_properties(mhf_launcher_native PROPERTIES OUTPUT_NAME MHForever-native)
