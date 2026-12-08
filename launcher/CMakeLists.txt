@@ -184,11 +184,15 @@ add_dependencies(mhf_launcher mhf_launcher_cli)
 
 # The native launcher being built (docs/superpowers/plans/2026-12-08-native-launcher.md): an SDL window drawn with the
 # overlay painter, in place of the web view. MHForever-native until it replaces MHForever.
-add_executable(mhf_launcher_native
-    native/ui/main.cpp native/ui/app.cpp native/ui/background.cpp
-)
-target_include_directories(mhf_launcher_native PRIVATE native native/ui ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(mhf_launcher_native PRIVATE mhf_core_host mhf_overlay)
+# The toolkit (drawing, layout, animation, widgets), shared with its tests.
+add_library(mhf_launcher_ui STATIC native/ui/background.cpp native/ui/canvas.cpp)
+target_include_directories(mhf_launcher_ui PUBLIC native/ui)
+target_link_libraries(mhf_launcher_ui PUBLIC mhf_core_host PRIVATE mhf_stb_truetype)
+mhf_target_warnings(mhf_launcher_ui)
+
+add_executable(mhf_launcher_native native/ui/main.cpp native/ui/app.cpp)
+target_include_directories(mhf_launcher_native PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(mhf_launcher_native PRIVATE mhf_launcher_ui mhf_core_host mhf_overlay)
 set_target_properties(mhf_launcher_native PROPERTIES OUTPUT_NAME MHForever-native)
 if(WIN32)
     set_target_properties(mhf_launcher_native PROPERTIES WIN32_EXECUTABLE ON)
@@ -296,9 +300,10 @@ if(MHF_BUILD_TESTS)
     add_test(NAME launcher_install COMMAND test_install)
 
     # The native launcher's drawing, without a window.
-    add_executable(test_launcher_ui tests/test_launcher_ui.cpp native/ui/background.cpp)
-    target_include_directories(test_launcher_ui PRIVATE native/ui ${PROJECT_SOURCE_DIR}/tests/support)
-    target_link_libraries(test_launcher_ui PRIVATE mhf_core_host)
+    add_executable(test_launcher_ui tests/test_launcher_ui.cpp)
+    target_include_directories(test_launcher_ui PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_launcher_ui PRIVATE mhf_launcher_ui)
+    target_compile_definitions(test_launcher_ui PRIVATE MHF_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
     mhf_target_warnings(test_launcher_ui)
     add_test(NAME launcher_ui COMMAND test_launcher_ui)
 endif()
