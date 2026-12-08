@@ -182,6 +182,20 @@ endif()
 mhf_target_warnings(mhf_launcher_cli)
 add_dependencies(mhf_launcher mhf_launcher_cli)
 
+# The native launcher being built (docs/superpowers/plans/2026-12-08-native-launcher.md): an SDL window drawn with the
+# overlay painter, in place of the web view. MHForever-native until it replaces MHForever.
+add_executable(mhf_launcher_native
+    native/ui/main.cpp native/ui/app.cpp native/ui/background.cpp
+)
+target_include_directories(mhf_launcher_native PRIVATE native native/ui ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(mhf_launcher_native PRIVATE mhf_core_host mhf_overlay)
+set_target_properties(mhf_launcher_native PROPERTIES OUTPUT_NAME MHForever-native)
+if(WIN32)
+    set_target_properties(mhf_launcher_native PROPERTIES WIN32_EXECUTABLE ON)
+endif()
+mhf_target_warnings(mhf_launcher_native)
+add_dependencies(mhf_launcher mhf_launcher_native)
+
 # Windows: the sensor service (sensors/mhf_sensors.cpp, perf/cpu_sensor.hpp), the CPU temperature through PawnIO. The
 # launcher runs it elevated to install it when the player turns the kernel driver metrics on.
 if(WIN32)
@@ -279,4 +293,11 @@ if(MHF_BUILD_TESTS)
     endif()
     mhf_target_warnings(test_install)
     add_test(NAME launcher_install COMMAND test_install)
+
+    # The native launcher's drawing, without a window.
+    add_executable(test_launcher_ui tests/test_launcher_ui.cpp native/ui/background.cpp)
+    target_include_directories(test_launcher_ui PRIVATE native/ui ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_launcher_ui PRIVATE mhf_core_host)
+    mhf_target_warnings(test_launcher_ui)
+    add_test(NAME launcher_ui COMMAND test_launcher_ui)
 endif()
