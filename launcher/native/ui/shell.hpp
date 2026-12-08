@@ -5,6 +5,7 @@
 // The launcher itself is behind a Backend (the Service with the window's dialogs and clipboard; a fake in tests).
 
 #include "anim.hpp"
+#include "friends/hub.hpp"
 #include "json.hpp"
 #include "layout.hpp"
 #include "ui.hpp"
@@ -23,7 +24,7 @@ using launcher::Json;
 
 // What the pages ask of the launcher: service.hpp's requests, and the dialogs that come before some of them.
 // Replies are the bridge's JSON shapes; `done` callbacks run on the window's thread.
-class Backend {
+class Backend : public friends::Port {
 public:
     Backend() = default;
     virtual ~Backend() = default;
@@ -66,26 +67,10 @@ public:
     virtual Json import_saves() = 0; // SaveImportResult
     // {started}: false while a game runs or a copy is being added.
     virtual Json install_update() = 0;
-    // Friends (Friends.tsx). The list is the launcher's: set_friends saves it whole and gives the state after. The
-    // network runs behind the backend; its events reach Shell::event as {type: "friends", event} (friends/network.hpp,
-    // Client: presence, request, accepted, invite, search, relays, ready).
-    virtual Json set_friends(const Json &friends, const Json &blocked) = 0;
-    // While the game runs: the friends and invites its Online tab shows (launcher.hpp, write_game_friends).
-    virtual void set_game_friends(const Json &entries) = 0;
-    // What the network works with: the relays, the friends and blocked keys, and the player's status (a presence
-    // message's fields: name, playing, game, region, server, room).
-    virtual void friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) = 0;
-    virtual void friends_add_window(bool open) = 0; // "Let friends add me", for ten minutes
-    virtual void friends_add(const std::string &code) = 0;
-    virtual void friends_cancel_search(const std::string &code) = 0;
-    virtual void friends_accept(const std::string &key) = 0;
-    virtual void friends_invite(const std::string &key, const std::string &server, const std::string &room) = 0;
-    // The player's friend code, XXXX-XXXX-XXXX-XXXX ('' until the friends identity is there).
-    [[nodiscard]] virtual std::string friend_code() = 0;
+    // Friends (Friends.tsx; friends::Port, hub.hpp): the list is the launcher's, the network runs behind the backend
+    // and its events reach Shell::event as {type: "friends", event}.
     // A new private room code: 8 characters of Crockford base32.
     [[nodiscard]] virtual std::string new_room_code() = 0;
-    // Unix seconds now (when the game was last played).
-    [[nodiscard]] virtual double unix_now() = 0;
 };
 
 enum class Screen : std::uint8_t { Home, Library, Settings, Game };
@@ -159,31 +144,14 @@ private:
         double leaving_since = -1, entered = -1e9;
     };
 
-    // Friends (friends.cpp): what the drawer shows, kept from the network's events.
-    struct Search {
-        std::string code, state; // searching, sent, expired
-    };
-    void friends_event(const Json &e);
-    void friends_frame(); // keeps the network and the game in step with the state, once a frame
-    void save_friends(const Json &friends, const Json &blocked);
+    // Friends (friends.cpp): the drawer draws hub_.
     void join(const std::string &server, const std::string &room);
-    // What the drawer's buttons and the game's Friends tab do (by key, code).
-    void accept_request(const std::string &key);
-    void decline_request(const std::string &key);
-    void block_request(const std::string &key);
-    void remove_friend(const std::string &key);
-    void add_friend(const std::string &code);
-    void cancel_search(const std::string &code);
-    void set_add_window(bool open);
     void friends_drawer(Ui &ui, Layout &layout, int parent);
     void friend_cards(Ui &ui, Layout &layout, int parent);
     void friend_code_section(Ui &ui, Layout &layout, int parent);
     void add_by_code(Ui &ui, Layout &layout, int parent);
     void friend_list(Ui &ui, Layout &layout, int parent);
     void friend_row(Ui &ui, Layout &layout, int parent, const Json &f);
-    [[nodiscard]] std::string friend_name(const std::string &key) const; // '' when not a friend
-    [[nodiscard]] bool friend_online(const std::string &key) const;
-    [[nodiscard]] double now_ms() const;
 
     // The parts of the frame (shell.cpp).
     void rail(Ui &ui, Layout &layout, int parent);
@@ -294,15 +262,9 @@ private:
     bool controls_pad_ = false; // editing the controller's bindings (else the keyboard's)
     std::string recording_, key_notice_;
     // Friends.
-    bool friends_open_ = false, friends_ready_ = false;
-    std::map<std::string, Json> presence_; // by key: name, playing, game, region, server, room, seen (ms)
-    std::vector<Json> requests_, invites_;  // {key, name, code}; {from, server, room, seen}
-    std::vector<Search> searches_;          // in the order they started
-    int relays_ = 0;                        // relays that answer
-    double add_until_ = 0;                  // "Let friends add me" is open until then (ms), 0 closed
-    std::vector<std::string> together_;     // friends in the player's private room (one coming in is said)
-    std::string friend_menu_, add_typed_;   // the friend whose Remove is asked; the code typed in
-    std::string synced_, game_friends_;     // what the network and the game were last given
+    bool friends_open_ = false;
+    friends::Hub hub_{backend_, state_, [this](std::string text) { say(std::move(text)); }};
+    std::string friend_menu_, add_typed_; // the friend whose Remove is asked; the code typed in
     float drawer_scroll_ = 0;
     // Hero parallax (the pointer over the hero, -0.5..0.5).
     float hero_mx_ = 0, hero_my_ = 0;

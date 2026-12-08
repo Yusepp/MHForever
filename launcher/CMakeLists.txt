@@ -189,7 +189,7 @@ add_dependencies(mhf_launcher mhf_launcher_cli)
 # The toolkit (drawing, layout, animation, widgets), shared with its tests.
 # Friends over Nostr (docs/14-rooms-and-friends.md section 4.3): the port of launcher/ui/src/friendNetwork.ts.
 # Uses Json: the executables that link it compile native/json.cpp, as they all do.
-add_library(mhf_launcher_friends STATIC native/friends/crypto.cpp native/friends/relay.cpp native/friends/network.cpp)
+add_library(mhf_launcher_friends STATIC native/friends/crypto.cpp native/friends/relay.cpp native/friends/network.cpp native/friends/hub.cpp)
 target_include_directories(mhf_launcher_friends PUBLIC native)
 target_link_libraries(mhf_launcher_friends PUBLIC mbedtls mbedx509 mbedcrypto secp256k1)
 if(WIN32)

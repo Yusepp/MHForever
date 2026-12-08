@@ -180,32 +180,10 @@ void Shell::event(const Json &e) {
             say("Sensor service and PawnIO removed");
         }
     } else if (type == "friends") {
-        friends_event(e["event"]);
+        hub_.event(e["event"]);
     } else if (type == "gameFriend") {
-        // The game's Online and Friends tabs (Launcher::take_friend_actions): Invite sends the player's place, Not now
-        // drops the friend's invite, the rest as the drawer's buttons.
-        const std::string key = e["key"].as_string(), action = e["action"].as_string();
-        if (action == "invite") {
-            const Json &settings = state_["settings"];
-            const std::string server = settings["adhocServer"].as_string();
-            if (!server.empty()) backend_.friends_invite(key, server, settings["adhocRoom"].as_string());
-        } else if (action == "dismiss") {
-            std::erase_if(invites_, [&](const Json &i) { return i["from"].as_string() == key; });
-        } else if (action == "accept") {
-            accept_request(key);
-        } else if (action == "decline") {
-            decline_request(key);
-        } else if (action == "block") {
-            block_request(key);
-        } else if (action == "remove") {
-            remove_friend(key);
-        } else if (action == "add") {
-            add_friend(key);
-        } else if (action == "cancel") {
-            cancel_search(key);
-        } else if (action == "open" || action == "close") {
-            set_add_window(action == "open");
-        }
+        // The game's Online and Friends tabs (Launcher::take_friend_actions).
+        hub_.game_action(e["action"].as_string(), e["key"].as_string());
     } else if (type == "cpuSensorFailed") {
         sensor_busy_.reset();
         if (e["message"].as_string() != "Cancelled.") say(e["message"].as_string());
@@ -292,7 +270,7 @@ void Shell::build(Ui &ui, Layout &l, int root) {
     }
     if (toast_.serial > 0 && !toast_.leaving && now_ >= toast_.until) toast_.leaving = true;
     ui.on_back([this] { back(); });
-    friends_frame();
+    hub_.frame(launch_.live && (launch_.live->phase == "starting" || launch_.live->phase == "running"), selected_game());
 
     Box app = row_box(0, Align::Stretch);
     app.grow = 1;
@@ -437,9 +415,9 @@ void Shell::top_bar(Ui &ui, Layout &l, int parent) {
     const int fb = ghost_button(ui, l, actions, "top.friends", "Friends", [this] { open_friends(); },
                                 {.icon = Icon::Friends, .icon_size = 18}, GhostSize::Top);
     // .friends-btn .badge: what waits for the player (.hot), else who is online (.live).
-    const std::size_t waiting = requests_.size() + invites_.size();
+    const std::size_t waiting = hub_.requests().size() + hub_.invites().size();
     int online = 0;
-    for (const Json &f : state_["friends"].as_array()) online += friend_online(f["key"].as_string()) ? 1 : 0;
+    for (const Json &f : state_["friends"].as_array()) online += hub_.friend_online(f["key"].as_string()) ? 1 : 0;
     if (waiting > 0 || online > 0) {
         const bool hot = waiting > 0;
         Box badge = row_box(6);
