@@ -384,6 +384,11 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_friends_network PRIVATE mhf_launcher_friends)
     mhf_target_warnings(test_friends_network)
     add_test(NAME launcher_friends_network COMMAND test_friends_network)
+    # Not a test: a second player on the public relays, for trying Friends by hand.
+    add_executable(friends_peer tests/friends_peer.cpp native/json.cpp)
+    target_include_directories(friends_peer PRIVATE native)
+    target_link_libraries(friends_peer PRIVATE mhf_launcher_friends)
+    mhf_target_warnings(friends_peer)
     # Not a test: draws the controls to a PNG to compare with the web launcher by eye.
     add_executable(launcher_ui_gallery tests/ui_gallery.cpp)
     target_link_libraries(launcher_ui_gallery PRIVATE mhf_launcher_ui mhf_stb_image)
