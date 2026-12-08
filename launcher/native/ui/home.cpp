@@ -100,10 +100,6 @@ int card_buttons(Layout &l, int parent) {
     return l.add(parent, std::move(row));
 }
 
-std::string format_room_code(const std::string &code) {
-    return code.size() == 8 ? code.substr(0, 4) + "-" + code.substr(4) : code;
-}
-
 } // namespace
 
 void Shell::home(Ui &ui, Layout &l, int parent) {

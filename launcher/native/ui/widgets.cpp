@@ -123,7 +123,8 @@ int icon(Layout &layout, int parent, Icon which, float size, Rgba color, float w
 
 int play_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::string label, Action action,
                 ButtonOptions o, PlaySize size) {
-    const bool small = size == PlaySize::Small;
+    const bool small = size != PlaySize::Normal;
+    const bool row = size == PlaySize::Row;
     const int id = o.disabled ? Ui::id_of(key) : ui.target(key, std::move(action));
     const Ui::State s = o.disabled ? Ui::State{} : ui.state(id);
     const Motion m = button_motion(ui, id, s, o.disabled, -3, 1.03f, 0.96f, 0.45);
@@ -131,14 +132,14 @@ int play_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::s
     const float sheen = ui.tween(id, kSheen, s.hover && !o.disabled ? 1.2f : -1.2f, 0.9, kEase);
     const float shadow = ui.tween(id, kFade, o.disabled ? 0 : 1, 0.35, kEase);
     const float dim = ui.tween(id, kOn, s.active && !o.disabled ? 1 : 0, 0.25, kCssEase); // filter: brightness(0.95)
-    const Radii radius = small ? 14 : 20;
+    const Radii radius = row ? 12 : small ? 14 : 20;
 
     Box b;
     b.axis = Axis::Row;
     b.align = Align::Center;
     b.gap = 12;
-    b.height = small ? 46 : 64;
-    b.padding = small ? Insets(0, 18) : Insets(0, 34, 0, 26);
+    b.height = row ? 38 : small ? 46 : 64;
+    b.padding = row ? Insets(0, 14) : small ? Insets(0, 18) : Insets(0, 34, 0, 26);
     b.shrink = 0;
     b.dy = m.dy;
     b.scale = m.scale;
@@ -165,7 +166,7 @@ int play_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::s
     };
     focus_ring(b, s, radius, false);
     const int box = layout.add(parent, std::move(b));
-    add_label(ui, layout, box, o, std::move(label), display(800, small ? 14 : 19, 0.02f), kOnAccent);
+    add_label(ui, layout, box, o, std::move(label), display(800, row ? 13 : small ? 14 : 19, 0.02f), kOnAccent);
     return box;
 }
 
@@ -175,14 +176,15 @@ int ghost_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::
     const Ui::State s = o.disabled ? Ui::State{} : ui.state(id);
     const Motion m = button_motion(ui, id, s, o.disabled, -2, 1, 0.96f, 0.4);
     const float hover = ui.tween(id, kHover, s.hover && !o.disabled ? 1 : 0, 0.25, kCssEase);
-    const Radii radius = size == GhostSize::Normal ? 20 : size == GhostSize::Mid ? 14 : 16;
+    const bool row = size == GhostSize::Row || size == GhostSize::More;
+    const Radii radius = row ? 12 : size == GhostSize::Normal ? 20 : size == GhostSize::Mid ? 14 : 16;
 
     Box b;
     b.axis = Axis::Row;
     b.align = Align::Center;
     b.gap = 10;
-    b.height = size == GhostSize::Normal ? 64 : size == GhostSize::Mid ? 48 : 52;
-    b.padding = Insets(0, size == GhostSize::Top ? 16 : 22);
+    b.height = row ? 38 : size == GhostSize::Normal ? 64 : size == GhostSize::Mid ? 48 : 52;
+    b.padding = Insets(0, size == GhostSize::More ? 10 : row ? 12 : size == GhostSize::Top ? 16 : 22);
     b.shrink = 0;
     b.dy = m.dy;
     b.scale = m.scale;
@@ -198,7 +200,8 @@ int ghost_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::
     };
     focus_ring(b, s, radius);
     const int box = layout.add(parent, std::move(b));
-    add_label(ui, layout, box, o, std::move(label), body(600, size == GhostSize::Normal ? 15 : 14), kInk);
+    add_label(ui, layout, box, o, std::move(label),
+              body(600, size == GhostSize::Normal ? 15 : row ? 13 : 14, size == GhostSize::More ? 0.1f : 0), kInk);
     return box;
 }
 

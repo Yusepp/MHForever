@@ -43,10 +43,12 @@ struct ButtonOptions {
     bool nav_default = false;
     int scope = 0;
 };
-enum class PlaySize : std::uint8_t { Normal, Small };
+// Row: .f-actions .play.small (38 px, the Friends drawer's rows).
+enum class PlaySize : std::uint8_t { Normal, Small, Row };
 int play_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::string label, Action action,
                 ButtonOptions options = {}, PlaySize size = PlaySize::Normal);
-enum class GhostSize : std::uint8_t { Normal, Mid, Top };
+// Row: .f-btn (38 px); More: .f-btn.more (narrower sides).
+enum class GhostSize : std::uint8_t { Normal, Mid, Top, Row, More };
 int ghost_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::string label, Action action,
                  ButtonOptions options = {}, GhostSize size = GhostSize::Normal, bool danger = false);
 int copy_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::string label, Action action,

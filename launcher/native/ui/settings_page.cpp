@@ -4,6 +4,7 @@
 #include "shell.hpp"
 
 #include "rows.hpp"
+#include "servers.hpp"
 #include "theme.hpp"
 #include "widgets.hpp"
 
@@ -19,19 +20,6 @@ namespace {
 
 constexpr int kMeasuring = -2, kNoAnswer = -1;
 constexpr int kSlotHover = 0, kSlotOn = 1;
-
-// The PSP ad hoc servers offered (servers.ts): community servers from PPSSPP's list, all speaking the aemu postoffice
-// protocol the game uses.
-struct Server {
-    const char *host, *name, *location, *note;
-};
-constexpr Server kServers[] = {
-    {"socom.cc", "Socom", "France", "The busiest server"},
-    {"psp.mgn.pub", "Madness Gaming Network", "United States", "Has a Monster Hunter community"},
-    {"adhoc.gamesnexus.ovh", "Games Nexus", "Italy", "For any game"},
-    {"psi-hate.com", "Psi-Hate", "United States", "For any game"},
-    {"cat.wjg.jp", "Neko PSP", "Japan", "For any game"},
-};
 
 bool preset(std::string_view server) {
     return std::any_of(std::begin(kServers), std::end(kServers), [&](const Server &s) { return server == s.host; });

@@ -10,6 +10,11 @@
 
 namespace mhf::launcher::ui {
 
+// A private room's code as players read it: XXXX-XXXX.
+[[nodiscard]] inline std::string format_room_code(const std::string &code) {
+    return code.size() == 8 ? code.substr(0, 4) + "-" + code.substr(4) : code;
+}
+
 // Time played: "0h" under a minute, "42m", "3h 07m".
 [[nodiscard]] inline std::string hours(double seconds) {
     if (seconds < 60) return "0h";
