@@ -145,7 +145,7 @@ set(_launcher_sources
 )
 
 add_executable(mhf_launcher
-    native/main.cpp native/cli.cpp
+    native/main.cpp native/cli.cpp native/service.cpp
     ${_launcher_sources}
     ${_ui_cpp}
     ${_icon_cpp}
@@ -266,11 +266,12 @@ if(MHF_BUILD_TESTS)
     add_executable(test_launcher tests/test_launcher.cpp native/launcher.cpp native/settings.cpp native/json.cpp native/hash.cpp
                                  native/platform.cpp native/updater.cpp native/cpu_sensor.cpp native/install/data_dir.cpp
                                  native/install/executable_preparation.cpp native/install/installer.cpp
-                                 native/install/prx_decryptor.cpp native/fuc_config.cpp native/fdx_config.cpp ${_icon_cpp})
+                                 native/install/prx_decryptor.cpp native/fuc_config.cpp native/fdx_config.cpp
+                                 native/probe.cpp native/service.cpp ${_icon_cpp})
     target_include_directories(test_launcher PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(test_launcher PRIVATE mhf_core mhf_psp_tools mhf_webview mhf_prx mhf_texture_pack)
     if(WIN32)
-        target_link_libraries(test_launcher PRIVATE comdlg32 dwmapi bcrypt shell32 ole32) # platform.cpp, data_dir.cpp
+        target_link_libraries(test_launcher PRIVATE comdlg32 dwmapi bcrypt shell32 ole32 ws2_32) # platform.cpp, data_dir.cpp, probe.cpp
     endif()
     target_compile_definitions(test_launcher PRIVATE MHF_VERSION_STRING="${PROJECT_VERSION}")
     add_test(NAME launcher_core COMMAND test_launcher)
