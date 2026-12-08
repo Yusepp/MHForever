@@ -648,6 +648,68 @@ void test_friends() {
     MHF_CHECK(!shell.friends_open());
 }
 
+// Touch and the scrollbar: a finger that moves scrolls the page instead of pressing what it started on, a flick goes on
+// scrolling, a tap still clicks; the thin scrollbar's thumb drags the page.
+void test_touch_scroll() {
+    FakeBackend backend;
+    ui::Shell shell(backend);
+    Harness h;
+    h.height = 600;
+    h.settle(shell);
+    h.click(shell, "rail.settings");
+    h.settle(shell);
+    const auto top = [&] { return h.u.rect_of(ui::Ui::id_of("settings.name")).y; };
+    const float y0 = top();
+    MHF_CHECK(h.shown("main.scrollbar"));
+
+    // A slow drag up of 200 px, starting on the name field: the page follows the finger, nothing is pressed.
+    const std::size_t calls = backend.calls.size();
+    const ui::Rect name = h.u.rect_of(ui::Ui::id_of("settings.name"));
+    float x = name.x + 20, y = name.y + name.h / 2;
+    h.u.input_at(h.now);
+    h.u.pointer_down(x, y, true);
+    for (int i = 1; i <= 20; ++i) {
+        h.u.input_at(h.now + 0.02);
+        h.u.pointer_move(x, y - 10.0f * i, true);
+        h.frame(shell, 0.02);
+    }
+    h.frame(shell, 0.3); // held still: no flick
+    h.u.input_at(h.now);
+    h.u.pointer_up(x, y - 200, true);
+    h.settle(shell, 0.3);
+    const float y1 = top();
+    MHF_CHECK(std::abs((y0 - y1) - 190) < 1); // the first 10 px only told a scroll from a tap
+    MHF_CHECK(backend.calls.size() == calls && !h.u.state(ui::Ui::id_of("settings.name")).active);
+
+    // A quick flick back down: it goes on after the finger lifts, further than the finger went.
+    y = 300;
+    h.u.input_at(h.now);
+    h.u.pointer_down(x, y, true);
+    for (int i = 1; i <= 4; ++i) {
+        h.u.input_at(h.now + 0.01);
+        h.u.pointer_move(x, y + 15.0f * i, true);
+        h.frame(shell, 0.01);
+    }
+    h.u.input_at(h.now);
+    h.u.pointer_up(x, y + 60, true);
+    MHF_CHECK(h.u.panning());
+    h.settle(shell, 2);
+    MHF_CHECK(!h.u.panning() && top() - y1 > 100);
+
+    // The scrollbar's thumb, dragged by the mouse 40 px down, scrolls the page further than that; the thumb is not
+    // focused, and it is no stop for the keys or a screen reader.
+    h.settle(shell);
+    const float y2 = top();
+    const ui::Rect thumb = h.u.rect_of(ui::Ui::id_of("main.scrollbar"));
+    h.u.pointer_down(thumb.x + thumb.w / 2, thumb.y + 4);
+    h.u.pointer_move(thumb.x + thumb.w / 2, thumb.y + 44);
+    h.u.pointer_up(thumb.x + thumb.w / 2, thumb.y + 44);
+    h.frame(shell);
+    MHF_CHECK(y2 - top() > 40 && h.u.focused() != ui::Ui::id_of("main.scrollbar"));
+    for (const auto &n : h.u.nodes()) MHF_CHECK(n.id != ui::Ui::id_of("main.scrollbar"));
+    h.shot("settings-scrolled");
+}
+
 // Screen readers (access.cpp): what Ui::nodes() gives AccessKit, and its actions.
 const ui::Ui::Node *node(const std::vector<ui::Ui::Node> &nodes, ui::Role role, const std::string &name) {
     for (const auto &n : nodes) {
@@ -730,6 +792,7 @@ int main() {
     test_game_settings();
     test_controls();
     test_friends();
+    test_touch_scroll();
     test_access();
     return mhf::test::finish("launcher_shell");
 }

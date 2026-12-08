@@ -18,6 +18,7 @@ struct Target {
     Rect rect;           // where it is on screen
     int scope = 0;       // the layer it belongs to: the highest one present takes the navigation
     bool nav_default = false; // focused first when nothing in the scope is (data-nav-default)
+    bool nav = true;          // false: hit by the pointer, never focused (a scrollbar)
 };
 
 // The scope that takes the navigation: the highest of the targets that can be focused.

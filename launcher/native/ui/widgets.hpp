@@ -102,6 +102,10 @@ int avatar(Ui &ui, Layout &layout, int parent, std::string initials, bool online
 int glass(Layout &layout, int parent, Box box, float radius = 24);
 int notice(Layout &layout, int parent, Box box);
 int toast(Ui &ui, Layout &layout, int parent, std::string text, bool check);
+// A scroll box's thin scrollbar (the web's scrollbar-width: thin, rgba(255,236,210,0.15) on transparent): an absolute
+// child at the box's right edge whose thumb the pointer drags. `area` is the box's rect and `most` how far it scrolls
+// (nothing when 0); `scroll` is the scroll position it moves.
+void scrollbar(Ui &ui, Layout &layout, int parent, std::string_view key, float &scroll, const Rect &area, float most);
 
 // Progress.
 int progress(Ui &ui, Layout &layout, int parent, std::string_view key, float fraction, float width);

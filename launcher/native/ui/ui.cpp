@@ -1,6 +1,7 @@
 #include "ui.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <string_view>
 
@@ -44,6 +45,15 @@ void Ui::begin(double now) {
     row_label_.clear();
     status_.clear();
     for (auto &[key, s] : slots_) s.used = false;
+    // A flick: the wheel goes on at the finger's speed, slowing down (about as fast as a phone's list).
+    if (fling_ != 0 && !panning_) {
+        const auto dt = static_cast<float>(std::clamp(now - fling_at_, 0.0, 0.1));
+        fling_at_ = now;
+        wheel_ -= fling_ * dt;
+        fling_ *= std::exp(-4.0f * dt);
+        if (std::abs(fling_) < 20.0f) fling_ = 0;
+        else animating_ = true;
+    }
 }
 
 void Ui::finish(const Layout &layout) {
@@ -68,7 +78,8 @@ void Ui::finish(const Layout &layout) {
         }
         if (b.target < 0) continue;
         rects_[b.target] = b.rect;
-        targets_.push_back({b.target, b.rect, scope[at], b.nav_default});
+        const auto act = actions_.find(b.target);
+        targets_.push_back({b.target, b.rect, scope[at], b.nav_default, act == actions_.end() || act->second.nav});
         target_layer_of.push_back(layer[at]);
         if (auto it = actions_.find(b.target); it != actions_.end()) it->second.rect = b.rect;
     }
@@ -85,7 +96,7 @@ void Ui::finish(const Layout &layout) {
     std::erase_if(slots_, [](const auto &entry) { return !entry.second.used; });
     std::erase_if(edits_, [this](const auto &entry) { return !actions_.contains(entry.first); });
     // What the pointer is over may have moved under it (a page changed, a list scrolled).
-    if (pointer_x_ >= 0) hover_ = hit(targets_, pointer_x_, pointer_y_);
+    if (pointer_x_ >= 0 && !lifted_ && !panning_) hover_ = hit(targets_, pointer_x_, pointer_y_);
     if (focus_ >= 0 && !actions_.contains(focus_)) focus_ = -1;
     if (wanted_focus_ >= 0 && actions_.contains(wanted_focus_)) {
         set_focus(wanted_focus_, true);
@@ -119,7 +130,7 @@ std::vector<Ui::Node> Ui::nodes() const {
     std::vector<Node> out;
     const int scope = top_scope(targets_);
     for (const Target &t : targets_) {
-        if (t.id < 0 || t.scope != scope || t.rect.w <= 0 || t.rect.h <= 0) continue;
+        if (t.id < 0 || !t.nav || t.scope != scope || t.rect.w <= 0 || t.rect.h <= 0) continue;
         const auto it = actions_.find(t.id);
         if (it == actions_.end()) continue;
         const Actions &a = it->second;
@@ -224,23 +235,56 @@ void Ui::set_focus(int id, bool visible) {
     focus_visible_ = visible || (it != actions_.end() && it->second.text);
 }
 
-void Ui::pointer_move(float x, float y) {
+void Ui::pointer_move(float x, float y, bool touch) {
+    const float moved_y = y - pointer_y_;
     pointer_x_ = x;
     pointer_y_ = y;
     pad_used_ = false;
+    lifted_ = false;
+    touch_ = touch;
+    if (touch && (pressed_ >= 0 || panning_ || touch_down_)) {
+        // A finger that moves far enough scrolls (unless it holds a slider or a scrollbar, which follow it).
+        const auto it = actions_.find(pressed_);
+        const bool follows = it != actions_.end() && (it->second.drag || it->second.pan);
+        if (!panning_ && !follows && std::hypot(x - down_x_, y - down_y_) > kTouchSlop) {
+            panning_ = true;
+            pressed_ = -1;
+            hover_ = -1;
+            last_y_ = y;
+            last_move_ = input_now();
+        }
+        if (panning_) {
+            const float dy = y - last_y_;
+            wheel_ -= dy;
+            // The flick's speed: the last moves count most.
+            const double dt = std::max(input_now() - last_move_, 1e-3);
+            fling_ = 0.6f * fling_ + 0.4f * static_cast<float>(dy / dt);
+            last_y_ = y;
+            last_move_ = input_now();
+            return;
+        }
+    }
     hover_ = hit(targets_, x, y);
     if (pressed_ >= 0) {
-        if (auto it = actions_.find(pressed_); it != actions_.end() && it->second.drag) it->second.drag(x - it->second.rect.x, it->second.rect.w);
+        auto it = actions_.find(pressed_);
+        if (it != actions_.end() && it->second.drag) it->second.drag(x - it->second.rect.x, it->second.rect.w);
+        if (it != actions_.end() && it->second.pan && moved_y != 0) it->second.pan(moved_y);
     }
 }
 
-void Ui::pointer_down(float x, float y) {
-    pointer_move(x, y);
+void Ui::pointer_down(float x, float y, bool touch) {
+    fling_ = 0; // a finger on a moving list stops it
+    panning_ = false;
+    touch_down_ = touch;
+    down_x_ = x;
+    down_y_ = y;
+    pointer_x_ = x;
+    pointer_y_ = y;
+    pointer_move(x, y, touch);
     pressed_ = hover_;
-    set_focus(hover_, false); // a click focuses, without showing it
-    if (pressed_ < 0) return;
     auto it = actions_.find(pressed_);
-    if (it == actions_.end()) return;
+    if (it == actions_.end() || it->second.nav) set_focus(hover_, false); // a click focuses, without showing it
+    if (pressed_ < 0 || it == actions_.end()) return;
     Actions &a = it->second;
     if (a.drag) a.drag(x - a.rect.x, a.rect.w);
     if (a.text) {
@@ -259,12 +303,28 @@ void Ui::pointer_down(float x, float y) {
     }
 }
 
-void Ui::pointer_up(float x, float y) {
-    pointer_move(x, y);
+void Ui::pointer_up(float x, float y, bool touch) {
+    if (panning_) {
+        panning_ = false;
+        touch_down_ = false;
+        // Too slow, or held still before lifting: no flick.
+        if (std::abs(fling_) < 150.0f || input_now() - last_move_ > 0.1) fling_ = 0;
+        fling_at_ = now_;
+        if (fling_ != 0) animating_ = true;
+        lifted_ = true;
+        hover_ = -1;
+        return;
+    }
+    touch_down_ = false;
+    pointer_move(x, y, touch);
     const int was = pressed_;
     pressed_ = -1;
     if (was >= 0 && was == hover_) {
         if (auto it = actions_.find(was); it != actions_.end() && it->second.activate) it->second.activate();
+    }
+    if (touch) { // a lifted finger hovers nothing
+        lifted_ = true;
+        hover_ = -1;
     }
 }
 

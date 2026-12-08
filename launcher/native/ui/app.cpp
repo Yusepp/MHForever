@@ -1,5 +1,6 @@
 #include "app.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -229,7 +230,10 @@ void App::key(const SDL_KeyboardEvent &k) {
 void App::handle(const SDL_Event &e) {
     if (capture(ui_, e, swallow_up_)) return;
     switch (e.type) {
-    case SDL_EVENT_MOUSE_MOTION: ui_.pointer_move(e.motion.x, e.motion.y); break;
+    case SDL_EVENT_MOUSE_MOTION:
+        ui_.input_at(static_cast<double>(e.motion.timestamp - std::min(e.motion.timestamp, start_ns_)) * 1e-9);
+        ui_.pointer_move(e.motion.x, e.motion.y, e.motion.which == SDL_TOUCH_MOUSEID);
+        break;
     case SDL_EVENT_MOUSE_WHEEL: {
         // Chromium's step: 100 px a notch (SDL's y is positive away from the player: up).
         const float notches = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
@@ -237,10 +241,12 @@ void App::handle(const SDL_Event &e) {
         break;
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_down(e.button.x, e.button.y);
+        ui_.input_at(static_cast<double>(e.button.timestamp - std::min(e.button.timestamp, start_ns_)) * 1e-9);
+        if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_down(e.button.x, e.button.y, e.button.which == SDL_TOUCH_MOUSEID);
         break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_up(e.button.x, e.button.y);
+        ui_.input_at(static_cast<double>(e.button.timestamp - std::min(e.button.timestamp, start_ns_)) * 1e-9);
+        if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_up(e.button.x, e.button.y, e.button.which == SDL_TOUCH_MOUSEID);
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: ui_.pointer_leave(); break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
@@ -302,7 +308,7 @@ void App::post(std::function<void()> work) {
 }
 
 int App::run() {
-    const std::uint64_t start = SDL_GetTicksNS();
+    const std::uint64_t start = start_ns_ = SDL_GetTicksNS();
     bool shown = false;
     for (;;) {
         SDL_Event e;

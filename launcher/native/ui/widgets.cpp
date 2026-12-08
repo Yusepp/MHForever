@@ -737,4 +737,30 @@ int step(Ui &ui, Layout &layout, int parent, std::string_view key, std::string l
     return box;
 }
 
+
+void scrollbar(Ui &ui, Layout &layout, int parent, std::string_view key, float &scroll, const Rect &area, float most) {
+    if (most <= 0.5f || area.h <= 0) return;
+    const float thumb = std::max(36.0f, area.h * area.h / (area.h + most));
+    const float travel = std::max(1.0f, area.h - 8 - thumb);
+    Actions a;
+    a.nav = false;
+    a.pan = [&scroll, most, travel](float dy) { scroll = std::clamp(scroll + dy * most / travel, 0.0f, most); };
+    const int id = ui.target(key, std::move(a));
+    const Ui::State s = ui.state(id);
+    const float lit = ui.tween(id, kOn, s.hover || s.active ? 1 : 0, 0.15, kCssEase);
+    Box b;
+    b.absolute = true;
+    b.right = 1;
+    b.top = 4 + travel * std::clamp(scroll / most, 0.0f, 1.0f);
+    b.width = 12; // wider than it looks, for the pointer
+    b.height = thumb;
+    b.target = id;
+    b.paint = [lit](Canvas &c, const Rect &r) {
+        const float w = 6 + 2 * lit;
+        c.fill({r.right() - w - 2, r.y, w, r.h}, w / 2, warm(0.15f + 0.15f * lit));
+    };
+    layout.add(parent, std::move(b));
+}
+
 } // namespace mhf::launcher::ui
+

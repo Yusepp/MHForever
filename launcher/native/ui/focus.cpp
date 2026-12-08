@@ -8,7 +8,7 @@ namespace mhf::launcher::ui {
 
 namespace {
 
-bool usable(const Target &t) { return t.id >= 0 && t.rect.w > 0 && t.rect.h > 0; }
+bool usable(const Target &t) { return t.id >= 0 && t.nav && t.rect.w > 0 && t.rect.h > 0; }
 
 const Target *find(const std::vector<Target> &targets, int id, int scope) {
     for (const Target &t : targets) {

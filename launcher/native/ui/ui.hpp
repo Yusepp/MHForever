@@ -41,6 +41,8 @@ struct Actions {
     std::function<void()> activate;           // click, Enter, Space, A
     std::function<void(int)> step;            // Left (-) and Right (+) while focused, in steps: sliders
     std::function<void(float, float)> drag;   // pointer x and the control's width while pressed: sliders
+    std::function<void(float)> pan;           // how far the pointer moved down since the last call while pressed: a scrollbar
+    bool nav = true; // false: the pointer's only (a scrollbar's thumb): the keys, the pad and screen readers pass it by
     // A text field: its value, how many characters it takes (0: any), its font (to place the caret under a click),
     // what typing changes and what leaving it (blur, Enter) commits.
     bool text = false;
@@ -125,10 +127,16 @@ public:
     // The value of a motion spring towards `target`; `from` is where it starts the first time.
     float spring(int id, int slot, float target, float stiffness, float damping, float from);
 
-    // Input. Pointer coordinates are CSS px in the window.
-    void pointer_move(float x, float y);
-    void pointer_down(float x, float y);
-    void pointer_up(float x, float y);
+    // Input. Pointer coordinates are CSS px in the window. A finger (`touch`) taps controls as the mouse clicks them,
+    // but once it moves more than a few pixels it scrolls what is under it instead (through the wheel, so whatever the
+    // wheel scrolls), and a flick goes on scrolling and slows down. Nothing stays hovered under a lifted finger.
+    void pointer_move(float x, float y, bool touch = false);
+    void pointer_down(float x, float y, bool touch = false);
+    void pointer_up(float x, float y, bool touch = false);
+    // When the next input event happened, seconds on the clock of begin() (SDL's event time): flicks are measured with it.
+    void input_at(double seconds) { input_now_ = seconds; }
+    // Whether a finger is scrolling (or its flick is still moving).
+    [[nodiscard]] bool panning() const { return panning_ || fling_ != 0; }
     void pointer_leave();
     // Arrow keys (`pad` false) and the pad's directions: move the focus, or step the focused slider.
     void navigate(Dir dir, bool pad = false);
@@ -217,6 +225,13 @@ private:
     std::unordered_map<int, float> content_h_;
     float wheel_ = 0;
     int wanted_focus_ = -1;
+    // Touch: where the finger went down and was last, whether it scrolls, how fast (px/s, down positive), and whether
+    // the last pointer was a finger that has lifted (no hover then).
+    static constexpr float kTouchSlop = 8.0f; // px a finger moves before it scrolls rather than taps
+    bool touch_ = false, touch_down_ = false, panning_ = false, lifted_ = false;
+    float down_x_ = 0, down_y_ = 0, last_y_ = 0, fling_ = 0;
+    double last_move_ = 0, fling_at_ = 0, input_now_ = -1;
+    [[nodiscard]] double input_now() const { return input_now_ >= 0 ? input_now_ : now_; }
     std::string row_label_, status_;
 };
 

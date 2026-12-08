@@ -326,6 +326,7 @@ void Shell::build(Ui &ui, Layout &l, int root) {
     top_bar(ui, l, body_box);
     update_bar(ui, l, body_box);
     page(ui, l, body_box);
+    if (!friends_open_) scrollbar(ui, l, body_box, "main.scrollbar", scroll_, area, most);
 
     friends_drawer(ui, l, frame);
     overlays(ui, l, frame);

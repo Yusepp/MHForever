@@ -70,6 +70,7 @@ private:
     bool text_input_ = false;
     bool swallow_up_ = false; // the mouse button a recorded binding took (capture in app.cpp)
     bool quit_ = false;
+    std::uint64_t start_ns_ = 0; // run()'s start: the clock of the frames and the input
     std::mutex posted_mutex_;
     std::vector<std::function<void()>> posted_;
     std::unique_ptr<Accessibility> access_; // last: gone before the Ui and the window it reads

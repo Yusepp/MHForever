@@ -494,6 +494,7 @@ void Shell::friends_drawer(Ui &ui, Layout &l, int parent) {
                       : std::string("Connecting to the relays…")) +
              " Friends meet through public relays: no account, and your friends never see your IP address. The relays "
              "do, and when you are online, as game servers do.");
+    if (friends_open_) scrollbar(ui, l, drawer, "friends.scrollbar", drawer_scroll_, area, std::max(0.0f, ui.content_height(id) - (area.h - 56)));
 }
 
 void Shell::friend_cards(Ui &ui, Layout &l, int parent) {
