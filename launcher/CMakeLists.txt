@@ -187,9 +187,13 @@ add_dependencies(mhf_launcher mhf_launcher_cli)
 # overlay painter, in place of the web view. MHForever-native until it replaces MHForever.
 # The toolkit (drawing, layout, animation, widgets), shared with its tests.
 # Friends over Nostr (docs/14-rooms-and-friends.md section 4.3): the port of launcher/ui/src/friendNetwork.ts.
-add_library(mhf_launcher_friends STATIC native/friends/crypto.cpp)
+# Uses Json: the executables that link it compile native/json.cpp, as they all do.
+add_library(mhf_launcher_friends STATIC native/friends/crypto.cpp native/friends/relay.cpp)
 target_include_directories(mhf_launcher_friends PUBLIC native)
 target_link_libraries(mhf_launcher_friends PUBLIC mbedtls mbedx509 mbedcrypto secp256k1)
+if(WIN32)
+    target_link_libraries(mhf_launcher_friends PUBLIC ws2_32 crypt32)
+endif()
 mhf_target_warnings(mhf_launcher_friends)
 
 add_library(mhf_launcher_ui STATIC native/ui/anim.cpp native/ui/background.cpp native/ui/canvas.cpp native/ui/focus.cpp native/ui/gallery.cpp native/ui/icons.cpp native/ui/layout.cpp native/ui/path.cpp native/ui/rows.cpp native/ui/ui.cpp native/ui/widgets.cpp)
@@ -368,6 +372,12 @@ if(MHF_BUILD_TESTS)
     target_compile_definitions(test_friends_crypto PRIVATE MHF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     mhf_target_warnings(test_friends_crypto)
     add_test(NAME launcher_friends_crypto COMMAND test_friends_crypto)
+    # The relay pool against a local relay (tests/relay_server.hpp).
+    add_executable(test_friends_relay tests/test_friends_relay.cpp native/json.cpp)
+    target_include_directories(test_friends_relay PRIVATE native ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_friends_relay PRIVATE mhf_launcher_friends)
+    mhf_target_warnings(test_friends_relay)
+    add_test(NAME launcher_friends_relay COMMAND test_friends_relay)
     # Not a test: draws the controls to a PNG to compare with the web launcher by eye.
     add_executable(launcher_ui_gallery tests/ui_gallery.cpp)
     target_link_libraries(launcher_ui_gallery PRIVATE mhf_launcher_ui mhf_stb_image)
