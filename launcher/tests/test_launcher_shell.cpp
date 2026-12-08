@@ -747,14 +747,15 @@ void test_access() {
     // Pressing a tab the way a reader does: it is focused and acts.
     const auto *display = node(nodes, ui::Role::Tab, "Display");
     MHF_CHECK(display != nullptr);
-    if (display) h.u.press(display->id);
+    const auto display_id = display ? display->id : decltype(display->id){}; // nodes is replaced below
+    if (display) h.u.press(display_id);
     h.settle(shell);
     MHF_CHECK(shell.game_tab() == ui::GameTab::Display);
     nodes = h.u.nodes();
     // A switch takes the name of its settings row.
     const auto *full = node(nodes, ui::Role::Switch, "Fullscreen");
     MHF_CHECK(full && full->access.checked >= 0 && full->click);
-    if (display) MHF_CHECK(h.u.focused() == display->id);
+    if (display) MHF_CHECK(h.u.focused() == display_id);
 
     // A slider: its value, range and step, and the reader's increment and decrement.
     if (const auto *audio = node(nodes, ui::Role::Tab, "Audio")) h.u.press(audio->id);
