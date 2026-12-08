@@ -1,6 +1,7 @@
 #include "shell.hpp"
 
 #include "format.hpp"
+#include "rows.hpp"
 #include "theme.hpp"
 #include "widgets.hpp"
 
@@ -82,6 +83,12 @@ float Shell::timed(double since, double duration, const CubicBezier &curve, doub
     const double t = (now_ - since - delay) / duration;
     if (t < 1.0 && ui_ != nullptr) ui_->keep_animating();
     return curve(static_cast<float>(std::clamp(t, 0.0, 1.0)));
+}
+
+void Shell::rise(Layout &l, int box, double delay) const {
+    const float t = timed(page_mounted_, 0.6, kEase, delay);
+    l[box].opacity = t;
+    l[box].dy = 18 * (1 - t);
 }
 
 const Json *Shell::selected_game() const {
@@ -454,17 +461,7 @@ void Shell::profile_menu(Ui &ui, Layout &l, int parent) {
     text(ui, l, names, "Local identity · no account", body(400, 13), kMute);
 
     text(ui, l, menu, "YOUR FRIEND CODE", body(700, 12, 0.08f), kMute);
-    Box code = row_box(10);
-    code.justify = Justify::SpaceBetween;
-    code.padding = Insets(10, 12);
-    code.paint = [](Canvas &c, const Rect &r) {
-        c.fill(r, 14, black(0.35f));
-        c.stroke(r, 14, 1, warm(0.08f));
-    };
-    const int cb = l.add(menu, std::move(code));
-    const std::string friend_code = backend_.friend_code();
-    text(ui, l, cb, friend_code.empty() ? "—" : friend_code, body(600, 14, 0.1f), kInk);
-    copy_button(ui, l, cb, "pmenu.copy", "Copy", [this] { copy_code(); }, {.icon = Icon::Copy, .nav_default = true});
+    code_box(ui, l, menu, "pmenu.copy", backend_.friend_code(), [this] { copy_code(); }, true);
 
     Box items = column_box(2);
     items.padding = Insets(8, 0, 0, 0);
@@ -539,12 +536,8 @@ void Shell::page(Ui &ui, Layout &l, int parent) {
     const int box = l.add(parent, std::move(p));
     switch (static_cast<Screen>(page_.shown)) {
     case Screen::Home: home(ui, l, box); break;
-    case Screen::Library:
-        placeholder(ui, l, box, "Library", "Games you have added from your own copies.");
-        break;
-    case Screen::Settings:
-        placeholder(ui, l, box, "Settings", "The launcher's settings come in the next part of this build.");
-        break;
+    case Screen::Library: library(ui, l, box); break;
+    case Screen::Settings: settings(ui, l, box); break;
     case Screen::Game:
         placeholder(ui, l, box, "Game settings", "The game's settings come in a later part of this build.");
         break;

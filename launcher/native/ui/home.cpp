@@ -107,21 +107,15 @@ std::string format_room_code(const std::string &code) {
 } // namespace
 
 void Shell::home(Ui &ui, Layout &l, int parent) {
-    // rise(delay): opacity 0 and y 18 to their place in 0.6 s (the blur is not drawn).
-    const auto rise = [&](int box, double delay) {
-        const float t = timed(page_mounted_, 0.6, kEase, delay);
-        l[box].opacity = t;
-        l[box].dy = 18 * (1 - t);
-    };
     const int h = l.add(parent, Box{});
     hero(ui, l, h, selected_game());
-    rise(h, 0);
+    rise(l, h, 0);
 
     Box cards;
     cards.grid_min = 280;
     cards.gap = 20;
     const int c = l.add(parent, std::move(cards));
-    rise(c, 0.16);
+    rise(l, c, 0.16);
     room_card(ui, l, c);
     activity_card(ui, l, c);
 }
@@ -166,11 +160,7 @@ void Shell::hero(Ui &ui, Layout &l, int parent, const Json *game) {
     body_box.gap = 18;
     body_box.max_w = 640;
     const int b = l.add(hb, std::move(body_box));
-    {
-        const float t = timed(page_mounted_, 0.6, kEase, 0.08);
-        l[b].opacity = t;
-        l[b].dy = 18 * (1 - t);
-    }
+    rise(l, b, 0.08);
     const float h1 = std::clamp(width_ * 0.06f, 40.0f, 76.0f);
     const auto lead = [&](const char *s) {
         const int p = paragraph(ui, l, b, s, body(400, 17), kInk2, 1.55f);

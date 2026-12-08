@@ -35,10 +35,49 @@ void SDLCALL on_chosen(void *userdata, const char *const *files, int) {
 
 ServiceBackend::ServiceBackend(App &app, std::function<void(const Json &)> events)
     : app_(app),
+      gate_([&app] {
+          auto gate = std::make_shared<Gate>();
+          gate->app = &app;
+          return gate;
+      }()),
       service_(
           platform::executable_dir(),
           [&app, events = std::move(events)](const Json &e) { app.post([events, e] { events(e); }); },
           [&app] { app.post([&app] { app.quit(); }); }) {}
+
+ServiceBackend::~ServiceBackend() {
+    const std::lock_guard lock(gate_->mutex);
+    gate_->app = nullptr;
+}
+
+Service::Reply ServiceBackend::later(std::function<void(Json)> done) {
+    return [gate = gate_, done = std::move(done)](const Json &reply) {
+        const std::lock_guard lock(gate->mutex);
+        if (gate->app != nullptr) gate->app->post([done, reply] { done(reply); });
+    };
+}
+
+void ServiceBackend::check_update(std::function<void(Json)> done) { service_.check_update(later(std::move(done))); }
+
+void ServiceBackend::probe_server(const std::string &server, std::function<void(Json)> done) {
+    service_.probe_server(server, later(std::move(done)));
+}
+
+void ServiceBackend::saves_folder(bool reset, std::function<void(Json)> done) {
+    if (reset) return done(service_.saves_folder(std::nullopt, true));
+    open_folder("Choose where to keep your saves",
+                [this, done = std::move(done)](auto folder) { done(service_.saves_folder(folder, false)); });
+}
+
+void ServiceBackend::open_folder(const char *title, Chosen chosen) {
+    auto p = std::make_unique<Pending>(Pending{&app_, std::move(chosen), {}, {}});
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, app_.window());
+    SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, title);
+    Pending *raw = p.release(); // on_chosen takes it back
+    SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFOLDER, on_chosen, raw, props);
+    SDL_DestroyProperties(props);
+}
 
 void ServiceBackend::open_file(const char *title, const char *filter_name, const char *patterns, Chosen chosen) {
     auto p = std::make_unique<Pending>(Pending{&app_, std::move(chosen), filter_name, patterns});

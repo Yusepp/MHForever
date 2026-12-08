@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@ public:
 
     [[nodiscard]] virtual Json state() = 0;
     virtual Json set_settings(const Json &partial) = 0;
+    virtual Json set_pseudonym(const std::string &name) = 0;
     virtual Json select_game(const std::string &disc_id) = 0;
     // Asks for a disc image, then verifies and adds it (events verify..., then verified or verifyFailed).
     virtual void add_game() = 0;
@@ -41,6 +43,13 @@ public:
     // Asks where, then writes the identity backup; `done` gets whether it was written.
     virtual void export_identity(std::function<void(bool)> done) = 0;
     [[nodiscard]] virtual Json update_info() = 0;
+    // Asks GitHub now; `done` gets {status: available (update), upToDate (current) or error (message)}.
+    virtual void check_update(std::function<void(Json)> done) = 0;
+    // Settings > Storage: asks for a folder (or goes back to the default one with `reset`); `done` gets
+    // {picked, copied, error, state}.
+    virtual void saves_folder(bool reset, std::function<void(Json)> done) = 0;
+    // Milliseconds to connect to an ad hoc server, or null; `done` runs later.
+    virtual void probe_server(const std::string &server, std::function<void(Json)> done) = 0;
     // {started}: false while a game runs or a copy is being added.
     virtual Json install_update() = 0;
     // The player's friend code, XXXX-XXXX-XXXX-XXXX ('' until the friends identity is there).
@@ -133,7 +142,17 @@ private:
     void hero(Ui &ui, Layout &layout, int parent, const Json *game);
     void room_card(Ui &ui, Layout &layout, int parent);
     void activity_card(Ui &ui, Layout &layout, int parent);
-    // A page's other screens, until they are built (phases 4 and 5).
+    // Library (library.cpp).
+    void library(Ui &ui, Layout &layout, int parent);
+    void game_card(Ui &ui, Layout &layout, int parent, const Json &game, bool selected);
+    void add_card(Ui &ui, Layout &layout, int parent, bool first);
+    // Settings (settings_page.cpp).
+    void settings(Ui &ui, Layout &layout, int parent);
+    void online_section(Ui &ui, Layout &layout, int parent);
+    // rise(delay): a page's part comes up from 18 px below as it fades in, 0.6 s after the page opened plus `delay`
+    // (the blur is not drawn).
+    void rise(Layout &layout, int box, double delay) const;
+    // A page's other screens, until they are built (phase 5).
     void placeholder(Ui &ui, Layout &layout, int parent, const char *title, const char *line);
 
     // Actions (App.tsx's).
@@ -166,6 +185,14 @@ private:
     // Home's room card.
     bool joining_ = false;
     std::string typed_;
+    // Settings: what the page keeps while it is open (reset each time it opens).
+    double settings_mounted_ = -1;
+    std::string name_, name_seen_; // the Name field, and the pseudonym it was last set from
+    bool checking_update_ = false;
+    std::optional<std::string> update_note_;
+    bool custom_open_ = false, measured_ = false;
+    std::string custom_, custom_measured_; // the other server typed in, and the last one measured
+    std::map<std::string, int> pings_;    // ms, or kMeasuring / kNoAnswer (settings_page.cpp)
     // Hero parallax (the pointer over the hero, -0.5..0.5).
     float hero_mx_ = 0, hero_my_ = 0;
 

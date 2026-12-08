@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,10 @@ public:
         for (const auto &[k, v] : partial.as_object()) st["settings"][k] = v;
         return st;
     }
+    Json set_pseudonym(const std::string &name) override {
+        st["pseudonym"] = name;
+        return st;
+    }
     Json select_game(const std::string &disc) override {
         st["selectedDisc"] = disc;
         return st;
@@ -49,6 +55,17 @@ public:
     void copy_text(const std::string &text) override { calls.push_back("copy " + text); }
     void export_identity(std::function<void(bool)> done) override { done(true); }
     Json update_info() override { return nullptr; }
+    // The replies that come later, answered by the test.
+    std::function<void(Json)> update_done, saves_done;
+    std::vector<std::pair<std::string, std::function<void(Json)>>> probes;
+    void check_update(std::function<void(Json)> done) override { update_done = std::move(done); }
+    void saves_folder(bool reset, std::function<void(Json)> done) override {
+        calls.emplace_back(reset ? "saves default" : "saves pick");
+        saves_done = std::move(done);
+    }
+    void probe_server(const std::string &server, std::function<void(Json)> done) override {
+        probes.emplace_back(server, std::move(done));
+    }
     Json install_update() override {
         calls.emplace_back("install_update");
         Json r;
@@ -67,6 +84,7 @@ struct Harness {
     ui::Layout layout;
     std::vector<std::uint32_t> px;
     double now = 0;
+    int height = 800; // taller for a long page: everything on it can be clicked without scrolling
 
     void frame(ui::Shell &shell, double step = 1.0 / 30) {
         now += step;
@@ -74,12 +92,12 @@ struct Harness {
         u.begin(now);
         ui::Box root;
         root.width = 1280;
-        root.height = 800;
+        root.height = static_cast<float>(height);
         const int r = layout.add(-1, root);
         shell.build(u, layout, r);
-        layout.run({0, 0, 1280, 800});
+        layout.run({0, 0, 1280, static_cast<float>(height)});
         u.finish(layout);
-        canvas.begin(px, 1280, 800, 1.0f);
+        canvas.begin(px, 1280, height, 1.0f);
         ui::draw(layout, canvas);
         canvas.end();
     }
@@ -94,7 +112,7 @@ struct Harness {
         const std::string path = std::string(dir) + "/" + name + ".ppm";
         std::FILE *f = std::fopen(path.c_str(), "wb");
         if (f == nullptr) return;
-        std::fprintf(f, "P6\n1280 800\n255\n");
+        std::fprintf(f, "P6\n1280 %d\n255\n", height);
         for (const std::uint32_t p : px) {
             // Premultiplied over the launcher's ground colour (#0b0c10).
             const unsigned a = p >> 24, inv = 255 - a;
@@ -256,6 +274,94 @@ void test_update() {
     MHF_CHECK(shell.updating_phase().empty());
 }
 
+// Library: a card per copy and the add card; opening a card selects that copy and goes Home.
+void test_library() {
+    FakeBackend backend;
+    backend.st["games"].array().push_back(parse(kGame));
+    Json other = parse(kGame);
+    other["discId"] = "TEST00001";
+    other["verification"] = "unknown";
+    backend.st["games"].array().push_back(other);
+    ui::Shell shell(backend);
+    Harness h;
+    h.settle(shell);
+    h.click(shell, "rail.library");
+    h.settle(shell);
+    MHF_CHECK(shell.screen() == ui::Screen::Library);
+    MHF_CHECK(h.shown("lib.card.mhfuTEST00000") && h.shown("lib.card.mhfuTEST00001") && h.shown("lib.add"));
+    h.shot("library");
+    h.click(shell, "lib.add");
+    MHF_CHECK(backend.calls.back() == "add_game");
+    h.click(shell, "lib.card.mhfuTEST00001");
+    MHF_CHECK(shell.screen() == ui::Screen::Home && shell.state()["selectedDisc"].as_string() == "TEST00001");
+}
+
+// Settings: the name, a toggle, the saves folder, the update check and the ad hoc server with its pings.
+void test_settings() {
+    FakeBackend backend;
+    backend.st["savesFolder"] = "/home/test/saves";
+    backend.st["settings"]["copyImage"] = false;
+    ui::Shell shell(backend);
+    Harness h;
+    h.height = 2000;
+    h.settle(shell);
+    h.click(shell, "rail.settings");
+    h.settle(shell);
+    h.shot("settings");
+    MHF_CHECK(backend.probes.empty()); // offline: nothing is contacted
+
+    h.click(shell, "settings.name");
+    h.u.edit_key(ui::EditKey::End, false);
+    h.u.type("X");
+    h.frame(shell);
+    h.u.edit_key(ui::EditKey::Enter, false);
+    h.frame(shell);
+    MHF_CHECK(backend.st["pseudonym"].as_string() == "HunterX" && shell.toast() == "Name saved");
+
+    h.click(shell, "settings.copyImage");
+    MHF_CHECK(backend.settings_sent["copyImage"].as_bool());
+
+    h.click(shell, "settings.saves");
+    MHF_CHECK(backend.calls.back() == "saves pick" && backend.saves_done);
+    Json saved = parse(R"({"picked":true,"copied":2,"error":""})");
+    saved["state"] = backend.st;
+    backend.saves_done(saved);
+    MHF_CHECK(shell.toast() == "Saves folder changed, saves of 2 games copied");
+
+    h.click(shell, "settings.check");
+    MHF_CHECK(backend.update_done);
+    backend.update_done(parse(R"({"status":"upToDate","current":"0.0.0"})"));
+    MHF_CHECK(shell.toast() == "MHForever is up to date");
+
+    // Choosing a server measures them all; the answers show next to each.
+    h.click(shell, "online.socom.cc");
+    MHF_CHECK(backend.settings_sent["adhocServer"].as_string() == "socom.cc");
+    h.frame(shell);
+    MHF_CHECK(backend.probes.size() == 5);
+    for (std::size_t i = 0; i < backend.probes.size(); ++i) backend.probes[i].second(i == 1 ? Json(nullptr) : Json(40.0 * i));
+    h.settle(shell, 0.5);
+    h.shot("settings-online");
+
+    // Another server: a bad address is not kept; a good one is, and measured.
+    h.click(shell, "online.custom");
+    h.frame(shell);
+    MHF_CHECK(h.u.editing() && h.shown("online.address"));
+    h.u.type("bad host!");
+    h.frame(shell);
+    h.u.edit_key(ui::EditKey::Enter, false);
+    h.frame(shell);
+    MHF_CHECK(backend.settings_sent["adhocServer"].as_string() == "socom.cc");
+    h.click(shell, "online.address");
+    h.u.edit_key(ui::EditKey::SelectAll, false);
+    h.u.type("my.server:7777");
+    h.frame(shell);
+    h.u.edit_key(ui::EditKey::Enter, false);
+    h.frame(shell);
+    h.frame(shell);
+    MHF_CHECK(backend.settings_sent["adhocServer"].as_string() == "my.server:7777");
+    MHF_CHECK(backend.probes.back().first == "my.server:7777");
+}
+
 } // namespace
 
 int main() {
@@ -264,5 +370,7 @@ int main() {
     test_frame();
     test_rooms();
     test_update();
+    test_library();
+    test_settings();
     return mhf::test::finish("launcher_shell");
 }
