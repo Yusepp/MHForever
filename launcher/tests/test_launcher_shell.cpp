@@ -66,6 +66,43 @@ public:
     void probe_server(const std::string &server, std::function<void(Json)> done) override {
         probes.emplace_back(server, std::move(done));
     }
+    Json with_state() {
+        Json r;
+        r["state"] = st;
+        return r;
+    }
+    Json remove_game(const std::string &id) override {
+        calls.push_back("remove " + id);
+        st["games"] = Json(Json::Array{});
+        return st;
+    }
+    void text_font(bool choose, std::function<void(Json)> done) override {
+        calls.emplace_back(choose ? "font choose" : "font default");
+        done(with_state());
+    }
+    std::vector<std::string> pack_modes;
+    void texture_pack(const std::string &mode, std::function<void(Json)> done) override {
+        pack_modes.push_back(mode);
+        done(with_state());
+    }
+    Json helixsr(const std::string &mode) override {
+        calls.push_back("helixsr " + mode);
+        return with_state();
+    }
+    Json cpu_sensor(const std::string &mode) override {
+        calls.push_back("cpu_sensor " + mode);
+        return with_state();
+    }
+    void fdx_data(std::function<void(Json)> done) override { done(with_state()); }
+    std::function<void(Json)> scan_done;
+    void scan_saves(const std::string &game, std::function<void(Json)> done) override {
+        calls.push_back("scan " + game);
+        scan_done = std::move(done);
+    }
+    Json import_saves() override {
+        calls.emplace_back("import");
+        return parse(R"({"imported":2,"error":"","backup":""})");
+    }
     Json install_update() override {
         calls.emplace_back("install_update");
         Json r;
@@ -362,6 +399,110 @@ void test_settings() {
     MHF_CHECK(backend.probes.back().first == "my.server:7777");
 }
 
+// Game settings: tabs, the presets, FSR4's install, the overlay, a QoL switch and the saves import.
+void test_game_settings() {
+    FakeBackend backend;
+    backend.st["games"].array().push_back(parse(kGame));
+    backend.st["savesFolder"] = "/home/test/saves";
+    ui::Shell shell(backend);
+    Harness h;
+    h.height = 3200;
+    h.settle(shell);
+    h.click(shell, "home.settings");
+    h.settle(shell);
+    MHF_CHECK(shell.screen() == ui::Screen::Game && shell.game_tab() == ui::GameTab::Graphics);
+    h.shot("game-graphics");
+
+    h.click(shell, "gs.preset.3"); // Ultra
+    MHF_CHECK(backend.settings_sent["vkRayTracing"].as_bool() && backend.settings_sent["aaMode"].as_number() == 2);
+    h.settle(shell, 0.5);
+    MHF_CHECK(h.shown("gs.vkBloom") && h.shown("gs.preset.3"));
+    h.shot("game-ultra");
+
+    // FSR4 chosen but missing: the license first, then the install with its progress.
+    backend.st["helixsr"] = parse(R"({"fsr4":false,"installable":true})");
+    h.click(shell, "gs.upscaler.1");
+    MHF_CHECK(backend.settings_sent["upscaler"].as_number() == 2);
+    h.frame(shell);
+    h.click(shell, "gs.helixsr.ask");
+    h.click(shell, "gs.helixsr.install");
+    MHF_CHECK(backend.calls.back() == "helixsr install");
+    shell.event(event(R"({"type":"helixsrProgress","percent":50,"text":"downloading"})"));
+    h.frame(shell);
+    MHF_CHECK(h.shown("gs.helixsr.cancel"));
+    shell.event(event(R"({"type":"helixsrDone"})"));
+    MHF_CHECK(shell.toast() == "HelixSR installed");
+
+    h.click(shell, "gs.tab.Display");
+    h.settle(shell, 0.3);
+    h.click(shell, "gs.scale.3");
+    MHF_CHECK(backend.settings_sent["scale"].as_number() == 4);
+    h.shot("game-display");
+
+    h.click(shell, "gs.tab.Perf. Monitor");
+    h.click(shell, "gs.perfOverlay.1");
+    h.frame(shell);
+    MHF_CHECK(h.shown("gs.perfOverlaySize"));
+
+    h.click(shell, "gs.tab.Gameplay");
+    h.click(shell, "gs.analogCamera");
+    MHF_CHECK(backend.settings_sent["analogCamera"].as_bool());
+    h.settle(shell, 0.3);
+    h.shot("game-gameplay");
+
+    h.click(shell, "gs.tab.Saves & Copy");
+    h.click(shell, "gs.saves.choose");
+    MHF_CHECK(backend.calls.back() == "scan mhfu" && backend.scan_done);
+    backend.scan_done(parse(R"({"picked":true,"found":[{"folder":"ULES01213DATA","title":"Test save","exists":true}]})"));
+    h.frame(shell);
+    h.shot("game-copy");
+    h.click(shell, "gs.saves.import");
+    MHF_CHECK(backend.calls.back() == "import");
+    h.click(shell, "gs.copy.remove");
+    MHF_CHECK(backend.calls.back() == "remove TEST00000" && shell.toast() == "Copy removed from the library");
+}
+
+// Controls: recording a key swaps it with the action that had it; reserved keys and Esc; the pad the same way.
+void test_controls() {
+    FakeBackend backend;
+    backend.st["games"].array().push_back(parse(kGame));
+    backend.st["settings"]["keys"] = parse(R"({"south":"KeyK","east":"KeyJ"})");
+    backend.st["settings"]["pad"] = parse(R"({"south":"south","east":"east","stick":"left"})");
+    ui::Shell shell(backend);
+    Harness h;
+    h.height = 2000;
+    h.settle(shell);
+    h.click(shell, "home.settings");
+    h.settle(shell);
+    h.click(shell, "gs.tab.Controls");
+    h.settle(shell, 0.3);
+    h.click(shell, "gs.key.south");
+    MHF_CHECK(shell.recording() == "south" && h.u.capturing());
+    h.u.captured(ui::Ui::Input::Key, "F11");
+    h.frame(shell);
+    MHF_CHECK(shell.recording() == "south");
+    h.shot("controls-keys");
+    h.u.captured(ui::Ui::Input::Key, "KeyJ");
+    MHF_CHECK(shell.recording().empty());
+    MHF_CHECK(backend.settings_sent["keys"]["south"].as_string() == "KeyJ" &&
+              backend.settings_sent["keys"]["east"].as_string() == "KeyK");
+    h.frame(shell);
+    MHF_CHECK(!h.u.capturing());
+    h.click(shell, "gs.key.east");
+    h.u.captured(ui::Ui::Input::Key, "Escape");
+    MHF_CHECK(shell.recording().empty());
+
+    h.click(shell, "gs.device.1");
+    h.settle(shell, 0.3);
+    h.click(shell, "gs.pad.south");
+    MHF_CHECK(!h.u.captured(ui::Ui::Input::Mouse, "Mouse1")); // the mouse still works the page
+    MHF_CHECK(h.u.captured(ui::Ui::Input::Pad, "east"));
+    MHF_CHECK(backend.settings_sent["pad"]["south"].as_string() == "east" &&
+              backend.settings_sent["pad"]["east"].as_string() == "south");
+    h.frame(shell);
+    h.shot("controls-pad");
+}
+
 } // namespace
 
 int main() {
@@ -372,5 +513,7 @@ int main() {
     test_update();
     test_library();
     test_settings();
+    test_game_settings();
+    test_controls();
     return mhf::test::finish("launcher_shell");
 }

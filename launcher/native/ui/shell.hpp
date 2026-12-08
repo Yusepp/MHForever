@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,19 @@ public:
     virtual void saves_folder(bool reset, std::function<void(Json)> done) = 0;
     // Milliseconds to connect to an ad hoc server, or null; `done` runs later.
     virtual void probe_server(const std::string &server, std::function<void(Json)> done) = 0;
+    // Game settings. Each reply has the state after it.
+    virtual Json remove_game(const std::string &id) = 0;
+    // `choose`: asks for a .ttf/.otf; otherwise back to the default font. `done` gets {picked, error, state}.
+    virtual void text_font(bool choose, std::function<void(Json)> done) = 0;
+    // texture_pack's modes (bridge.ts mhf_texturePack); 'review' asks for the pack's folder first.
+    virtual void texture_pack(const std::string &mode, std::function<void(Json)> done) = 0;
+    virtual Json helixsr(const std::string &mode) = 0;    // install or cancel: {error, state}
+    virtual Json cpu_sensor(const std::string &mode) = 0; // install or uninstall: {error, state}
+    // Asks for Freedom DX's FDXDAT folder: {picked, error, state}.
+    virtual void fdx_data(std::function<void(Json)> done) = 0;
+    // Asks for a folder of PSP or PPSSPP saves and lists what can be imported into `game` (SaveScan).
+    virtual void scan_saves(const std::string &game, std::function<void(Json)> done) = 0;
+    virtual Json import_saves() = 0; // SaveImportResult
     // {started}: false while a game runs or a copy is being added.
     virtual Json install_update() = 0;
     // The player's friend code, XXXX-XXXX-XXXX-XXXX ('' until the friends identity is there).
@@ -61,6 +75,7 @@ public:
 };
 
 enum class Screen : std::uint8_t { Home, Library, Settings, Game };
+enum class GameTab : std::uint8_t { Display, Graphics, Perf, Gameplay, Controls, Audio, Copy };
 
 // A layer that fades out with what it showed last: `live` is what the state says, `shown` what is drawn.
 template <class T> struct Fading {
@@ -94,6 +109,9 @@ public:
     [[nodiscard]] std::string verify_phase() const { return verify_.live ? verify_.live->phase : ""; }
     [[nodiscard]] std::string launch_phase() const { return launch_.live ? launch_.live->phase : ""; }
     [[nodiscard]] std::string updating_phase() const { return updating_.live ? updating_.live->phase : ""; }
+    [[nodiscard]] GameTab game_tab() const { return game_tab_; }
+    // The action whose key or pad button is being recorded ('' none).
+    [[nodiscard]] const std::string &recording() const { return recording_; }
 
     struct Verify {
         std::string phase; // reading, hashing, preparing, copying, done, failed
@@ -149,11 +167,34 @@ private:
     // Settings (settings_page.cpp).
     void settings(Ui &ui, Layout &layout, int parent);
     void online_section(Ui &ui, Layout &layout, int parent);
+    // Game settings (game_settings.cpp, controls.cpp).
+    void game_settings(Ui &ui, Layout &layout, int parent);
+    void game_tabs(Ui &ui, Layout &layout, int parent);
+    void display_tab(Ui &ui, Layout &layout, int parent, bool enhanced);
+    void graphics_tab(Ui &ui, Layout &layout, int parent);
+    void helixsr_rows(Ui &ui, Layout &layout, int parent, int upscaler);
+    void texture_pack_rows(Ui &ui, Layout &layout, int parent);
+    void perf_tab(Ui &ui, Layout &layout, int parent);
+    void kernel_metrics(Ui &ui, Layout &layout, int parent);
+    void gameplay_tab(Ui &ui, Layout &layout, int parent, const Json *game, bool enhanced);
+    void audio_tab(Ui &ui, Layout &layout, int parent);
+    void copy_tab(Ui &ui, Layout &layout, int parent, const Json *game);
+    void import_saves(Ui &ui, Layout &layout, int parent, const Json *game);
+    void controls_tab(Ui &ui, Layout &layout, int parent);
+    void keyboard_rows(Ui &ui, Layout &layout, int parent);
+    void pad_rows(Ui &ui, Layout &layout, int parent);
+    // A switch, a choice of several or a percent slider for one setting, in its row.
+    void toggle_row(Ui &ui, Layout &layout, int parent, const std::string &key, std::string label, std::string help,
+                    bool fallback = false);
+    void choice_row(Ui &ui, Layout &layout, int parent, const std::string &key, std::string label, std::string help,
+                    const std::vector<std::pair<Json, std::string>> &choices, const Json &fallback, bool hide_pill = false,
+                    bool disabled = false);
+    void percent_row(Ui &ui, Layout &layout, int parent, const std::string &key, std::string label, std::string help,
+                     float min, float max, float step, float fallback);
+    void set_setting(const std::string &key, Json value);
     // rise(delay): a page's part comes up from 18 px below as it fades in, 0.6 s after the page opened plus `delay`
     // (the blur is not drawn).
     void rise(Layout &layout, int box, double delay) const;
-    // A page's other screens, until they are built (phase 5).
-    void placeholder(Ui &ui, Layout &layout, int parent, const char *title, const char *line);
 
     // Actions (App.tsx's).
     void set_settings(const Json &partial);
@@ -193,6 +234,23 @@ private:
     bool custom_open_ = false, measured_ = false;
     std::string custom_, custom_measured_; // the other server typed in, and the last one measured
     std::map<std::string, int> pings_;    // ms, or kMeasuring / kNoAnswer (settings_page.cpp)
+    // Game settings: what the page keeps while it is open (reset each time it opens), and the installs and copies that
+    // go on after it closes.
+    struct Progress {
+        float fraction = 0;
+        std::string text;
+    };
+    double game_mounted_ = -1;
+    GameTab game_tab_ = GameTab::Graphics;
+    std::optional<Progress> helixsr_, pack_copy_;
+    std::optional<std::string> sensor_busy_;
+    bool helixsr_asking_ = false, pack_confirm_ = false;
+    Json pack_review_;          // PackReview, or null
+    std::string sensor_asking_; // install, uninstall or ''
+    Json saves_scan_, saves_done_; // SaveScan and SaveImportResult, or null
+    bool saves_busy_ = false;
+    bool controls_pad_ = false; // editing the controller's bindings (else the keyboard's)
+    std::string recording_, key_notice_;
     // Hero parallax (the pointer over the hero, -0.5..0.5).
     float hero_mx_ = 0, hero_my_ = 0;
 

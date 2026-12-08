@@ -155,6 +155,33 @@ void Shell::event(const Json &e) {
         updating_.set(Updating{"ready", 1.0f, ""});
     } else if (type == "updateFailed") {
         updating_.set(Updating{"failed", 0.0f, e["message"].as_string()});
+    } else if (type == "helixsrProgress") {
+        helixsr_ = Progress{static_cast<float>(e["percent"].as_number() / 100), e["text"].as_string()};
+    } else if (type == "helixsrDone" || type == "helixsrFailed") {
+        helixsr_.reset();
+        say(type == "helixsrDone" ? "HelixSR installed" : e["message"].as_string());
+    } else if (type == "texturePackProgress") {
+        pack_copy_ = Progress{static_cast<float>(e["progress"].as_number()), e["file"].as_string()};
+    } else if (type == "texturePackDone") {
+        pack_copy_.reset();
+        pack_review_ = nullptr;
+        say("Texture pack copied and enabled");
+    } else if (type == "texturePackFailed") {
+        pack_copy_.reset();
+        if (e["message"].as_string() != "Cancelled") say(e["message"].as_string());
+    } else if (type == "cpuSensorProgress") {
+        sensor_busy_ = e["text"].as_string();
+    } else if (type == "cpuSensorDone") {
+        sensor_busy_.reset();
+        if (e["mode"].as_string() == "install") {
+            set_setting("perfOverlayKernelMetrics", true);
+            say("CPU temperature sensor installed");
+        } else {
+            say("Sensor service and PawnIO removed");
+        }
+    } else if (type == "cpuSensorFailed") {
+        sensor_busy_.reset();
+        if (e["message"].as_string() != "Cancelled.") say(e["message"].as_string());
     }
 }
 
@@ -182,6 +209,12 @@ void Shell::set_settings(const Json &partial) {
     // As App.tsx: shown at once, then what the launcher kept.
     for (const auto &[key, value] : partial.as_object()) state_["settings"][key] = value;
     state_ = backend_.set_settings(partial);
+}
+
+void Shell::set_setting(const std::string &key, Json value) {
+    Json partial;
+    partial[key] = std::move(value);
+    set_settings(partial);
 }
 
 void Shell::add_copy() {
@@ -221,6 +254,7 @@ void Shell::copy_code() {
 
 void Shell::build(Ui &ui, Layout &l, int root) {
     ui_ = &ui;
+    ui.capture({}); // Game settings > Controls sets it again while it records
     now_ = ui.now();
     width_ = l[root].width;
     height_ = l[root].height;
@@ -538,16 +572,8 @@ void Shell::page(Ui &ui, Layout &l, int parent) {
     case Screen::Home: home(ui, l, box); break;
     case Screen::Library: library(ui, l, box); break;
     case Screen::Settings: settings(ui, l, box); break;
-    case Screen::Game:
-        placeholder(ui, l, box, "Game settings", "The game's settings come in a later part of this build.");
-        break;
+    case Screen::Game: game_settings(ui, l, box); break;
     }
-}
-
-void Shell::placeholder(Ui &ui, Layout &l, int parent, const char *title, const char *line) {
-    const int t = l.add(parent, column_box(6));
-    text(ui, l, t, title, display(700, 38, -0.02f), kInk);
-    paragraph(ui, l, t, line, body(400, 16), kMute, 1.5f);
 }
 
 // ------------------------------------------------------------------ overlays

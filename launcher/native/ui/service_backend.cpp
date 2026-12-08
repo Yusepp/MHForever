@@ -110,6 +110,31 @@ void ServiceBackend::pick_executable(std::function<void(Json)> done) {
               [this, done = std::move(done)](auto file) { done(file ? service_.set_executable(*file) : service_.state()); });
 }
 
+void ServiceBackend::text_font(bool choose, std::function<void(Json)> done) {
+    if (!choose) return done(service_.text_font("default", std::nullopt));
+    open_file("Choose a font", "Fonts", "ttf;otf;ttc;TTF;OTF",
+              [this, done = std::move(done)](auto file) { done(service_.text_font("choose", file)); });
+}
+
+// Only 'review' asks for a folder, and only when there is a copy to give the pack to (main.cpp's on_texture_pack).
+void ServiceBackend::texture_pack(const std::string &mode, std::function<void(Json)> done) {
+    if (mode != "review" || service_.disc_id_for("").empty()) return done(service_.texture_pack(mode, std::nullopt));
+    open_folder("Choose the texture pack's folder",
+                [this, done = std::move(done)](auto folder) { done(service_.texture_pack("review", folder)); });
+}
+
+void ServiceBackend::fdx_data(std::function<void(Json)> done) {
+    open_folder("Choose the FDXDAT folder from your Freedom DX download",
+                [this, done = std::move(done)](auto folder) { done(service_.fdx_data(folder)); });
+}
+
+// Asks for a folder only when there is a copy to import into.
+void ServiceBackend::scan_saves(const std::string &game, std::function<void(Json)> done) {
+    if (service_.disc_id_for(game).empty()) return done(service_.scan_saves(game, std::nullopt));
+    open_folder("Choose the folder that holds your saves (PSP/SAVEDATA, or PPSSPP's memory stick folder)",
+                [this, game, done = std::move(done)](auto folder) { done(service_.scan_saves(game, folder)); });
+}
+
 void ServiceBackend::copy_text(const std::string &text) { SDL_SetClipboardText(text.c_str()); }
 
 void ServiceBackend::export_identity(std::function<void(bool)> done) {

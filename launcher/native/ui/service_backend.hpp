@@ -39,6 +39,14 @@ public:
     void saves_folder(bool reset, std::function<void(Json)> done) override;
     void probe_server(const std::string &server, std::function<void(Json)> done) override;
     Json install_update() override { return service_.install_update(); }
+    Json remove_game(const std::string &id) override { return service_.remove_game(id); }
+    void text_font(bool choose, std::function<void(Json)> done) override;
+    void texture_pack(const std::string &mode, std::function<void(Json)> done) override;
+    Json helixsr(const std::string &mode) override { return service_.helixsr(mode); }
+    Json cpu_sensor(const std::string &mode) override { return service_.cpu_sensor(mode); }
+    void fdx_data(std::function<void(Json)> done) override;
+    void scan_saves(const std::string &game, std::function<void(Json)> done) override;
+    Json import_saves() override { return service_.import_saves(); }
     [[nodiscard]] std::string friend_code() override { return {}; } // the friends identity comes with phase 6
     [[nodiscard]] std::string new_room_code() override;
     [[nodiscard]] double unix_now() override;
