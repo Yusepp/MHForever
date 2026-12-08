@@ -222,8 +222,8 @@ def main() -> int:
     ap.add_argument("--game-mhf1-fdx-en", type=pathlib.Path, default=None,
                     help="Freedom DX on the Japanese image, English translation (mhf1-fdx-en[.exe])")
     ap.add_argument("--launcher-cli", type=pathlib.Path, default=None,
-                    help="the launcher without a window (MHForever-cli[.exe]): installs and starts the game where the "
-                         "launcher's window cannot start (no WebKitGTK, as on the Steam Deck's SteamOS)")
+                    help="the launcher without a window (MHForever-cli[.exe]): installs and starts the game from a "
+                         "terminal or Steam's game mode, without a display")
     ap.add_argument("--sensor-service", type=pathlib.Path, default=None,
                     help="Windows: the sensor service (mhf-sensors.exe) the launcher installs, with PawnIO, when the "
                          "player turns the CPU temperature on")
