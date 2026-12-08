@@ -3,6 +3,7 @@
 
 #include "shell.hpp"
 
+#include "base/resolution.hpp"
 #include "format.hpp"
 #include "rows.hpp"
 #include "theme.hpp"
@@ -378,7 +379,7 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
         rise(l, sec, 0.03);
         const int scale = std::clamp(static_cast<int>(s["scale"].as_number(1)), 1, 10);
         Choices scales;
-        for (int i = 1; i <= 10; ++i) scales.emplace_back(Json(static_cast<double>(i)), std::to_string(i) + "×");
+        for (int i = 1; i <= 10; ++i) scales.emplace_back(Json(static_cast<double>(i)), resolution_name(i));
         choice_row(ui, l, sec, "scale", "Internal resolution", resolution(scale) + (scale == 4 ? " (recommended)" : ""),
                    scales, Json(1.0));
 

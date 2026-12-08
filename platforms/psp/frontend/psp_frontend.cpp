@@ -6,6 +6,7 @@
 #include "backends/vulkan/vk_backend.hpp"
 #include "game_overlay_policy.hpp"
 #include "perf_monitor.hpp"
+#include "base/resolution.hpp"
 #include "host/keymap.hpp"
 #include "host/padmap.hpp"
 #include "host/sdl_host.hpp"
@@ -1487,7 +1488,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
                            "Changes apply immediately.", {}};
 
     overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
-    for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(std::to_string(n) + "x");
+    for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(resolution_name(n));
     scale.detail = std::to_string(480 * impl.render_scale) + " x " + std::to_string(272 * impl.render_scale);
     overlay::MenuItem fg = menu_item(Kind::Choice, kFrameGen, "Frame generation");
     int fg_index = 0;
