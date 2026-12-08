@@ -519,8 +519,9 @@ int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const s
     return layout.add(parent, std::move(b));
 }
 
-int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn, std::optional<Icon> lead,
-         std::optional<Rgba> lead_color) {
+namespace {
+
+int chip_box(Layout &layout, int parent, bool warn) {
     Box b;
     b.axis = Axis::Row;
     b.align = Align::Center;
@@ -532,10 +533,24 @@ int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn, std::
         c.fill(r, kPill, warm(0.06f));
         c.stroke(r, kPill, 1, warn ? hex(0xf2c14e, 0.35f) : kLine);
     };
-    const int box = layout.add(parent, std::move(b));
+    return layout.add(parent, std::move(b));
+}
+
+} // namespace
+
+int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn, std::optional<Icon> lead,
+         std::optional<Rgba> lead_color) {
+    const int box = chip_box(layout, parent, warn);
     const Rgba color = warn ? kWarn : kInk;
     if (lead) icon(layout, box, *lead, 14, lead_color.value_or(color));
     text(ui, layout, box, std::move(label), body(600, 13), color);
+    return box;
+}
+
+int dot_chip(Ui &ui, Layout &layout, int parent, std::string label) {
+    const int box = chip_box(layout, parent, false);
+    dot(ui, layout, box);
+    text(ui, layout, box, std::move(label), body(600, 13), kInk);
     return box;
 }
 

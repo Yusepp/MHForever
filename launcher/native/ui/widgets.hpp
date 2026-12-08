@@ -87,6 +87,8 @@ int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const s
 // Labels.
 int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn = false, std::optional<Icon> lead = {},
          std::optional<Rgba> lead_color = {});
+// A .chip led by the pulsing .dot.
+int dot_chip(Ui &ui, Layout &layout, int parent, std::string label);
 int soon(Ui &ui, Layout &layout, int parent, std::string label);
 // The pulsing online dot.
 int dot(Ui &ui, Layout &layout, int parent);

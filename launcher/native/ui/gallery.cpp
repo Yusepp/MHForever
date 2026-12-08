@@ -1,5 +1,6 @@
 #include "gallery.hpp"
 
+#include "rows.hpp"
 #include "theme.hpp"
 #include "widgets.hpp"
 
@@ -11,26 +12,9 @@ using namespace theme;
 
 namespace {
 
-// A settings row: the label and its help on the left, the control on the right (.srow, .slabel).
-int setting_row(Ui &u, Layout &l, int parent, const char *label, const char *help) {
-    Box row;
-    row.axis = Axis::Row;
-    row.align = Align::Center;
-    row.justify = Justify::SpaceBetween;
-    row.gap = 20;
-    row.padding = Insets(18, 0);
-    row.wrap = true;
-    row.paint_over = [](Canvas &c, const Rect &r) { c.fill({r.x, r.bottom() - 1, r.w, 1}, 0, kLine); };
-    const int r = l.add(parent, row);
-    Box lab;
-    lab.gap = 4;
-    lab.min_w = 200;
-    lab.grow = 1;
-    lab.basis = 0;
-    const int b = l.add(r, lab);
-    text(u, l, b, label, body(700, 16), kInk);
-    paragraph(u, l, b, help, body(400, 13), kMute, 1.36f);
-    return r;
+// The row's box, where the control goes.
+int row_of(Ui &u, Layout &l, int parent, const char *label, const char *help) {
+    return setting_row(u, l, parent, label, help).row;
 }
 
 } // namespace
@@ -56,15 +40,15 @@ void gallery(Ui &u, Layout &l, int parent, GalleryState &state) {
     card.width = 640;
     const int c = glass(l, split, card);
     text(u, l, c, "Display", display(700, 18), kInk);
-    toggle(u, l, setting_row(u, l, c, "VSync", "Waits for the display before each frame."), "vsync", vsync,
+    toggle(u, l, row_of(u, l, c, "VSync", "Waits for the display before each frame."), "vsync", vsync,
                [&] { vsync = !vsync; });
-    segmented(u, l, setting_row(u, l, c, "Upscaler", "Draws fewer pixels and fills in the rest."), "mode",
+    segmented(u, l, row_of(u, l, c, "Upscaler", "Draws fewer pixels and fills in the rest."), "mode",
                   {{"Off"}, {"FSR 4"}, {"Auto"}}, mode, [&](int i) { mode = i; }, false);
-    slider(u, l, setting_row(u, l, c, "Music", "Background music volume."), "volume", volume, 0, 100, 1,
+    slider(u, l, row_of(u, l, c, "Music", "Background music volume."), "volume", volume, 0, 100, 1,
                [](float v) { return std::to_string(static_cast<int>(v)); }, [&](float v) { volume = v; });
-    text_input(u, l, setting_row(u, l, c, "Name", "Shown to friends."), "name", state.name,
+    text_input(u, l, row_of(u, l, c, "Name", "Shown to friends."), "name", state.name,
                [&state](std::string v) { state.name = std::move(v); }, [] {}, {.max_length = 16, .width = 240});
-    const int keys = setting_row(u, l, c, "Attack", "The key for the pad's Triangle.");
+    const int keys = row_of(u, l, c, "Attack", "The key for the pad's Triangle.");
     keycap(u, l, keys, "key", "Triangle", "I", false, false, [] {});
 
     Box side;

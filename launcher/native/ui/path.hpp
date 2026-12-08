@@ -4,6 +4,7 @@
 // syntax (M L H V C S Q T A Z, absolute and relative), rect with rx and circle, flattened into polylines.
 
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mhf::launcher::ui {
@@ -26,6 +27,8 @@ public:
     // <rect x y width height rx> and <circle cx cy r>, as SVG draws them (clockwise from the top left / the right).
     void add_rect(float x, float y, float w, float h, float rx = 0);
     void add_circle(float cx, float cy, float r);
+    // An open line through `points` (a dash of a dashed border).
+    void add_polyline(std::vector<Point> points) { subs_.push_back({std::move(points), false}); }
 
     [[nodiscard]] const std::vector<Sub> &subpaths() const { return subs_; }
     // The same path turned `degrees` clockwise about (cx, cy) (CSS rotate).
