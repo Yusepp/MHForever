@@ -360,8 +360,10 @@ void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &c
             present_timing_counter_ = props.timingPropertiesCounter;
             VkSwapchainTimingPropertiesEXT timing{VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT, nullptr, 0, 0};
             std::uint64_t counter = 0;
-            if (vkGetSwapchainTimingPropertiesEXT(ctx_.device, job.swapchain, &timing, &counter) == VK_SUCCESS)
+            if (vkGetSwapchainTimingPropertiesEXT(ctx_.device, job.swapchain, &timing, &counter) == VK_SUCCESS) {
                 completion.refresh_ns = timing.refreshDuration;
+                completion.vrr = vk::vrr_from_interval(timing.refreshInterval);
+            }
         }
         for (std::uint32_t i = 0; i < props.presentationTimingCount; ++i) {
             const auto &report = reports[i];
@@ -497,7 +499,7 @@ void VkBackend::hand_timed_presents() {
 }
 
 bool VkBackend::may_queue_native_present_early() const noexcept {
-    return present_worker_.joinable() && pacer_.fps_limit() == 0 &&
+    return present_worker_.joinable() && !pacer_.capped() &&
            submitted_image_ && submitted_image_->source.kind == SampleKind::NativeCamera;
 }
 
@@ -551,6 +553,13 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         }
         if (complete >= pending.timeline) {
             pending.ready = true;
+            if (pending.source.kind == SampleKind::NativeCamera && pending.native_timing.start_ns) {
+                const auto cost = std::chrono::nanoseconds(steady_ns(now) - pending.native_timing.start_ns);
+                if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50)) {
+                    native_render_spread_ = (native_render_spread_ * 3 + abs(cost - native_render_cost_)) / 4;
+                    native_render_cost_ = (native_render_cost_ * 7 + cost) / 8;
+                }
+            }
             if (pending.fg_render_start_ns && !fg_timed(pending)) {
                 const auto cost = std::chrono::nanoseconds(steady_ns(now) - pending.fg_render_start_ns);
                 if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
@@ -633,10 +642,18 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         timing.present_id = image.present_id;
         native_timing_ring_[native_timing_next_++ % native_timing_ring_.size()] = timing;
     }
-    if (completion.refresh_ns && *completion.refresh_ns != swapchain_.timing.refresh_ns) {
-        swapchain_.timing.refresh_ns = *completion.refresh_ns;
-        std::fprintf(stderr, "[vk][present-timing] refresh_ns=%llu\n",
-                     static_cast<unsigned long long>(swapchain_.timing.refresh_ns));
+    if (completion.refresh_ns) {
+        auto &t = swapchain_.timing;
+        t.refresh_ns = *completion.refresh_ns;
+        // The measured refresh wobbles by a few hundred nanoseconds: log a real change (over 0.5%) or a VRR switch.
+        const auto moved = t.refresh_ns > t.logged_refresh_ns ? t.refresh_ns - t.logged_refresh_ns : t.logged_refresh_ns - t.refresh_ns;
+        if (completion.vrr != t.vrr || moved * 200u > t.logged_refresh_ns) {
+            t.vrr = completion.vrr;
+            t.logged_refresh_ns = t.refresh_ns;
+            std::fprintf(stderr, "[vk][present-timing] refresh %.2f Hz vrr=%s\n",
+                         t.refresh_ns ? 1e9 / static_cast<double>(t.refresh_ns) : 0.0,
+                         t.vrr == 1 ? "yes" : t.vrr == 0 ? "no" : "unknown");
+        }
     }
     if (completion.scanout_count != 0u) record_scanouts(completion);
     record_perf_present(image.source.kind, image.timeline, completion.returned_at);
@@ -652,6 +669,7 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
             estimate = estimate.count() == 0 ? delay : (estimate * 7 + delay) / 8;
         }
     }
+    apply_display_pacing(); // follows the display's VRR state and refresh as present timing reports them
     pacer_.on_present(last_present_wall_);
     if (pace_trace_) {
         ++pace_samples_[static_cast<std::size_t>(image.source.kind)];
@@ -776,7 +794,9 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
         if (now < window.expires) {
             const auto slot_ready = gpu_frame_slot_ready(true) ? now : now + std::chrono::microseconds(500);
             reason(slot_ready == now || present_retry_ > slot_ready ? "present_retry" : "gpu_reuse");
-            return std::min(window.expires, std::max(slot_ready, present_retry_));
+            const auto start = native_render_start_due(now);
+            if (start > slot_ready && start > present_retry_) reason("render_start");
+            return std::min(window.expires, std::max({slot_ready, present_retry_, start}));
         }
         return now;
     }
@@ -817,6 +837,7 @@ void VkBackend::service_display(bool native_only) {
     }
     if (native_camera_window_) {
         if (now < native_camera_window_->expires) {
+            if (now < native_render_start_due(now)) return; // capped: start late, so the shown frame is new
             render_native_camera(now);
             return;
         }

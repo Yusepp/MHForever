@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <string>
 
 namespace mhf::psp::vk {
 
@@ -32,10 +33,12 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     std::vector<VkPresentModeKHR> modes(mode_count);
     vkGetPhysicalDeviceSurfacePresentModesKHR(ctx.physical_device, ctx.surface, &mode_count, modes.data());
 
-    // Low-latency tear-free pacing: FIFO_LATEST_READY -> MAILBOX -> IMMEDIATE -> FIFO.
+    // Low-latency tear-free pacing: FIFO_LATEST_READY -> MAILBOX -> IMMEDIATE -> FIFO; uncapped puts MAILBOX first.
     // FIFO is always supported.
     present_mode = VK_PRESENT_MODE_FIFO_KHR;
     std::vector<VkPresentModeKHR> preferred;
+    if (prefer_mailbox) preferred.push_back(VK_PRESENT_MODE_MAILBOX_KHR);
+    offered = modes;
     if (prefer_fifo) modes.clear();
 #ifdef VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
     if (ctx.caps.present_fifo_latest_ready) {
@@ -159,8 +162,11 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
                 timing.steady_offset_ns = static_cast<std::int64_t>(stamps[0] - stamps[1]);
         }
         VkSwapchainTimingPropertiesEXT props{VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT, nullptr};
-        if (vkGetSwapchainTimingPropertiesEXT(ctx.device, handle, &props, &counter) == VK_SUCCESS)
+        if (vkGetSwapchainTimingPropertiesEXT(ctx.device, handle, &props, &counter) == VK_SUCCESS) {
             timing.refresh_ns = props.refreshDuration;
+            timing.vrr = vrr_from_interval(props.refreshInterval);
+            timing.logged_refresh_ns = timing.refresh_ns;
+        }
         std::fprintf(stderr, "[vk][present-timing] enabled=%d stages=0x%x domain=%d refresh_ns=%llu steady_offset_ns=%lld\n",
                      timing.enabled, timing.stages, static_cast<int>(timing.domain),
                      static_cast<unsigned long long>(timing.refresh_ns), static_cast<long long>(timing.steady_offset_ns));
@@ -187,7 +193,33 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
             return false;
         }
     }
+    log_swapchain(*this, prefer_fifo      ? "frame generation Auto: FIFO"
+                         : prefer_mailbox ? "no cap: as fast as the GPU allows"
+                                          : "capped: each frame shown when done");
     return true;
+}
+
+const char *present_mode_name(VkPresentModeKHR mode) noexcept {
+    switch (mode) {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "immediate";
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "mailbox";
+    case VK_PRESENT_MODE_FIFO_KHR: return "fifo";
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "fifo_relaxed";
+#ifdef VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
+    case VK_PRESENT_MODE_FIFO_LATEST_READY_EXT: return "fifo_latest_ready";
+#endif
+    default: return "other";
+    }
+}
+
+void log_swapchain(const Swapchain &swapchain, const char *why) {
+    std::string offered;
+    for (const VkPresentModeKHR m : swapchain.offered) offered += std::string(offered.empty() ? "" : ",") + present_mode_name(m);
+    const auto hz = swapchain.timing.refresh_ns ? 1e9 / static_cast<double>(swapchain.timing.refresh_ns) : 0.0;
+    std::fprintf(stderr, "[vk][swapchain] %ux%u present=%s (%s) offered=%s images=%zu refresh=%.1f Hz vrr=%s\n",
+                 swapchain.extent.width, swapchain.extent.height, present_mode_name(swapchain.present_mode), why,
+                 offered.c_str(), swapchain.images.size(), hz,
+                 swapchain.timing.vrr == 1 ? "yes" : swapchain.timing.vrr == 0 ? "no" : "unknown");
 }
 
 void Swapchain::destroy(const Context &ctx) {

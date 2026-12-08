@@ -499,7 +499,7 @@ bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, s
         }
     }
     // Native frames arrive at a variable rate: give FSR the measured interval.
-    float sub_ms = (pacer_.fps_limit() > 0) ? (1000.0f / static_cast<float>(pacer_.fps_limit())) : 8.333f;
+    float sub_ms = pacer_.capped() ? static_cast<float>(1000.0 / pacer_.cap_fps()) : 8.333f;
     const auto now = std::chrono::steady_clock::now();
     if (!reset_history && native_fsr_last_ != std::chrono::steady_clock::time_point{})
         sub_ms = std::clamp(std::chrono::duration<float, std::milli>(now - native_fsr_last_).count(), 1.0f, 50.0f);

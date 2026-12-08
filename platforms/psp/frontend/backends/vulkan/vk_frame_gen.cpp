@@ -395,11 +395,11 @@ bool VkBackend::fg_take_present_slot(std::chrono::steady_clock::time_point now, 
 bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // Show the frames between the last two real frames (and the newest one when its time comes).
     std::array<float, kFgBundle> phases{};
-    if (const int limit = pacer_.fps_limit(); limit > 0) {
+    if (const double limit = pacer_.cap_fps(); limit > 0.0) {
         // The limit counts shown frames: xN shows N per real frame, so its real frames are N limit periods apart.
         // Auto shows one frame per refresh whatever the real rate, so there the limit paces real frames.
         const std::int64_t shown_per_real = native_fg_ >= 2 ? native_fg_ : 1;
-        const std::int64_t period = 1'000'000'000LL * shown_per_real / limit;
+        const auto period = static_cast<std::int64_t>(1e9 * static_cast<double>(shown_per_real) / limit);
         fg_real_due_ns_ = std::max(fg_real_due_ns_, native_frame_timing_.start_ns - period) + period;
     }
     const std::int64_t content_a = fg_last_sample_ns_; // A, for the trace

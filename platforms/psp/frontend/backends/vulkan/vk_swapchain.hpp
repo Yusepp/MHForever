@@ -1,6 +1,6 @@
 #pragma once
 
-// Swapchain management for SDL3 Vulkan surfaces (MAILBOX -> IMMEDIATE -> FIFO, clean live resize/fullscreen).
+// Swapchain management for SDL3 Vulkan surfaces (present mode choice, clean live resize/fullscreen).
 
 #include "vk_context.hpp"
 
@@ -15,6 +15,9 @@ struct Swapchain {
     VkExtent2D extent{0, 0};
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
     bool prefer_fifo = false; // frame generation Auto: every image shown for one refresh, none replaced
+    // Uncapped: MAILBOX first, so the game renders as fast as the GPU allows and each refresh shows the newest frame.
+    // FIFO_LATEST_READY (offered by NVIDIA, not by RADV) would hold it at the refresh rate.
+    bool prefer_mailbox = false;
     std::uint32_t frame_gen_images = 0; // images frame generation keeps in flight beyond the usual count
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
@@ -28,13 +31,26 @@ struct Swapchain {
         VkPresentStageFlagsEXT stages = 0;   // stages whose times are queried per present
         std::uint64_t domain_id = 0;
         VkTimeDomainKHR domain = VK_TIME_DOMAIN_DEVICE_KHR;
-        std::uint64_t refresh_ns = 0;        // 0 when unknown or variable
+        std::uint64_t refresh_ns = 0;        // 0 when unknown; under VRR the shortest refresh
+        int vrr = -1;                        // the display's refresh: 1 variable, 0 fixed, -1 unknown
+        std::uint64_t logged_refresh_ns = 0; // the last refresh written to the log
         std::int64_t steady_offset_ns = 0;   // report time minus std::chrono::steady_clock, from calibration
     } timing;
+
+    std::vector<VkPresentModeKHR> offered; // the present modes the surface offers
 
     bool create(const Context &ctx, int width, int height);
     void destroy(const Context &ctx);
     bool recreate(const Context &ctx, int width, int height);
 };
+
+// The present mode's name for logs ("fifo_latest_ready", "mailbox"...).
+const char *present_mode_name(VkPresentModeKHR mode) noexcept;
+// VRR from VkSwapchainTimingPropertiesEXT::refreshInterval: UINT64_MAX variable, 0 unknown, otherwise fixed.
+inline int vrr_from_interval(std::uint64_t interval) noexcept {
+    return interval == UINT64_MAX ? 1 : interval == 0 ? -1 : 0;
+}
+// Writes the swapchain's settings to the log: size, present mode and the ones offered, images, refresh and VRR.
+void log_swapchain(const Swapchain &swapchain, const char *why);
 
 } // namespace mhf::psp::vk

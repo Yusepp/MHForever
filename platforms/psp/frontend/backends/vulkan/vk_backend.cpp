@@ -26,6 +26,7 @@ bool VkBackend::init() {
         pw = 480 * scale_;
         ph = 272 * scale_;
     }
+    swapchain_.prefer_mailbox = target_fps_ <= 0 || target_fps_ == FramePacer::kAutoFps; // Auto: until VRR is seen
     if (!swapchain_.create(ctx_, pw, ph)) return false;
     if (!descriptors_.init(ctx_)) return false;
     if (!pipelines_.init(ctx_, descriptors_.layout(), swapchain_.format)) return false;
@@ -66,6 +67,7 @@ bool VkBackend::init() {
     // The native render clock: real frames between game ticks; frame generation works on them.
     if (init_fg != -2) set_frame_gen_mode(init_fg);
     pacer_.set_fps_limit(target_fps_);
+    apply_display_pacing();
     native_actor_motion_trace_ = trace_enabled("motion");
     if (const char *v = std::getenv("MHF_TEST_NATIVE_FPS")) {
         const int fps = std::atoi(v);
@@ -204,7 +206,7 @@ bool VkBackend::init() {
     static constexpr const char *kFrameGenNames[] = {"off", "auto", "x2", "x3", "x4"};
     std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s, fps-limit=%d%s\n", 480 * scale_,
                  272 * scale_, kFrameGenNames[std::clamp(native_fg_, 0, 4)], pacer_.fps_limit(),
-                 pacer_.fps_limit() == 0 ? " (uncapped)" : "");
+                 pacer_.fps_limit() == 0 ? " (uncapped)" : pacer_.fps_limit() == FramePacer::kAutoFps ? " (auto)" : "");
     return true;
 }
 
@@ -2869,15 +2871,37 @@ void VkBackend::apply_live_fps() {
         changed = true;
     }
     const int fps_req = live_->fps.exchange(-1, std::memory_order_relaxed);
-    if (fps_req == 0 || (fps_req >= FramePacer::kMinFpsLimit && fps_req <= FramePacer::kMaxFpsLimit)) {
+    if (fps_req == 0 || fps_req == FramePacer::kAutoFps ||
+        (fps_req >= FramePacer::kMinFpsLimit && fps_req <= FramePacer::kMaxFpsLimit)) {
         target_fps_ = fps_req;
         pacer_.set_fps_limit(fps_req);
+        apply_display_pacing();
         changed = true;
     }
     if (changed) {
         discard_native_scene();
         reset_interp_state();
         if (native_lighting_) native_lighting_->reset_display_history();
+    }
+}
+
+void VkBackend::apply_display_pacing() {
+    const auto &t = swapchain_.timing;
+    // A new swapchain may not know yet (Gamescope reports with the first presents): keep the last answer meanwhile,
+    // so Auto does not swing between present modes on each recreate.
+    if (t.vrr != -1) display_vrr_ = t.vrr;
+    const bool vrr = display_vrr_ == 1;
+    pacer_.set_display(vrr, t.refresh_ns ? 1e9 / static_cast<double>(t.refresh_ns) : 0.0);
+    // Uncapped, and Auto without VRR: MAILBOX renders past the refresh and shows the newest frame, without tearing.
+    // Auto under VRR and a set cap: FIFO_LATEST_READY / FIFO, the frame shown as soon as it is done, inside VRR.
+    const int setting = pacer_.fps_limit();
+    const bool mailbox = setting == FramePacer::kUncappedFps || (setting == FramePacer::kAutoFps && !vrr);
+    if (swapchain_.prefer_mailbox != mailbox) {
+        swapchain_.prefer_mailbox = mailbox;
+        swapchain_dirty_ = true;
+        std::fprintf(stderr, "[vk][pace-mode] limit=%d vrr=%s cap=%.1f fps -> %s\n", setting,
+                     display_vrr_ == 1 ? "yes" : display_vrr_ == 0 ? "no" : "unknown", pacer_.cap_fps(),
+                     mailbox ? "mailbox" : "fifo");
     }
 }
 

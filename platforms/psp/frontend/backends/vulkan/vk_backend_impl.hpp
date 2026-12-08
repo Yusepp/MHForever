@@ -665,6 +665,7 @@ private:
         std::uint32_t scanout_count = 0;
         std::chrono::steady_clock::time_point ready_at{}; // timed jobs: the GPU was done (or the job began)
         std::optional<std::uint64_t> refresh_ns{};        // the swapchain's refresh, when its timing changed
+        int vrr = -1;                                     // with refresh_ns: 1 variable, 0 fixed, -1 unknown
     };
     PresentCompletion queue_present(const PresentJob &job);
     std::chrono::steady_clock::time_point wait_present_gpu(const PresentJob &job);
@@ -969,6 +970,21 @@ private:
     std::chrono::nanoseconds fg_real_period_{};              // smoothed interval between real frames
     std::chrono::steady_clock::time_point fg_present_at_{};  // the previous frame generation present on its grid
     std::int64_t native_rate_last_ns_ = 0, native_rate_period_ns_ = 0; // real native frame interval (menu)
+    std::int64_t pace_log_ns_ = 0;                                     // the last [vk][rate] line
+    std::chrono::nanoseconds native_render_cost_{3'000'000}; // smoothed native frame start -> done on the GPU
+    std::chrono::nanoseconds native_render_spread_{1'000'000}; // its smoothed mean deviation
+    // The FPS limit against the display: Auto's VRR cap and the present mode (MAILBOX when uncapped).
+    void apply_display_pacing();
+    int display_vrr_ = -1; // the last VRR state present timing reported (1/0): kept across swapchain recreates
+    // Capped, without frame generation: when the next native frame should start (the cap's deadline less its render
+    // time, within the camera window); otherwise now.
+    [[nodiscard]] std::chrono::steady_clock::time_point native_render_start_due(std::chrono::steady_clock::time_point now) const {
+        if (native_fg_ != 0 || !native_camera_window_) return now;
+        // The mean plus twice its deviation (as TCP times retransmits): late enough to be new, rarely past the deadline.
+        const auto due = pacer_.render_start_due(now, native_render_cost_ + native_render_spread_ * 2 +
+                                                          std::chrono::microseconds(300));
+        return due < native_camera_window_->expires ? due : now;
+    }
     // xN pacing as in FSR 3.1's swapchain: the last intervals between real bundles becoming ready on the GPU. Frames
     // are spaced a little under their mean (fg_xn_spacing), so the display drains the queue slightly faster than real
     // frames arrive and never holds them back: the GPU sets the real rate, not the spacing derived from it.

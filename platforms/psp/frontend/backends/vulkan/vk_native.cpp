@@ -499,6 +499,24 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             live_->display_hz.store(static_cast<int>((1'000'000'000LL + fg_refresh_ns() / 2) / fg_refresh_ns()),
                                     std::memory_order_relaxed);
         }
+        if (start - pace_log_ns_ >= 10'000'000'000LL && native_rate_period_ns_ > 0) {
+            // Every ten seconds: the native rate against the refresh, and whether the display is what holds it.
+            pace_log_ns_ = start;
+            const double fps = 1e9 / static_cast<double>(native_rate_period_ns_);
+            const double hz = 1e9 / static_cast<double>(fg_refresh_ns());
+            const auto mode = swapchain_.present_mode;
+            const bool waits_for_refresh = mode != VK_PRESENT_MODE_MAILBOX_KHR && mode != VK_PRESENT_MODE_IMMEDIATE_KHR;
+            const int limit = pacer_.fps_limit();
+            std::fprintf(stderr, "[vk][rate] native %.1f fps, display %.1f Hz, present=%s vrr=%s limit=%s cap=%.1f "
+                                 "render=%.2f ms%s\n",
+                         fps, hz, vk::present_mode_name(mode),
+                         swapchain_.timing.vrr == 1 ? "yes" : swapchain_.timing.vrr == 0 ? "no" : "unknown",
+                         limit == FramePacer::kAutoFps ? "auto" : limit == 0 ? "uncapped" : std::to_string(limit).c_str(),
+                         pacer_.cap_fps(), std::chrono::duration<double, std::milli>(native_render_cost_).count(),
+                         pacer_.capped() && fps >= pacer_.cap_fps() * 0.95 ? " (at the cap)"
+                         : waits_for_refresh && fps >= hz * 0.9          ? " (held at the refresh rate)"
+                                                                          : "");
+        }
     }
     const float phase = std::chrono::duration<float>(sample_time - window.start).count() /
                         std::chrono::duration<float>(window.end - window.start).count();
