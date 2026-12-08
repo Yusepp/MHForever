@@ -3,11 +3,13 @@
 #include "anim.hpp"
 #include "background.hpp"
 #include "canvas.hpp"
+#include "layout.hpp"
 #include "check.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace {
@@ -190,6 +192,173 @@ void test_anim() {
     ui::set_reduced_motion(false);
 }
 
+
+// A stand-in for text: 10 px a character, 20 px a line, wrapping at spaces; baseline 15 px into the line.
+ui::Box words(std::string text, float baseline = 15.0f) {
+    ui::Box b;
+    b.measure = [text = std::move(text), baseline](float max_width) {
+        float line = 0, widest = 0;
+        int lines = 1;
+        std::size_t start = 0;
+        while (start <= text.size()) {
+            std::size_t end = text.find(' ', start);
+            if (end == std::string::npos) end = text.size();
+            const float word = static_cast<float>(end - start) * 10.0f;
+            const float next = line > 0 ? line + 10.0f + word : word;
+            if (line > 0 && next > max_width) {
+                ++lines;
+                line = word;
+            } else {
+                line = next;
+            }
+            widest = std::max(widest, line);
+            start = end + 1;
+        }
+        return ui::Extent{widest, 20.0f * static_cast<float>(lines), baseline};
+    };
+    return b;
+}
+
+ui::Box sized(float w, float h) {
+    ui::Box b;
+    b.width = w;
+    b.height = h;
+    return b;
+}
+
+bool rect_is(const ui::Rect &r, float x, float y, float w, float h) {
+    return std::fabs(r.x - x) < 0.01f && std::fabs(r.y - y) < 0.01f && std::fabs(r.w - w) < 0.01f && std::fabs(r.h - h) < 0.01f;
+}
+
+// Flexbox and grid as styles.css uses them.
+void test_layout() {
+    {
+        // A row: fixed items, one growing into the rest; the single line spans the container's height.
+        ui::Layout l;
+        ui::Box row;
+        row.axis = ui::Axis::Row;
+        row.gap = 10;
+        row.padding = 5;
+        const int root = l.add(-1, row);
+        const int a = l.add(root, sized(50, 20));
+        ui::Box fill;
+        fill.grow = 1;
+        fill.basis = 0;
+        const int b = l.add(root, fill);
+        const int c = l.add(root, sized(50, 30));
+        l.run({0, 0, 310, 100});
+        MHF_CHECK(rect_is(l[a].rect, 5, 5, 50, 20) && rect_is(l[b].rect, 65, 5, 180, 90) && rect_is(l[c].rect, 255, 5, 50, 30));
+    }
+    {
+        // A column stretches its children; justify and align move them.
+        ui::Layout l;
+        ui::Box col;
+        col.padding = {10, 20};
+        col.gap = 4;
+        const int root = l.add(-1, col);
+        const int t = l.add(root, words("one two three"));
+        ui::Box centred = sized(40, 10);
+        centred.self_center = true;
+        const int c = l.add(root, centred);
+        l.run({0, 0, 140, 300}); // 100 wide inside: "one two" / "three"
+        MHF_CHECK(rect_is(l[t].rect, 20, 10, 100, 40) && rect_is(l[c].rect, 50, 54, 40, 10));
+        MHF_CHECK(std::fabs(l.height_at(root, 140) - 74.0f) < 0.01f);
+        MHF_CHECK(std::fabs(l.fit_width(t, 1000) - 130.0f) < 0.01f);
+    }
+    {
+        // space-between and align center; baseline alignment lines up the first baselines.
+        ui::Layout l;
+        ui::Box row;
+        row.axis = ui::Axis::Row;
+        row.justify = ui::Justify::SpaceBetween;
+        row.align = ui::Align::Center;
+        const int root = l.add(-1, row);
+        const int a = l.add(root, sized(30, 10));
+        const int b = l.add(root, sized(30, 30));
+        l.run({0, 0, 100, 30});
+        MHF_CHECK(rect_is(l[a].rect, 0, 10, 30, 10) && rect_is(l[b].rect, 70, 0, 30, 30));
+
+        ui::Layout m;
+        ui::Box brand;
+        brand.axis = ui::Axis::Row;
+        brand.align = ui::Align::Baseline;
+        brand.gap = 14;
+        const int r = m.add(-1, brand);
+        const int big = m.add(r, words("MHForever", 25));
+        const int small = m.add(r, words("v1", 12));
+        m.run({0, 0, 400, 50});
+        MHF_CHECK(std::fabs((m[big].rect.y + m[big].baseline) - (m[small].rect.y + m[small].baseline)) < 0.01f);
+        MHF_CHECK(std::fabs(m[small].rect.y - 13.0f) < 0.01f && std::fabs(m[small].rect.x - 104.0f) < 0.01f);
+    }
+    {
+        // Wrapping rows break where the next item would not fit; shrinking stops at an item's min-content.
+        ui::Layout l;
+        ui::Box row;
+        row.axis = ui::Axis::Row;
+        row.wrap = true;
+        row.gap = 10;
+        const int root = l.add(-1, row);
+        int items[3];
+        for (int &i : items) i = l.add(root, sized(120, 20));
+        l.run({0, 0, 300, 100});
+        MHF_CHECK(rect_is(l[items[1]].rect, 130, 0, 120, 20) && rect_is(l[items[2]].rect, 0, 30, 120, 20));
+
+        ui::Layout m;
+        row.wrap = false;
+        const int r = m.add(-1, row);
+        const int x = m.add(r, words("aaaa bb"));
+        const int y = m.add(r, words("cccccccc"));
+        m.run({0, 0, 110, 100});
+        MHF_CHECK(std::fabs(m[y].rect.w - 80.0f) < 0.01f && std::fabs(m[x].rect.w - 40.0f) < 0.01f); // y cannot shrink
+        MHF_CHECK(std::fabs(m[x].rect.h - 100.0f) < 0.01f); // stretched to the row
+    }
+    {
+        // repeat(auto-fit, minmax(100px, 1fr)): as many columns as fit, collapsed to the items there are.
+        ui::Layout l;
+        ui::Box grid;
+        grid.grid_min = 100;
+        grid.gap = 10;
+        const int root = l.add(-1, grid);
+        int cards[4];
+        for (int &c : cards) c = l.add(root, words("card"));
+        l.run({0, 0, 330, 500});
+        MHF_CHECK(std::fabs(l[cards[1]].rect.x - (100.0f + 10.0f / 3.0f + 10.0f)) < 0.01f);
+        MHF_CHECK(std::fabs(l[cards[3]].rect.y - 30.0f) < 0.01f);
+
+        ui::Layout m;
+        const int r = m.add(-1, grid);
+        const int one = m.add(r, words("a"));
+        m.add(r, words("b"));
+        m.run({0, 0, 330, 500});
+        MHF_CHECK(std::fabs(m[one].rect.w - 160.0f) < 0.01f);
+        ui::Box square;
+        square.aspect = 0.75f; // 3 / 4
+        const int s = m.add(r, square);
+        m.run({0, 0, 330, 500});
+        MHF_CHECK(std::fabs(m[s].rect.h - m[s].rect.w / 0.75f) < 0.01f);
+    }
+    {
+        // Absolute children sit in the padding box; a scroll area clamps its offset to its content.
+        ui::Layout l;
+        ui::Box frame;
+        frame.padding = 10;
+        frame.scroll = true;
+        frame.scroll_y = 1000;
+        const int root = l.add(-1, frame);
+        ui::Box dot = sized(10, 10);
+        dot.absolute = true;
+        dot.right = -3;
+        dot.bottom = -3;
+        const int d = l.add(root, dot);
+        int rows[10];
+        for (int &r : rows) r = l.add(root, sized(50, 30));
+        l.run({0, 0, 100, 120});
+        MHF_CHECK(rect_is(l[d].rect, 93, 113, 10, 10));
+        MHF_CHECK(std::fabs(l[root].content_h - 300.0f) < 0.01f && std::fabs(l[root].scroll_y - 200.0f) < 0.01f);
+        MHF_CHECK(std::fabs(l[rows[0]].rect.y - (10.0f - 200.0f)) < 0.01f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -201,5 +370,6 @@ int main() {
     test_clips();
     test_text();
     test_anim();
+    test_layout();
     return mhf::test::finish("launcher_ui");
 }
