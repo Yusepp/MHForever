@@ -85,10 +85,13 @@ struct Launcher {
 int main(int argc, char **argv) {
     if (argc > 1 && mhf::launcher::cli::handles(argv[1])) {
 #if defined(_WIN32)
-        // A window program has no console of its own: borrow the one it was started from.
-        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-            std::freopen("CONOUT$", "w", stdout);
-            std::freopen("CONOUT$", "w", stderr);
+        // A window program has no console of its own: borrow the one it was started from, but only for a stream
+        // that was not redirected (a pipe or a file keeps its output).
+        const auto unset = [](DWORD which) { return GetFileType(GetStdHandle(which)) == FILE_TYPE_UNKNOWN; };
+        const bool out = unset(STD_OUTPUT_HANDLE), err = unset(STD_ERROR_HANDLE);
+        if ((out || err) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+            if (out) std::freopen("CONOUT$", "w", stdout);
+            if (err) std::freopen("CONOUT$", "w", stderr);
         }
 #endif
         return mhf::launcher::cli::run(std::vector<std::string>(argv, argv + argc));
