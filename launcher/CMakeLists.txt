@@ -153,7 +153,7 @@ add_executable(mhf_launcher
     ${_icon_cpp}
 )
 target_include_directories(mhf_launcher PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(mhf_launcher PRIVATE mhf_core mhf_psp_tools mhf_webview mhf_prx mhf_texture_pack)
+target_link_libraries(mhf_launcher PRIVATE mhf_core mhf_psp_tools mhf_webview mhf_prx mhf_texture_pack mhf_launcher_friends)
 target_compile_definitions(mhf_launcher PRIVATE MHF_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(mhf_launcher PROPERTIES OUTPUT_NAME MHForever) # MHForever.exe on Windows
 if(WIN32)
@@ -175,7 +175,7 @@ add_executable(mhf_launcher_cli
     ${_launcher_sources}
 )
 target_include_directories(mhf_launcher_cli PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(mhf_launcher_cli PRIVATE mhf_core mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS})
+target_link_libraries(mhf_launcher_cli PRIVATE mhf_core mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS} mhf_launcher_friends)
 target_compile_definitions(mhf_launcher_cli PRIVATE MHF_VERSION_STRING="${PROJECT_VERSION}" MHF_NO_GTK)
 set_target_properties(mhf_launcher_cli PROPERTIES OUTPUT_NAME MHForever-cli)
 if(WIN32)
