@@ -2167,10 +2167,12 @@ int main(int argc, char **argv) {
         runtime.register_hook("mh_enemy_damage_apply", &on_enemy_damage_apply);
         runtime.register_hook("mh_item_box_update", &on_item_box_update);
         runtime.register_hook("mh_minimap_enemy_color", &on_minimap_enemy_color);
-        if (!controls_file.empty()) {
-            g_item_loadouts.set_storage_path((std::filesystem::path(controls_file).parent_path() / "item_loadouts.txt").string());
-        } else if (!options.memstick_root.empty()) {
-            g_item_loadouts.set_storage_path((std::filesystem::path(options.memstick_root) / "item_loadouts.txt").string());
+        if (const std::filesystem::path dir = !controls_file.empty() ? std::filesystem::path(controls_file).parent_path()
+                                                                      : std::filesystem::path(options.memstick_root);
+            !controls_file.empty() || !options.memstick_root.empty()) {
+            const std::string loadouts = (dir / "item_loadouts.txt").string();
+            g_item_loadouts.set_storage_path(loadouts);
+            g_smithy_tree.set_wishlist_path(loadouts + ".wishlist");
         }
         if (auto text_arc = mhf::mhfu::load_game_text_archive(options.disc_image, exe); !text_arc.empty()) {
             g_item_loadouts.set_text_archive(std::move(text_arc));

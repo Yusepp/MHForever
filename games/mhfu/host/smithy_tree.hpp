@@ -10,12 +10,16 @@
 //
 // On the create armor list the same window shows armor sets instead (smithy_armor.cpp): a row per set of one rarity
 // and hunter class, a column per part, and the set's skill points.
+//
+// Square on either screen puts what is at the cursor on the wishlist (holding it, the whole line or set), which the
+// item box lists with the materials it all takes.
 
 #include "gathering_game_art.hpp"
 #include "mhf/psp/host.hpp"
 #include "overlay/painter.hpp"
 #include "psprecomp/guest_memory.hpp"
 #include "smithy_catalog.hpp"
+#include "smithy_wishlist.hpp"
 
 #include <array>
 #include <atomic>
@@ -37,6 +41,8 @@ public:
     // The master text read from disk, for when the live one isn't loaded (it isn't in the smithy). A borrow: the item
     // loadouts own the one copy, and both live for the whole run.
     void set_text_archive(const std::vector<std::uint8_t> *archive) noexcept { text_archive_ = archive; }
+    // The wishlist's file (next to the loadouts); read now. Square in the tree adds to it.
+    void set_wishlist_path(std::string path) { wishlist_.load(std::move(path)); }
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
@@ -155,6 +161,12 @@ private:
     [[nodiscard]] bool extra_row_allowed(const Pick &p) const noexcept;
     void want_extra_row(const Pick &p) noexcept;
     void jump(psprecomp::GuestMemory &memory, std::uint64_t now_us);
+    // Square: a tap wishes for what is at the cursor (or takes it off), a hold for its whole line or set. True while
+    // Square is down or just let go, so nothing else takes it.
+    bool poll_wish(std::uint32_t buttons, std::uint32_t pressed, std::uint64_t now_us);
+    void wish_one(std::uint64_t now_us);
+    void wish_many(std::uint64_t now_us);
+    [[nodiscard]] bool wished(std::uint8_t type, std::uint16_t id) const noexcept { return wishlist_.contains({type, id}); }
     void toast(std::string text, std::uint64_t now_us);
     // An entry of the master text: the live one, else the copy read from disk.
     [[nodiscard]] std::optional<std::string> game_text(const psprecomp::GuestMemory &memory, std::uint32_t group,
@@ -305,6 +317,10 @@ private:
     std::vector<std::uint8_t> search_trees_; // 0 (every set), then the trees by name
     std::size_t search_cursor_{0};
     int search_scroll_{0};
+
+    Wishlist wishlist_;
+    std::uint64_t square_since_us_{0}; // when Square went down, 0 while it is up
+    bool square_held_{false};          // and it was held long enough for a line or set
 
     std::string toast_;
     std::uint64_t toast_until_us_{0};

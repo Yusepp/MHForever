@@ -58,6 +58,7 @@ constexpr double kTurnPerSecond = 65536.0 / 3.0;          // a full turn in thre
 constexpr std::uint64_t kListHeartbeatUs = 80'000u;
 constexpr std::uint64_t kOpenHeartbeatUs = 500'000u; // a slow first draw is not the list closing
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u;
+constexpr std::uint64_t kWishHoldUs = 500'000u; // Square held this long wishes for a whole line or set
 constexpr std::uint64_t kOpenPendingUs = 5'000'000u;
 // The smithy's states (List* +33): its menus, then the lists the player browses.
 constexpr std::uint32_t kStateWeaponChoice = 2u, kStateWeaponType = 3u, kStateCreateList = 6u, kStateImproveList = 7u;
@@ -483,7 +484,9 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
         }
         return;
     }
-    if ((pressed & (kCross | kSelect)) != 0u) {
+    if (poll_wish(buttons, pressed, now_us)) return;
+    // On the armor screen SELECT switches between blademaster and gunner sets.
+    if ((pressed & (armor_ ? kCross : kCross | kSelect)) != 0u) {
         close(memory);
     } else if ((pressed & kStart) != 0u) {
         const auto p = pick();
@@ -497,18 +500,15 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
             else step_armor_rarity(step);
         } else if ((pressed & kTriangle) != 0u) {
             open_search();
-        } else if ((pressed & kSquare) != 0u) {
+        } else if ((pressed & kSelect) != 0u) {
             armor_gunner_ = !armor_gunner_;
             show_armor(armor_at());
         } else {
             move_armor(repeat ? buttons : pressed);
         }
-    } else if ((pressed & (kTriangle | kSquare)) != 0u) {
-        const int zoom = std::clamp(zoom_ + ((pressed & kTriangle) != 0u ? 1 : -1), 0, kZoomLevels - 1);
-        if (zoom != zoom_) {
-            zoom_ = zoom;
-            move(0u); // keeps the cursor in view
-        }
+    } else if ((pressed & kTriangle) != 0u) {
+        zoom_ = (zoom_ + 1) % kZoomLevels;
+        move(0u); // keeps the cursor in view
     } else if ((pressed & (kLTrigger | kRTrigger)) != 0u) {
         const auto *at = std::find(std::begin(kClassOrder), std::end(kClassOrder), class_);
         const std::ptrdiff_t i = at - std::begin(kClassOrder), n = std::size(kClassOrder);
@@ -785,6 +785,51 @@ bool SmithyTree::show_list_row(psprecomp::GuestMemory &memory, const Pick &p) {
 
 // Moves the game's list to the weapon: on the forge list the weapon itself, on the improve list the weapon to upgrade.
 // Circle: the tree's own question, for the weapon at the cursor (forge it, or upgrade into it).
+bool SmithyTree::poll_wish(std::uint32_t buttons, std::uint32_t pressed, std::uint64_t now_us) {
+    if ((buttons & kSquare) != 0u) {
+        if ((pressed & kSquare) != 0u) {
+            square_since_us_ = now_us;
+            square_held_ = false;
+        } else if (square_since_us_ != 0u && !square_held_ && now_us - square_since_us_ >= kWishHoldUs) {
+            square_held_ = true;
+            wish_many(now_us);
+        }
+        return square_since_us_ != 0u;
+    }
+    if (square_since_us_ == 0u) return false;
+    if (!square_held_) wish_one(now_us);
+    square_since_us_ = 0u;
+    return true;
+}
+
+void SmithyTree::wish_one(std::uint64_t now_us) {
+    const auto p = pick();
+    if (!p || !p->known) return toast("Not discovered yet", now_us);
+    toast(wishlist_.toggle({p->type, p->id}) ? "On the wishlist: " + pick_name() : "Off the wishlist: " + pick_name(),
+          now_us);
+}
+
+void SmithyTree::wish_many(std::uint64_t now_us) {
+    std::vector<Wish> wishes;
+    if (armor_) {
+        if (armor_rows_.empty()) return;
+        for (const std::int16_t piece : armor_sets_[armor_rows_[armor_row_].set].pieces) {
+            if (piece == kNoNode || !armor_known(piece)) continue;
+            const ArmorPiece &a = catalog_->armor()[static_cast<std::size_t>(piece)];
+            wishes.push_back({static_cast<std::uint8_t>(a.part), a.id});
+        }
+    } else if (!cells_.empty()) {
+        const WeaponNode &n = node(cells_[cursor_].node);
+        // The weapons before it the hunter doesn't own, as far back as they are discovered.
+        for (const Wish &w : wish_line(*catalog_, {n.type, n.id}, progress_)) {
+            if (catalog_->known(SmithyCatalog::node_index(w.type, w.id), progress_)) wishes.push_back(w);
+        }
+    }
+    if (wishes.empty()) return toast("Not discovered yet", now_us);
+    wishlist_.add(wishes);
+    toast(std::string(armor_ ? "Set" : "Line") + " on the wishlist (" + std::to_string(wishes.size()) + ")", now_us);
+}
+
 void SmithyTree::jump(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
     const auto p = pick();
     if (!p) return;
@@ -875,8 +920,10 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
     last_poll_us_ = now_us;
     const auto after = pick();
     const bool upgraded = !armor_ && improve_.load(std::memory_order_relaxed);
-    if (after && after->owned && !had) toast((upgraded ? "Upgraded to " : "Forged ") + pick_name(), now_us);
-    else toast("The smithy couldn't make it", now_us);
+    if (after && after->owned && !had) {
+        wishlist_.remove({after->type, after->id});
+        toast((upgraded ? "Upgraded to " : "Forged ") + pick_name(), now_us);
+    } else toast("The smithy couldn't make it", now_us);
 }
 
 // Discovered equipment only, on a forge list, and the G rank ones from G rank on.
@@ -920,10 +967,12 @@ std::uint64_t SmithyTree::ui_key(std::uint64_t now_us) const noexcept {
                                      : static_cast<std::uint64_t>(scroll_col_);
     const std::uint64_t row = static_cast<std::uint64_t>(!armor_ ? scroll_row_ : search_open_ ? search_scroll_ : armor_scroll_);
     const std::uint64_t zoom = armor_ ? (search_open_ ? 1u : 0u) : static_cast<std::uint64_t>(zoom_ & 3);
-    return bit(open_, 63u) | bit(toasting, 62u) | bit(view_ == View::kModel, 61u) | bit(model_shown_, 60u) |
+    const std::uint64_t key = bit(open_, 63u) | bit(toasting, 62u) | bit(view_ == View::kModel, 61u) | bit(model_shown_, 60u) |
            bit(model_zoom_.load(std::memory_order_relaxed), 59u) | (zoom << 56u) |
            ((tab & 0xFu) << 48u) | ((cursor & 0xFFFFu) << 32u) | ((col & 0xFFu) << 24u) | ((row & 0xFFFFu) << 8u) |
            bit(menu_up_, 7u) | bit(view_ == View::kConfirm, 6u) | bit(buying_, 5u) | bit(armor_, 4u) | hold_steps(now_us);
+    // Mixed in: only a change matters, and the wishlist can change with a toast already up.
+    return key ^ (std::uint64_t{wishlist_.version()} * 0x9E3779B97F4A7C15ull);
 }
 
 void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint64_t now_us) {
@@ -1042,14 +1091,14 @@ void SmithyTree::draw_help(mhf::overlay::Painter &painter, float y) {
         return;
     } else if (armor_) {
         hint("L/R", 18.0f, kMhWhite, false, armor_search_ != 0u ? "Skill" : "Rarity");
-        hint("△", 10.0f, kBtnTriangle, true, "Skill search");
-        hint("□", 10.0f, kBtnSquare, true, armor_gunner_ ? "Blademaster" : "Gunner");
-        hint("R-Stick", 28.0f, kMhWhite, false, "Turn");
+        hint("△", 10.0f, kBtnTriangle, true, "Skills");
+        hint("□", 10.0f, kBtnSquare, true, "Wish");
+        hint("SELECT", 30.0f, kMhWhite, false, armor_gunner_ ? "Blademaster" : "Gunner");
         hint("START", 24.0f, kMhWhite, false, "Move model");
     } else {
         hint("L/R", 18.0f, kMhWhite, false, "Class");
-        hint("△", 10.0f, kBtnTriangle, true, "Zoom in");
-        hint("□", 10.0f, kBtnSquare, true, "Zoom out");
+        hint("△", 10.0f, kBtnTriangle, true, "Zoom");
+        hint("□", 10.0f, kBtnSquare, true, "Wish");
         hint("R-Stick", 28.0f, kMhWhite, false, "Turn");
         hint("START", 24.0f, kMhWhite, false, "Move model");
     }
@@ -1121,6 +1170,7 @@ void SmithyTree::draw_tree(mhf::overlay::Painter &painter) {
             const std::string label = known ? fit_text(painter, names_[i], z.text, x + z.cell_w - tx - (owned ? badge + 4.0f : 6.0f)) : "????";
             painter.text(tx, y + z.cell_h * 0.5f + z.text * 0.36f, label, z.text, tint, known ? 1.0f : 0.8f);
         }
+        if (wished(w.type, w.id)) painter.rect(x + 1.0f, y + 1.0f, 1.6f, z.cell_h - 2.0f, kMhHeaderYellow, 1.0f);
         // Owned: a brass check badge on the right edge; can be made now: a green dot beside it.
         const bool ready = ready_[i];
         if (owned) draw_owned_badge(painter, x + z.cell_w - badge - 1.0f, y + (z.cell_h - badge) * 0.5f, badge);

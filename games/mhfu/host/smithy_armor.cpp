@@ -398,6 +398,9 @@ void SmithyTree::draw_armor(mhf::overlay::Painter &painter) {
                                  known && helps ? 1.0f : 0.45f);
             }
             if (!known) painter.text(x + 13.0f, y + 9.5f, "?", 6.6f, kMhDimText, 0.9f);
+            if (wished(static_cast<std::uint8_t>(a.part), a.id)) {
+                painter.rect(x + 1.0f, y + 1.0f, 1.6f, kRowH - 2.0f, kMhHeaderYellow, 1.0f);
+            }
             constexpr float kBadge = 7.0f;
             if (owned) draw_owned_badge(painter, x + kCellW - kBadge - 1.0f, y + (kRowH - kBadge) * 0.5f, kBadge);
             if (known && SmithyCatalog::forge_status(a.forge, progress_) == ForgeStatus::kReady) {
