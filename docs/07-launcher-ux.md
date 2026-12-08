@@ -24,16 +24,24 @@ enhancements), multiplayer (create room / join with code), diagnostics (logs, "c
 
 ## 3b. Implementation (2026-10-17)
 
-The launcher is `launcher/`: a native host plus a web UI shown in the **system web view** (WebView2 on Windows,
-WebKitGTK on Linux/Deck) through the header-only `webview` library (MIT). Qt was ruled out when the repository was GPL-2.0-only (it is GPL-3.0-or-later now); Dear ImGui could not reach the target visual/motion quality.
+The launcher is `launcher/`, all C++: `MHForever` is one SDL3 window drawn on the CPU with our own toolkit, over the
+`Service`, which does the work. Until 2026-12-08 the window was a React UI in the system web view (WebView2, WebKitGTK);
+the native one replaced it with the same look (checked against screenshots of the web UI) at about a sixth of the idle CPU
+and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
 
-- **UI** (`launcher/ui`): React + TypeScript + Motion (spring animations, shared-layout transitions), Sora/Manrope fonts
-  (OFL) bundled. `vite build` produces one self-contained `index.html` (scripts, styles and fonts inlined) that CMake
-  embeds into the executable (`launcher/embed.cmake`), so the launcher never loads anything from the network. In a plain
-  browser (`npm run dev`) a simulated backend in `bridge.ts` stands in for the native side.
-- **Bridge**: native functions `mhf_getState`, `mhf_setSettings`, `mhf_setPseudonym`, `mhf_addGame`, `mhf_removeGame`,
-  `mhf_pickExecutable`, `mhf_selectGame`, `mhf_play`, `mhf_copyText`, `mhf_exportIdentity` (Promises of JSON); events pushed with
-  `window.__mhfEvent` (`verify`, `verified`, `verifyFailed`, `launch`, `exited`, `launchFailed`, `state`).
+- **Toolkit** (`launcher/native/ui/`, library `mhf_launcher_ui`): `canvas` (CSS-like boxes: per-corner radii, borders,
+  gradients, blurred shadows, clips; text in Sora/Manrope with stb_truetype, Noto Sans JP for Japanese), `path` and
+  `icons` (SVG paths), `layout` (flex rows and columns), `anim` (springs), `focus` (spatial navigation), `ui` (immediate
+  mode with string keys) and `widgets`. `MHForever --gallery` shows every control. The window redraws only when something
+  changed or moves; the aurora backdrop is a pre-blurred texture.
+- **Pages** (`mhf_launcher_shell`): `shell` (rail, top bar, profile menu, update bar, toast, overlays), `home`, `library`,
+  `settings_page`, `game_settings`, `controls` and `friends` (the drawer), over a `Backend`: `service_backend.cpp` (the
+  Service with SDL's file dialogs and clipboard), a fake in `test_launcher_shell`.
+- **Service** (`launcher/native/service.*`): each request of the pages (state, settings, add/remove/select a copy, play,
+  saves, texture packs, HelixSR, updates...) and the events back (`verify`, `verified`, `launch`, `exited`, `state`...),
+  as JSON, with the long work on threads.
+- **Accessibility**: every control has a role, name, value and state, sent to AccessKit (`ui/access.cpp`), which speaks
+  UI Automation on Windows and AT-SPI on Linux.
 - **Regions (2026-10-26)**: every region of a game is its own program, because the recompiled code is the release's own:
   `mhfu` for Europe, `mhfu-us` for North America and `mhfu-jp` for Japan (CMake `MHF_MHFU_PROGRAM_NAME`;
   `package_release.py --game-us`, `--game-jp`).
@@ -64,12 +72,13 @@ WebKitGTK on Linux/Deck) through the header-only `webview` library (MIT). Qt was
   `../exe/<DISC_ID>_EBOOT.BIN` (or one next to the ISO), checked against `dev_executable` in region.toml.
 - **Friend code**: generated locally (SHA-256 of a random identity seed, Crockford base32). Provisional: online play will
   derive it from the Ed25519 public key (`08-multiplayer.md` §4.1); the backup file carries the seed.
-- **Input**: mouse, keyboard (arrows/Enter/Esc) and gamepad (Gamepad API: D-pad/stick move focus spatially, A selects,
-  B goes back; menus, drawers and dialogs trap focus via `data-nav-scope`). `prefers-reduced-motion` is honoured.
-- **Windows details**: dark title bar (DWM), WebView2 background colour set before creation (no white flash), message
-  if the WebView2 runtime is missing; the game starts without a console window.
+- **Input**: mouse, touch (pan, flick, a draggable scrollbar), keyboard (arrows/Enter/Esc) and gamepads through SDL (D-pad
+  or stick move the focus spatially, A selects, B goes back; menus, drawers and dialogs trap the focus).
+- **Command line**: `MHForever` with an option of `cli.hpp` (`--play`, `--install`, `--list`...) runs it without opening
+  the window, as `MHForever-cli` does.
+- **Windows details**: dark title bar (DWM), the program's icon; the game starts without a console window.
 - Tests: `launcher_core` (hashes, JSON, PARAM.SFO, settings, identity persistence, `launcher.json` surviving a failed write;
-  with `MHF_TEST_ISO` it verifies a real copy, never in CI) and `launcher_install` (installer on a synthetic image). The UI was checked with screenshots in Chromium and WebKitGTK.
+  with `MHF_TEST_ISO` it verifies a real copy, never in CI) and `launcher_install` (installer on a synthetic image); `launcher_ui` and `launcher_shell` draw the toolkit and the pages without a window.
 - **Installer (2026-10-19)**, modelled on the first-run installer of TeamGDB/Yakumo (its issues #26/#27/#28, PR #35): adding
   a copy also *sets the game up* from the image, so a player needs nothing but the disc image. Code: `launcher/native/install/`.
   - *Per-user data* (`data_dir`): `MHF_DATA_DIR`, else `%APPDATA%/MHForever` or `$XDG_DATA_HOME/MHForever`
@@ -279,7 +288,7 @@ mode, where no second window can be shown.
   waiting requests and invites, else friends online. While the game runs, the same friends and invites are in its
   Escape menu (Online, Friends), with Join, Invite and Not now.
 - Online play (experimental, off by default): **Settings → Online** picks the PSP ad hoc server: Offline, one of a short
-  built-in list of community servers from PPSSPP's published list (`launcher/ui/src/servers.ts`), or another one typed as
+  built-in list of community servers from PPSSPP's published list (`launcher/native/ui/servers.hpp`), or another one typed as
   "host" or "host:port" (`settings.adhocServer`, checked on write). When it is not empty the launcher passes
   `--adhoc-server` and `--adhoc-mac` (a locally administered MAC made from the identity, the same on every launch; the
   name is the one in `--name`); empty keeps the game offline and nothing is contacted. The page says the server sees the name
@@ -293,12 +302,11 @@ mode, where no second window can be shown.
 - Native Linux x86-64 build (do not rely on Proton): built and tested on Ubuntu in CI, and packaged for players.
 - Distribution: the portable `MHForever-<version>-linux-x64.tar.gz` made by `scripts/package_release.py` is the first
   supported form; `cmake --install` adds the desktop entry and the icon. **AppImage** next; Flatpak later (check Flathub
-  content policies). The launcher's window needs WebKitGTK 4.1 and GTK 3 at runtime, which most desktops have and
-  **SteamOS does not**: the dynamic loader stops `MHForever` before it can show anything (issue #50, 0.8.2). So the archive also
-  carries **`MHForever-cli`** (`launcher/native/cli.cpp`), the launcher without a window: `--install`, `--list`, `--set`,
-  `--play`, `--update`. It links no web view and, with `MHF_NO_GTK`, no GTK (the file dialogs are stubs), so it needs only
-  libc and libstdc++. `--play` stays running while the game does (what a Game Mode entry needs) and keeps what the
-  player changes in the game's menu, as the window does.
+  content policies). The launcher's window used to need WebKitGTK, which **SteamOS does not have** (issue #50, 0.8.2);
+  since the native launcher (2026-12-08) it needs only SDL3, linked in, so it opens on the Deck's desktop too. The archive
+  also carries **`MHForever-cli`** (`launcher/native/cli.cpp`), the launcher without a window: `--install`, `--list`,
+  `--set`, `--play`, `--update`, `--friends`. `--play` stays running while the game does (what a Game Mode entry needs),
+  keeps what the player changes in the game's menu, and runs Friends for the game's Online tab, as the window does.
 - Deck resolution 1280×800 (16:10); PSP 480×272 (~16:9). Integer scaling (×2 = 960×544) or fitted with a filter, crop option, and
   widescreen as an enhancement.
 - Test: suspend/resume, Game Mode input, performance and battery.

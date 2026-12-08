@@ -1,9 +1,10 @@
 # Building MHForever from source
 
 Requirements: CMake ≥ 3.20, Ninja, Clang (Linux) or Visual Studio 2022 with clang-cl (Windows), Python 3 for repository checks.
-The launcher also needs Node.js/npm to build its UI (pass `-DMHF_BUILD_LAUNCHER=OFF` to skip the launcher). On Linux it needs the
-WebKitGTK 4.1 and GTK 3 development packages, and SDL3 looks for the audio, OpenGL and input ones. The CI installs:
-`ninja-build clang pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev`.
+The launcher is C++ like the rest (`-DMHF_BUILD_LAUNCHER=OFF` skips it); its TLS, crypto and screen-reader libraries
+are pinned downloads built or linked statically (`cmake/friends.cmake`, `cmake/accesskit.cmake`). On Linux SDL3 looks
+for the audio, OpenGL and input development packages. The CI installs:
+`ninja-build clang pkg-config libasound2-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev`.
 
 ```sh
 cmake --preset linux-clang        # or windows-clang / windows-msvc
@@ -23,16 +24,10 @@ FFmpeg.
 
 ## Running on Linux
 
-The release tarball is a portable folder: extract it and run `./MHForever`. The launcher needs WebKitGTK 4.1 and GTK 3 at
-runtime (the build packages above are enough if you build from source on the same machine). A typical Debian/Ubuntu system
-needs:
-
-```sh
-sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libasound2t64 libgl1
-```
-
-On Fedora use `webkit2gtk4.1 gtk3 alsa-lib mesa-libGL`, and on Arch `webkit2gtk-4.1 gtk3 alsa-lib mesa`. X11 and Wayland
-are both supported; the game needs a driver with OpenGL 3.3. SDL3 itself is linked into the programs.
+The release tarball is a portable folder: extract it and run `./MHForever`. It needs only what any desktop has: the C
+library, ALSA (or PipeWire/PulseAudio through it) and an OpenGL 3.3 driver (`libasound2t64 libgl1` on Debian/Ubuntu,
+`alsa-lib mesa-libGL` on Fedora, `alsa-lib mesa` on Arch). X11 and Wayland are both supported; SDL3 is linked into the
+programs.
 
 To install a local build for the current user (launcher, game when it was built, fonts, desktop entry and icon):
 

@@ -172,7 +172,7 @@ the browser and supports NIP-44 and relay pools.
 - **Where the code lives.** The launcher UI (TypeScript, nostr-tools); the native side derives the key and passes only
   the Nostr key to the UI. The game is not involved: it only receives a server and a room code at start.
 
-**Built 2026-10-30** (`launcher/ui/src/friendNetwork.ts`, the drawer in `Friends.tsx`), as above, with these details:
+**Built 2026-10-30** (then `friendNetwork.ts` in the web launcher; since 2026-12-08 `launcher/native/friends/`, the same wire format), as above, with these details:
 - Kinds: 21470 the announcement of "Let friends add me" (tag `t` = the first 128 bits of
   `SHA-256("mhf-friend-code:" + code)`, empty content), 21471 a request or its answer between the players' own keys
   (tag `p`, NIP-44), 21472 presence, invite and goodbye between friends (signed with the pair key, NIP-44).

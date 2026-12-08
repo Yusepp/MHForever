@@ -52,8 +52,7 @@ a game from the launcher deletes only its prepared data (never your original .is
 Windows may warn you
 --------------------
 MHForever.exe and mhfu.exe are not digitally signed. Windows SmartScreen can show
-"Windows protected your PC": choose "More info" and then "Run anyway". The launcher
-also needs the Microsoft Edge WebView2 runtime, which Windows 10/11 normally includes.
+"Windows protected your PC": choose "More info" and then "Run anyway".
 
 
 Status

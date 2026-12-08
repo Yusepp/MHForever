@@ -115,7 +115,7 @@ platforms/psp/frontend/
 - **`platforms/psp/frontend/psp_frontend.hpp` / `.cpp`:** Add backend selection to `Frontend::open(...)`. If `Vulkan` is requested and `make_vk_backend(...)` returns `nullptr` (missing driver or < Vulkan 1.3), log the exact reason and cleanly fall back to OpenGL (recreating the SDL window with `SDL_WINDOW_OPENGL`) or Software.
 - **CLI & Launcher:**
   - CLI: `--backend opengl|vulkan|software` (keeping `--software` as an alias for `--backend software`; default remains `opengl` while experimental).
-  - Launcher: `graphicsBackend` setting (`"opengl"` | `"vulkan"` | `"software"`, default `"opengl"`) in `launcher.cpp`, `cli.cpp`, `bridge.ts`, and `SettingsPage.tsx`.
+  - Launcher: `graphicsBackend` setting (`"opengl"` | `"vulkan"` | `"software"`, default `"opengl"`) in `launcher.cpp`, `cli.cpp` and `ui/game_settings.cpp`.
 
 ---
 
