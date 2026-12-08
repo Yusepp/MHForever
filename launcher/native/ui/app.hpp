@@ -66,6 +66,7 @@ private:
     TexturePtr page_texture_;
     std::vector<Pad> pads_;
     bool text_input_ = false;
+    bool swallow_up_ = false; // the mouse button a recorded binding took (capture in app.cpp)
     bool quit_ = false;
     std::mutex posted_mutex_;
     std::vector<std::function<void()>> posted_;

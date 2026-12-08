@@ -121,7 +121,23 @@ public:
     [[nodiscard]] int focused() const { return focus_; }
     // While a key is being recorded neither the keyboard nor a pad navigates (setNavigationPaused).
     void set_paused(bool paused) { paused_ = paused; }
-    [[nodiscard]] bool paused() const { return paused_; }
+    // Paused, or recording a binding.
+    [[nodiscard]] bool paused() const { return paused_ || static_cast<bool>(capture_); }
+
+    // Recording a binding (Settings > Controls): while set, the window hands every key, mouse button and pad button here
+    // first; what it returns true for does not reach the launcher (keys never do). A key is its UI Events code ("KeyK",
+    // "ArrowLeft"), a mouse button "Mouse1" to "Mouse5", a pad source its SDL name ("south", "left_trigger"). Set by
+    // the page each frame it records; empty: off.
+    enum class Input : std::uint8_t { Key, Mouse, Pad };
+    using Capture = std::function<bool(Input, const std::string &code)>;
+    void capture(Capture c) { capture_ = std::move(c); }
+    [[nodiscard]] bool capturing() const { return static_cast<bool>(capture_); }
+    bool captured(Input kind, const std::string &code) {
+        const Capture c = capture_; // a copy: the call may end the recording
+        return c && c(kind, code);
+    }
+    // How many controllers are connected (set by the window).
+    int pads = 0;
     // Whether the pad was used last (for the pad hints); the mouse clears it.
     [[nodiscard]] bool pad_used() const { return pad_used_; }
 
@@ -154,6 +170,7 @@ private:
     std::unordered_map<std::uint64_t, Slot> slots_;
     std::unordered_map<int, Edit> edits_;
     std::function<void()> back_;
+    Capture capture_;
     std::unordered_map<int, Rect> rects_;
     std::unordered_map<int, float> content_h_;
     float wheel_ = 0;
