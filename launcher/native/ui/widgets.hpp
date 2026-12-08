@@ -71,6 +71,17 @@ int segmented(Ui &ui, Layout &layout, int parent, std::string_view key, const st
 int slider(Ui &ui, Layout &layout, int parent, std::string_view key, float value, float min, float max, float step,
            std::function<std::string(float)> format, std::function<void(float)> change, float output_width = 42);
 
+// A one-line text field (.text-input): `change` gets every edit, `commit` runs when it loses the focus or on Enter.
+struct TextInputOptions {
+    std::string placeholder{};
+    std::size_t max_length = 0; // characters; 0: any
+    float width = kNone;        // none: as wide as its flex says (grow it)
+    float grow = 0;
+    int scope = 0;
+};
+int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const std::string &value,
+               std::function<void(std::string)> change, std::function<void()> commit, TextInputOptions options = {});
+
 // Labels.
 int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn = false, std::optional<Icon> lead = {});
 int soon(Ui &ui, Layout &layout, int parent, std::string label);

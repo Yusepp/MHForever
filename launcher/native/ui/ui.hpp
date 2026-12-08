@@ -4,6 +4,10 @@
 // the focus (and whether to show it, as :focus-visible), the actions of this frame's controls, and the transitions of
 // each control kept from frame to frame. Pages rebuild their boxes from the state every frame; a control is known by
 // a key that stays the same between frames ("settings.vsync"), so its hover, focus and running transitions survive.
+//
+// Navigation follows gamepad.ts: arrows and the pad move the focus within the topmost scope, A / Enter / Space
+// activate, B / Escape go back, Left and Right step a focused slider (the pad by five steps). While a text field has
+// the focus the keyboard edits it and only the pad navigates.
 
 #include "anim.hpp"
 #include "canvas.hpp"
@@ -12,6 +16,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -21,10 +26,23 @@ namespace mhf::launcher::ui {
 // What a control does.
 struct Actions {
     std::function<void()> activate;           // click, Enter, Space, A
-    std::function<void(int)> step;            // Left (-1) and Right (+1) while focused: sliders
-    std::function<void(float, float)> drag;   // pointer x and the control's rect x, w while pressed: sliders
-    float drag_x = 0, drag_w = 0;
+    std::function<void(int)> step;            // Left (-) and Right (+) while focused, in steps: sliders
+    std::function<void(float, float)> drag;   // pointer x and the control's width while pressed: sliders
+    // A text field: its value, how many characters it takes (0: any), its font (to place the caret under a click),
+    // what typing changes and what leaving it (blur, Enter) commits.
+    bool text = false;
+    std::string value;
+    std::size_t max_length = 0;
+    Font font;
+    float text_x = 0; // where the text starts in the field's box, CSS px from its left
+    std::function<void(std::string)> change;
+    std::function<void()> commit;
+    // Filled in by Ui::finish.
+    Rect rect;
 };
+
+// Editing keys of a text field.
+enum class EditKey : std::uint8_t { Left, Right, Home, End, Backspace, Delete, Enter, SelectAll, Copy, Cut, Paste };
 
 class Ui {
 public:
@@ -53,11 +71,21 @@ public:
     }
     // The id of `key` without making it a control (for a disabled one's transitions).
     [[nodiscard]] static int id_of(std::string_view key);
+    // What B and Escape do on this frame's page (close the menu, the dialog, go back).
+    void on_back(std::function<void()> back) { back_ = std::move(back); }
 
     struct State {
         bool hover = false, active = false, focus = false, focus_visible = false;
     };
     [[nodiscard]] State state(int id) const;
+
+    // A text field's caret and selection, as byte offsets into its value; `scroll` keeps the caret in view.
+    struct Edit {
+        std::size_t cursor = 0, anchor = 0;
+        float scroll = 0;
+        double typed = 0; // when it last changed: the caret stays lit for a while after
+    };
+    [[nodiscard]] Edit &edit(int id) { return edits_[id]; }
 
     // The value of a CSS transition towards `target` (it starts there the first time it is asked for).
     float tween(int id, int slot, float target, double duration, CubicBezier curve, double delay = 0.0);
@@ -69,32 +97,56 @@ public:
     void pointer_down(float x, float y);
     void pointer_up(float x, float y);
     void pointer_leave();
-    void navigate(Dir dir); // moves the focus, or steps the focused slider
+    // Arrow keys (`pad` false) and the pad's directions: move the focus, or step the focused slider.
+    void navigate(Dir dir, bool pad = false);
     void tab(bool forward);
-    void activate();        // the focused control
-    void blur() { focus_ = -1; }
+    // Enter, Space, A: the focused control; with nothing focused, the first move.
+    void activate(bool pad = false);
+    void back();
+    void blur() { set_focus(-1, false); }
     [[nodiscard]] int focused() const { return focus_; }
+    // While a key is being recorded neither the keyboard nor a pad navigates (setNavigationPaused).
+    void set_paused(bool paused) { paused_ = paused; }
+    [[nodiscard]] bool paused() const { return paused_; }
+    // Whether the pad was used last (for the pad hints); the mouse clears it.
+    [[nodiscard]] bool pad_used() const { return pad_used_; }
+
+    // Text editing, for the focused text field.
+    [[nodiscard]] bool editing() const;
+    void type(std::string_view utf8);
+    void edit_key(EditKey key, bool shift);
+    std::function<std::string()> clipboard_get;
+    std::function<void(const std::string &)> clipboard_set;
 
 private:
     struct Slot {
         Tween tween{0, 0, kLinear};
         Spring spring{0, 0, 0};
-        bool is_spring = false, used = false;
+        bool used = false;
     };
     Slot &slot(int id, int slot, bool &created);
+    void set_focus(int id, bool visible);
+    Actions *field();
+    void replace_selection(std::string_view with);
 
     Canvas &canvas_;
     double now_ = 0;
-    bool animating_ = false;
+    bool animating_ = false, paused_ = false, pad_used_ = false;
     int hover_ = -1, pressed_ = -1, focus_ = -1;
     bool focus_visible_ = false;
     float pointer_x_ = -1, pointer_y_ = -1;
     std::vector<Target> targets_;
     std::unordered_map<int, Actions> actions_;
     std::unordered_map<std::uint64_t, Slot> slots_;
+    std::unordered_map<int, Edit> edits_;
+    std::function<void()> back_;
 };
 
 // Draws a laid-out tree from `root`: transforms, paint, clip, children, paint_over.
 void draw(const Layout &layout, Canvas &canvas, int root = 0);
+
+// UTF-8: the start of the character before / after byte `i`.
+[[nodiscard]] std::size_t prev_char(std::string_view s, std::size_t i);
+[[nodiscard]] std::size_t next_char(std::string_view s, std::size_t i);
 
 } // namespace mhf::launcher::ui

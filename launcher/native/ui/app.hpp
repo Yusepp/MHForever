@@ -9,6 +9,7 @@
 #include "sdl.hpp"
 #include "ui.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -21,7 +22,7 @@ public:
     // Builds the page's boxes into the layout's root (already added, the size of the window) each frame.
     using Page = std::function<void(Ui &, Layout &, int root)>;
 
-    explicit App(std::vector<std::filesystem::path> font_dirs) : canvas_(std::move(font_dirs)), ui_(canvas_) {}
+    explicit App(std::vector<std::filesystem::path> font_dirs);
     [[nodiscard]] bool fonts_ok() const { return canvas_.fonts_ok(); }
     void set_page(Page page) { page_ = std::move(page); }
 
@@ -38,6 +39,14 @@ private:
     void build(float width, float height, double seconds);
     void draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int height, float density, double seconds);
     void handle(const SDL_Event &e);
+    void key(const SDL_KeyboardEvent &k);
+    // Reads the pads' directions, A and B (gamepad.ts's loop), at `now_ms`.
+    void poll_pads(double now_ms);
+
+    struct Pad {
+        GamepadPtr pad;
+        std::array<Repeat, 6> buttons{}; // up, down, left, right, A, B
+    };
 
     WindowPtr window_;
     RendererPtr renderer_;
@@ -48,6 +57,8 @@ private:
     Page page_;
     std::vector<std::uint32_t> pixels_;
     TexturePtr page_texture_;
+    std::vector<Pad> pads_;
+    bool text_input_ = false;
 };
 
 } // namespace mhf::launcher::ui

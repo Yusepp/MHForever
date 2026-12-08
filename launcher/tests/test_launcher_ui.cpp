@@ -565,6 +565,87 @@ void test_widgets() {
     MHF_CHECK(u.focused() == ui::Ui::id_of("volume"));
     u.navigate(ui::Dir::Left);
     MHF_CHECK(volume == 99.0f && u.focused() == ui::Ui::id_of("volume"));
+    frame(3.2);
+    u.navigate(ui::Dir::Left, true); // the pad steps five at a time
+    MHF_CHECK(volume == 94.0f && u.pad_used());
+}
+
+// A text field: a click puts the caret, typing and the editing keys change the value within maxLength (in
+// characters), leaving it commits; B goes back.
+void test_text_input() {
+    ui::Canvas canvas = make_canvas();
+    ui::Ui u(canvas);
+    std::string name = "Hunter";
+    int commits = 0, backs = 0, other = 0;
+    std::string clip;
+    u.clipboard_get = [&] { return std::string("Paste\nline two"); };
+    u.clipboard_set = [&](const std::string &t) { clip = t; };
+    ui::Layout layout;
+    std::vector<std::uint32_t> px;
+    int field = -1;
+    const auto frame = [&](double now) {
+        layout.clear();
+        u.begin(now);
+        u.on_back([&] { ++backs; });
+        ui::Box root;
+        root.padding = 20;
+        root.gap = 10;
+        root.align = ui::Align::Start;
+        const int r = layout.add(-1, root);
+        field = ui::text_input(u, layout, r, "name", name, [&](std::string v) { name = std::move(v); }, [&] { ++commits; },
+                               {.max_length = 8, .width = 240});
+        ui::ghost_button(u, layout, r, "other", "Other", [&] { ++other; });
+        layout.run({0, 0, 400, 300});
+        u.finish(layout);
+        canvas.begin(px, 400, 300, 1.0f);
+        ui::draw(layout, canvas);
+    };
+    frame(0);
+    const ui::Rect f = layout[field].rect;
+    MHF_CHECK(f.w == 240 && f.h == 46 && !u.editing());
+    u.pointer_down(f.x + 2, f.y + 20); // before the first letter
+    u.pointer_up(f.x + 2, f.y + 20);
+    MHF_CHECK(u.editing() && u.state(u.focused()).focus_visible && u.edit(u.focused()).cursor == 0);
+    u.type("Ms ");
+    MHF_CHECK(name == "MsHunter"); // 8 characters at most: what does not fit is not typed
+    frame(0.1);
+    u.edit_key(ui::EditKey::End, false);
+    u.edit_key(ui::EditKey::Backspace, false);
+    MHF_CHECK(name == "MsHunte");
+    u.type("éé"); // one fits
+    MHF_CHECK(name == "MsHunteé");
+    u.edit_key(ui::EditKey::Backspace, false); // a whole character, not a byte
+    MHF_CHECK(name == "MsHunte");
+    u.edit_key(ui::EditKey::Home, false);
+    u.edit_key(ui::EditKey::Right, true);
+    u.edit_key(ui::EditKey::Right, true);
+    u.edit_key(ui::EditKey::Copy, false);
+    MHF_CHECK(clip == "Ms");
+    u.edit_key(ui::EditKey::Delete, false);
+    MHF_CHECK(name == "Hunte");
+    u.edit_key(ui::EditKey::SelectAll, false);
+    u.edit_key(ui::EditKey::Paste, false);
+    MHF_CHECK(name == "Paste"); // the first line only
+    frame(0.2);
+    MHF_CHECK(commits == 0);
+    u.edit_key(ui::EditKey::Enter, false);
+    MHF_CHECK(commits == 1 && !u.editing());
+    u.back();
+    MHF_CHECK(backs == 1);
+    // Clicking elsewhere also commits.
+    u.pointer_down(f.x + 100, f.y + 20);
+    u.pointer_up(f.x + 100, f.y + 20);
+    frame(0.3);
+    const ui::Rect o = layout[layout[field].next].rect;
+    u.pointer_down(o.x + 5, o.y + 5);
+    u.pointer_up(o.x + 5, o.y + 5);
+    MHF_CHECK(commits == 2 && other == 1 && !u.editing());
+    // Paused (a key is being recorded): nothing navigates.
+    u.set_paused(true);
+    u.blur();
+    u.navigate(ui::Dir::Down, true);
+    u.back();
+    MHF_CHECK(u.focused() < 0 && backs == 1);
 }
 
 } // namespace
@@ -583,5 +664,6 @@ int main() {
     test_paths();
     test_icons();
     test_widgets();
+    test_text_input();
     return mhf::test::finish("launcher_ui");
 }

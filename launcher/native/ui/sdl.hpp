@@ -21,6 +21,11 @@ struct SurfaceDeleter {
     void operator()(SDL_Surface *s) const noexcept { SDL_DestroySurface(s); }
 };
 
+struct GamepadDeleter {
+    void operator()(SDL_Gamepad *g) const noexcept { SDL_CloseGamepad(g); }
+};
+
+using GamepadPtr = std::unique_ptr<SDL_Gamepad, GamepadDeleter>;
 using WindowPtr = std::unique_ptr<SDL_Window, WindowDeleter>;
 using RendererPtr = std::unique_ptr<SDL_Renderer, RendererDeleter>;
 using TexturePtr = std::unique_ptr<SDL_Texture, TextureDeleter>;

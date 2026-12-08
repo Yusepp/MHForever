@@ -62,6 +62,8 @@ void gallery(Ui &u, Layout &l, int parent, GalleryState &state) {
                   {{"Off"}, {"FSR 4"}, {"Auto"}}, mode, [&](int i) { mode = i; }, false);
     slider(u, l, setting_row(u, l, c, "Music", "Background music volume."), "volume", volume, 0, 100, 1,
                [](float v) { return std::to_string(static_cast<int>(v)); }, [&](float v) { volume = v; });
+    text_input(u, l, setting_row(u, l, c, "Name", "Shown to friends."), "name", state.name,
+               [&state](std::string v) { state.name = std::move(v); }, [] {}, {.max_length = 16, .width = 240});
     const int keys = setting_row(u, l, c, "Attack", "The key for the pad's Triangle.");
     keycap(u, l, keys, "key", "Triangle", "I", false, false, [] {});
 

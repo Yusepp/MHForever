@@ -451,6 +451,71 @@ int slider(Ui &ui, Layout &layout, int parent, std::string_view key, float value
     return box;
 }
 
+int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const std::string &value,
+               std::function<void(std::string)> change, std::function<void()> commit, TextInputOptions o) {
+    const Font font = body(400, 15);
+    Actions a;
+    a.text = true;
+    a.value = value;
+    a.max_length = o.max_length;
+    a.font = font;
+    a.text_x = 15; // the 1 px border and 14 px of padding
+    a.change = std::move(change);
+    a.commit = std::move(commit);
+    const int id = ui.target(key, std::move(a));
+    const Ui::State s = ui.state(id);
+    const float lit = ui.tween(id, kOn, s.focus ? 1 : 0, 0.2, kCssEase);
+    Ui::Edit *edit = s.focus ? &ui.edit(id) : nullptr;
+    Canvas *canvas = &ui.canvas();
+    // The caret blinks (on half a second, off half a second), lit while typing.
+    const bool caret = edit != nullptr && std::fmod(ui.now() - edit->typed, 1.0) < 0.5;
+
+    Box b;
+    b.height = 46;
+    b.width = o.width;
+    b.grow = o.grow;
+    b.min_w = 0;
+    b.target = id;
+    b.scope = o.scope;
+    b.paint = [=, value = value, placeholder = o.placeholder](Canvas &c, const Rect &r) {
+        c.fill(r, 14, black(0.35f));
+        c.stroke(r, 14, 1, mix(warm(0.12f), kAccent, lit));
+        const LineMetrics m = canvas->metrics(font);
+        const float base = m.baseline(r.y, r.h), inner = r.w - 30;
+        float scroll = 0;
+        if (edit != nullptr) {
+            // Keep the caret in view.
+            edit->cursor = std::min(edit->cursor, value.size());
+            edit->anchor = std::min(edit->anchor, value.size());
+            const float at = canvas->measure(std::string_view(value).substr(0, edit->cursor), font);
+            if (at - edit->scroll > inner) edit->scroll = at - inner;
+            if (at - edit->scroll < 0) edit->scroll = at;
+            edit->scroll = std::max(0.0f, std::min(edit->scroll, canvas->measure(value, font) - inner + 1));
+            scroll = edit->scroll;
+        }
+        c.push_clip({r.x + 1, r.y + 1, r.w - 2, r.h - 2}, 13);
+        const float x = r.x + 15 - scroll;
+        if (value.empty()) {
+            c.text(r.x + 15, base, placeholder, font, hex(0xa9a9a9));
+        } else {
+            if (edit != nullptr && edit->cursor != edit->anchor) {
+                const std::size_t from = std::min(edit->cursor, edit->anchor), to = std::max(edit->cursor, edit->anchor);
+                const float x0 = canvas->measure(std::string_view(value).substr(0, from), font);
+                const float x1 = canvas->measure(std::string_view(value).substr(0, to), font);
+                c.fill({x + x0, base - m.ascent, x1 - x0, m.ascent + m.descent}, 0, hex(0xf2a541, 0.35f));
+            }
+            c.text(x, base, value, font, kInk);
+        }
+        if (caret) {
+            const float at = canvas->measure(std::string_view(value).substr(0, edit->cursor), font);
+            c.fill({x + at, base - m.ascent, 1, m.ascent + m.descent}, 0, kInk);
+        }
+        c.pop_clip();
+    };
+    focus_ring(b, s, 14);
+    return layout.add(parent, std::move(b));
+}
+
 int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn, std::optional<Icon> lead) {
     Box b;
     b.axis = Axis::Row;

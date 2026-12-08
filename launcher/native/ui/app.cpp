@@ -1,6 +1,7 @@
 #include "app.hpp"
 
 #include <cstdio>
+#include <string>
 #include <utility>
 
 namespace mhf::launcher::ui {
@@ -11,6 +12,18 @@ constexpr int kWidth = 1280, kHeight = 800, kMinWidth = 960, kMinHeight = 640; /
 constexpr std::uint32_t kDriftFrameMs = 33;
 
 } // namespace
+
+App::App(std::vector<std::filesystem::path> font_dirs) : canvas_(std::move(font_dirs)), ui_(canvas_) {
+    ui_.clipboard_get = [] {
+        std::string text;
+        if (char *c = SDL_GetClipboardText(); c != nullptr) {
+            text = c;
+            SDL_free(c);
+        }
+        return text;
+    };
+    ui_.clipboard_set = [](const std::string &text) { SDL_SetClipboardText(text.c_str()); };
+}
 
 bool App::open() {
     window_.reset(SDL_CreateWindow("MHForever", kWidth, kHeight,
@@ -58,6 +71,50 @@ void App::draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int heigh
     SDL_RenderTexture(renderer, texture.get(), nullptr, nullptr);
 }
 
+void App::key(const SDL_KeyboardEvent &k) {
+    const bool shift = (k.mod & SDL_KMOD_SHIFT) != 0, ctrl = (k.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+    if (k.key == SDLK_ESCAPE) return ui_.back();
+    if (k.key == SDLK_TAB) return ui_.tab(!shift);
+    if (ui_.editing()) {
+        // The keyboard edits the field; the pad still navigates.
+        switch (k.key) {
+        case SDLK_LEFT: return ui_.edit_key(EditKey::Left, shift);
+        case SDLK_RIGHT: return ui_.edit_key(EditKey::Right, shift);
+        case SDLK_HOME: return ui_.edit_key(EditKey::Home, shift);
+        case SDLK_END: return ui_.edit_key(EditKey::End, shift);
+        case SDLK_BACKSPACE: return ui_.edit_key(EditKey::Backspace, shift);
+        case SDLK_DELETE: return ui_.edit_key(EditKey::Delete, shift);
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER: return ui_.edit_key(EditKey::Enter, shift);
+        case SDLK_A:
+            if (ctrl) ui_.edit_key(EditKey::SelectAll, false);
+            return;
+        case SDLK_C:
+            if (ctrl) ui_.edit_key(EditKey::Copy, false);
+            return;
+        case SDLK_X:
+            if (ctrl) ui_.edit_key(EditKey::Cut, false);
+            return;
+        case SDLK_V:
+            if (ctrl) ui_.edit_key(EditKey::Paste, false);
+            return;
+        default: return;
+        }
+    }
+    switch (k.key) {
+    case SDLK_UP: return ui_.navigate(Dir::Up);
+    case SDLK_DOWN: return ui_.navigate(Dir::Down);
+    case SDLK_LEFT: return ui_.navigate(Dir::Left);
+    case SDLK_RIGHT: return ui_.navigate(Dir::Right);
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:
+    case SDLK_SPACE:
+        if (!k.repeat) ui_.activate();
+        return;
+    default: return;
+    }
+}
+
 void App::handle(const SDL_Event &e) {
     switch (e.type) {
     case SDL_EVENT_MOUSE_MOTION: ui_.pointer_move(e.motion.x, e.motion.y); break;
@@ -68,22 +125,38 @@ void App::handle(const SDL_Event &e) {
         if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_up(e.button.x, e.button.y);
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: ui_.pointer_leave(); break;
-    case SDL_EVENT_KEY_DOWN:
-        switch (e.key.key) {
-        case SDLK_UP: ui_.navigate(Dir::Up); break;
-        case SDLK_DOWN: ui_.navigate(Dir::Down); break;
-        case SDLK_LEFT: ui_.navigate(Dir::Left); break;
-        case SDLK_RIGHT: ui_.navigate(Dir::Right); break;
-        case SDLK_TAB: ui_.tab((e.key.mod & SDL_KMOD_SHIFT) == 0); break;
-        case SDLK_RETURN:
-        case SDLK_KP_ENTER:
-        case SDLK_SPACE:
-            if (!e.key.repeat) ui_.activate();
-            break;
-        default: break;
-        }
+    case SDL_EVENT_KEY_DOWN: key(e.key); break;
+    case SDL_EVENT_TEXT_INPUT: ui_.type(e.text.text); break;
+    case SDL_EVENT_GAMEPAD_ADDED:
+        if (GamepadPtr pad(SDL_OpenGamepad(e.gdevice.which)); pad) pads_.push_back({std::move(pad), {}});
+        break;
+    case SDL_EVENT_GAMEPAD_REMOVED:
+        std::erase_if(pads_, [&](const Pad &p) { return SDL_GetGamepadID(p.pad.get()) == e.gdevice.which; });
         break;
     default: break;
+    }
+}
+
+void App::poll_pads(double now_ms) {
+    constexpr auto kStick = static_cast<std::int16_t>(0.55 * 32767); // gamepad.ts: past 0.55 of the way
+    for (Pad &p : pads_) {
+        SDL_Gamepad *g = p.pad.get();
+        const auto button = [g](SDL_GamepadButton b) { return SDL_GetGamepadButton(g, b); };
+        const std::int16_t x = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY);
+        const std::array<bool, 6> held{button(SDL_GAMEPAD_BUTTON_DPAD_UP) || y < -kStick,
+                                       button(SDL_GAMEPAD_BUTTON_DPAD_DOWN) || y > kStick,
+                                       button(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || x < -kStick,
+                                       button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || x > kStick,
+                                       button(SDL_GAMEPAD_BUTTON_SOUTH), button(SDL_GAMEPAD_BUTTON_EAST)};
+        constexpr std::array<Dir, 4> kDirs{Dir::Up, Dir::Down, Dir::Left, Dir::Right};
+        for (std::size_t i = 0; i < held.size(); ++i) {
+            // While navigation is paused nothing is held (the key being recorded may be on the pad).
+            const bool pressed = held[i] && !ui_.paused();
+            if (!p.buttons[i].update(pressed, now_ms, i < 4)) continue;
+            if (i < 4) ui_.navigate(kDirs[i], true);
+            else if (i == 4) ui_.activate(true);
+            else ui_.back();
+        }
     }
 }
 
@@ -101,10 +174,17 @@ int App::run() {
             } while (SDL_PollEvent(&e));
         }
         const double seconds = static_cast<double>(SDL_GetTicksNS() - start) * 1e-9;
+        poll_pads(seconds * 1000.0);
         int w = 0, h = 0;
         SDL_GetWindowSize(window_.get(), &w, &h);
         draw(renderer_.get(), page_texture_, w, h, SDL_GetWindowPixelDensity(window_.get()), seconds);
         SDL_RenderPresent(renderer_.get());
+        // The text input method (and the on-screen keyboard) only while a field has the focus.
+        if (ui_.editing() != text_input_) {
+            text_input_ = ui_.editing();
+            if (text_input_) SDL_StartTextInput(window_.get());
+            else SDL_StopTextInput(window_.get());
+        }
         if (!shown) {
             SDL_ShowWindow(window_.get()); // after the first frame: no white flash
             shown = true;
