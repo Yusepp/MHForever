@@ -123,7 +123,7 @@ void Shell::game_card(Ui &ui, Layout &l, int parent, const Json &game, bool sele
     const int id = ui.target(key, [this, disc] {
         state_ = backend_.select_game(disc);
         go(Screen::Home);
-    });
+    }, {.name = game["title"].as_string() + ", " + game["region"].as_string()});
     const Ui::State s = ui.state(id);
     const Rect was = ui.rect_of(id);
     float px = 0.5f, py = 0.5f;
@@ -187,7 +187,7 @@ void Shell::game_card(Ui &ui, Layout &l, int parent, const Json &game, bool sele
 
 // .addcard: picks a disc image to add (the same as Home's Add my copy).
 void Shell::add_card(Ui &ui, Layout &l, int parent, bool first) {
-    const int id = ui.target("lib.add", [this] { add_copy(); });
+    const int id = ui.target("lib.add", [this] { add_copy(); }, {.name = first ? "Add my copy" : "Add another copy"});
     const Ui::State s = ui.state(id);
     const float hover = ui.tween(id, kSlotHover, s.hover ? 1 : 0, 0.3, kCssEase);
     const float grow = ui.tween(id, kSlotShine, s.hover ? 1 : 0, 0.45, kSpring);

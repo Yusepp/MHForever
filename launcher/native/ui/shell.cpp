@@ -440,7 +440,7 @@ void Shell::top_bar(Ui &ui, Layout &l, int parent) {
     Box holder;
     holder.shrink = 0;
     const int h = l.add(actions, std::move(holder));
-    const int id = ui.target("profile", [this] { profile_open_ = !profile_open_; });
+    const int id = ui.target("profile", [this] { profile_open_ = !profile_open_; }, {.name = "Your profile"});
     const Ui::State s = ui.state(id);
     const float hover = ui.tween(id, kSlotA, s.hover ? 1 : 0, 0.25, kCssEase);
     const float open = ui.tween(id, kSlotB, profile_open_ ? 1 : 0, 0.25, kCssEase);

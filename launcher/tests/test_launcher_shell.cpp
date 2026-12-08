@@ -621,6 +621,80 @@ void test_friends() {
     MHF_CHECK(!shell.friends_open());
 }
 
+// Screen readers (access.cpp): what Ui::nodes() gives AccessKit, and its actions.
+const ui::Ui::Node *node(const std::vector<ui::Ui::Node> &nodes, ui::Role role, const std::string &name) {
+    for (const auto &n : nodes) {
+        if (n.access.role == role && n.access.name == name) return &n;
+    }
+    std::fprintf(stderr, "no node: %s\n", name.c_str());
+    return nullptr;
+}
+
+void test_access() {
+    FakeBackend backend;
+    backend.st["games"] = Json(Json::Array{parse(kGame)});
+    backend.st["friends"] = Json(Json::Array{});
+    backend.st["blocked"] = Json(Json::Array{});
+    backend.st["settings"]["friendRelays"] = parse(R"(["wss://relay.example"])");
+    ui::Shell shell(backend);
+    Harness h;
+    h.height = 1400;
+    h.settle(shell);
+    h.click(shell, "home.settings");
+    h.settle(shell);
+    auto nodes = h.u.nodes();
+    // The rail's tabs and the page's tabs, the current one selected; a radio named by its option, grouped by its row.
+    const auto *home = node(nodes, ui::Role::Tab, "Home");
+    const auto *graphics = node(nodes, ui::Role::Tab, "Graphics");
+    MHF_CHECK(home && home->access.checked == 0 && home->click);
+    MHF_CHECK(graphics && graphics->access.checked == 1);
+    const auto *ultra = node(nodes, ui::Role::Radio, "Ultra");
+    MHF_CHECK(ultra && !ultra->access.description.empty());
+    MHF_CHECK(node(nodes, ui::Role::Button, "Your profile") != nullptr);
+
+    // Pressing a tab the way a reader does: it is focused and acts.
+    const auto *display = node(nodes, ui::Role::Tab, "Display");
+    MHF_CHECK(display != nullptr);
+    if (display) h.u.press(display->id);
+    h.settle(shell);
+    MHF_CHECK(shell.game_tab() == ui::GameTab::Display);
+    nodes = h.u.nodes();
+    // A switch takes the name of its settings row.
+    const auto *full = node(nodes, ui::Role::Switch, "Fullscreen");
+    MHF_CHECK(full && full->access.checked >= 0 && full->click);
+    if (display) MHF_CHECK(h.u.focused() == display->id);
+
+    // A slider: its value, range and step, and the reader's increment and decrement.
+    if (const auto *audio = node(nodes, ui::Role::Tab, "Audio")) h.u.press(audio->id);
+    h.settle(shell);
+    nodes = h.u.nodes();
+    const auto *music = node(nodes, ui::Role::Slider, "Music");
+    MHF_CHECK(music && music->steps && music->access.value == "100" && music->access.number == 100 &&
+              music->access.min == 0 && music->access.max == 100 && music->access.step == 1);
+    if (music) h.u.step_id(music->id, -1);
+    MHF_CHECK(backend.settings_sent["musicVolume"].as_number() == 99);
+
+    // The Friends drawer traps the focus: only its controls are read. Its field takes text from the reader.
+    h.click(shell, "top.friends");
+    h.settle(shell, 0.6);
+    nodes = h.u.nodes();
+    MHF_CHECK(node(nodes, ui::Role::Button, "Close") != nullptr);
+    MHF_CHECK(node(nodes, ui::Role::Button, "Copy friend code") != nullptr);
+    bool page_left = false;
+    for (const auto &n : nodes) page_left |= n.access.name == "Your profile" || n.access.name == "Music";
+    MHF_CHECK(!page_left);
+    if (const auto *open = node(nodes, ui::Role::Button, "Let friends add me")) h.u.press(open->id);
+    h.settle(shell, 0.3);
+    nodes = h.u.nodes();
+    const auto *code = node(nodes, ui::Role::TextInput, "Friend code");
+    MHF_CHECK(code && code->text && code->text_value.empty());
+    if (code) h.u.set_text(code->id, "0v0a-xkba-sjz1-vv98");
+    h.frame(shell);
+    nodes = h.u.nodes();
+    code = node(nodes, ui::Role::TextInput, "Friend code");
+    MHF_CHECK(code && code->text_value == "0v0a-xkba-sjz1-vv98");
+}
+
 int main() {
     test_add_copy();
     test_play();
@@ -632,5 +706,6 @@ int main() {
     test_game_settings();
     test_controls();
     test_friends();
+    test_access();
     return mhf::test::finish("launcher_shell");
 }

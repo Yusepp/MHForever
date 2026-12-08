@@ -43,6 +43,7 @@ struct Rect {
     [[nodiscard]] constexpr bool contains(float px, float py) const { return px >= x && py >= y && px < x + w && py < y + h; }
     [[nodiscard]] constexpr Rect inset(float d) const { return {x + d, y + d, w - 2 * d, h - 2 * d}; }
     [[nodiscard]] constexpr Rect moved(float dx, float dy) const { return {x + dx, y + dy, w, h}; }
+    bool operator==(const Rect &) const = default;
 };
 
 // border-radius: top left, top right, bottom right, bottom left.

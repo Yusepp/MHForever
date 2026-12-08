@@ -20,6 +20,7 @@ int page_title(Ui &ui, Layout &l, int parent, std::string title, std::string lin
 }
 
 int section(Ui &ui, Layout &l, int parent, std::string title) {
+    ui.row_label({}); // a section's controls outside rows have names of their own
     Box b;
     b.padding = Insets(8, 26, 14, 26);
     b.shrink = 0;
@@ -37,6 +38,7 @@ void end_section(Layout &l, int s) {
 }
 
 Row setting_row(Ui &ui, Layout &l, int parent, std::string label, std::string help, float label_width) {
+    ui.row_label(label); // names the row's control (the web launcher's aria-label)
     Box row;
     row.axis = Axis::Row;
     row.align = Align::Center;
@@ -77,7 +79,8 @@ int code_box(Ui &ui, Layout &l, int parent, std::string_view key, const std::str
     const int box = l.add(parent, std::move(b));
     // ponytail: .code is a monospace face; the launcher ships none yet, so Manrope with the same tracking.
     text(ui, l, box, code.empty() ? "—" : code, body(600, 14, 0.1f), kInk);
-    copy_button(ui, l, box, key, "Copy", std::move(copy), {.icon = Icon::Copy, .nav_default = nav_default});
+    copy_button(ui, l, box, key, "Copy", std::move(copy),
+                {.icon = Icon::Copy, .nav_default = nav_default, .name = "Copy friend code"});
     return box;
 }
 

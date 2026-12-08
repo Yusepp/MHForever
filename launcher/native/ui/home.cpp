@@ -252,7 +252,7 @@ void Shell::room_card(Ui &ui, Layout &l, int parent) {
             typed_.clear();
         };
         text_input(ui, l, c, "room.code", typed_, [this](std::string v) { typed_ = std::move(v); }, [] {},
-                   {.placeholder = "K7QF-29XM", .submit = join});
+                   {.placeholder = "K7QF-29XM", .submit = join, .name = "Room code"});
         const int row = card_buttons(l, c);
         ghost_button(ui, l, row, "room.join", "Join room", join, {.disabled = code.empty()}, GhostSize::Mid);
         ghost_button(ui, l, row, "room.cancel", "Cancel", [this] { joining_ = false; }, {}, GhostSize::Mid);

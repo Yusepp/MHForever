@@ -10,14 +10,6 @@ namespace {
 
 bool usable(const Target &t) { return t.id >= 0 && t.rect.w > 0 && t.rect.h > 0; }
 
-int top_scope(const std::vector<Target> &targets) {
-    int top = std::numeric_limits<int>::min();
-    for (const Target &t : targets) {
-        if (usable(t)) top = std::max(top, t.scope);
-    }
-    return top;
-}
-
 const Target *find(const std::vector<Target> &targets, int id, int scope) {
     for (const Target &t : targets) {
         if (t.id == id && t.scope == scope && usable(t)) return &t;
@@ -26,6 +18,14 @@ const Target *find(const std::vector<Target> &targets, int id, int scope) {
 }
 
 } // namespace
+
+int top_scope(const std::vector<Target> &targets) {
+    int top = std::numeric_limits<int>::min();
+    for (const Target &t : targets) {
+        if (usable(t)) top = std::max(top, t.scope);
+    }
+    return top;
+}
 
 int navigate(const std::vector<Target> &targets, int current, Dir dir) {
     const int scope = top_scope(targets);

@@ -64,7 +64,8 @@ std::string first_chars(const std::string &s, std::size_t n) {
 // .server: one choice of the server list, a radio button with its ping (`ping` absent: none shown).
 void choice(Ui &ui, Layout &l, int parent, std::string_view key, bool on, std::string title, std::string detail,
             std::optional<int> ping, std::function<void()> pick) {
-    const int id = ui.target(key, std::move(pick));
+    const int id = ui.target(key, std::move(pick), {.role = Role::Radio, .name = title, .description = detail,
+                                                    .checked = static_cast<std::int8_t>(on)});
     const Ui::State s = ui.state(id);
     const float hover = ui.tween(id, kSlotHover, s.hover ? 1 : 0, 0.2, kCssEase);
     const float lit = ui.tween(id, kSlotOn, on ? 1 : 0, 0.2, kCssEase);
@@ -340,7 +341,7 @@ void Shell::online_section(Ui &ui, Layout &l, int sec) {
     };
     text_input(ui, l, c, "online.address", custom_,
                                  [this](std::string v) { custom_ = trim(v); }, commit,
-                                 {.placeholder = "host or host:port", .width = 360});
+                                 {.placeholder = "host or host:port", .width = 360, .name = "Server address"});
     const std::string typed = trim(custom_);
     if (!typed.empty() && !valid_server(typed)) {
         text(ui, l, c, "Use a host name or address, optionally followed by :port.", body(400, 13), kWarn);

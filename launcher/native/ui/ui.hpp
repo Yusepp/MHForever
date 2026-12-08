@@ -24,6 +24,18 @@
 
 namespace mhf::launcher::ui {
 
+// What a control is, for screen readers (the ARIA of the web launcher). The App hands it to AccessKit.
+enum class Role : std::uint8_t { Button, Switch, Radio, Tab, MenuItem, Slider, TextInput, Link };
+struct Access {
+    Role role = Role::Button;
+    std::string name{};      // empty: the label of the settings row it is in (Ui::row_label)
+    std::string description{}; // a radio's group, a hint
+    std::string value{};     // what it shows: a slider's output, a key binding
+    double number = 0, min = 0, max = 0, step = 0; // a slider's
+    std::int8_t checked = -1; // a switch's, radio's or tab's state: 0 or 1; -1: none
+    bool operator==(const Access &) const = default;
+};
+
 // What a control does.
 struct Actions {
     std::function<void()> activate;           // click, Enter, Space, A
@@ -39,6 +51,7 @@ struct Actions {
     std::function<void(std::string)> change;
     std::function<void()> commit;
     std::function<void()> submit; // Enter, instead of leaving the field
+    Access access;
     // Filled in by Ui::finish.
     Rect rect;
 };
@@ -69,6 +82,12 @@ public:
     int target(std::string_view key, std::function<void()> activate) {
         Actions a;
         a.activate = std::move(activate);
+        return target(key, std::move(a));
+    }
+    int target(std::string_view key, std::function<void()> activate, Access access) {
+        Actions a;
+        a.activate = std::move(activate);
+        a.access = std::move(access);
         return target(key, std::move(a));
     }
     // The id of `key` without making it a control (for a disabled one's transitions).
@@ -141,6 +160,29 @@ public:
     // Whether the pad was used last (for the pad hints); the mouse clears it.
     [[nodiscard]] bool pad_used() const { return pad_used_; }
 
+    // Screen readers. A settings row names the controls made after it (until the next row or section) that have no
+    // name of their own; the status is the text of the toast on screen (role="status").
+    void row_label(std::string label) { row_label_ = std::move(label); }
+    [[nodiscard]] const std::string &row_name() const { return row_label_; }
+    void status(std::string text) { status_ = std::move(text); }
+    // A control of the topmost scope, as a screen reader sees it.
+    struct Node {
+        int id = -1;
+        Rect rect;
+        Access access;
+        bool click = false, steps = false, text = false; // what it does: activate, step (a slider), edit (a field)
+        std::string text_value;
+        bool operator==(const Node &) const = default;
+    };
+    // The controls of the scope that takes the navigation, in drawing order.
+    [[nodiscard]] std::vector<Node> nodes() const;
+    [[nodiscard]] const std::string &status_text() const { return status_; }
+    // What a screen reader asks for: focus a control, press it, step it, or set a field's text (committed).
+    void focus_id(int id);
+    void press(int id);
+    void step_id(int id, int steps);
+    void set_text(int id, std::string text);
+
     // Text editing, for the focused text field.
     [[nodiscard]] bool editing() const;
     void type(std::string_view utf8);
@@ -175,6 +217,7 @@ private:
     std::unordered_map<int, float> content_h_;
     float wheel_ = 0;
     int wanted_focus_ = -1;
+    std::string row_label_, status_;
 };
 
 // Draws a laid-out tree: transforms, paint, clip, children, paint_over; boxes with a layer after the rest.

@@ -42,6 +42,7 @@ struct ButtonOptions {
     bool disabled = false;
     bool nav_default = false;
     int scope = 0;
+    std::string name{}; // what a screen reader says (aria-label); empty: the label
 };
 // Row: .f-actions .play.small (38 px, the Friends drawer's rows).
 enum class PlaySize : std::uint8_t { Normal, Small, Row };
@@ -82,6 +83,7 @@ struct TextInputOptions {
     float grow = 0;
     int scope = 0;
     std::function<void()> submit{}; // Enter does this instead of leaving the field
+    std::string name{};             // aria-label; empty: the settings row's label
 };
 int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const std::string &value,
                std::function<void(std::string)> change, std::function<void()> commit, TextInputOptions options = {});

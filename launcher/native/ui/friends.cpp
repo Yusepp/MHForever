@@ -384,7 +384,7 @@ void Shell::friends_drawer(Ui &ui, Layout &l, int parent) {
     text(ui, l, h, "Friends", display(700, 26), kInk);
     {
         // .rail-btn, 44 px.
-        const int cid = ui.target("friends.close", [this] { friends_open_ = false; });
+        const int cid = ui.target("friends.close", [this] { friends_open_ = false; }, {.name = "Close"});
         const Ui::State s = ui.state(cid);
         const float hover = ui.tween(cid, kSlotA, s.hover ? 1 : 0, 0.25, kEase);
         Box c;
@@ -517,7 +517,7 @@ void Shell::add_by_code(Ui &ui, Layout &l, int parent) {
     };
     const int form = l.add(s, row_box(8));
     text_input(ui, l, form, "friends.code", add_typed_, [this](std::string v) { add_typed_ = std::move(v); }, {},
-               {.placeholder = "XXXX-XXXX-XXXX-XXXX", .max_length = 24, .grow = 1, .submit = submit});
+               {.placeholder = "XXXX-XXXX-XXXX-XXXX", .max_length = 24, .grow = 1, .submit = submit, .name = "Friend code"});
     play_button(ui, l, form, "friends.add", "Add", submit, {.disabled = valid.empty() || own}, PlaySize::Small);
     hint(ui, l, s, own ? "That is your own code." : "Your friend presses \"Let friends add me\" first, then you add their code.");
     for (const Search &search : std::vector<Search>(searches_)) {
@@ -619,7 +619,8 @@ void Shell::friend_row(Ui &ui, Layout &l, int parent, const Json &f) {
             backend_.friends_invite(fkey, st["adhocServer"].as_string(), st["adhocRoom"].as_string());
         }, {}, GhostSize::Row);
     }
-    ghost_button(ui, l, a, key + ".more", "···", [this, fkey] { friend_menu_ = fkey; }, {}, GhostSize::More);
+    ghost_button(ui, l, a, key + ".more", "···", [this, fkey] { friend_menu_ = fkey; }, {.name = "More for " + name},
+                 GhostSize::More);
 }
 
 } // namespace mhf::launcher::ui

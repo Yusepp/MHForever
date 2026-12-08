@@ -41,6 +41,8 @@ void Ui::begin(double now) {
     animating_ = false;
     actions_.clear();
     back_ = nullptr;
+    row_label_.clear();
+    status_.clear();
     for (auto &[key, s] : slots_) s.used = false;
 }
 
@@ -108,8 +110,62 @@ bool Ui::pointer_in(int id) const {
 
 int Ui::target(std::string_view key, Actions actions) {
     const int id = id_of(key);
+    if (actions.access.name.empty()) actions.access.name = row_label_;
     actions_[id] = std::move(actions);
     return id;
+}
+
+std::vector<Ui::Node> Ui::nodes() const {
+    std::vector<Node> out;
+    const int scope = top_scope(targets_);
+    for (const Target &t : targets_) {
+        if (t.id < 0 || t.scope != scope || t.rect.w <= 0 || t.rect.h <= 0) continue;
+        const auto it = actions_.find(t.id);
+        if (it == actions_.end()) continue;
+        const Actions &a = it->second;
+        Node n;
+        n.id = t.id;
+        n.rect = t.rect;
+        n.access = a.access;
+        n.click = static_cast<bool>(a.activate);
+        n.steps = static_cast<bool>(a.step);
+        n.text = a.text;
+        if (a.text) n.text_value = a.value;
+        out.push_back(std::move(n));
+    }
+    return out;
+}
+
+void Ui::focus_id(int id) {
+    if (actions_.contains(id)) set_focus(id, true);
+}
+
+void Ui::press(int id) {
+    const auto it = actions_.find(id);
+    if (it == actions_.end()) return;
+    set_focus(id, true);
+    if (const auto act = it->second.activate) act();
+}
+
+void Ui::step_id(int id, int steps) {
+    const auto it = actions_.find(id);
+    if (it == actions_.end() || !it->second.step) return;
+    set_focus(id, true);
+    const auto step = it->second.step;
+    step(steps);
+}
+
+void Ui::set_text(int id, std::string text) {
+    const auto it = actions_.find(id);
+    if (it == actions_.end() || !it->second.text) return;
+    const Actions a = it->second;
+    if (a.max_length > 0) {
+        std::size_t chars = 0, at = 0;
+        while (at < text.size() && chars < a.max_length) at = next_char(text, at), ++chars;
+        text.resize(at);
+    }
+    if (a.change) a.change(text);
+    if (a.commit) a.commit();
 }
 
 Ui::State Ui::state(int id) const {

@@ -346,7 +346,7 @@ void Shell::game_tabs(Ui &ui, Layout &l, int parent) {
         const int id = ui.target(std::string("gs.tab.") + label, [this, tab] {
             game_tab_ = tab;
             recording_.clear();
-        });
+        }, {.role = Role::Tab, .name = label, .checked = static_cast<std::int8_t>(game_tab_ == tab)});
         const Ui::State s = ui.state(id);
         const bool on = game_tab_ == tab;
         const float hover = ui.tween(id, kSlotHover, s.hover && !on ? 1 : 0, 0.2, kCssEase);

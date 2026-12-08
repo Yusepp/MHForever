@@ -20,6 +20,20 @@ enum Slot : int { kLift, kScale, kHover, kOn, kSheen, kFade, kSlide, kExtra };
 
 float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
+// A clickable control and what a screen reader calls it.
+int control(Ui &ui, std::string_view key, Action action, Access access) {
+    Actions a;
+    a.activate = std::move(action);
+    a.access = std::move(access);
+    return ui.target(key, std::move(a));
+}
+Access named(const std::string &label, const ButtonOptions &o, Role role = Role::Button) {
+    Access a;
+    a.role = role;
+    a.name = o.name.empty() ? label : o.name;
+    return a;
+}
+
 // The lift and press every button has: transform: translateY(lift) on hover, scale(press) on :active, over
 // `duration` seconds of the --spring curve.
 struct Motion {
@@ -125,7 +139,7 @@ int play_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::s
                 ButtonOptions o, PlaySize size) {
     const bool small = size != PlaySize::Normal;
     const bool row = size == PlaySize::Row;
-    const int id = o.disabled ? Ui::id_of(key) : ui.target(key, std::move(action));
+    const int id = o.disabled ? Ui::id_of(key) : control(ui, key, std::move(action), named(label, o));
     const Ui::State s = o.disabled ? Ui::State{} : ui.state(id);
     const Motion m = button_motion(ui, id, s, o.disabled, -3, 1.03f, 0.96f, 0.45);
     const float hover = ui.tween(id, kHover, s.hover && !o.disabled ? 1 : 0, 0.35, kEase);
@@ -172,7 +186,7 @@ int play_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::s
 
 int ghost_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::string label, Action action,
                  ButtonOptions o, GhostSize size, bool danger) {
-    const int id = o.disabled ? Ui::id_of(key) : ui.target(key, std::move(action));
+    const int id = o.disabled ? Ui::id_of(key) : control(ui, key, std::move(action), named(label, o));
     const Ui::State s = o.disabled ? Ui::State{} : ui.state(id);
     const Motion m = button_motion(ui, id, s, o.disabled, -2, 1, 0.96f, 0.4);
     const float hover = ui.tween(id, kHover, s.hover && !o.disabled ? 1 : 0, 0.25, kCssEase);
@@ -206,7 +220,7 @@ int ghost_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::
 }
 
 int copy_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::string label, Action action, ButtonOptions o) {
-    const int id = ui.target(key, std::move(action));
+    const int id = control(ui, key, std::move(action), named(label, o));
     const Ui::State s = ui.state(id);
     const Motion m = button_motion(ui, id, s, false, 0, 1, 0.94f, 0.35);
     const float hover = ui.tween(id, kHover, s.hover ? 1 : 0, 0.2, kCssEase);
@@ -234,7 +248,7 @@ int copy_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::s
 }
 
 int menu_item(Ui &ui, Layout &layout, int parent, std::string_view key, std::string label, Action action, ButtonOptions o) {
-    const int id = ui.target(key, std::move(action));
+    const int id = control(ui, key, std::move(action), named(label, o, Role::MenuItem));
     const Ui::State s = ui.state(id);
     const float hover = ui.tween(id, kHover, s.hover ? 1 : 0, 0.2, kCssEase);
     Box b;
@@ -257,7 +271,8 @@ int menu_item(Ui &ui, Layout &layout, int parent, std::string_view key, std::str
 
 int rail_button(Ui &ui, Layout &layout, int parent, std::string_view key, Icon which, std::string tip, bool on,
                 Action action, int scope, bool own_pill) {
-    const int id = ui.target(key, std::move(action));
+    Access access{.role = Role::Tab, .name = tip, .checked = static_cast<std::int8_t>(on)}; // aria-current="page"
+    const int id = control(ui, key, std::move(action), std::move(access));
     const Ui::State s = ui.state(id);
     const Motion m = button_motion(ui, id, s, false, -2, 1, 0.92f, 0.35);
     const float hover = ui.tween(id, kHover, s.hover ? 1 : 0, 0.25, kEase);
@@ -308,7 +323,7 @@ int rail_button(Ui &ui, Layout &layout, int parent, std::string_view key, Icon w
 
 int keycap(Ui &ui, Layout &layout, int parent, std::string_view key, std::string name, std::string value, bool unset,
            bool listening, Action action) {
-    const int id = ui.target(key, std::move(action));
+    const int id = control(ui, key, std::move(action), Access{.name = name, .value = value});
     const Ui::State s = ui.state(id);
     const Motion m = button_motion(ui, id, s, false, 0, 1, 0.97f, 0.3);
     const float hover = ui.tween(id, kHover, s.hover ? 1 : 0, 0.25, kCssEase);
@@ -335,7 +350,7 @@ int keycap(Ui &ui, Layout &layout, int parent, std::string_view key, std::string
 }
 
 int toggle(Ui &ui, Layout &layout, int parent, std::string_view key, bool on, Action action) {
-    const int id = ui.target(key, std::move(action));
+    const int id = control(ui, key, std::move(action), Access{.role = Role::Switch, .checked = static_cast<std::int8_t>(on)});
     const Ui::State s = ui.state(id);
     const float lit = ui.tween(id, kOn, on ? 1 : 0, 0.3, kCssEase);
     const float knob = ui.tween(id, kSlide, on ? 24 : 0, 0.45, kSpring);
@@ -379,7 +394,10 @@ int segmented(Ui &ui, Layout &layout, int parent, std::string_view key, const st
         std::string sub(key);
         sub += '.';
         sub += std::to_string(i);
-        const int id = disabled ? Ui::id_of(sub) : ui.target(sub, std::function<void()>([select, i] { select(i); }));
+        // role="radio" in a radiogroup named by the row: the group goes in the description.
+        Access access{.role = Role::Radio, .name = options[static_cast<std::size_t>(i)].label, .description = ui.row_name(),
+                      .checked = static_cast<std::int8_t>(i == selected)};
+        const int id = disabled ? Ui::id_of(sub) : control(ui, sub, [select, i] { select(i); }, std::move(access));
         const Ui::State s = disabled ? Ui::State{} : ui.state(id);
         const float on = ui.tween(id, kOn, i == selected && !disabled && !hide_pill ? 1 : 0, 0.25, kCssEase);
         Box o;
@@ -411,6 +429,8 @@ int slider(Ui &ui, Layout &layout, int parent, std::string_view key, float value
         const float v = snap(min + f * (max - min));
         if (v != value) change(v);
     };
+    a.access = {.role = Role::Slider, .value = format ? format(value) : std::string(), .number = value, .min = min, .max = max,
+                .step = step};
     const int id = ui.target(key, std::move(a));
     const Ui::State s = ui.state(id);
     const float grow = ui.tween(id, kScale, s.hover || s.focus_visible || s.active ? 1.2f : 1.0f, 0.3, kSpring);
@@ -468,6 +488,7 @@ int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const s
     a.change = std::move(change);
     a.commit = std::move(commit);
     a.submit = std::move(o.submit);
+    a.access = {.role = Role::TextInput, .name = o.name, .description = o.placeholder};
     const int id = ui.target(key, std::move(a));
     const Ui::State s = ui.state(id);
     const float lit = ui.tween(id, kOn, s.focus ? 1 : 0, 0.2, kCssEase);
@@ -625,6 +646,7 @@ int notice(Layout &layout, int parent, Box box) {
 }
 
 int toast(Ui &ui, Layout &layout, int parent, std::string message, bool check) {
+    ui.status(message); // role="status": read out when it appears
     Box b;
     b.axis = Axis::Row;
     b.align = Align::Center;

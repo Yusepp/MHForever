@@ -20,6 +20,8 @@ struct Target {
     bool nav_default = false; // focused first when nothing in the scope is (data-nav-default)
 };
 
+// The scope that takes the navigation: the highest of the targets that can be focused.
+int top_scope(const std::vector<Target> &targets);
 // The target the focus moves to from `current` in `dir`, or -1 (stay). With no current target in the topmost scope:
 // its default, else its first.
 int navigate(const std::vector<Target> &targets, int current, Dir dir);
