@@ -6,6 +6,7 @@
 #include "psprecomp/guest_memory.hpp"
 #include "radial_catalog.hpp"
 #include "radial_sets.hpp"
+#include "smithy_wishlist.hpp"
 
 #include <array>
 #include <functional>
@@ -77,7 +78,7 @@ struct LoadoutStick {
 
 class ItemLoadouts {
 public:
-    enum class Tab { Items = 0, Armor = 1, Radial = 2 };
+    enum class Tab { Items = 0, Armor = 1, Radial = 2, Wishlist = 3 };
 
     explicit ItemLoadouts(ItemLoadoutsSymbols symbols = {}, std::string storage_path = {}) noexcept;
 
@@ -117,6 +118,13 @@ public:
         std::function<std::pair<std::uint16_t, bool>(std::uint64_t)> combine_notice;
     };
     void set_radial_live(RadialLive live) { live_ = std::move(live); }
+    // The smithy wishlist the Wishlist tab shows (the smithy tree owns it): read when the tab comes up, and a wish to
+    // take off it.
+    struct WishlistLive {
+        std::function<WishView(const psprecomp::GuestMemory &)> view;
+        std::function<void(const Wish &)> remove;
+    };
+    void set_wishlist_live(WishlistLive live) { wish_live_ = std::move(live); }
 
     // House & Guild Hall Item Box integration (driven by mh_item_box_update hook).
     void mark_box_open(std::uint64_t now_us) noexcept;
@@ -163,6 +171,11 @@ private:
     [[nodiscard]] std::string radial_slot_name(const psprecomp::GuestMemory &memory, std::uint32_t text_res,
                                                const RadialSlot &slot) const;
     [[nodiscard]] const CombineRecipe *recipe(std::size_t index) const;
+    void refresh_wishlist(const psprecomp::GuestMemory &memory);
+    void poll_wishlist_tab(std::uint32_t pressed, const psprecomp::GuestMemory &memory);
+    // The wishes in the left window, what they take in the right one.
+    void render_wishlist_tab(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint32_t text_res,
+                             float l_x, float l_w, float r_x, float r_w, float win_y, float win_h) const;
 
     void set_toast(const LoadoutResult &res, std::uint64_t now_us);
     void commit_rename(std::uint64_t now_us);
@@ -187,6 +200,9 @@ private:
     std::vector<PickerEntry> picker_;
     std::size_t picker_pos_{0};
     RadialLive live_;
+    WishlistLive wish_live_;
+    WishView wish_view_;
+    std::size_t wish_pos_{0};
     std::uint64_t box_seen_us_{0};
     std::uint64_t ui_version_ = 0;
     std::uint32_t prev_buttons_{0};

@@ -785,6 +785,36 @@ bool SmithyTree::show_list_row(psprecomp::GuestMemory &memory, const Pick &p) {
 
 // Moves the game's list to the weapon: on the forge list the weapon itself, on the improve list the weapon to upgrade.
 // Circle: the tree's own question, for the weapon at the cursor (forge it, or upgrade into it).
+WishView SmithyTree::wishlist_view(const psprecomp::GuestMemory &memory) {
+    WishView view;
+    if (wishlist_.wishes().empty()) return view;
+    if (!catalog_) catalog_ = SmithyCatalog::read(memory, symbols_);
+    if (!catalog_) return view;
+    const auto progress = read_hunter_progress(memory, symbols_, *catalog_);
+    if (!progress) return view;
+    text_res_ = find_master_text_resource(memory, resource_manager_);
+    const std::vector<Wish> &wishes = wishlist_.wishes();
+    for (const Wish &w : wishes) {
+        WishView::Entry e{w, {}, 0u, false};
+        if (w.type < kArmorParts) {
+            const std::int16_t piece = SmithyCatalog::armor_index(w.type, w.id);
+            if (static_cast<std::size_t>(piece) >= catalog_->armor().size()) continue;
+            if (armor_names_.empty()) read_armor_names(memory);
+            e.name = armor_name(piece);
+            e.rarity = catalog_->armor()[static_cast<std::size_t>(piece)].rarity;
+        } else {
+            const WeaponNode &n = node(SmithyCatalog::node_index(w.type, w.id));
+            e.name = weapon_name(memory, n);
+            e.rarity = n.rarity;
+        }
+        const Materials *cost = wish_cost(*catalog_, w, wishes, *progress);
+        e.ready = cost && SmithyCatalog::materials_in_hand(*cost, *progress);
+        view.entries.push_back(std::move(e));
+    }
+    view.needs = wish_needs(*catalog_, wishes, *progress);
+    return view;
+}
+
 bool SmithyTree::poll_wish(std::uint32_t buttons, std::uint32_t pressed, std::uint64_t now_us) {
     if ((buttons & kSquare) != 0u) {
         if ((pressed & kSquare) != 0u) {

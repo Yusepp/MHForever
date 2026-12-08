@@ -31,6 +31,7 @@ constexpr std::uint16_t kBoxStackLimit = 99u;
 constexpr std::uint16_t kEquipIndexNone = 0xFFFFu;
 constexpr std::uint8_t kQuestPhaseActive = 2u;
 constexpr std::uint8_t kQuestPhasePostClear = 3u;
+constexpr int kTabs = 4; // Items, Armor, Radial, Wishlist
 constexpr std::uint64_t kBoxHeartbeatUs = 80'000u;   // disappears promptly (~2-3 frames) when closing the box
 constexpr std::uint64_t kPanelHeartbeatUs = 500'000u; // with the loadout panel open over it
 constexpr std::uint64_t kSelectHoldOpenUs = 350'000u; // hold SELECT 0.35s to open Loadouts; tap SELECT to Sort
@@ -673,6 +674,7 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
                 sort_pulse_until_us_ = 0u;
                 panel_open_ = true;
                 release_guard_ = false;
+                if (tab_ == Tab::Wishlist) refresh_wishlist(memory);
             }
         } else if (select_holding_) {
             // Released before the hold threshold: forward a clean SELECT tap so MHFU sorts normally.
@@ -732,12 +734,15 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
         return;
     }
     if ((pressed & (kLTrigger | kRTrigger | kLeft | kRight)) != 0u) {
-        const int step = (pressed & (kLTrigger | kLeft)) != 0u ? 2 : 1; // back one of three, or on one
-        tab_ = static_cast<Tab>((static_cast<int>(tab_) + step) % 3);
+        const int step = (pressed & (kLTrigger | kLeft)) != 0u ? kTabs - 1 : 1; // back one, or on one
+        tab_ = static_cast<Tab>((static_cast<int>(tab_) + step) % kTabs);
         radial_mode_ = RadialMode::sets;
+        if (tab_ == Tab::Wishlist) refresh_wishlist(memory);
     } else if ((pressed & (kCross | kStart)) != 0u) {
         panel_open_ = false;
         release_guard_ = true;
+    } else if (tab_ == Tab::Wishlist) {
+        poll_wishlist_tab(pressed, memory);
     } else if (tab_ == Tab::Radial) {
         poll_radial_tab(memory, pressed);
     } else if ((pressed & kUp) != 0u) {
@@ -933,6 +938,7 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
 
     const bool on_items = tab_ == Tab::Items;
     const bool on_radial = tab_ == Tab::Radial;
+    const bool on_wish = tab_ == Tab::Wishlist;
     const std::uint32_t gs = valid_game_sys(memory, symbols_);
     const std::uint32_t text_res = find_master_text_resource(memory, symbols_.resource_manager);
 
@@ -948,10 +954,11 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
     // --- Left Window: Set Category Header & 5 Loadout Slots ---
     const float l_in_x = lx + 8.0f;
     const float l_in_w = lw - 16.0f;
-    painter.text(l_in_x, win_y + 16.5f, on_items ? "[Item Sets]" : on_radial ? "[Radial Sets]" : "[Armor Sets]", 8.6f,
+    painter.text(l_in_x, win_y + 16.5f,
+                 on_items ? "[Item Sets]" : on_radial ? "[Radial Sets]" : on_wish ? "[Wishlist]" : "[Armor Sets]", 8.6f,
                  kMhHeaderYellow, 0.98f, false);
     // Page/Tab indicator matching MHFU's green << 1 / 3 >> style
-    const std::string tab_num = std::to_string(static_cast<int>(tab_) + 1) + "/3";
+    const std::string tab_num = std::to_string(static_cast<int>(tab_) + 1) + "/" + std::to_string(kTabs);
     const float tn_w = painter.font_ok() ? painter.measure(tab_num, 7.4f, false) : 16.0f;
     const float tab_cx = lx + lw - 24.0f;
     painter.text(tab_cx - tn_w * 0.5f - 11.0f, win_y + 16.2f, "<<", 7.4f, kMhArrowGreen, 0.96f, true);
@@ -963,7 +970,7 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
 
     // Compact tab indicator pills
     const float sub_y = win_y + 27.0f;
-    const float sub_w = (l_in_w - 8.0f) / 3.0f;
+    const float sub_w = (l_in_w - 4.0f * static_cast<float>(kTabs - 1)) / static_cast<float>(kTabs);
     auto draw_mode_tab = [&](float tx, const std::string &title, bool active) {
         painter.rect(tx, sub_y, sub_w, 13.5f, kMhCellBg, active ? 0.90f : 0.55f);
         if (active) {
@@ -981,6 +988,7 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
     draw_mode_tab(l_in_x, "Items", on_items);
     draw_mode_tab(l_in_x + sub_w + 4.0f, "Armor", tab_ == Tab::Armor);
     draw_mode_tab(l_in_x + (sub_w + 4.0f) * 2.0f, "Radial", on_radial);
+    draw_mode_tab(l_in_x + (sub_w + 4.0f) * 3.0f, "Wish", on_wish);
 
     const LoadoutSprite *list_icon = on_items || on_radial
         ? (icons_.pouch.valid() ? &icons_.pouch : nullptr)
@@ -1009,7 +1017,7 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
                      sel ? kMhHeaderYellow : (filled != 0u ? kMhWhite : kMhDimText), 0.95f, false);
     }
 
-    for (std::size_t i = 0; !on_radial && i < kItemLoadoutCount; ++i) {
+    for (std::size_t i = 0; !on_radial && !on_wish && i < kItemLoadoutCount; ++i) {
         const float ry = win_y + 47.0f + static_cast<float>(i) * 24.5f;
         const bool sel = i == selected_;
         if (sel) {
@@ -1056,6 +1064,8 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
 
     if (on_radial) {
         render_radial_tab(painter, memory, text_res, r_in_x, win_y, r_in_w, win_h);
+    } else if (on_wish) {
+        render_wishlist_tab(painter, memory, text_res, l_in_x, l_in_w, r_in_x, r_in_w, win_y, win_h);
     } else if (renaming_) {
         const std::string target_lbl = (on_items ? "Item Set " : "Armor Set ") + std::to_string(selected_ + 1);
         painter.text(r_in_x, win_y + 16.5f, "[Rename " + target_lbl + "]", 8.6f, kMhHeaderYellow, 0.98f, false);
@@ -1312,6 +1322,10 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
         add_hint("O", 11.0f, kBtnCircle, true, "Set slot");
         add_hint("SELECT", 26.0f, kMhWhite, false, "Clear");
         add_hint("X", 11.0f, kBtnCross, true, "Back");
+    } else if (on_wish) {
+        add_hint("SELECT", 26.0f, kMhWhite, false, "Remove");
+        add_hint("L1/R1", 23.0f, kMhWhite, false, "Tab");
+        add_hint("X", 11.0f, kBtnCross, true, "Close");
     } else if (on_radial) {
         add_hint("O", 11.0f, kBtnCircle, true, "Edit");
         add_hint("L1/R1", 23.0f, kMhWhite, false, "Tab");
@@ -1325,6 +1339,84 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
         add_hint("X", 11.0f, kBtnCross, true, "Close");
     }
     return true;
+}
+
+void ItemLoadouts::refresh_wishlist(const psprecomp::GuestMemory &memory) {
+    wish_view_ = wish_live_.view ? wish_live_.view(memory) : WishView{};
+    wish_pos_ = std::min(wish_pos_, wish_view_.entries.empty() ? 0u : wish_view_.entries.size() - 1u);
+}
+
+void ItemLoadouts::poll_wishlist_tab(std::uint32_t pressed, const psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp::buttons;
+    const std::size_t n = wish_view_.entries.size();
+    if (n == 0u) return;
+    if ((pressed & kUp) != 0u) {
+        wish_pos_ = (wish_pos_ + n - 1u) % n;
+    } else if ((pressed & kDown) != 0u) {
+        wish_pos_ = (wish_pos_ + 1u) % n;
+    } else if ((pressed & kSelect) != 0u && wish_live_.remove) {
+        wish_live_.remove(wish_view_.entries[wish_pos_].wish);
+        refresh_wishlist(memory);
+    }
+}
+
+void ItemLoadouts::render_wishlist_tab(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
+                                       std::uint32_t text_res, float l_x, float l_w, float r_x, float r_w, float win_y,
+                                       float win_h) const {
+    const auto &entries = wish_view_.entries;
+    // Left: the wishes, a green dot on those whose materials are all in hand.
+    constexpr float kPitch = 13.0f;
+    const float list_y = win_y + 47.0f;
+    const auto rows = static_cast<std::size_t>((win_h - 103.0f) / kPitch);
+    if (entries.empty()) {
+        painter.text(l_x + 2.0f, list_y + 10.0f, "No wishes yet", 7.4f, kMhDimText, 0.92f);
+    }
+    const std::size_t first = wish_pos_ >= rows ? wish_pos_ - rows + 1u : 0u;
+    for (std::size_t i = first; i < entries.size() && i < first + rows; ++i) {
+        const float y = list_y + static_cast<float>(i - first) * kPitch;
+        const bool sel = i == wish_pos_;
+        if (sel) draw_mh_select_bar(painter, l_x - 2.0f, y, l_w + 4.0f, kPitch - 1.0f);
+        if (entries[i].ready) painter.rect(l_x + 2.0f, y + 4.5f, 3.0f, 3.0f, kMhArrowGreen, 1.0f);
+        painter.text(l_x + 8.0f, y + 9.0f, fit_text(painter, entries[i].name, 7.0f, l_w - 10.0f), 7.0f,
+                     rarity_color(entries[i].rarity), sel ? 1.0f : 0.9f, sel);
+    }
+
+    // Right: what the wishes take together, as have / need.
+    painter.text(r_x, win_y + 16.5f, "[Materials]", 8.6f, kMhHeaderYellow, 0.98f, false);
+    if (!entries.empty()) {
+        const auto ready = std::count_if(entries.begin(), entries.end(), [](const auto &e) { return e.ready; });
+        const std::string count = std::to_string(ready) + "/" + std::to_string(entries.size()) + " ready";
+        painter.text(r_x + r_w - painter.measure(count, 7.2f) - 2.0f, win_y + 16.2f, count, 7.2f, kMhWhite, 0.95f);
+    }
+    painter.rect(r_x, win_y + 22.0f, r_w, 1.3f, kMhRuleGreen, 0.92f);
+    if (entries.empty()) {
+        painter.text(r_x + 2.0f, win_y + 40.0f, "At the smithy, hold SELECT for its trees: Square puts", 7.2f, kMhWhite, 0.92f);
+        painter.text(r_x + 2.0f, win_y + 51.0f, "a weapon or armor piece here, held its whole line or set.", 7.2f, kMhWhite,
+                     0.92f);
+        return;
+    }
+    constexpr float kRow = 11.0f;
+    const float col_w = (r_w - 6.0f) * 0.5f, top = win_y + 28.0f;
+    const auto per_col = static_cast<std::size_t>((win_h - 36.0f) / kRow);
+    const auto &needs = wish_view_.needs;
+    for (std::size_t i = 0; i < needs.size() && i < per_col * 2u; ++i) {
+        const WishNeed &n = needs[i];
+        const float x = r_x + static_cast<float>(i / per_col) * (col_w + 6.0f);
+        const float y = top + static_cast<float>(i % per_col) * kRow;
+        const bool last = i + 1u == per_col * 2u && needs.size() > per_col * 2u;
+        if (last) {
+            painter.text(x + 2.0f, y + 8.5f, "+" + std::to_string(needs.size() - i) + " more", 7.0f, kMhDimText, 0.9f);
+            break;
+        }
+        const ItemMeta meta = read_item_meta(memory, symbols_.item_table, n.item);
+        const float name_x = draw_item_icon(painter, icons_, meta, n.item, x, y + 0.5f, 9.5f) ? x + 12.0f : x + 2.0f;
+        const std::string have = std::to_string(n.have) + "/" + std::to_string(n.need);
+        const float hw = painter.measure(have, 7.0f);
+        const std::string name = fit_text(painter, resolve_item_name(memory, text_res, text_archive_, n.item), 7.0f,
+                                          x + col_w - hw - 4.0f - name_x);
+        painter.text(name_x, y + 8.5f, name, 7.0f, kMhWhite, 0.95f);
+        painter.text(x + col_w - hw - 1.0f, y + 8.5f, have, 7.0f, n.have >= n.need ? kMhOkText : kMhErrText, 1.0f);
+    }
 }
 
 const CombineRecipe *ItemLoadouts::recipe(std::size_t index) const {

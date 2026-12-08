@@ -43,6 +43,9 @@ public:
     void set_text_archive(const std::vector<std::uint8_t> *archive) noexcept { text_archive_ = archive; }
     // The wishlist's file (next to the loadouts); read now. Square in the tree adds to it.
     void set_wishlist_path(std::string path) { wishlist_.load(std::move(path)); }
+    // Frontend thread: the wishlist as the item box shows it, read from the game now (empty without its tables).
+    [[nodiscard]] WishView wishlist_view(const psprecomp::GuestMemory &memory);
+    void remove_wish(const Wish &wish) { wishlist_.remove(wish); }
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;

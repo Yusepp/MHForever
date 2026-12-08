@@ -2177,6 +2177,10 @@ int main(int argc, char **argv) {
         if (auto text_arc = mhf::mhfu::load_game_text_archive(options.disc_image, exe); !text_arc.empty()) {
             g_item_loadouts.set_text_archive(std::move(text_arc));
             g_smithy_tree.set_text_archive(&g_item_loadouts.text_archive());
+        g_item_loadouts.set_wishlist_live({
+            [](const psprecomp::GuestMemory &memory) { return g_smithy_tree.wishlist_view(memory); },
+            [](const mhf::mhfu::Wish &wish) { g_smithy_tree.remove_wish(wish); },
+        });
         g_item_loadouts.set_radial_live({
             [](std::uint16_t id) { return g_gathering.pouch_count(id); },
             [](std::size_t recipe) { return g_gathering.combine_rate(recipe); },

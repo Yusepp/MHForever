@@ -54,6 +54,18 @@ struct WishNeed {
 [[nodiscard]] std::vector<WishNeed> wish_needs(const SmithyCatalog &catalog, std::span<const Wish> wishes,
                                                const HunterProgress &progress);
 
+// What the item box's Wishlist tab shows: each wish, whether its materials are in hand, and the totals.
+struct WishView {
+    struct Entry {
+        Wish wish;
+        std::string name;
+        std::uint8_t rarity{0};
+        bool ready{false};
+    };
+    std::vector<Entry> entries;
+    std::vector<WishNeed> needs;
+};
+
 // The weapons up to `wish` that the hunter doesn't own yet, first upgrade (or the forged root) first.
 [[nodiscard]] std::vector<Wish> wish_line(const SmithyCatalog &catalog, const Wish &wish, const HunterProgress &progress);
 
