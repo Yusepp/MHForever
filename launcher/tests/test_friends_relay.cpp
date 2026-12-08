@@ -104,7 +104,8 @@ void test_missing() {
     Inbox in;
     Pool p(in.sink(), fast());
     p.set_relays({url, "https://not-a-relay", "wss://"});
-    until({&p}, [] { return false; }, 300ms);
+    // Windows retries a refused connect for about two seconds before it reports it.
+    until({&p}, [&] { return p.state(url) == "waiting"; });
     MHF_CHECK(p.connected() == 0 && p.state(url) == "waiting");
     MHF_CHECK(p.state("https://not-a-relay").empty()); // not ws:// or wss://: never added
 }
