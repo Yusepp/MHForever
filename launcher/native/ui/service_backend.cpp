@@ -79,25 +79,7 @@ void ServiceBackend::to_network(std::function<void(friends::Network &)> command)
 }
 
 void ServiceBackend::friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) {
-    std::vector<std::string> urls, keys;
-    for (const Json &r : relays.as_array()) urls.push_back(r.as_string());
-    for (const Json &b : blocked.as_array()) keys.push_back(b.as_string());
-    std::vector<friends::Friend> list;
-    for (const Json &f : friends.as_array()) {
-        list.push_back({f["key"].as_string(), f["name"].as_string(), static_cast<std::int64_t>(f["added"].as_number())});
-    }
-    friends::Status s;
-    s.name = status["name"].as_string();
-    s.playing = status["playing"].as_bool();
-    s.game = status["game"].as_string();
-    s.region = status["region"].as_string();
-    s.server = status["server"].as_string();
-    s.room = status["room"].as_string();
-    to_network([urls = std::move(urls), keys = std::move(keys), list = std::move(list), s = std::move(s)](friends::Network &n) {
-        n.set_relays(urls);
-        n.set_friends(list, keys);
-        n.set_status(s);
-    });
+    to_network(friends::sync_command(relays, friends, blocked, status));
 }
 
 void ServiceBackend::friends_add_window(bool open) {

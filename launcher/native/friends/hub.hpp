@@ -16,6 +16,8 @@
 
 namespace mhf::launcher::friends {
 
+class Network;
+
 constexpr double kHubOfflineAfterMs = 3 * 60 * 1000; // network.hpp, kOfflineAfterMs
 constexpr double kHubAddWindowMs = 10 * 60 * 1000;   // network.hpp, kAddWindowMs
 
@@ -40,6 +42,10 @@ public:
     // Unix seconds now.
     [[nodiscard]] virtual double unix_now() = 0;
 };
+
+// Port::friends_sync as a command for the network's thread (Client::post): the lists and the status as Network takes
+// them.
+std::function<void(Network &)> sync_command(const Json &relays, const Json &friends, const Json &blocked, const Json &status);
 
 class Hub {
 public:

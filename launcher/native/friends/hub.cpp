@@ -1,6 +1,7 @@
 #include "friends/hub.hpp"
 
 #include "friends/crypto.hpp"
+#include "friends/network.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,28 @@ bool has_key(const Json &list, const std::string &key) {
 }
 
 } // namespace
+
+std::function<void(Network &)> sync_command(const Json &relays, const Json &friends, const Json &blocked, const Json &status) {
+    std::vector<std::string> urls, keys;
+    for (const Json &r : relays.as_array()) urls.push_back(r.as_string());
+    for (const Json &b : blocked.as_array()) keys.push_back(b.as_string());
+    std::vector<Friend> list;
+    for (const Json &f : friends.as_array()) {
+        list.push_back({f["key"].as_string(), f["name"].as_string(), static_cast<std::int64_t>(f["added"].as_number())});
+    }
+    Status s;
+    s.name = status["name"].as_string();
+    s.playing = status["playing"].as_bool();
+    s.game = status["game"].as_string();
+    s.region = status["region"].as_string();
+    s.server = status["server"].as_string();
+    s.room = status["room"].as_string();
+    return [urls = std::move(urls), keys = std::move(keys), list = std::move(list), s = std::move(s)](Network &n) {
+        n.set_relays(urls);
+        n.set_friends(list, keys);
+        n.set_status(s);
+    };
+}
 
 Hub::Hub(Port &port, Json &state, std::function<void(std::string)> say) : port_(port), state_(state), say_(std::move(say)) {}
 
