@@ -765,4 +765,3 @@ void scrollbar(Ui &ui, Layout &layout, int parent, std::string_view key, float &
 }
 
 } // namespace mhf::launcher::ui
-

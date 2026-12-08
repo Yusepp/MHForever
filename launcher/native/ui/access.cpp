@@ -149,7 +149,7 @@ struct Accessibility::Impl {
 };
 
 Accessibility::Accessibility(SDL_Window *window, std::string title, Ui &ui, Post post)
-    : impl_(new Impl{window, std::move(title), ui, std::move(post), {}, {}}) {
+    : impl_(std::make_unique<Impl>(window, std::move(title), ui, std::move(post))) {
     Impl *i = impl_.get();
 #if defined(_WIN32)
     auto *hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));

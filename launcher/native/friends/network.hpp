@@ -198,7 +198,7 @@ private:
     std::vector<Json> events_;
     Network *network_ = nullptr; // set while the loop runs; wake() only, under mutex_
     bool stopping_ = false;
-    std::thread thread_;
+    std::jthread thread_; // last: joined before the rest goes
 };
 
 } // namespace mhf::launcher::friends
