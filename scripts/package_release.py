@@ -2,12 +2,14 @@
 """Assemble a release archive from binaries built elsewhere.
 
   package_release.py --launcher <MHForever[.exe]> --game <mhfu[.exe]> --fonts <fonts dir> [--fonts <dir>...]
+                     --japanese-font <build>/_deps/fonts/NotoSansJP-Regular.otf
                      [--ffmpeg-dlls <dir>] [--fsr-plugins <build>/plugins/fsr] [--platform windows|linux] [--version <version>] [--out <dir>]
 
 The version defaults to the one in `project(MHForever VERSION ...)` (CMakeLists.txt), so archives, the launcher and the
 core program never drift apart; pass --version only to override it.
 
-The archive contains our programs, the free fonts, the project and third-party licenses and a player README. On Windows
+The archive contains our programs, the free fonts (with Noto Sans JP, which the build downloads rather than keeps in the
+repository: the launcher's and the game's Japanese text), the project and third-party licenses and a player README. On Windows
 it also carries FFmpeg's DLLs (--ffmpeg-dlls, the folder CMake copies them to), because the game loads them from its own
 folder and a clean PC has none. It carries tools/install-helixsr.sh (Linux) or tools/install-helixsr.ps1 (Windows),
 with which the launcher fetches HelixSR's FSR4 on the player's PC: HelixSR itself is never in the archive. With
@@ -112,6 +114,12 @@ def check_inputs(args, launcher_name: str, game_name: str) -> dict[str, pathlib.
         else:
             print(f"error: unexpected file in the fonts folder: {font.name}", file=sys.stderr)
             return None
+    # Noto Sans JP is downloaded by the build (cmake/fonts.cmake); its licence is kept in the repository.
+    if not args.japanese_font.is_file():
+        print(f"error: missing Noto Sans JP: {args.japanese_font}", file=sys.stderr)
+        return None
+    files["fonts/NotoSansJP-Regular.otf"] = args.japanese_font
+    files["fonts/LICENSE-NotoSansJP"] = ROOT / "third_party" / "fonts" / "noto-sans-jp" / "LICENSE"
     if args.platform == "windows":
         if args.ffmpeg_dlls is None:
             print("error: the Windows archive needs FFmpeg's DLLs: pass --ffmpeg-dlls <folder CMake copied them to>",
@@ -231,6 +239,8 @@ def main() -> int:
                     help="a folder of fonts (repeatable)")
     ap.add_argument("--ffmpeg-dlls", type=pathlib.Path, default=None,
                     help="Windows: the folder holding FFmpeg's DLLs (CMake copies them to <build>/bin)")
+    ap.add_argument("--japanese-font", required=True, type=pathlib.Path,
+                    help="Noto Sans JP Regular, as cmake/fonts.cmake downloaded it (<build>/_deps/fonts/NotoSansJP-Regular.otf)")
     ap.add_argument("--fsr-plugins", type=pathlib.Path, default=None,
                     help="the plugins/fsr folder the build made (<build>/plugins/fsr): on Linux, the bridge to HelixSR's "
                          "FSR4; without it the archive has no upscaling")

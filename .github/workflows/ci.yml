@@ -86,6 +86,7 @@ jobs:
           python3 scripts/package_release.py --platform linux \
             --launcher build/linux-clang/launcher/MHForever --game /tmp/mhfu \
             --fonts third_party/fonts/liberation-sans --fonts third_party/fonts/sora --fonts third_party/fonts/manrope \
+            --japanese-font build/linux-clang/_deps/fonts/NotoSansJP-Regular.otf \
             --fsr-plugins build/linux-clang/plugins/fsr --out /tmp/mhf-release
           # The archive, the core program and CMakeLists.txt must agree on the version.
           version=$(build/linux-clang/core/mhf --version)
@@ -97,6 +98,8 @@ jobs:
           # The launcher's window draws with Sora and Manrope from fonts/.
           grep -q "/fonts/Sora-400.ttf$" /tmp/mhf-release/files.txt
           grep -q "/fonts/Manrope-500.ttf$" /tmp/mhf-release/files.txt
+          grep -q "/fonts/NotoSansJP-Regular.otf$" /tmp/mhf-release/files.txt
+          grep -q "/fonts/LICENSE-NotoSansJP$" /tmp/mhf-release/files.txt
 
   # AddressSanitizer + UndefinedBehaviorSanitizer over the whole test suite.
   sanitizers:
