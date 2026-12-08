@@ -1420,9 +1420,9 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--shadow-darkness");
         plan.args.push_back(num("shadowDarkness"));
     }
-    if (s["fps"].is_number() && s["fps"].as_number() > 0.0) {
+    if (s["fps"].is_number()) { // always passed: the game's own default is Auto
         plan.args.push_back("--fps");
-        plan.args.push_back(num("fps"));
+        plan.args.push_back(s["fps"].as_number() == 1.0 ? std::string("auto") : num("fps"));
     }
     if (s["frameGen"].is_number()) {
         plan.args.push_back("--frame-gen");

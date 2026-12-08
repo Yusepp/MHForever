@@ -1139,7 +1139,7 @@ constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
 constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
 
 constexpr int kUpscalerChoices[] = {0, LiveSettings::kUpscalerFsr4}; // the menu's upscaler_mode values: Off, FSR4
-constexpr int kFpsChoices[] = {0, 60, 90, 120, 144, 165, 240}; // 0 = Uncapped/VRR, or a cap on native frames
+constexpr int kFpsChoices[] = {1, 0, 60, 90, 120, 144, 165, 240}; // 1 = Auto, 0 = Uncapped, or a cap on native frames
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
 
@@ -1525,14 +1525,18 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     int fps_index = 0;
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {
         const int rate = kFpsChoices[i];
-        fps.options.push_back(rate == 0 ? "Uncapped" : (std::to_string(rate) + " fps"));
-        if (rate == impl.target_fps || (impl.target_fps > 0 && rate > 0 && rate <= impl.target_fps)) {
+        fps.options.push_back(rate == 1 ? "Auto" : rate == 0 ? "Uncapped" : (std::to_string(rate) + " fps"));
+        if (rate == impl.target_fps || (impl.target_fps >= 60 && rate >= 60 && rate <= impl.target_fps)) {
             fps_index = static_cast<int>(i);
         }
     }
     fps.value = fps_index;
-    fps.detail = "Caps the frames shown, generated ones included: x2 at 120 fps renders 60 real frames. Auto fills "
-                 "every refresh; under it the limit caps real frames. Uncapped renders as fast as the GPU allows.";
+    fps.detail = impl.target_fps == 1
+                     ? "Auto: on a G-SYNC/FreeSync (VRR) screen, a cap just under its refresh (171 at 180 Hz) for the lowest "
+                       "latency without tearing; otherwise as fast as the GPU allows."
+                 : impl.target_fps == 0
+                     ? "Uncapped: as fast as the GPU allows, past the refresh; each refresh shows the newest frame."
+                     : "Caps the frames shown, generated ones included: x2 at 120 fps renders 60 real frames.";
     overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fg, fps,
                                       menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
                                       menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},
@@ -2508,6 +2512,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.target_fps = kFpsChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kFpsChoices)) - 1)];
             impl.live.fps.store(impl.target_fps, std::memory_order_relaxed);
             save_controls(impl);
+            refresh_menu(impl); // the detail explains the new choice
             break;
         default: break;
         }

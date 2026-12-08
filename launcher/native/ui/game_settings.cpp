@@ -392,17 +392,21 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
                    numbers<int>({0, 1, 2, 3, 4}, [](int m) { return m == 0 ? std::string("Off") : m == 1 ? std::string("Auto") : "×" + std::to_string(m); }),
                    Json(0.0));
 
-        const int fps = static_cast<int>(s["fps"].as_number(0));
+        const int fps = static_cast<int>(s["fps"].as_number(1));
         std::string fps_help;
-        if (fps == 0) fps_help = "Renders as fast as your GPU allows. Your graphics settings and display still affect the rate.";
+        if (fps == 1) fps_help = "Lowest latency for your display: on a G-SYNC/FreeSync (VRR) screen, a cap just under its refresh "
+                                 "(171 FPS at 180 Hz) keeps every frame tear-free inside its range; otherwise as fast as your GPU allows.";
+        else if (fps == 0) fps_help = "Renders as fast as your GPU allows, past the refresh rate; each refresh shows the newest frame.";
         else if (fg >= 2) {
             fps_help = "Shows at most " + std::to_string(fps) + " FPS: " + std::to_string(static_cast<int>(std::lround(static_cast<double>(fps) / fg))) +
                        " real frames, each followed by generated ones.";
         } else if (fg == 1) fps_help = "Auto fills every refresh; real frames are held to " + std::to_string(fps) + " FPS.";
         else fps_help = "Shows at most " + std::to_string(fps) + " FPS.";
         choice_row(ui, l, sec, "fps", "Frame rate limit", fps_help,
-                   numbers<int>({0, 60, 90, 120, 144, 165, 240}, [](int n) { return n == 0 ? std::string("Uncapped") : std::to_string(n); }),
-                   Json(0.0));
+                   numbers<int>({1, 0, 60, 90, 120, 144, 165, 240}, [](int n) {
+                       return n == 1 ? std::string("Auto") : n == 0 ? std::string("Uncapped") : std::to_string(n);
+                   }),
+                   Json(1.0));
         toggle_row(ui, l, sec, "fullscreen", "Fullscreen",
                    "Starts the game in fullscreen. Press F11 or Alt+Enter to switch while playing.");
         if (enhanced) toggle_row(ui, l, sec, "widescreen", "Widescreen", "Fills wide windows and screens with a wider view.");

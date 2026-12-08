@@ -189,7 +189,7 @@ int main(int argc, char **argv) {
         partial["scale"] = 11;
         partial["musicVolume"] = -5;
         partial["fullscreen"] = true;
-        partial["fps"] = 100; // any cap from 60 to 360, or 0 for Uncapped
+        partial["fps"] = 100; // any cap from 60 to 360, 1 for Auto or 0 for Uncapped
         l.set_settings(partial);
         const std::string prefix(45, 'a');
         l.set_pseudonym(prefix + "🐈");
@@ -212,7 +212,11 @@ int main(int argc, char **argv) {
         Json uncapped;
         uncapped["fps"] = 0;
         l.set_settings(uncapped);
-        CHECK(l.state()["settings"]["fps"].as_number() == 0);
+        CHECK(l.state()["settings"]["fps"].as_number() == 0); // Uncapped chosen after Auto came stays Uncapped
+        Json automatic;
+        automatic["fps"] = 1;
+        l.set_settings(automatic);
+        CHECK(l.state()["settings"]["fps"].as_number() == 1);
         Json slow;
         slow["fps"] = 5;
         l.set_settings(slow);
@@ -1243,7 +1247,8 @@ int main(int argc, char **argv) {
         CHECK(st["settings"]["widescreen"].as_bool() == true);
         CHECK(st["settings"]["keys"]["south"].as_string() == "KeyZ");
         CHECK(!st["settings"].has("nativeRender")); // the removed native render switch
-        CHECK(st["settings"]["fps"].as_number() == 0); // the old 30 fps default becomes Uncapped
+        CHECK(st["settings"]["fps"].as_number() == 1); // the old 30 fps and Uncapped defaults become Auto
+        CHECK(st["settings"]["fpsAuto"].as_bool());
         // Newly added defaults are populated without clobbering existing user values.
         CHECK(st["settings"]["checkUpdates"].as_bool() == true);
         CHECK(st["settings"]["itemPouchLoadouts"].is_bool());
