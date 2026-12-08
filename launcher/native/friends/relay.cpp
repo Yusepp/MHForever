@@ -666,9 +666,11 @@ struct Pool::Impl {
 
     void run(milliseconds timeout) {
         Clock::time_point now = Clock::now();
-        fd_set reads, writes;
+        // Windows reports a failed connect in the except set only, never as writable.
+        fd_set reads, writes, failed;
         FD_ZERO(&reads);
         FD_ZERO(&writes);
+        FD_ZERO(&failed);
         Native top = waker.get();
         FD_SET(waker.get(), &reads);
         for (const auto &r : relays) {
@@ -676,6 +678,7 @@ struct Pool::Impl {
             const Native s = r->sock.get();
             top = std::max(top, s);
             if (r->stage != Stage::Connecting) FD_SET(s, &reads);
+            if (r->stage == Stage::Connecting) FD_SET(s, &failed);
             if (r->stage == Stage::Connecting || !r->out.empty() || (r->stage == Stage::Handshake && r->tls_wants_write)) {
                 FD_SET(s, &writes);
             }
@@ -684,10 +687,11 @@ struct Pool::Impl {
         timeval tv{};
         tv.tv_sec = static_cast<decltype(tv.tv_sec)>(wait.count() / 1000000);
         tv.tv_usec = static_cast<decltype(tv.tv_usec)>(wait.count() % 1000000);
-        const int ready = ::select(static_cast<int>(top + 1), &reads, &writes, nullptr, &tv);
+        const int ready = ::select(static_cast<int>(top + 1), &reads, &writes, &failed, &tv);
         if (ready < 0) {
             FD_ZERO(&reads);
             FD_ZERO(&writes);
+            FD_ZERO(&failed);
         }
         if (FD_ISSET(waker.get(), &reads)) {
             char drain[64];
@@ -697,7 +701,8 @@ struct Pool::Impl {
         now = Clock::now();
         for (const auto &r : relays) {
             const bool has = static_cast<bool>(r->sock);
-            step(*r, has && FD_ISSET(r->sock.get(), &reads), has && FD_ISSET(r->sock.get(), &writes), now);
+            const bool writable = has && (FD_ISSET(r->sock.get(), &writes) || FD_ISSET(r->sock.get(), &failed));
+            step(*r, has && FD_ISSET(r->sock.get(), &reads), writable, now);
         }
     }
 };
