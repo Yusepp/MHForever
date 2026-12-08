@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mhf::launcher::ui {
@@ -82,6 +83,11 @@ public:
     // Where a target or tracked box was last frame (empty the first time), and whether the pointer is in it.
     [[nodiscard]] Rect rect_of(int id) const;
     [[nodiscard]] bool pointer_in(int id) const;
+    // A tracked scroll box's content height last frame (0 the first time).
+    [[nodiscard]] float content_height(int id) const;
+    // The mouse wheel: what was scrolled since the last take, CSS px down (positive).
+    void wheel(float dy) { wheel_ += dy; }
+    [[nodiscard]] float take_wheel() { return std::exchange(wheel_, 0.0f); }
     [[nodiscard]] float pointer_x() const { return pointer_x_; }
     [[nodiscard]] float pointer_y() const { return pointer_y_; }
     // Focuses `key`'s control once it is built (autoFocus), showing it.
@@ -149,6 +155,8 @@ private:
     std::unordered_map<int, Edit> edits_;
     std::function<void()> back_;
     std::unordered_map<int, Rect> rects_;
+    std::unordered_map<int, float> content_h_;
+    float wheel_ = 0;
     int wanted_focus_ = -1;
 };
 

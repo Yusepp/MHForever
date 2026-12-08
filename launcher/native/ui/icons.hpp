@@ -18,6 +18,7 @@ struct IconStyle {
 [[nodiscard]] IconStyle icon_default(Icon icon);
 
 // Draws `icon` with its top left at (x, y).
-void draw_icon(Canvas &canvas, Icon icon, float x, float y, float size, Rgba color, float width = -1, float opacity = 1.0f);
+void draw_icon(Canvas &canvas, Icon icon, float x, float y, float size, Rgba color, float width = -1, float opacity = 1.0f,
+               float rotate_deg = 0.0f);
 
 } // namespace mhf::launcher::ui

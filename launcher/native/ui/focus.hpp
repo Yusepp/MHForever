@@ -14,7 +14,7 @@ enum class Dir : std::uint8_t { Up, Down, Left, Right };
 
 // A focusable box, in drawing order.
 struct Target {
-    int id = -1;         // the caller's name for it
+    int id = -1;         // the caller's name for it; -1: a blocker, which takes the pointer from what is under it
     Rect rect;           // where it is on screen
     int scope = 0;       // the layer it belongs to: the highest one present takes the navigation
     bool nav_default = false; // focused first when nothing in the scope is (data-nav-default)

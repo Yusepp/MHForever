@@ -118,6 +118,12 @@ void App::key(const SDL_KeyboardEvent &k) {
 void App::handle(const SDL_Event &e) {
     switch (e.type) {
     case SDL_EVENT_MOUSE_MOTION: ui_.pointer_move(e.motion.x, e.motion.y); break;
+    case SDL_EVENT_MOUSE_WHEEL: {
+        // Chromium's step: 100 px a notch (SDL's y is positive away from the player: up).
+        const float notches = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+        ui_.wheel(-notches * 100.0f);
+        break;
+    }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_down(e.button.x, e.button.y);
         break;

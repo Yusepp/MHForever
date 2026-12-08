@@ -28,6 +28,8 @@ public:
     void add_circle(float cx, float cy, float r);
 
     [[nodiscard]] const std::vector<Sub> &subpaths() const { return subs_; }
+    // The same path turned `degrees` clockwise about (cx, cy) (CSS rotate).
+    [[nodiscard]] Path rotated(float degrees, float cx, float cy) const;
     [[nodiscard]] bool empty() const { return subs_.empty(); }
 
 private:

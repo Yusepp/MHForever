@@ -70,6 +70,7 @@ struct Box {
     bool nav_default = false;
     int layer = 0;    // > 0: drawn (and hit) after the rest, higher last, without the ancestors' clips (z-index)
     int track = -1;   // an id whose rect Ui keeps for the next frame (hover areas that are not controls)
+    bool blocks = false; // the pointer stops here (a modal's backdrop): what is under it is not hovered or clicked
 
     // Results
     Rect rect;               // border box, CSS px, in the page

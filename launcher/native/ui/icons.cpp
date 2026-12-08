@@ -63,10 +63,13 @@ IconStyle icon_default(Icon icon) {
     return {22, 2};
 }
 
-void draw_icon(Canvas &canvas, Icon icon, float x, float y, float size, Rgba color, float width, float opacity) {
+void draw_icon(Canvas &canvas, Icon icon, float x, float y, float size, Rgba color, float width, float opacity,
+               float rotate_deg) {
     const float scale = size / 24.0f;
-    if (icon == Icon::Play) return canvas.fill_path(path_of(icon), x, y, scale, color, opacity);
-    canvas.stroke_path(path_of(icon), x, y, scale, width > 0 ? width : icon_default(icon).width, color, opacity);
+    const Path turned = rotate_deg != 0.0f ? path_of(icon).rotated(rotate_deg, 12, 12) : Path{};
+    const Path &path = rotate_deg != 0.0f ? turned : path_of(icon);
+    if (icon == Icon::Play) return canvas.fill_path(path, x, y, scale, color, opacity);
+    canvas.stroke_path(path, x, y, scale, width > 0 ? width : icon_default(icon).width, color, opacity);
 }
 
 } // namespace mhf::launcher::ui

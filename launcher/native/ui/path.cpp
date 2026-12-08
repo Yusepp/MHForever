@@ -252,4 +252,15 @@ void Path::add_circle(float cx, float cy, float r) {
     close();
 }
 
+Path Path::rotated(float degrees, float cx, float cy) const {
+    const float a = degrees * 3.14159265f / 180.0f, c = std::cos(a), s = std::sin(a);
+    Path out = *this;
+    for (Sub &sub : out.subs_)
+        for (Point &p : sub.points) {
+            const float x = p.x - cx, y = p.y - cy;
+            p = {cx + x * c - y * s, cy + x * s + y * c};
+        }
+    return out;
+}
+
 } // namespace mhf::launcher::ui

@@ -519,7 +519,8 @@ int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const s
     return layout.add(parent, std::move(b));
 }
 
-int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn, std::optional<Icon> lead) {
+int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn, std::optional<Icon> lead,
+         std::optional<Rgba> lead_color) {
     Box b;
     b.axis = Axis::Row;
     b.align = Align::Center;
@@ -533,7 +534,7 @@ int chip(Ui &ui, Layout &layout, int parent, std::string label, bool warn, std::
     };
     const int box = layout.add(parent, std::move(b));
     const Rgba color = warn ? kWarn : kInk;
-    if (lead) icon(layout, box, *lead, 14, color);
+    if (lead) icon(layout, box, *lead, 14, lead_color.value_or(color));
     text(ui, layout, box, std::move(label), body(600, 13), color);
     return box;
 }

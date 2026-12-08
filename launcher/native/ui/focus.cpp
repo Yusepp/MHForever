@@ -8,7 +8,7 @@ namespace mhf::launcher::ui {
 
 namespace {
 
-bool usable(const Target &t) { return t.rect.w > 0 && t.rect.h > 0; }
+bool usable(const Target &t) { return t.id >= 0 && t.rect.w > 0 && t.rect.h > 0; }
 
 int top_scope(const std::vector<Target> &targets) {
     int top = std::numeric_limits<int>::min();
@@ -78,7 +78,7 @@ int tab_order(const std::vector<Target> &targets, int current, bool forward) {
 
 int hit(const std::vector<Target> &targets, float x, float y) {
     for (auto t = targets.rbegin(); t != targets.rend(); ++t) {
-        if (usable(*t) && t->rect.contains(x, y)) return t->id;
+        if (t->rect.w > 0 && t->rect.h > 0 && t->rect.contains(x, y)) return t->id; // a blocker (-1) stops it there
     }
     return -1;
 }

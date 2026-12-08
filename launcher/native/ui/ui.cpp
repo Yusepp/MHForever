@@ -47,24 +47,31 @@ void Ui::begin(double now) {
 void Ui::finish(const Layout &layout) {
     targets_.clear();
     rects_.clear();
+    content_h_.clear();
     // Scopes and layers pass down to the boxes inside (a parent comes before its children).
-    std::vector<int> scope(static_cast<std::size_t>(layout.size()), 0), layer(scope.size(), 0);
+    std::vector<int> scope(static_cast<std::size_t>(layout.size()), 0), layer(scope.size(), 0), target_layer_of;
     for (int i = 0; i < layout.size(); ++i) {
         const Box &b = layout[i];
         const auto at = static_cast<std::size_t>(i);
         const auto up = static_cast<std::size_t>(b.parent);
         scope[at] = b.scope != 0 ? b.scope : b.parent >= 0 ? scope[up] : 0;
         layer[at] = b.layer != 0 ? b.layer : b.parent >= 0 ? layer[up] : 0;
-        if (b.track >= 0) rects_[b.track] = b.rect;
+        if (b.track >= 0) {
+            rects_[b.track] = b.rect;
+            content_h_[b.track] = b.content_h;
+        }
+        if (b.blocks) {
+            targets_.push_back({-1, b.rect, scope[at], false});
+            target_layer_of.push_back(layer[at]);
+        }
         if (b.target < 0) continue;
         rects_[b.target] = b.rect;
         targets_.push_back({b.target, b.rect, scope[at], b.nav_default});
+        target_layer_of.push_back(layer[at]);
         if (auto it = actions_.find(b.target); it != actions_.end()) it->second.rect = b.rect;
     }
     // Hits go to what is drawn last: the layers after the rest.
-    std::vector<int> target_layer;
-    for (int i = 0; i < layout.size(); ++i)
-        if (layout[i].target >= 0) target_layer.push_back(layer[static_cast<std::size_t>(i)]);
+    const std::vector<int> &target_layer = target_layer_of;
     std::vector<std::size_t> order(targets_.size());
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return target_layer[a] < target_layer[b]; });
@@ -82,6 +89,11 @@ void Ui::finish(const Layout &layout) {
         set_focus(wanted_focus_, true);
         wanted_focus_ = -1;
     }
+}
+
+float Ui::content_height(int id) const {
+    const auto it = content_h_.find(id);
+    return it != content_h_.end() ? it->second : 0.0f;
 }
 
 Rect Ui::rect_of(int id) const {
