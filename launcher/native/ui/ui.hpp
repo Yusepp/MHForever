@@ -216,6 +216,9 @@ private:
     bool focus_visible_ = false;
     float pointer_x_ = -1, pointer_y_ = -1;
     std::vector<Target> targets_;
+    // finish()'s scratch, kept between frames: each box's scope and layer, the targets with their layer.
+    std::vector<int> scope_of_, layer_of_;
+    std::vector<std::pair<int, Target>> layered_;
     std::unordered_map<int, Actions> actions_;
     std::unordered_map<std::uint64_t, Slot> slots_;
     std::unordered_map<int, Edit> edits_;

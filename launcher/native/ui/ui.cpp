@@ -61,37 +61,29 @@ void Ui::finish(const Layout &layout) {
     rects_.clear();
     content_h_.clear();
     // Scopes and layers pass down to the boxes inside (a parent comes before its children).
-    std::vector<int> scope(static_cast<std::size_t>(layout.size()), 0), layer(scope.size(), 0), target_layer_of;
+    scope_of_.assign(static_cast<std::size_t>(layout.size()), 0);
+    layer_of_.assign(scope_of_.size(), 0);
+    layered_.clear();
     for (int i = 0; i < layout.size(); ++i) {
         const Box &b = layout[i];
         const auto at = static_cast<std::size_t>(i);
         const auto up = static_cast<std::size_t>(b.parent);
-        scope[at] = b.scope != 0 ? b.scope : b.parent >= 0 ? scope[up] : 0;
-        layer[at] = b.layer != 0 ? b.layer : b.parent >= 0 ? layer[up] : 0;
+        const int scope = scope_of_[at] = b.scope != 0 ? b.scope : b.parent >= 0 ? scope_of_[up] : 0;
+        const int layer = layer_of_[at] = b.layer != 0 ? b.layer : b.parent >= 0 ? layer_of_[up] : 0;
         if (b.track >= 0) {
             rects_[b.track] = b.rect;
             content_h_[b.track] = b.content_h;
         }
-        if (b.blocks) {
-            targets_.push_back({-1, b.rect, scope[at], false});
-            target_layer_of.push_back(layer[at]);
-        }
+        if (b.blocks) layered_.push_back({layer, {-1, b.rect, scope, false}});
         if (b.target < 0) continue;
         rects_[b.target] = b.rect;
         const auto act = actions_.find(b.target);
-        targets_.push_back({b.target, b.rect, scope[at], b.nav_default, act == actions_.end() || act->second.nav});
-        target_layer_of.push_back(layer[at]);
-        if (auto it = actions_.find(b.target); it != actions_.end()) it->second.rect = b.rect;
+        if (act != actions_.end()) act->second.rect = b.rect;
+        layered_.push_back({layer, {b.target, b.rect, scope, b.nav_default, act == actions_.end() || act->second.nav}});
     }
     // Hits go to what is drawn last: the layers after the rest.
-    const std::vector<int> &target_layer = target_layer_of;
-    std::vector<std::size_t> order(targets_.size());
-    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return target_layer[a] < target_layer[b]; });
-    std::vector<Target> sorted;
-    sorted.reserve(targets_.size());
-    for (const std::size_t i : order) sorted.push_back(targets_[i]);
-    targets_ = std::move(sorted);
+    std::stable_sort(layered_.begin(), layered_.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (const auto &[layer, t] : layered_) targets_.push_back(t);
     // Transitions of controls that are gone this frame go with them.
     std::erase_if(slots_, [](const auto &entry) { return !entry.second.used; });
     std::erase_if(edits_, [this](const auto &entry) { return !actions_.contains(entry.first); });
