@@ -3,6 +3,7 @@
 #include "anim.hpp"
 #include "background.hpp"
 #include "canvas.hpp"
+#include "focus.hpp"
 #include "layout.hpp"
 #include "check.hpp"
 
@@ -359,6 +360,37 @@ void test_layout() {
     }
 }
 
+
+// gamepad.ts: spatial moves within the topmost scope, its default first, Tab order, hits, and held-button repeats.
+void test_focus() {
+    std::vector<ui::Target> t{
+        {1, {0, 0, 50, 50}, 0, false},    // a grid of four
+        {2, {100, 0, 50, 50}, 0, true},
+        {3, {0, 100, 50, 50}, 0, false},
+        {4, {100, 100, 50, 50}, 0, false},
+        {5, {300, 10, 50, 50}, 0, false}, // far right, a little lower
+        {6, {0, 300, 0, 0}, 0, false},    // hidden: never chosen
+    };
+    MHF_CHECK(ui::navigate(t, -1, ui::Dir::Down) == 2);
+    MHF_CHECK(ui::navigate(t, 1, ui::Dir::Right) == 2 && ui::navigate(t, 1, ui::Dir::Down) == 3);
+    MHF_CHECK(ui::navigate(t, 2, ui::Dir::Right) == 5 && ui::navigate(t, 4, ui::Dir::Up) == 2);
+    MHF_CHECK(ui::navigate(t, 1, ui::Dir::Up) == -1 && ui::navigate(t, 3, ui::Dir::Down) == -1);
+    MHF_CHECK(ui::tab_order(t, 5, true) == 1 && ui::tab_order(t, 1, false) == 5);
+    // A drawer opens: only its targets take the focus, and the page's focus counts as none.
+    t.push_back({7, {400, 0, 80, 40}, 1, false});
+    t.push_back({8, {400, 60, 80, 40}, 1, false});
+    MHF_CHECK(ui::navigate(t, 2, ui::Dir::Down) == 7 && ui::navigate(t, 7, ui::Dir::Down) == 8);
+    MHF_CHECK(ui::navigate(t, 7, ui::Dir::Left) == -1);
+    MHF_CHECK(ui::hit(t, 420, 70) == 8 && ui::hit(t, 10, 10) == 1 && ui::hit(t, 250, 250) == -1);
+
+    ui::Repeat r;
+    MHF_CHECK(r.update(true, 0, true) && !r.update(true, 300, true) && r.update(true, 381, true));
+    MHF_CHECK(!r.update(true, 450, true) && r.update(true, 492, true));
+    MHF_CHECK(!r.update(false, 500, true) && r.update(true, 510, true));
+    ui::Repeat a;
+    MHF_CHECK(a.update(true, 0, false) && !a.update(true, 1000, false));
+}
+
 } // namespace
 
 int main() {
@@ -371,5 +403,6 @@ int main() {
     test_text();
     test_anim();
     test_layout();
+    test_focus();
     return mhf::test::finish("launcher_ui");
 }
