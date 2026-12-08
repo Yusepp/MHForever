@@ -47,6 +47,8 @@ public:
     void publish(const std::string &event_json);
     // Relays with an open WebSocket.
     [[nodiscard]] int connected() const;
+    // Nothing left to write on any open connection (the goodbyes went out).
+    [[nodiscard]] bool flushed() const;
     // A relay's state for the UI and tests: "connecting", "open", "waiting" (to reconnect), or "no certificates".
     [[nodiscard]] std::string state(const std::string &url) const;
 

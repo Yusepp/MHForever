@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -737,6 +738,10 @@ void Pool::publish(const std::string &event_json) {
 
 int Pool::connected() const {
     return static_cast<int>(std::count_if(impl_->relays.begin(), impl_->relays.end(), [](const auto &r) { return r->stage == Stage::Open; }));
+}
+
+bool Pool::flushed() const {
+    return std::all_of(impl_->relays.begin(), impl_->relays.end(), [](const auto &r) { return r->stage != Stage::Open || r->out.empty(); });
 }
 
 std::string Pool::state(const std::string &url) const {
