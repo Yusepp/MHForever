@@ -899,7 +899,7 @@ void Launcher::import_game_controls() {
                 // What the game's in-game menu changes while playing: switches ("true", "false") and percentages, under
                 // the launcher's own names. Only these settings; apply_settings checks each value.
                 static constexpr std::string_view kGameOptions[] = {"gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "keyQuestMarkers", "betterSharpness",
-                                                                    "skipQuestClearTimer", "itemPouchLoadouts", "capturableIndicator",
+                                                                    "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator",
                                                                     "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
                                                                     "analogCamera", "analogCameraTurnSpeed", "analogCameraTiltSpeed",
                                                                     "mouseCamera", "mouseCameraSpeed", "packMipmaps", "anisotropy",
@@ -1320,6 +1320,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
             {"betterSharpness", "--better-sharpness"},
             {"skipQuestClearTimer", "--skip-quest-clear-timer"},
             {"itemPouchLoadouts", "--item-pouch-loadouts"},
+            {"smithyTrees", "--smithy-trees"},
             {"capturableIndicator", "--capturable-indicator"},
             {"questStartTracker", "--quest-start-tracker"},
             {"infiniteWhetstone", "--infinite-whetstone"},

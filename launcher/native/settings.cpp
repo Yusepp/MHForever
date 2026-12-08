@@ -74,6 +74,7 @@ Json make_default_settings() {
     s["guildQuestScaling"] = false; // dynamic 1P-4P scaling for large-monster HP and part stagger in Guild quests
     s["skipQuestClearTimer"] = false; // hold Select after Quest Clear to fast-forward 60s timer
     s["itemPouchLoadouts"] = false; // save/load Item & Armor Sets from Item Box in Village/Hall
+    s["smithyTrees"] = false; // hold Select at the smithy for weapon trees and armor sets
     s["capturableIndicator"] = false; // cyan minimap dot when monster is capturable
     s["questStartTracker"] = false; // reveal large monsters on the map for the first 60s of each quest
     s["infiniteWhetstone"] = false; // sharpen without consuming Whetstones
@@ -311,7 +312,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     for (const char *key : {"fullscreen", "smoothTextures", "packMipmaps", "projectedShadows", "wholeMapShadows", "enhancedLighting",
                             "widescreen", "perfOverlayKernelMetrics", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
                             "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
-                            "skipQuestClearTimer", "itemPouchLoadouts", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
+                            "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
                             "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",
                             "fucDrinkBuff", "fdxHoldToGather", "fdxTrueRaw", "fdxLaoEarlyKill", "fdxSnsDebuff", "fdxFileReplacer",
                             "fdxFelyneSkills", "fdxDrinkBuff", "fdxInstantSupply", "fdxOfflineTreasure"}) {

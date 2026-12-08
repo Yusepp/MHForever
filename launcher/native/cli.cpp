@@ -27,7 +27,7 @@ namespace {
 constexpr const char *kBoolSettings[] = {"fullscreen", "smoothTextures", "packMipmaps", "trueWeaponValues", "fastSupplyBox",
                                          "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout", "analogCamera", "mouseCamera",
                                          "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
-                                         "skipQuestClearTimer", "itemPouchLoadouts", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
+                                         "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
                                          "projectedShadows", "wholeMapShadows", "enhancedLighting", "widescreen"};
 
 // A switch `--set` takes: those above and each Vulkan effect (vulkan_effects.hpp).
@@ -49,7 +49,7 @@ void usage() {
                  "              questAutoclear, smithyBrowse, smithyLayout, analogCamera, mouseCamera, hornSongs,\n"
                  "              gatheringAssistance, infiniteGatheringTools, questBoxIcons, modernCarving,\n"
                  "              invulnerableCarveQuest, keyQuestMarkers, betterSharpness, skipQuestClearTimer,\n"
-                 "              itemPouchLoadouts, capturableIndicator, questStartTracker, infiniteWhetstone,\n"
+                 "              itemPouchLoadouts, smithyTrees, capturableIndicator, questStartTracker, infiniteWhetstone,\n"
                  "              damageNumbers, comboBooksFromBox, infinitePaintballs, projectedShadows, wholeMapShadows,\n"
                  "              enhancedLighting, vkAo, vkContactShadows, vkVolumetricFog, vkBloom, vkSsgi, vkSpecular,\n"
                  "              vkSoftParticles, vkFxaa, vkVignette, vkKillcamDof, vkSunShadows, vkDynamicLights,\n"

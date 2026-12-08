@@ -49,6 +49,7 @@ export interface Settings {
   guildQuestScaling?: boolean; // dynamic 1P-4P scaling for large-monster HP and part stagger in Guild quests
   skipQuestClearTimer?: boolean; // hold Select after Quest Clear to fast-forward 60s timer
   itemPouchLoadouts?: boolean; // save/load item pouch presets in Village/Hall
+  smithyTrees?: boolean; // hold Select at the smithy for weapon trees and armor sets
   capturableIndicator?: boolean; // cyan minimap dot when large monster is capturable
   questStartTracker?: boolean; // reveal large monsters on the map for the first 60s of each quest
   infiniteWhetstone?: boolean; // sharpen without consuming Whetstones
@@ -328,7 +329,7 @@ function simulated(): Native {
     blocked: [],
     settings: {
       scale: 4, graphicsBackend: 'vulkan', fullscreen: false, smoothTextures: false, packMipmaps: false, anisotropy: 16, widescreen: false, fps: 0, hudSize: 100, trueWeaponValues: false, fastSupplyBox: false, questAutoclear: false,
-      smithyBrowse: false, smithyLayout: false, analogCamera: false, analogCameraTurnSpeed: 100, analogCameraTiltSpeed: 100, mouseCamera: false, mouseCameraSpeed: 100,
+      smithyTrees: false, smithyBrowse: false, smithyLayout: false, analogCamera: false, analogCameraTurnSpeed: 100, analogCameraTiltSpeed: 100, mouseCamera: false, mouseCameraSpeed: 100,
       gatheringAssistance: false, modernCarving: false, invulnerableCarveQuest: false, betterSharpness: false, keyQuestMarkers: false, hornSongs: false, hornSongsPlace: 'next-to-sheet', guildQuestScaling: false, language: '', copyImage: false, musicVolume: 80, sfxVolume: 90,
       keys: { ...defaultKeys }, pad: { ...defaultPad }, adhocServer: '', adhocRoom: '', checkUpdates: true,
       friendRelays: ['wss://nos.lol', 'wss://relay.primal.net', 'wss://nostr.mom', 'wss://offchain.pub', 'wss://relay.nostr.net'],

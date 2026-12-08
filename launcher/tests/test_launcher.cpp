@@ -259,6 +259,12 @@ int main(int argc, char **argv) {
         smithy["smithyBrowse"] = "no";
         l.set_settings(smithy);
         CHECK(l.state()["settings"]["smithyBrowse"].as_bool());
+        // Smithy trees: off by default, a bool turns it on.
+        CHECK(!l.state()["settings"]["smithyTrees"].as_bool(true));
+        Json trees;
+        trees["smithyTrees"] = true;
+        l.set_settings(trees);
+        CHECK(l.state()["settings"]["smithyTrees"].as_bool());
         // Smithy layout: off by default, a bool turns it on, anything else is ignored.
         CHECK(!l.state()["settings"]["smithyLayout"].as_bool(true));
         Json layout;

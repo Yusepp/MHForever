@@ -4,7 +4,7 @@
 //             [--window] [--auto-dialogs] [--dump-frames <dir> [--dump-every N] [--dump-from S]] [--seconds S] [--quiet-overlays]
 //             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--backend vulkan|software] [--scale N] [--fullscreen]
 //             [--smooth-textures] [--texture-pack <folder> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 0|60..360] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--quest-autoclear]
-//             [--smithy-browse [--smithy-layout]]
+//             [--smithy-browse [--smithy-layout]] [--smithy-trees]
 //             [--perf-overlay 0-6 [--perf-overlay-level 0-3]
 //              [--perf-overlay-size 20-140] [--perf-overlay-saturation 0-100] [--perf-overlay-opacity 0-100]
 //              [--perf-overlay-kernel-metrics 0|1]]
@@ -2772,8 +2772,8 @@ int main(int argc, char **argv) {
                                       false, g_item_pouch_loadouts.load() ? 1 : 0, 0, 1, 1, "",
                                       [](int v) { g_item_pouch_loadouts = v != 0; }, "Items & Crafting"});
             if (kSmithyBrowseMapped) {
-                frontend.add_game_option({"smithyTrees", "Smithy weapon trees",
-                                          "Hold Select on Create Weapon / Improve Weapon, or press it on a weapon list, to see the upgrade lines, stats and 3D model; Circle forges or goes to a weapon.",
+                frontend.add_game_option({"smithyTrees", "Smithy trees (weapons & armor sets)",
+                                          "Hold Select on the smithy menus, or press it on a weapon or armor list, for upgrade trees and armor sets with their skills; Circle forges from the tree.",
                                           false, g_smithy_trees.load() ? 1 : 0, 0, 1, 1, "",
                                           [](int v) { g_smithy_trees = v != 0; }, "Items & Crafting"});
             }

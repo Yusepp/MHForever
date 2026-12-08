@@ -1131,6 +1131,7 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
                   ['keyQuestMarkers', 'Show key quest markers', 'Marks Village and Guild Hall key quests with a gold key, including completed quests.'],
                   ['comboBooksFromBox', 'Combo books from item box', 'Guarantees 100% combine rate once you own all 5 Books of Combos (in Item Box or Pouch).'],
                   ['itemPouchLoadouts', 'Hunter loadouts (Item & Armor sets)', 'Press Select in your House or Guild Hall Item Box to save and load up to 5 Item & Armor Sets.'],
+                  ['smithyTrees', 'Smithy trees (weapons & armor sets)', 'Hold Select on the smithy menus for weapon upgrade trees, armor sets with skills, and a wishlist; forge straight from the tree.'],
                   ['smithyBrowse', 'Smithy: browse with panels open', 'Keeps the smithy list scrollable while the materials or Info panel is open.'],
                 ] as const).map(([key, label, help]) => (
                   <ToggleRow key={key} label={label} help={help} on={s[key] ?? false} onToggle={() => onChange({ [key]: !(s[key] ?? false) })} />
