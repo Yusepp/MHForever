@@ -53,9 +53,10 @@ int copy_button(Ui &ui, Layout &layout, int parent, std::string_view key, std::s
                 ButtonOptions options = {});
 int menu_item(Ui &ui, Layout &layout, int parent, std::string_view key, std::string label, Action action,
               ButtonOptions options = {});
-// The navigation rail's square button, with its tooltip to the right.
+// The navigation rail's square button, with its tooltip to the right. `on` lights it; with `own_pill` false the
+// accent behind it is the caller's (the rail's pill that springs between buttons, motion's layoutId).
 int rail_button(Ui &ui, Layout &layout, int parent, std::string_view key, Icon which, std::string tip, bool on,
-                Action action, int scope = 0);
+                Action action, int scope = 0, bool own_pill = true);
 // A key binding: the pad button's name over the key.
 int keycap(Ui &ui, Layout &layout, int parent, std::string_view key, std::string name, std::string value, bool unset,
            bool listening, Action action);
@@ -78,6 +79,7 @@ struct TextInputOptions {
     float width = kNone;        // none: as wide as its flex says (grow it)
     float grow = 0;
     int scope = 0;
+    std::function<void()> submit{}; // Enter does this instead of leaving the field
 };
 int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const std::string &value,
                std::function<void(std::string)> change, std::function<void()> commit, TextInputOptions options = {});

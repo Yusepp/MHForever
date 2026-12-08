@@ -66,8 +66,10 @@ struct Box {
     Radii clip_radius;
     float dx = 0, dy = 0, scale = 1, opacity = 1;
     int target = -1;  // a focusable or clickable id (Ui), or -1
-    int scope = 0;    // its navigation scope (the topmost takes the focus)
+    int scope = 0;    // the navigation scope of the targets inside (0: the parent's; the topmost takes the focus)
     bool nav_default = false;
+    int layer = 0;    // > 0: drawn (and hit) after the rest, higher last, without the ancestors' clips (z-index)
+    int track = -1;   // an id whose rect Ui keeps for the next frame (hover areas that are not controls)
 
     // Results
     Rect rect;               // border box, CSS px, in the page

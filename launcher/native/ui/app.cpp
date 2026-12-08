@@ -160,6 +160,16 @@ void App::poll_pads(double now_ms) {
     }
 }
 
+void App::post(std::function<void()> work) {
+    {
+        const std::lock_guard lock(posted_mutex_);
+        posted_.push_back(std::move(work));
+    }
+    SDL_Event wake{};
+    wake.type = SDL_EVENT_USER; // wakes SDL_WaitEventTimeout
+    SDL_PushEvent(&wake);
+}
+
 int App::run() {
     const std::uint64_t start = SDL_GetTicksNS();
     bool shown = false;
@@ -173,6 +183,13 @@ int App::run() {
                 handle(e);
             } while (SDL_PollEvent(&e));
         }
+        std::vector<std::function<void()>> work;
+        {
+            const std::lock_guard lock(posted_mutex_);
+            work.swap(posted_);
+        }
+        for (auto &w : work) w();
+        if (quit_) return 0;
         const double seconds = static_cast<double>(SDL_GetTicksNS() - start) * 1e-9;
         poll_pads(seconds * 1000.0);
         int w = 0, h = 0;

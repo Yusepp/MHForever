@@ -37,6 +37,7 @@ struct Actions {
     float text_x = 0; // where the text starts in the field's box, CSS px from its left
     std::function<void(std::string)> change;
     std::function<void()> commit;
+    std::function<void()> submit; // Enter, instead of leaving the field
     // Filled in by Ui::finish.
     Rect rect;
 };
@@ -78,6 +79,13 @@ public:
         bool hover = false, active = false, focus = false, focus_visible = false;
     };
     [[nodiscard]] State state(int id) const;
+    // Where a target or tracked box was last frame (empty the first time), and whether the pointer is in it.
+    [[nodiscard]] Rect rect_of(int id) const;
+    [[nodiscard]] bool pointer_in(int id) const;
+    [[nodiscard]] float pointer_x() const { return pointer_x_; }
+    [[nodiscard]] float pointer_y() const { return pointer_y_; }
+    // Focuses `key`'s control once it is built (autoFocus), showing it.
+    void focus_key(std::string_view key) { wanted_focus_ = id_of(key); }
 
     // A text field's caret and selection, as byte offsets into its value; `scroll` keeps the caret in view.
     struct Edit {
@@ -140,10 +148,12 @@ private:
     std::unordered_map<std::uint64_t, Slot> slots_;
     std::unordered_map<int, Edit> edits_;
     std::function<void()> back_;
+    std::unordered_map<int, Rect> rects_;
+    int wanted_focus_ = -1;
 };
 
-// Draws a laid-out tree from `root`: transforms, paint, clip, children, paint_over.
-void draw(const Layout &layout, Canvas &canvas, int root = 0);
+// Draws a laid-out tree: transforms, paint, clip, children, paint_over; boxes with a layer after the rest.
+void draw(const Layout &layout, Canvas &canvas);
 
 // UTF-8: the start of the character before / after byte `i`.
 [[nodiscard]] std::size_t prev_char(std::string_view s, std::size_t i);

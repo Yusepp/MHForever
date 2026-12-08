@@ -46,18 +46,52 @@ void Ui::begin(double now) {
 
 void Ui::finish(const Layout &layout) {
     targets_.clear();
+    rects_.clear();
+    // Scopes and layers pass down to the boxes inside (a parent comes before its children).
+    std::vector<int> scope(static_cast<std::size_t>(layout.size()), 0), layer(scope.size(), 0);
     for (int i = 0; i < layout.size(); ++i) {
         const Box &b = layout[i];
+        const auto at = static_cast<std::size_t>(i);
+        const auto up = static_cast<std::size_t>(b.parent);
+        scope[at] = b.scope != 0 ? b.scope : b.parent >= 0 ? scope[up] : 0;
+        layer[at] = b.layer != 0 ? b.layer : b.parent >= 0 ? layer[up] : 0;
+        if (b.track >= 0) rects_[b.track] = b.rect;
         if (b.target < 0) continue;
-        targets_.push_back({b.target, b.rect, b.scope, b.nav_default});
+        rects_[b.target] = b.rect;
+        targets_.push_back({b.target, b.rect, scope[at], b.nav_default});
         if (auto it = actions_.find(b.target); it != actions_.end()) it->second.rect = b.rect;
     }
+    // Hits go to what is drawn last: the layers after the rest.
+    std::vector<int> target_layer;
+    for (int i = 0; i < layout.size(); ++i)
+        if (layout[i].target >= 0) target_layer.push_back(layer[static_cast<std::size_t>(i)]);
+    std::vector<std::size_t> order(targets_.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return target_layer[a] < target_layer[b]; });
+    std::vector<Target> sorted;
+    sorted.reserve(targets_.size());
+    for (const std::size_t i : order) sorted.push_back(targets_[i]);
+    targets_ = std::move(sorted);
     // Transitions of controls that are gone this frame go with them.
     std::erase_if(slots_, [](const auto &entry) { return !entry.second.used; });
     std::erase_if(edits_, [this](const auto &entry) { return !actions_.contains(entry.first); });
     // What the pointer is over may have moved under it (a page changed, a list scrolled).
     if (pointer_x_ >= 0) hover_ = hit(targets_, pointer_x_, pointer_y_);
     if (focus_ >= 0 && !actions_.contains(focus_)) focus_ = -1;
+    if (wanted_focus_ >= 0 && actions_.contains(wanted_focus_)) {
+        set_focus(wanted_focus_, true);
+        wanted_focus_ = -1;
+    }
+}
+
+Rect Ui::rect_of(int id) const {
+    const auto it = rects_.find(id);
+    return it != rects_.end() ? it->second : Rect{};
+}
+
+bool Ui::pointer_in(int id) const {
+    const auto it = rects_.find(id);
+    return pointer_x_ >= 0 && it != rects_.end() && it->second.contains(pointer_x_, pointer_y_);
 }
 
 int Ui::target(std::string_view key, Actions actions) {
@@ -265,7 +299,14 @@ void Ui::edit_key(EditKey key, bool shift) {
         if (!selected) e.anchor = next_char(v, e.cursor);
         replace_selection({});
         break;
-    case EditKey::Enter: blur(); break; // (e.target).blur(): commits
+    case EditKey::Enter:
+        if (a->submit) {
+            const auto submit = a->submit; // it may rebuild what `a` points into
+            submit();
+        } else {
+            blur(); // (e.target).blur(): commits
+        }
+        break;
     case EditKey::SelectAll:
         e.anchor = 0;
         e.cursor = v.size();
@@ -288,19 +329,50 @@ void Ui::edit_key(EditKey key, bool shift) {
     }
 }
 
-void draw(const Layout &layout, Canvas &canvas, int i) {
-    if (i < 0 || i >= layout.size()) return;
+namespace {
+
+void draw_box(const Layout &layout, Canvas &canvas, int i, bool top) {
     const Box &b = layout[i];
-    if (b.opacity <= 0.0f) return;
+    if (b.opacity <= 0.0f || (!top && b.layer > 0)) return; // a layer is drawn later, from draw()
     const bool moved = b.dx != 0 || b.dy != 0 || b.scale != 1 || b.opacity != 1;
     if (moved) canvas.push_transform(b.dx, b.dy, b.scale, b.rect.x + b.rect.w / 2, b.rect.y + b.rect.h / 2, b.opacity);
     if (b.paint) b.paint(canvas, b.rect);
     const bool clip = b.clip || b.scroll;
     if (clip) canvas.push_clip(b.rect, b.clip_radius);
-    layout.each_child(i, [&](int c) { draw(layout, canvas, c); });
+    layout.each_child(i, [&](int c) { draw_box(layout, canvas, c, false); });
     if (clip) canvas.pop_clip();
     if (b.paint_over) b.paint_over(canvas, b.rect);
     if (moved) canvas.pop_transform();
+}
+
+} // namespace
+
+void draw(const Layout &layout, Canvas &canvas) {
+    if (layout.size() == 0) return;
+    draw_box(layout, canvas, 0, true);
+    // Layers, lowest first, in tree order within one. A layer inside a layer is drawn with it.
+    std::vector<std::pair<int, int>> layers;
+    for (int i = 1; i < layout.size(); ++i) {
+        if (layout[i].layer <= 0) continue;
+        bool nested = false;
+        for (int p = layout[i].parent; p >= 0 && !nested; p = layout[p].parent) nested = layout[p].layer > 0;
+        if (!nested) layers.emplace_back(layout[i].layer, i);
+    }
+    std::stable_sort(layers.begin(), layers.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (const auto &[z, i] : layers) {
+        // The ancestors' transforms still move it (a menu under a lifted button moves with it).
+        int moved = 0;
+        std::vector<int> chain;
+        for (int p = layout[i].parent; p >= 0; p = layout[p].parent) chain.push_back(p);
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            const Box &a = layout[*it];
+            if (a.dx == 0 && a.dy == 0 && a.scale == 1 && a.opacity == 1) continue;
+            canvas.push_transform(a.dx, a.dy, a.scale, a.rect.x + a.rect.w / 2, a.rect.y + a.rect.h / 2, a.opacity);
+            ++moved;
+        }
+        draw_box(layout, canvas, i, true);
+        while (moved-- > 0) canvas.pop_transform();
+    }
 }
 
 } // namespace mhf::launcher::ui

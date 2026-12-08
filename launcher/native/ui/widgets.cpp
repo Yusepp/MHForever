@@ -253,12 +253,13 @@ int menu_item(Ui &ui, Layout &layout, int parent, std::string_view key, std::str
 }
 
 int rail_button(Ui &ui, Layout &layout, int parent, std::string_view key, Icon which, std::string tip, bool on,
-                Action action, int scope) {
+                Action action, int scope, bool own_pill) {
     const int id = ui.target(key, std::move(action));
     const Ui::State s = ui.state(id);
     const Motion m = button_motion(ui, id, s, false, -2, 1, 0.92f, 0.35);
     const float hover = ui.tween(id, kHover, s.hover ? 1 : 0, 0.25, kEase);
     const float lit = ui.tween(id, kOn, on ? 1 : 0, 0.25, kEase);
+    const float pill = own_pill ? lit : 0.0f;
     const float shown = s.hover || s.focus_visible ? 1.0f : 0.0f;
     const float tip_alpha = ui.tween(id, kFade, shown, 0.2, kEase);
     const float tip_dx = ui.tween(id, kSlide, shown > 0 ? 0 : -6, 0.25, kEase);
@@ -272,9 +273,9 @@ int rail_button(Ui &ui, Layout &layout, int parent, std::string_view key, Icon w
     b.scale = m.scale;
     b.target = id;
     b.scope = scope;
-    b.paint = [hover, lit](Canvas &c, const Rect &r) {
-        if (lit > 0) c.shadow(r, 16, {0, 10, 30, -8, kAccent}, lit);
-        const Rgba bg = mix(mix(warm(0), warm(0.06f), hover), kAccent, lit);
+    b.paint = [hover, pill](Canvas &c, const Rect &r) {
+        if (pill > 0) c.shadow(r, 16, {0, 10, 30, -8, kAccent}, pill);
+        const Rgba bg = mix(mix(warm(0), warm(0.06f), hover), kAccent, pill);
         if (bg.a > 0) c.fill(r, 16, bg);
     };
     focus_ring(b, s, 16, !on);
@@ -283,6 +284,7 @@ int rail_button(Ui &ui, Layout &layout, int parent, std::string_view key, Icon w
     if (tip_alpha > 0.001f) {
         Box t;
         t.absolute = true;
+        t.layer = 10; // z-index: 10, over what comes after the rail
         t.left = 64;
         t.top = 26; // top: 50% then translateY(-50%): placed by its height below
         t.axis = Axis::Row;
@@ -462,6 +464,7 @@ int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const s
     a.text_x = 15; // the 1 px border and 14 px of padding
     a.change = std::move(change);
     a.commit = std::move(commit);
+    a.submit = std::move(o.submit);
     const int id = ui.target(key, std::move(a));
     const Ui::State s = ui.state(id);
     const float lit = ui.tween(id, kOn, s.focus ? 1 : 0, 0.2, kCssEase);

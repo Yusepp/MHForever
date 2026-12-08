@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 namespace mhf::launcher::ui {
@@ -25,6 +26,12 @@ public:
     explicit App(std::vector<std::filesystem::path> font_dirs);
     [[nodiscard]] bool fonts_ok() const { return canvas_.fonts_ok(); }
     void set_page(Page page) { page_ = std::move(page); }
+    // Runs `work` on the window's thread before the next frame; from any thread (service events, dialogs).
+    void post(std::function<void()> work);
+    // Ends run() after this frame.
+    void quit() { quit_ = true; }
+    [[nodiscard]] SDL_Window *window() const { return window_.get(); }
+    [[nodiscard]] Ui &ui() { return ui_; }
 
     // Opens the window; false (with SDL's error printed) when it cannot.
     bool open();
@@ -59,6 +66,9 @@ private:
     TexturePtr page_texture_;
     std::vector<Pad> pads_;
     bool text_input_ = false;
+    bool quit_ = false;
+    std::mutex posted_mutex_;
+    std::vector<std::function<void()>> posted_;
 };
 
 } // namespace mhf::launcher::ui

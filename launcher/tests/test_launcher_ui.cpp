@@ -648,6 +648,70 @@ void test_text_input() {
     MHF_CHECK(u.focused() < 0 && backs == 1);
 }
 
+// A menu in a layer: drawn over what comes after it, hit first, and its scope (set on the menu, not the buttons)
+// traps the pad. A tracked box reports its rect; focus_key focuses a field once built; Enter submits.
+void test_layers() {
+    ui::Canvas canvas = make_canvas();
+    ui::Ui u(canvas);
+    std::vector<std::uint32_t> px;
+    ui::Layout layout;
+    int clicked = 0, submitted = 0;
+    bool menu = true;
+    const auto frame = [&](double now) {
+        layout.clear();
+        u.begin(now);
+        ui::Box root;
+        root.padding = 10;
+        root.gap = 10;
+        root.align = ui::Align::Start;
+        const int r = layout.add(-1, root);
+        ui::Box holder;
+        holder.width = 100;
+        holder.height = 40;
+        holder.track = ui::Ui::id_of("holder");
+        const int h = layout.add(r, holder);
+        if (menu) {
+            ui::Box m;
+            m.absolute = true;
+            m.left = 0;
+            m.top = 30;
+            m.width = 120;
+            m.height = 60;
+            m.layer = 1;
+            m.scope = 1;
+            m.paint = [](ui::Canvas &c, const ui::Rect &rr) { c.fill(rr, 0, ui::hex(0x00ff00)); };
+            const int mb = layout.add(h, m);
+            ui::menu_item(u, layout, mb, "item", "Item", [&] { ++clicked; });
+        }
+        ui::ghost_button(u, layout, r, "below", "Below", [] {}); // laid out under the menu
+        ui::text_input(u, layout, r, "field", "", [](std::string) {}, [] {}, {.width = 200, .submit = [&] { ++submitted; }});
+        layout.run({0, 0, 300, 300});
+        u.finish(layout);
+        canvas.begin(px, 300, 300, 1.0f);
+        ui::draw(layout, canvas);
+    };
+    frame(0);
+    const ui::Rect below = u.rect_of(ui::Ui::id_of("below"));
+    MHF_CHECK(below.y == 60 && u.rect_of(ui::Ui::id_of("holder")).w == 100);
+    // The menu (40..100) covers the top of the button (60..124): its green is on top, and a click there is its.
+    MHF_CHECK(at(px, 300, 120, 65) == 0xFF00FF00u);
+    u.pointer_down(115, 65);
+    u.pointer_up(115, 65);
+    MHF_CHECK(clicked == 1);
+    // Scope 1 is topmost: the pad cannot leave the menu.
+    u.blur();
+    u.navigate(ui::Dir::Down, true);
+    MHF_CHECK(u.focused() == ui::Ui::id_of("item"));
+    u.navigate(ui::Dir::Down, true);
+    MHF_CHECK(u.focused() == ui::Ui::id_of("item"));
+    menu = false;
+    u.focus_key("field");
+    frame(0.1);
+    MHF_CHECK(u.focused() == ui::Ui::id_of("field") && u.editing());
+    u.edit_key(ui::EditKey::Enter, false);
+    MHF_CHECK(submitted == 1 && u.editing());
+}
+
 } // namespace
 
 int main() {
@@ -665,5 +729,6 @@ int main() {
     test_icons();
     test_widgets();
     test_text_input();
+    test_layers();
     return mhf::test::finish("launcher_ui");
 }
