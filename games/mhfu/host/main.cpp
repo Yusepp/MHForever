@@ -2050,7 +2050,7 @@ int main(int argc, char **argv) {
     }
     const std::string product_code = disc_product_code(options.disc_image);
     options.adhoc_nickname = adhoc_nick.empty() ? options.osk_default_text : adhoc_nick;
-    if (!options.adhoc_server.empty()) options.adhoc_product_code = product_code;
+    options.adhoc_product_code = product_code; // also offline: the menu can choose a server mid-game
     // The halls' names start with these (docs/14-rooms-and-friends.md section 1): Freedom Unite's two modes, and the
     // Japanese release's "集会所" in Shift-JIS. Any other prefix the game uses is learnt when it joins a hall.
     options.adhoc_hall_prefixes = {"MHP2Q0", "MHP2A0", "\x8F\x57\x89\xEF\x8F\x8A"};

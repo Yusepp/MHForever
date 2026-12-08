@@ -114,7 +114,6 @@ struct Frontend::Impl {
     } menu_touch;
     bool menu_bar_dragging{}; // the scroll bar's thumb is held
     float menu_bar_y{};       // where the pointer holding it was
-    float menu_wheel{};       // a touchpad's fractions of a notch over a slider, not yet a step
     MenuPad menu_pad;
     std::vector<std::uint32_t> soft_menu; // software path: the menu's picture, 480x272
     int music_volume{100}, sfx_volume{100};
@@ -163,6 +162,7 @@ struct Frontend::Impl {
     // The Online tab (docs/14-rooms-and-friends.md section 3.4): the private room, read from the runtime when the menu
     // opens. `last_room` brings a code back when the player returns to private halls.
     bool online{}, room_known{};
+    bool can_go_online{}; // the game has ad hoc play (its product code): the Online tab is shown, offline too
     std::string room, last_room, room_note, server;
     // Whose room is whose, as far as this session knows: the codes the player made are theirs on any server (nobody
     // else has them); a friend's room is theirs only on the server it was joined on (room_key), as elsewhere the same
@@ -1288,9 +1288,34 @@ overlay::MenuTab menu_friends(const Frontend::Impl &impl) {
     return tab;
 }
 
+// The Online section's server: Offline (the halls stay on this computer), one of kServers, or one typed in the launcher.
+overlay::MenuItem server_row(const Frontend::Impl &impl) {
+    overlay::MenuItem server = menu_item(overlay::MenuItem::Kind::Choice, kServer, "Server", impl.server.empty() ? 0 : -1);
+    server.options.emplace_back("Offline");
+    for (std::size_t i = 0; i < std::size(kServers); ++i) {
+        server.options.emplace_back(kServers[i].name);
+        if (kServers[i].host == impl.server) {
+            server.value = static_cast<int>(i) + 1;
+            server.detail = std::string(kServers[i].location);
+        }
+    }
+    if (server.value < 0) { // one typed in the launcher
+        server.value = static_cast<int>(server.options.size());
+        server.options.push_back(impl.server);
+    }
+    return server;
+}
+
 // The Online section: public halls (everyone on the server, PPSSPP and PSP players too) or a private room's halls.
+// Offline, only the server to go online with.
 overlay::MenuTab menu_online(const Frontend::Impl &impl) {
     using Kind = overlay::MenuItem::Kind;
+    if (!impl.online) {
+        overlay::MenuTab tab{"Online", {}, "Choose a server to meet other players in the Gathering Hall.", "Offline"};
+        tab.items.push_back(server_row(impl));
+        if (!impl.room_note.empty()) tab.items.push_back(menu_item(Kind::Info, 0, impl.room_note));
+        return tab;
+    }
     const bool private_room = !impl.room.empty();
     overlay::MenuTab tab{"Online", {}, "Choose who you meet in the Gathering Hall.", private_room ? "Private" : "Public"};
     overlay::MenuItem halls = menu_item(Kind::Choice, kHalls, "", private_room ? 1 : 0);
@@ -1389,19 +1414,7 @@ overlay::MenuTab menu_online(const Frontend::Impl &impl) {
     }
 
     tab.items.push_back(menu_item(Kind::Heading, 0, ""));
-    overlay::MenuItem server = menu_item(Kind::Choice, kServer, "Server", -1);
-    for (std::size_t i = 0; i < std::size(kServers); ++i) {
-        server.options.emplace_back(kServers[i].name);
-        if (kServers[i].host == impl.server) {
-            server.value = static_cast<int>(i);
-            server.detail = std::string(kServers[i].location);
-        }
-    }
-    if (server.value < 0) { // one typed in the launcher
-        server.value = static_cast<int>(server.options.size());
-        server.options.push_back(impl.server);
-    }
-    tab.items.push_back(server);
+    tab.items.push_back(server_row(impl));
     return tab;
 }
 
@@ -1743,7 +1756,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     }
     if (!perf_tab.items.empty()) v.tabs.push_back(std::move(perf_tab));
     v.tabs.push_back(controls);
-    if (impl.online) v.tabs.push_back(menu_online(impl));
+    if (impl.can_go_online) v.tabs.push_back(menu_online(impl));
     if (!impl.friends_file.empty()) v.tabs.push_back(menu_friends(impl));
     return v;
 }
@@ -1902,9 +1915,17 @@ bool look_at_hall(Frontend::Impl &impl, Runtime &rt) {
 void change_server(Frontend::Impl &impl, Runtime &rt, const std::string &host) {
     impl.server = host;
     rt.set_adhoc_server(host);
-    const std::string name = server_name(host);
+    if (!impl.online && !host.empty()) { // going online: the room the game keeps (the public halls unless one was set)
+        impl.room = rt.adhoc_room();
+        if (!impl.room.empty()) impl.last_room = impl.room;
+        impl.room_known = true;
+        impl.hall_looked = {};
+    }
+    impl.online = !host.empty();
+    const std::string name = host.empty() ? "offline play" : server_name(host);
+    const std::string where = host.empty() ? "the Gathering Hall stays on this computer" : "you meet the players on " + name;
     impl.room_note = rt.adhoc_server_pending() ? "You are in a hall or a quest now: you move to " + name + " once you leave it."
-                                               : "Next time you enter the Gathering Hall you meet the players on " + name + ".";
+                                               : "Next time you enter the Gathering Hall " + where + ".";
     apply_bindings(impl);
 }
 
@@ -2456,9 +2477,9 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             refresh_menu(impl);                  // the size shown beside the label follows
             break;
         case kServer:
-            if (e.value >= 0 && e.value < static_cast<int>(std::size(kServers))) {
-                change_server(impl, rt, std::string(kServers[static_cast<std::size_t>(e.value)].host));
-                if (!impl.room.empty()) impl.room_note += " Your friends have to choose " + server_name(impl.server) + " too.";
+            if (e.value >= 0 && e.value <= static_cast<int>(std::size(kServers))) { // 0 Offline, then kServers
+                change_server(impl, rt, e.value == 0 ? std::string() : std::string(kServers[static_cast<std::size_t>(e.value) - 1].host));
+                if (impl.online && !impl.room.empty()) impl.room_note += " Your friends have to choose " + server_name(impl.server) + " too.";
                 refresh_menu(impl);
             }
             break;
@@ -2541,8 +2562,9 @@ void open_menu(Frontend::Impl &impl, Runtime &rt) {
     if (impl.font_directory.empty()) impl.font_directory = rt.options().font_directory;
     if (impl.gpu_state == 1) impl.ensure_dialog_thread(rt);
     impl.menu_confirming_quit = false;
-    impl.online = !rt.options().adhoc_server.empty();
+    impl.can_go_online = !rt.options().adhoc_product_code.empty();
     impl.server = rt.adhoc_server();
+    impl.online = !impl.server.empty();
     impl.code_keyboard = false;
     impl.code_typing = false;
     impl.friends_note.clear();
@@ -2578,7 +2600,6 @@ void open_menu(Frontend::Impl &impl, Runtime &rt) {
     impl.menu_pointer_row = -1;
     impl.menu_touch = {};
     impl.menu_bar_dragging = false;
-    impl.menu_wheel = 0;
     impl.menu_pad = MenuPad{};
     impl.menu_pad.accept = impl.menu_pad.back = impl.menu_pad.prev = impl.menu_pad.next = true; // what is held now must not act in the menu
 }
@@ -2763,7 +2784,7 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
             break;
         }
     }
-    // The mouse: hover selects, a click acts, a held button drags a slider, the wheel moves a slider or scrolls; the scroll
+    // The mouse: hover selects, a click acts, a held button drags a slider, the wheel scrolls; the scroll
     // bar's thumb drags the rows. A finger: see Impl::MenuTouch.
     const auto mouse = impl.host.take_mouse_events();
     overlay::MenuLayout &layout = impl.menu_layout;
@@ -2892,24 +2913,9 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
                     }
                 }
             } else if (m.kind == host::MouseEvent::Kind::Wheel) {
-                // A touchpad gives fractions of a notch: the rows move by as much, a slider a step a whole notch.
-                const int row = impl.menu_pointer_row;
-                const auto &rows = impl.menu.view().items();
-                const bool on_slider = row >= 0 && row < static_cast<int>(rows.size()) &&
-                                       rows[static_cast<std::size_t>(row)].kind == overlay::MenuItem::Kind::Slider &&
-                                       rows[static_cast<std::size_t>(row)].enabled;
-                if (on_slider) {
-                    impl.menu_wheel += m.amount;
-                    const int steps = static_cast<int>(impl.menu_wheel);
-                    impl.menu_wheel -= static_cast<float>(steps);
-                    for (int i = 0; i < std::abs(steps) && open; ++i) {
-                        open = menu_handle(impl, rt, impl.menu.scroll(steps > 0 ? 1 : -1, row, layout)) && open;
-                    }
-                } else {
-                    impl.menu_wheel = 0;
-                    constexpr float kNotch = 28.0f; // about a row a notch, as Menu::scroll
-                    impl.menu.scroll_by(-m.amount * kNotch, layout);
-                }
+                // The wheel always scrolls (as in a browser): a slider passing under the pointer is not changed.
+                constexpr float kNotch = 28.0f; // about a row a notch, as Menu::scroll
+                impl.menu.scroll_by(-m.amount * kNotch, layout);
                 fresh_layout(); // the next notch scrolls from here
             }
             if (!open) break;
