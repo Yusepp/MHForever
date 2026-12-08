@@ -102,6 +102,18 @@ struct Frontend::Impl {
     overlay::MenuLayout menu_layout;
     std::uint64_t menu_layout_version{~0ull}, menu_shown_version{~0ull};
     int menu_dragging{-1}, menu_pointer_row{-1};
+    // Touch and the scroll bar in the menu (step_menu): a finger taps a row when it lifts, but once it moves it scrolls
+    // the rows, and a flick goes on scrolling and slows down. Positions are the menu's logical units.
+    struct MenuTouch {
+        bool down = false, panning = false, on_bar = false;
+        float down_x = 0, down_y = 0, last_y = 0;
+        double last_time = 0; // the last move's time (MouseEvent::time)
+        float speed = 0;      // the flick: logical units a second, positive down
+        std::chrono::steady_clock::time_point fling_at;
+    } menu_touch;
+    bool menu_bar_dragging{}; // the scroll bar's thumb is held
+    float menu_bar_y{};       // where the pointer holding it was
+    float menu_wheel{};       // a touchpad's fractions of a notch over a slider, not yet a step
     MenuPad menu_pad;
     std::vector<std::uint32_t> soft_menu; // software path: the menu's picture, 480x272
     int music_volume{100}, sfx_volume{100};
@@ -2563,6 +2575,9 @@ void open_menu(Frontend::Impl &impl, Runtime &rt) {
     impl.menu_shown_version = ~0ull;
     impl.menu_dragging = -1;
     impl.menu_pointer_row = -1;
+    impl.menu_touch = {};
+    impl.menu_bar_dragging = false;
+    impl.menu_wheel = 0;
     impl.menu_pad = MenuPad{};
     impl.menu_pad.accept = impl.menu_pad.back = impl.menu_pad.prev = impl.menu_pad.next = true; // what is held now must not act in the menu
 }
@@ -2745,23 +2760,91 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
             break;
         }
     }
-    // The mouse: hover selects, a click acts, a held button drags a slider, the wheel moves a slider or the selection.
+    // The mouse: hover selects, a click acts, a held button drags a slider, the wheel moves a slider or scrolls; the scroll
+    // bar's thumb drags the rows. A finger: see Impl::MenuTouch.
     const auto mouse = impl.host.take_mouse_events();
+    overlay::MenuLayout &layout = impl.menu_layout;
+    const auto fresh_layout = [&impl, &layout] {
+        if (impl.menu.view().version == impl.menu_layout_version) return;
+        layout = impl.menu_layouter->layout(impl.menu.view());
+        impl.menu_layout_version = impl.menu.view().version;
+    };
+    auto &touch = impl.menu_touch;
+    if (open && touch.speed != 0 && !touch.down) { // a flick going on
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::clamp(std::chrono::duration<float>(now - touch.fling_at).count(), 0.0f, 0.1f);
+        touch.fling_at = now;
+        fresh_layout();
+        impl.menu.scroll_by(touch.speed * dt, layout);
+        touch.speed *= std::exp(-4.0f * dt);
+        if (std::abs(touch.speed) < 8.0f) touch.speed = 0;
+    }
     if (open && !mouse.empty()) {
-        overlay::MenuLayout &layout = impl.menu_layout;
         if (impl.menu.view().version != impl.menu_layout_version) {
-            layout = impl.menu_layouter->layout(impl.menu.view());
-            impl.menu_layout_version = impl.menu.view().version;
+            fresh_layout();
             impl.menu.sync_scroll(layout.scroll);
         }
         const host::SdlHost::WindowRect window = impl.host.window_rect();
+        using Hit = overlay::MenuLayout::Hit;
+        // A click, or a tap when the finger lifts.
+        const auto press = [&](const Hit &hit) {
+            const auto &rows = impl.menu.view().items();
+            const bool on_field = hit.kind == Hit::Kind::Row && hit.index >= 0 && hit.index < static_cast<int>(rows.size()) &&
+                                  rows[static_cast<std::size_t>(hit.index)].kind == overlay::MenuItem::Kind::Text;
+            const bool on_keypad = hit.kind == Hit::Kind::Key || hit.kind == Hit::Kind::Keypad;
+            if ((impl.code_typing || impl.code_keyboard) && !on_field && !on_keypad && hit.kind != Hit::Kind::Action) {
+                set_code_typing(impl, false); // a click elsewhere stops typing
+            }
+            bool still = true;
+            switch (hit.kind) {
+            case Hit::Kind::Key: still = menu_handle(impl, rt, impl.menu.click_key(hit.sub)); break;
+            case Hit::Kind::Keypad:
+            case Hit::Kind::Scrollbar: break;
+            case Hit::Kind::Resume:
+            case Hit::Kind::Close: still = false; break;
+            case Hit::Kind::Tab: impl.menu.click_tab(hit.index); break;
+            case Hit::Kind::Option: still = menu_handle(impl, rt, impl.menu.click_option(hit.index, hit.sub)); break;
+            case Hit::Kind::Action: still = menu_handle(impl, rt, impl.menu.click_action(hit.index, hit.sub)); break;
+            case Hit::Kind::Row:
+                if (on_field && (impl.code_typing || impl.code_keyboard)) break; // already typing there
+                still = menu_handle(impl, rt, impl.menu.click_row(hit.index, hit.along, hit.on_bar));
+                if (hit.on_bar) impl.menu_dragging = hit.index;
+                break;
+            case Hit::Kind::None: break;
+            }
+            return still;
+        };
         for (const auto &m : mouse) {
             float x = 0.0f, y = 0.0f;
             menu_point(window, m.x, m.y, x, y);
-            using Hit = overlay::MenuLayout::Hit;
             const Hit hit = layout.hit(x, y);
             if (m.kind == host::MouseEvent::Kind::Move) {
                 impl.menu.set_pointer(true);
+                if (impl.menu_bar_dragging) {
+                    if (layout.scroll_travel > 0) impl.menu.scroll_by((y - impl.menu_bar_y) * layout.max_scroll / layout.scroll_travel, layout);
+                    impl.menu_bar_y = y;
+                    fresh_layout();
+                    continue;
+                }
+                if (m.touch && touch.down && !touch.on_bar) {
+                    constexpr float kSlop = 3.0f; // about 8 px at 1280 px wide: a tap's wobble
+                    if (!touch.panning && std::hypot(x - touch.down_x, y - touch.down_y) > kSlop) {
+                        touch.panning = true;
+                        touch.last_y = y;
+                        touch.last_time = m.time;
+                        touch.speed = 0;
+                    }
+                    if (touch.panning) {
+                        const float dy = touch.last_y - y; // the rows follow the finger
+                        impl.menu.scroll_by(dy, layout);
+                        fresh_layout();
+                        const double dt = std::max(m.time - touch.last_time, 1e-3);
+                        touch.speed = 0.6f * touch.speed + 0.4f * static_cast<float>(dy / dt);
+                        touch.last_y = y;
+                        touch.last_time = m.time;
+                        continue;
+                    }
+                }
                 impl.menu_pointer_row = hit.kind == Hit::Kind::Row || hit.kind == Hit::Kind::Option || hit.kind == Hit::Kind::Action ? hit.index : -1;
                 if (hit.kind == Hit::Kind::Key) impl.menu.hover_key(hit.sub);
                 if (impl.menu_dragging >= 0 && impl.menu_dragging < static_cast<int>(layout.bars.size())) {
@@ -2774,38 +2857,57 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
                 }
             } else if (m.kind == host::MouseEvent::Kind::Down) {
                 impl.menu.set_pointer(true);
+                touch.speed = 0; // a finger on moving rows stops them
                 if (impl.capture_id != 0) { // a click elsewhere gives up the assignment
                     end_capture(impl);
                     continue;
                 }
-                const auto &rows = impl.menu.view().items();
-                const bool on_field = hit.kind == Hit::Kind::Row && hit.index >= 0 && hit.index < static_cast<int>(rows.size()) &&
-                                      rows[static_cast<std::size_t>(hit.index)].kind == overlay::MenuItem::Kind::Text;
-                const bool on_keypad = hit.kind == Hit::Kind::Key || hit.kind == Hit::Kind::Keypad;
-                if ((impl.code_typing || impl.code_keyboard) && !on_field && !on_keypad && hit.kind != Hit::Kind::Action) {
-                    set_code_typing(impl, false); // a click elsewhere stops typing
+                if (hit.kind == Hit::Kind::Scrollbar) {
+                    impl.menu_bar_dragging = true;
+                    impl.menu_bar_y = y;
+                    continue;
                 }
-                switch (hit.kind) {
-                case Hit::Kind::Key: open = menu_handle(impl, rt, impl.menu.click_key(hit.sub)) && open; break;
-                case Hit::Kind::Keypad: break;
-                case Hit::Kind::Resume:
-                case Hit::Kind::Close: open = false; break;
-                case Hit::Kind::Tab: impl.menu.click_tab(hit.index); break;
-                case Hit::Kind::Option: open = menu_handle(impl, rt, impl.menu.click_option(hit.index, hit.sub)) && open; break;
-                case Hit::Kind::Action: open = menu_handle(impl, rt, impl.menu.click_action(hit.index, hit.sub)) && open; break;
-                case Hit::Kind::Row:
-                    if (on_field && (impl.code_typing || impl.code_keyboard)) break; // already typing there
-                    open = menu_handle(impl, rt, impl.menu.click_row(hit.index, hit.along, hit.on_bar)) && open;
-                    if (hit.on_bar) impl.menu_dragging = hit.index;
-                    break;
-                case Hit::Kind::None: break;
+                if (m.touch) { // the finger acts when it lifts, unless it moves; a slider's track follows it at once
+                    touch = {.down = true, .panning = false, .on_bar = hit.kind == Hit::Kind::Row && hit.on_bar, .down_x = x,
+                             .down_y = y, .last_y = y, .last_time = m.time, .speed = 0, .fling_at = {}};
+                    if (hit.kind == Hit::Kind::Row || hit.kind == Hit::Kind::Option) impl.menu.hover_row(hit.index);
+                    if (touch.on_bar) open = press(hit) && open;
+                    continue;
                 }
+                open = press(hit) && open;
             } else if (m.kind == host::MouseEvent::Kind::Up) {
                 impl.menu_dragging = -1;
+                impl.menu_bar_dragging = false;
+                if (m.touch && touch.down) {
+                    touch.down = false;
+                    if (touch.panning) { // too slow, or held still before lifting: no flick
+                        touch.panning = false;
+                        if (std::abs(touch.speed) < 60.0f || m.time - touch.last_time > 0.1) touch.speed = 0;
+                        touch.fling_at = std::chrono::steady_clock::now();
+                    } else if (!touch.on_bar) {
+                        open = press(layout.hit(touch.down_x, touch.down_y)) && open;
+                    }
+                }
             } else if (m.kind == host::MouseEvent::Kind::Wheel) {
-                open = menu_handle(impl, rt, impl.menu.scroll(m.wheel, impl.menu_pointer_row, layout)) && open;
-                layout = impl.menu_layouter->layout(impl.menu.view()); // the next notch scrolls from here
-                impl.menu_layout_version = impl.menu.view().version;
+                // A touchpad gives fractions of a notch: the rows move by as much, a slider a step a whole notch.
+                const int row = impl.menu_pointer_row;
+                const auto &rows = impl.menu.view().items();
+                const bool on_slider = row >= 0 && row < static_cast<int>(rows.size()) &&
+                                       rows[static_cast<std::size_t>(row)].kind == overlay::MenuItem::Kind::Slider &&
+                                       rows[static_cast<std::size_t>(row)].enabled;
+                if (on_slider) {
+                    impl.menu_wheel += m.amount;
+                    const int steps = static_cast<int>(impl.menu_wheel);
+                    impl.menu_wheel -= static_cast<float>(steps);
+                    for (int i = 0; i < std::abs(steps) && open; ++i) {
+                        open = menu_handle(impl, rt, impl.menu.scroll(steps > 0 ? 1 : -1, row, layout)) && open;
+                    }
+                } else {
+                    impl.menu_wheel = 0;
+                    constexpr float kNotch = 28.0f; // about a row a notch, as Menu::scroll
+                    impl.menu.scroll_by(-m.amount * kNotch, layout);
+                }
+                fresh_layout(); // the next notch scrolls from here
             }
             if (!open) break;
         }
