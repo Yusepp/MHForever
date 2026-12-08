@@ -1,5 +1,7 @@
 #include "smithy_tree.hpp"
 
+#include "item_icons.hpp"
+
 #include "master_text.hpp"
 #include "mh_ui_style.hpp"
 #include "smithy_tree_draw.hpp"
@@ -964,18 +966,21 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
         // The piece's forge materials, and what the set's skill points come to.
         const std::int16_t at = armor_at();
         if (at != kNoNode && armor_known(at)) {
-            WeaponNode forge_only;
-            forge_only.forge = catalog_->armor()[static_cast<std::size_t>(at)].forge;
-            draw_materials(painter, memory, forge_only, kTreeX, kMatY, 108.0f);
+            draw_materials(painter, memory, "Forge", catalog_->armor()[static_cast<std::size_t>(at)].forge.materials,
+                           kTreeX, kMatY, 108.0f);
         }
         draw_set_skills(painter, kTreeX + 114.0f, kMatY, 110.0f);
     } else if (!cells_.empty() && !names_[cursor_].empty()) {
         const WeaponNode &n = node(cells_[cursor_].node);
-        WeaponNode forge_only = n, upgrade_only = n;
-        forge_only.parent = kNoNode;
-        upgrade_only.forge.exists = false;
-        draw_materials(painter, memory, forge_only, kTreeX, kMatY, 108.0f);
-        draw_materials(painter, memory, upgrade_only, kTreeX + 114.0f, kMatY, 110.0f);
+        if (n.forge.exists && catalog_->forge_status(n.forge, progress_) != ForgeStatus::kHidden) {
+            draw_materials(painter, memory, "Forge", n.forge.materials, kTreeX, kMatY, 108.0f);
+        }
+        if (n.parent != kNoNode) {
+            constexpr float x = kTreeX + 114.0f, w = 110.0f;
+            const float y = draw_materials(painter, memory, "Upgrade", n.upgrade, x, kMatY, w) + 9.0f;
+            const std::string from = catalog_->known(n.parent, progress_) ? weapon_name(memory, node(n.parent)) : "????";
+            painter.text(x + 4.0f, y, fit_text(painter, "from " + from, 6.6f, w - 6.0f), 6.6f, kMhDimText, 0.95f);
+        }
     }
 
     // The model's frame: green while the stick moves it. Without a model, why.
@@ -1190,30 +1195,24 @@ float SmithyTree::draw_stats(mhf::overlay::Painter &painter, const WeaponNode &n
     return y + 9.0f;
 }
 
-// The forge and upgrade materials, as have/need; returns the y under them.
+// A titled list of materials, each with its icon and have/need; returns the y of its last line.
 float SmithyTree::draw_materials(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory,
-                                 const WeaponNode &n, float x, float y, float w) {
-    const auto list = [&](const char *title, const Materials &items) {
-        y += 4.0f;
-        painter.rect(x, y, w, 0.7f, kMhRuleGreen, 0.8f);
+                                 const char *title, const Materials &items, float x, float y, float w) {
+    y += 4.0f;
+    painter.rect(x, y, w, 0.7f, kMhRuleGreen, 0.8f);
+    y += 9.0f;
+    painter.text(x + 2.0f, y, title, 7.0f, kMhHeaderYellow, 1.0f, true);
+    for (const Material &m : items) {
+        if (m.item == 0u) continue;
         y += 9.0f;
-        painter.text(x + 2.0f, y, title, 7.0f, kMhHeaderYellow, 1.0f, true);
-        for (const Material &m : items) {
-            if (m.item == 0u) continue;
-            y += 9.0f;
-            const std::uint32_t have = progress_.count(m.item);
-            const std::string count = std::to_string(have) + "/" + std::to_string(m.count);
-            const float cw = painter.measure(count, 6.6f);
-            painter.text(x + 4.0f, y, fit_text(painter, item_name(memory, m.item), 6.6f, w - cw - 12.0f), 6.6f, kMhWhite, 0.95f);
-            painter.text(x + w - cw - 2.0f, y, count, 6.6f, have >= m.count ? kMhOkText : kMhErrText, 1.0f);
-        }
-    };
-    if (n.forge.exists && catalog_->forge_status(n.forge, progress_) != ForgeStatus::kHidden) list("Forge", n.forge.materials);
-    if (n.parent != kNoNode) {
-        const std::string from = catalog_->known(n.parent, progress_) ? weapon_name(memory, node(n.parent)) : "????";
-        list("Upgrade", n.upgrade);
-        y += 9.0f;
-        painter.text(x + 4.0f, y, fit_text(painter, "from " + from, 6.6f, w - 6.0f), 6.6f, kMhDimText, 0.95f);
+        const std::uint32_t have = progress_.count(m.item);
+        const std::string count = std::to_string(have) + "/" + std::to_string(m.count);
+        const float cw = painter.measure(count, 6.6f);
+        const ItemMeta meta = read_item_meta(memory, symbols_.item_table, m.item);
+        const float name_x = draw_item_icon(painter, icons_, meta, m.item, x + 2.0f, y - 7.0f, 8.5f) ? x + 12.0f : x + 4.0f;
+        painter.text(name_x, y, fit_text(painter, item_name(memory, m.item), 6.6f, x + w - cw - 6.0f - name_x), 6.6f,
+                     kMhWhite, 0.95f);
+        painter.text(x + w - cw - 2.0f, y, count, 6.6f, have >= m.count ? kMhOkText : kMhErrText, 1.0f);
     }
     return y;
 }

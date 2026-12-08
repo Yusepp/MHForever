@@ -31,6 +31,7 @@ struct SmithySymbols {
     std::optional<std::uint32_t> sharpness_rows;       // 40 rows of seven u16 cumulative tier ends
     std::optional<std::uint32_t> armor_forge_recipes;  // the same records for armor; optional (no armor sets)
     std::optional<std::uint32_t> skill_activations;    // 7 bytes per skill tree; optional (points only)
+    std::optional<std::uint32_t> item_table;           // 24 bytes per item id; optional (icons only)
 
     [[nodiscard]] constexpr bool complete() const noexcept {
         return game_sys && weapon_forge_recipes && blademaster_upgrades && gunner_upgrades && blademaster_weapons &&

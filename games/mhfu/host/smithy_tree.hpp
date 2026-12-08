@@ -165,8 +165,8 @@ private:
     void draw_tree(mhf::overlay::Painter &painter);
     void draw_info(mhf::overlay::Painter &painter);
     float draw_stats(mhf::overlay::Painter &painter, const WeaponNode &n, float x, float y, float w);
-    float draw_materials(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, const WeaponNode &n,
-                         float x, float y, float w);
+    float draw_materials(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, const char *title,
+                         const Materials &items, float x, float y, float w);
     void draw_help(mhf::overlay::Painter &painter, float y);
 
     // The armor screen (smithy_armor.cpp).

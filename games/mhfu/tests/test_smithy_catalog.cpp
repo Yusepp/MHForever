@@ -18,7 +18,7 @@ constexpr std::uint32_t kBladeWeapons = 0x09100000u, kGunWeapons = 0x09110000u, 
                         kSharpGroups = 0x09180000u, kSharpRows = 0x09190000u;
 constexpr mhf::mhfu::SmithySymbols kSymbols{kGameSysPtr,   kForge,     kBladeUpgrades, kGunUpgrades, kBladeWeapons,
                                             kGunWeapons,   kClasses,   kMultipliers,   kSharpGroups, kSharpRows,
-                                            std::nullopt,  std::nullopt};
+                                            std::nullopt,  std::nullopt,   std::nullopt};
 constexpr std::uint8_t kClassA = 3u, kClassB = 4u;
 constexpr std::uint16_t kModelA = 10u, kModelB = 11u;
 constexpr std::uint16_t kOre = 100u, kBone = 101u, kKeyScale = 102u;
