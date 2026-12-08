@@ -43,6 +43,57 @@ std::function<void(Network &)> sync_command(const Json &relays, const Json &frie
     };
 }
 
+std::string own_code(const Json &state) {
+    const auto secret = key_of(state["nostrKey"].as_string());
+    if (!secret) return "";
+    const Crypto crypto;
+    const auto pub = crypto.public_key(*secret);
+    return pub ? format_friend_code(friend_code_of(*pub)) : std::string();
+}
+
+Link::Link(const Json &state, std::function<void()> notify) : code_(own_code(state)) {
+    const auto secret = key_of(state["nostrKey"].as_string());
+    if (!secret || code_.empty()) return;
+    std::vector<std::string> relays;
+    for (const Json &r : state["settings"]["friendRelays"].as_array()) relays.push_back(r.as_string());
+    client_ = std::make_unique<Client>(*secret, std::move(relays), std::move(notify));
+}
+
+Link::~Link() = default;
+
+std::vector<Json> Link::take() { return client_ ? client_->take() : std::vector<Json>{}; }
+
+void Link::post(std::function<void(Network &)> command) {
+    if (client_) client_->post(std::move(command));
+}
+
+void Link::sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) {
+    post(sync_command(relays, friends, blocked, status));
+}
+
+void Link::add_window(bool open) {
+    post([open](Network &n) {
+        if (open) n.open_add_window();
+        else n.close_add_window();
+    });
+}
+
+void Link::add(const std::string &code) {
+    post([code](Network &n) { n.add(code); });
+}
+
+void Link::cancel_search(const std::string &code) {
+    post([code](Network &n) { n.cancel_search(code); });
+}
+
+void Link::accept(const std::string &key) {
+    post([key](Network &n) { n.accept(key); });
+}
+
+void Link::invite(const std::string &key, const std::string &server, const std::string &room) {
+    post([key, server, room](Network &n) { n.invite(key, server, room); });
+}
+
 Hub::Hub(Port &port, Json &state, std::function<void(std::string)> say) : port_(port), state_(state), say_(std::move(say)) {}
 
 std::string Hub::friend_name(const std::string &key) const {

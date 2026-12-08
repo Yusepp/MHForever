@@ -48,23 +48,12 @@ ServiceBackend::ServiceBackend(App &app, std::function<void(const Json &)> event
 
 void ServiceBackend::start() {
     service_.start();
-    const Json state = service_.state();
-    const auto secret = friends::key_of(state["nostrKey"].as_string());
-    if (!secret) return;
-    {
-        const friends::Crypto crypto;
-        const auto pub = crypto.public_key(*secret);
-        if (!pub) return;
-        friend_code_ = friends::format_friend_code(friends::friend_code_of(*pub));
-    }
-    std::vector<std::string> relays;
-    for (const Json &r : state["settings"]["friendRelays"].as_array()) relays.push_back(r.as_string());
     // The network's events come to the window's thread, drained there in one go.
-    friends_ = std::make_unique<friends::Client>(*secret, std::move(relays), [this, gate = gate_] {
+    link_ = std::make_unique<friends::Link>(service_.state(), [this, gate = gate_] {
         const std::lock_guard lock(gate->mutex);
         if (gate->app == nullptr) return;
         gate->app->post([this] {
-            for (Json &e : friends_->take()) {
+            for (Json &e : link_->take()) {
                 Json wrapped;
                 wrapped["type"] = "friends";
                 wrapped["event"] = std::move(e);
@@ -72,37 +61,6 @@ void ServiceBackend::start() {
             }
         });
     });
-}
-
-void ServiceBackend::to_network(std::function<void(friends::Network &)> command) {
-    if (friends_) friends_->post(std::move(command));
-}
-
-void ServiceBackend::friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) {
-    to_network(friends::sync_command(relays, friends, blocked, status));
-}
-
-void ServiceBackend::friends_add_window(bool open) {
-    to_network([open](friends::Network &n) {
-        if (open) n.open_add_window();
-        else n.close_add_window();
-    });
-}
-
-void ServiceBackend::friends_add(const std::string &code) {
-    to_network([code](friends::Network &n) { n.add(code); });
-}
-
-void ServiceBackend::friends_cancel_search(const std::string &code) {
-    to_network([code](friends::Network &n) { n.cancel_search(code); });
-}
-
-void ServiceBackend::friends_accept(const std::string &key) {
-    to_network([key](friends::Network &n) { n.accept(key); });
-}
-
-void ServiceBackend::friends_invite(const std::string &key, const std::string &server, const std::string &room) {
-    to_network([key, server, room](friends::Network &n) { n.invite(key, server, room); });
 }
 
 ServiceBackend::~ServiceBackend() {

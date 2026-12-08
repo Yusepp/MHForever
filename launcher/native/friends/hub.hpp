@@ -11,11 +11,13 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace mhf::launcher::friends {
 
+class Client;
 class Network;
 
 constexpr double kHubOfflineAfterMs = 3 * 60 * 1000; // network.hpp, kOfflineAfterMs
@@ -46,6 +48,37 @@ public:
 // Port::friends_sync as a command for the network's thread (Client::post): the lists and the status as Network takes
 // them.
 std::function<void(Network &)> sync_command(const Json &relays, const Json &friends, const Json &blocked, const Json &status);
+
+// The player's friend code from the launcher's state, XXXX-XXXX-XXXX-XXXX ('' without a friends identity).
+std::string own_code(const Json &state);
+
+// The network half of a Port: a Client started from the launcher's state (its identity and relays), and the Port's
+// friends_* calls as commands for it. Without an identity there is no network and the commands are dropped.
+class Link {
+public:
+    // `notify` is called, from the network's thread, when there are events to take().
+    Link(const Json &state, std::function<void()> notify);
+    ~Link(); // says goodbye to the friends (up to 1.5 s)
+    Link(const Link &) = delete;
+    Link &operator=(const Link &) = delete;
+
+    [[nodiscard]] bool running() const { return client_ != nullptr; }
+    [[nodiscard]] const std::string &code() const { return code_; }
+    [[nodiscard]] std::vector<Json> take();
+
+    void sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status);
+    void add_window(bool open);
+    void add(const std::string &code);
+    void cancel_search(const std::string &code);
+    void accept(const std::string &key);
+    void invite(const std::string &key, const std::string &server, const std::string &room);
+
+private:
+    void post(std::function<void(Network &)> command);
+
+    std::string code_;
+    std::unique_ptr<Client> client_;
+};
 
 class Hub {
 public:

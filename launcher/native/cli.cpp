@@ -2,7 +2,6 @@
 
 #include "friends/crypto.hpp"
 #include "friends/hub.hpp"
-#include "friends/network.hpp"
 #include "launcher.hpp"
 #include "platform.hpp"
 #include "updater.hpp"
@@ -311,38 +310,24 @@ const Json *chosen_game(const Json &state) {
 }
 
 // The player's friend code, from the identity in the launcher's state; '' before there is one.
-std::string own_code(const Json &state) {
-    const auto secret = friends::key_of(state["nostrKey"].as_string());
-    if (!secret) return "";
-    const friends::Crypto crypto;
-    const auto pub = crypto.public_key(*secret);
-    return pub ? friends::format_friend_code(friends::friend_code_of(*pub)) : std::string();
-}
-
 // The friends network while the command line runs: the friends::Hub the window's Friends drawer draws, so the game's
 // Friends tab works from `--play` (Steam's game mode) as from the window, and the friends commands below.
 class FriendsSession final : public friends::Port {
 public:
     explicit FriendsSession(Launcher &launcher)
         : launcher_(launcher), state_(launcher.state()),
-          hub_(*this, state_, [](std::string text) { std::fprintf(stderr, "Friends: %s\n", text.c_str()); }) {
-        const auto secret = friends::key_of(state_["nostrKey"].as_string());
-        code_ = own_code(state_);
-        if (!secret || code_.empty()) return;
-        std::vector<std::string> relays;
-        for (const Json &r : state_["settings"]["friendRelays"].as_array()) relays.push_back(r.as_string());
-        client_ = std::make_unique<friends::Client>(*secret, std::move(relays), [] {}); // step() takes the news
-    }
+          hub_(*this, state_, [](std::string text) { std::fprintf(stderr, "Friends: %s\n", text.c_str()); }),
+          link_(state_, [] {}) {} // step() takes the news
 
-    [[nodiscard]] bool running() const { return client_ != nullptr; }
+    [[nodiscard]] bool running() const { return link_.running(); }
     friends::Hub &hub() { return hub_; }
     [[nodiscard]] const Json &state() const { return state_; } // as the hub last saved it
     // The launcher's state again (the game changed a setting, such as its room).
     void reload() { state_ = launcher_.state(); }
     // Takes the network's news and keeps the network (and, while `playing`, the game's menu) in step.
     void step(bool playing) {
-        if (!client_) return;
-        for (const Json &e : client_->take()) hub_.event(e);
+        if (!link_.running()) return;
+        for (const Json &e : link_.take()) hub_.event(e);
         hub_.frame(playing, chosen_game(state_));
     }
 
@@ -352,39 +337,23 @@ public:
     }
     void set_game_friends(const Json &entries) override { launcher_.write_game_friends(entries); }
     void friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) override {
-        post(friends::sync_command(relays, friends, blocked, status));
+        link_.sync(relays, friends, blocked, status);
     }
-    void friends_add_window(bool open) override {
-        post([open](friends::Network &n) {
-            if (open) n.open_add_window();
-            else n.close_add_window();
-        });
-    }
-    void friends_add(const std::string &code) override {
-        post([code](friends::Network &n) { n.add(code); });
-    }
-    void friends_cancel_search(const std::string &code) override {
-        post([code](friends::Network &n) { n.cancel_search(code); });
-    }
-    void friends_accept(const std::string &key) override {
-        post([key](friends::Network &n) { n.accept(key); });
-    }
+    void friends_add_window(bool open) override { link_.add_window(open); }
+    void friends_add(const std::string &code) override { link_.add(code); }
+    void friends_cancel_search(const std::string &code) override { link_.cancel_search(code); }
+    void friends_accept(const std::string &key) override { link_.accept(key); }
     void friends_invite(const std::string &key, const std::string &server, const std::string &room) override {
-        post([key, server, room](friends::Network &n) { n.invite(key, server, room); });
+        link_.invite(key, server, room);
     }
-    std::string friend_code() override { return code_; }
+    std::string friend_code() override { return link_.code(); }
     double unix_now() override { return static_cast<double>(std::time(nullptr)); }
 
 private:
-    void post(std::function<void(friends::Network &)> command) {
-        if (client_) client_->post(std::move(command));
-    }
-
     Launcher &launcher_;
     Json state_;
     friends::Hub hub_;
-    std::string code_;
-    std::unique_ptr<friends::Client> client_; // last: it says goodbye to the friends first
+    friends::Link link_; // last: it says goodbye to the friends first
 };
 
 // A friend's code, from their key; '' when the key is not one.
@@ -406,7 +375,7 @@ void on_stop(int) { g_stop = 1; }
 int list_friends() {
     Launcher launcher(platform::executable_dir());
     const Json state = launcher.state();
-    const std::string code = own_code(state);
+    const std::string code = friends::own_code(state);
     std::printf("Your friend code: %s\n", code.empty() ? "(none yet)" : code.c_str());
     const auto &list = state["friends"].as_array();
     if (list.empty()) {
