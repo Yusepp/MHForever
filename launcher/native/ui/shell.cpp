@@ -182,14 +182,29 @@ void Shell::event(const Json &e) {
     } else if (type == "friends") {
         friends_event(e["event"]);
     } else if (type == "gameFriend") {
-        // The game's Online tab: Invite sends the player's place; Not now drops the friend's invite.
-        const std::string key = e["key"].as_string();
-        if (e["action"].as_string() == "invite") {
+        // The game's Online and Friends tabs (Launcher::take_friend_actions): Invite sends the player's place, Not now
+        // drops the friend's invite, the rest as the drawer's buttons.
+        const std::string key = e["key"].as_string(), action = e["action"].as_string();
+        if (action == "invite") {
             const Json &settings = state_["settings"];
             const std::string server = settings["adhocServer"].as_string();
             if (!server.empty()) backend_.friends_invite(key, server, settings["adhocRoom"].as_string());
-        } else {
+        } else if (action == "dismiss") {
             std::erase_if(invites_, [&](const Json &i) { return i["from"].as_string() == key; });
+        } else if (action == "accept") {
+            accept_request(key);
+        } else if (action == "decline") {
+            decline_request(key);
+        } else if (action == "block") {
+            block_request(key);
+        } else if (action == "remove") {
+            remove_friend(key);
+        } else if (action == "add") {
+            add_friend(key);
+        } else if (action == "cancel") {
+            cancel_search(key);
+        } else if (action == "open" || action == "close") {
+            set_add_window(action == "open");
         }
     } else if (type == "cpuSensorFailed") {
         sensor_busy_.reset();

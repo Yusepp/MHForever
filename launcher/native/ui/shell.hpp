@@ -167,6 +167,14 @@ private:
     void friends_frame(); // keeps the network and the game in step with the state, once a frame
     void save_friends(const Json &friends, const Json &blocked);
     void join(const std::string &server, const std::string &room);
+    // What the drawer's buttons and the game's Friends tab do (by key, code).
+    void accept_request(const std::string &key);
+    void decline_request(const std::string &key);
+    void block_request(const std::string &key);
+    void remove_friend(const std::string &key);
+    void add_friend(const std::string &code);
+    void cancel_search(const std::string &code);
+    void set_add_window(bool open);
     void friends_drawer(Ui &ui, Layout &layout, int parent);
     void friend_cards(Ui &ui, Layout &layout, int parent);
     void friend_code_section(Ui &ui, Layout &layout, int parent);

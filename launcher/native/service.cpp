@@ -250,7 +250,7 @@ bool Service::play(const std::string &game) {
                     s->launcher.import_game_controls();
                     s->emit_state();
                 }
-                for (const auto &[action, key] : s->launcher.take_friend_actions()) { // Invite, Not now in the game's menu
+                for (const auto &[action, key] : s->launcher.take_friend_actions()) { // what the player did in the game's Online and Friends tabs
                     Json e;
                     e["type"] = "gameFriend";
                     e["action"] = action;

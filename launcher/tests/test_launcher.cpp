@@ -956,6 +956,51 @@ int main(int argc, char **argv) {
         CHECK(l.take_friend_actions().empty() && !fs::exists(l.friend_actions_file()));
     }
 
+    // The game's Friends tab: the player's code, requests and searches are written; adding by code, answering and the
+    // add window come back, codes normalized, anything malformed dropped.
+    {
+        const fs::path g = dir / "game_friends_tab";
+        fs::create_directories(g);
+        Launcher l(g, g);
+        Json entries(Json::Array{});
+        Json me;
+        me["kind"] = "me";
+        me["code"] = "0v0a-xkba-sjz1-vv98";
+        me["addUntil"] = 1800000000.0;
+        me["relays"] = 2.0;
+        entries.array().push_back(me);
+        Json request;
+        request["kind"] = "request";
+        request["key"] = std::string(64, 'd');
+        request["code"] = "PEPX-M27Q-92JR-4R1V";
+        request["name"] = "Nargacuga";
+        entries.array().push_back(request);
+        Json search;
+        search["kind"] = "search";
+        search["code"] = "PEPXM27Q92JR4R1V";
+        search["state"] = "sent";
+        entries.array().push_back(search);
+        Json odd = search;
+        odd["state"] = "hacked";
+        entries.array().push_back(odd);
+        l.write_game_friends(entries);
+        std::ifstream in(l.game_friends_file());
+        std::string line;
+        std::vector<std::string> lines;
+        while (std::getline(in, line)) lines.push_back(line);
+        CHECK(lines.size() == 3);
+        CHECK(lines.size() == 3 && lines[0] == "me\t0V0AXKBASJZ1VV98\t1800000000\t2");
+        CHECK(lines.size() == 3 && lines[1] == "request\t" + std::string(64, 'd') + "\tPEPXM27Q92JR4R1V\tNargacuga");
+        CHECK(lines.size() == 3 && lines[2] == "search\tPEPXM27Q92JR4R1V\tsent");
+        in.close();
+        std::ofstream(l.friend_actions_file()) << "add pepx-m27q-92jr-4r1v\naccept " << std::string(64, 'd') << "\nopen -\nadd short\n"
+                                               << "open now\nremove " << std::string(64, 'e') << "\n";
+        const auto actions = l.take_friend_actions();
+        CHECK(actions.size() == 4);
+        CHECK(actions.size() == 4 && actions[0].first == "add" && actions[0].second == "PEPXM27Q92JR4R1V");
+        CHECK(actions.size() == 4 && actions[1].first == "accept" && actions[2].first == "open" && actions[3].first == "remove");
+    }
+
     // An identity seed that is not 64 hex digits (a launcher.json edited by hand) is replaced, never read as one.
     {
         const fs::path broken = dir / "broken_seed";

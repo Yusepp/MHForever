@@ -980,8 +980,26 @@ void Launcher::write_game_friends(const Json &entries) {
     std::string out;
     std::size_t lines = 0;
     for (const auto &e : entries.as_array()) {
-        if (lines >= 64) break; // the menu shows far fewer
+        if (lines >= 128) break; // the menu shows far fewer
         const std::string kind = e["kind"].as_string(), key = e["key"].as_string(), state = e["state"].as_string();
+        // The Friends section's own lines (psp_frontend.cpp, read_friends): the player's code, requests, searches.
+        const std::string code = net::normalize_friend_code(e["code"].as_string());
+        if (kind == "me" && !code.empty()) {
+            out += "me\t" + code + "\t" + std::to_string(static_cast<long long>(e["addUntil"].as_number())) + "\t" +
+                   std::to_string(static_cast<int>(e["relays"].as_number())) + "\n";
+            ++lines;
+            continue;
+        }
+        if (kind == "request" && public_key(key)) {
+            out += "request\t" + key + "\t" + code + "\t" + printable(e["name"].as_string(), 48) + "\n";
+            ++lines;
+            continue;
+        }
+        if (kind == "search" && !code.empty() && (state == "searching" || state == "sent" || state == "notfound")) {
+            out += "search\t" + code + "\t" + state + "\n";
+            ++lines;
+            continue;
+        }
         const std::string server = e["server"].as_string(), room = e["room"].as_string();
         if ((kind != "friend" && kind != "invite") || !public_key(key)) continue;
         if (state != "offline" && state != "launcher" && state != "playing") continue;
@@ -1012,7 +1030,12 @@ std::vector<std::pair<std::string, std::string>> Launcher::take_friend_actions()
         const std::size_t space = line.find(' ');
         if (space == std::string::npos) continue;
         const std::string action = line.substr(0, space), key = line.substr(space + 1);
-        if ((action == "invite" || action == "dismiss") && public_key(key)) actions.emplace_back(action, key);
+        const bool on_key = action == "invite" || action == "dismiss" || action == "accept" || action == "decline" ||
+                            action == "block" || action == "remove";
+        const bool on_code = action == "add" || action == "cancel";
+        if (on_key && public_key(key)) actions.emplace_back(action, key);
+        else if (on_code && !net::normalize_friend_code(key).empty()) actions.emplace_back(action, net::normalize_friend_code(key));
+        else if ((action == "open" || action == "close") && key == "-") actions.emplace_back(action, key);
     }
     in.close();
     fs::remove(taking, ec);

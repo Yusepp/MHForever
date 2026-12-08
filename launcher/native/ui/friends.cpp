@@ -303,12 +303,88 @@ void Shell::friends_frame() {
         e["room"] = online && !their.empty() ? p->second["room"].as_string() : "";
         entries.push_back(std::move(e));
     }
+    // The Friends tab: the player's code, the requests and the searches.
+    const std::string code = backend_.friend_code();
+    if (!code.empty()) {
+        Json me;
+        me["kind"] = "me";
+        me["code"] = code;
+        me["addUntil"] = add_until_ != 0 ? std::floor(add_until_ / 1000) : 0.0;
+        me["relays"] = relays_;
+        entries.push_back(std::move(me));
+    }
+    for (const Json &r : requests_) {
+        Json e;
+        e["kind"] = "request";
+        e["key"] = r["key"];
+        e["code"] = r["code"];
+        e["name"] = r["name"];
+        entries.push_back(std::move(e));
+    }
+    for (const Search &search : searches_) {
+        Json e;
+        e["kind"] = "search";
+        e["code"] = search.code;
+        e["state"] = search.state;
+        entries.push_back(std::move(e));
+    }
     Json list(std::move(entries));
     std::string text = list.dump();
     if (text != game_friends_) {
         game_friends_ = std::move(text);
         backend_.set_game_friends(list);
     }
+}
+
+void Shell::accept_request(const std::string &key) {
+    const auto it = std::find_if(requests_.begin(), requests_.end(), [&](const Json &x) { return x["key"].as_string() == key; });
+    if (it == requests_.end()) return;
+    const std::string name = (*it)["name"].as_string();
+    requests_.erase(it);
+    backend_.friends_accept(key);
+    const Json &friends = state_["friends"];
+    if (std::any_of(friends.as_array().begin(), friends.as_array().end(), [&](const Json &f) { return f["key"].as_string() == key; })) return;
+    Json::Array list = friends.as_array();
+    Json f;
+    f["key"] = key;
+    f["name"] = name;
+    f["added"] = std::floor(backend_.unix_now());
+    list.push_back(std::move(f));
+    save_friends(Json(std::move(list)), state_["blocked"]);
+}
+
+void Shell::decline_request(const std::string &key) {
+    std::erase_if(requests_, [&](const Json &x) { return x["key"].as_string() == key; });
+}
+
+void Shell::block_request(const std::string &key) {
+    decline_request(key);
+    Json::Array blocked = state_["blocked"].as_array();
+    if (std::none_of(blocked.begin(), blocked.end(), [&](const Json &b) { return b.as_string() == key; })) blocked.emplace_back(key);
+    save_friends(state_["friends"], Json(std::move(blocked)));
+}
+
+void Shell::remove_friend(const std::string &key) {
+    Json::Array list;
+    for (const Json &x : state_["friends"].as_array()) {
+        if (x["key"].as_string() != key) list.push_back(x);
+    }
+    save_friends(Json(std::move(list)), state_["blocked"]);
+}
+
+void Shell::add_friend(const std::string &code) {
+    if (friends::format_friend_code(code) == backend_.friend_code()) return;
+    backend_.friends_add(code);
+}
+
+void Shell::cancel_search(const std::string &code) {
+    backend_.friends_cancel_search(code);
+    std::erase_if(searches_, [&](const Search &x) { return x.code == code; });
+}
+
+void Shell::set_add_window(bool open) {
+    backend_.friends_add_window(open);
+    add_until_ = open ? now_ms() + kAddWindowMs : 0;
 }
 
 // A friend's room (or their server's public halls): the game starts there.
@@ -449,28 +525,9 @@ void Shell::friend_cards(Ui &ui, Layout &l, int parent) {
         line(ui, l, t, key + ".b", (name.empty() ? "Someone" : name) + " wants to be your friend", display(700, 15), kInk, false);
         text(ui, l, t, friends::format_friend_code(r["code"].as_string()), display(700, 13, 0.06f), kMute);
         const int a = actions_row(l, c);
-        const auto drop = [this, rkey] { std::erase_if(requests_, [&](const Json &x) { return x["key"].as_string() == rkey; }); };
-        play_button(ui, l, a, key + ".accept", "Accept", [this, drop, rkey, name] {
-            backend_.friends_accept(rkey);
-            drop();
-            const Json &friends = state_["friends"];
-            if (!std::any_of(friends.as_array().begin(), friends.as_array().end(), [&](const Json &f) { return f["key"].as_string() == rkey; })) {
-                Json::Array list = friends.as_array();
-                Json f;
-                f["key"] = rkey;
-                f["name"] = name;
-                f["added"] = std::floor(backend_.unix_now());
-                list.push_back(std::move(f));
-                save_friends(Json(std::move(list)), state_["blocked"]);
-            }
-        }, {}, PlaySize::Row);
-        ghost_button(ui, l, a, key + ".decline", "Decline", drop, {}, GhostSize::Row);
-        ghost_button(ui, l, a, key + ".block", "Block", [this, drop, rkey] {
-            drop();
-            Json::Array blocked = state_["blocked"].as_array();
-            blocked.emplace_back(rkey);
-            save_friends(state_["friends"], Json(std::move(blocked)));
-        }, {}, GhostSize::Row, true);
+        play_button(ui, l, a, key + ".accept", "Accept", [this, rkey] { accept_request(rkey); }, {}, PlaySize::Row);
+        ghost_button(ui, l, a, key + ".decline", "Decline", [this, rkey] { decline_request(rkey); }, {}, GhostSize::Row);
+        ghost_button(ui, l, a, key + ".block", "Block", [this, rkey] { block_request(rkey); }, {}, GhostSize::Row, true);
     }
 }
 
@@ -492,15 +549,10 @@ void Shell::friend_code_section(Ui &ui, Layout &l, int parent) {
         text(ui, l, wb, "Friends can add you with your code for ", body(400, 13), kInk2, 13 * 1.45f);
         text(ui, l, wb, countdown(add_until_ - now_ms()), body(700, 13), kInk2, 13 * 1.45f);
         text(ui, l, wb, ".", body(400, 13), kInk2, 13 * 1.45f);
-        ghost_button(ui, l, n, "friends.stop", "Stop", [this] {
-            backend_.friends_add_window(false);
-            add_until_ = 0;
-        }, {}, GhostSize::Row);
+        ghost_button(ui, l, n, "friends.stop", "Stop", [this] { set_add_window(false); }, {}, GhostSize::Row);
     } else {
-        ghost_button(ui, l, s, "friends.open", "Let friends add me", [this] {
-            backend_.friends_add_window(true);
-            add_until_ = now_ms() + kAddWindowMs;
-        }, {.disabled = !friends_ready_}, GhostSize::Mid);
+        ghost_button(ui, l, s, "friends.open", "Let friends add me", [this] { set_add_window(true); },
+                     {.disabled = !friends_ready_}, GhostSize::Mid);
     }
 }
 
@@ -512,7 +564,7 @@ void Shell::add_by_code(Ui &ui, Layout &l, int parent) {
     const auto submit = [this] {
         const std::string code = friends::friend_code(add_typed_);
         if (code.empty() || friends::format_friend_code(code) == backend_.friend_code()) return;
-        backend_.friends_add(code);
+        add_friend(code);
         add_typed_.clear();
     };
     const int form = l.add(s, row_box(8));
@@ -533,10 +585,8 @@ void Shell::add_by_code(Ui &ui, Layout &l, int parent) {
                                       : search.state == "sent"    ? "Request sent, waiting for them to accept"
                                                                   : "Not found: ask them to press \"Let friends add me\""),
                   body(400, 13), kInk2, 1.45f);
-        ghost_button(ui, l, n, "friends.search." + search.code, search.state == "searching" ? "Cancel" : "OK", [this, code = search.code] {
-            backend_.friends_cancel_search(code);
-            std::erase_if(searches_, [&](const Search &x) { return x.code == code; });
-        }, {}, GhostSize::Row);
+        ghost_button(ui, l, n, "friends.search." + search.code, search.state == "searching" ? "Cancel" : "OK",
+                     [this, code = search.code] { cancel_search(code); }, {}, GhostSize::Row);
     }
 }
 
@@ -597,11 +647,7 @@ void Shell::friend_row(Ui &ui, Layout &l, int parent, const Json &f) {
     const int a = actions_row(l, row);
     if (friend_menu_ == fkey) {
         ghost_button(ui, l, a, key + ".remove", "Remove", [this, fkey] {
-            Json::Array list;
-            for (const Json &x : state_["friends"].as_array()) {
-                if (x["key"].as_string() != fkey) list.push_back(x);
-            }
-            save_friends(Json(std::move(list)), state_["blocked"]);
+            remove_friend(fkey);
             friend_menu_.clear();
         }, {}, GhostSize::Row, true);
         ghost_button(ui, l, a, key + ".keep", "Keep", [this] { friend_menu_.clear(); }, {}, GhostSize::Row);

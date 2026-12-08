@@ -4,6 +4,7 @@
 #include "check.hpp"
 #include "shell.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -614,9 +615,35 @@ void test_friends() {
     // While the game runs, its Online tab gets the friends; its Invite comes back here.
     shell.event(event(R"({"type":"launch","phase":"running"})"));
     h.frame(shell);
-    MHF_CHECK(backend.synced_status["playing"].as_bool() && backend.game_friends.as_array().size() == 2);
+    // Two friends, then the player's code for its Friends tab.
+    const auto &written = backend.game_friends.as_array();
+    MHF_CHECK(backend.synced_status["playing"].as_bool() && written.size() == 3);
+    MHF_CHECK(written.size() == 3 && written[2]["kind"].as_string() == "me" && written[2]["code"].as_string() == "ABCD-EFGH-JKMN-PQRS");
     shell.event(event(("{\"type\":\"gameFriend\",\"action\":\"invite\",\"key\":\"" + bob + "\"}").c_str()));
     MHF_CHECK(backend.calls.back() == "invite " + bob + " psp.mgn.pub K7QF29XM");
+
+    // The game's Friends tab: a request shows there and is answered from it; a code is added; the add window opens.
+    const std::string carol(64, 'c');
+    shell.event(event(("{\"type\":\"friends\",\"event\":{\"type\":\"request\",\"key\":\"" + carol +
+                       "\",\"name\":\"Carol\",\"code\":\"PEPXM27Q92JR4R1V\"}}").c_str()));
+    h.frame(shell);
+    MHF_CHECK(std::any_of(backend.game_friends.as_array().begin(), backend.game_friends.as_array().end(), [&](const Json &e) {
+        return e["kind"].as_string() == "request" && e["key"].as_string() == carol && e["name"].as_string() == "Carol";
+    }));
+    shell.event(event(("{\"type\":\"gameFriend\",\"action\":\"accept\",\"key\":\"" + carol + "\"}").c_str()));
+    MHF_CHECK(backend.calls.back() == "accept " + carol && backend.st["friends"].as_array().size() == 3);
+    shell.event(event(R"({"type":"gameFriend","action":"add","key":"EP6KJ9C7W3CFBRC2"})"));
+    MHF_CHECK(backend.calls.back() == "add EP6KJ9C7W3CFBRC2");
+    shell.event(event(R"({"type":"gameFriend","action":"open","key":"-"})"));
+    MHF_CHECK(backend.calls.back() == "add window");
+    h.frame(shell);
+    const Json *me = nullptr;
+    for (const Json &e : backend.game_friends.as_array()) {
+        if (e["kind"].as_string() == "me") me = &e;
+    }
+    MHF_CHECK(me != nullptr && (*me)["addUntil"].as_number() == 1.0e9 + 600);
+    shell.event(event(("{\"type\":\"gameFriend\",\"action\":\"remove\",\"key\":\"" + carol + "\"}").c_str()));
+    MHF_CHECK(backend.st["friends"].as_array().size() == 2);
     shell.back();
     MHF_CHECK(!shell.friends_open());
 }
@@ -683,9 +710,6 @@ void test_access() {
     bool page_left = false;
     for (const auto &n : nodes) page_left |= n.access.name == "Your profile" || n.access.name == "Music";
     MHF_CHECK(!page_left);
-    if (const auto *open = node(nodes, ui::Role::Button, "Let friends add me")) h.u.press(open->id);
-    h.settle(shell, 0.3);
-    nodes = h.u.nodes();
     const auto *code = node(nodes, ui::Role::TextInput, "Friend code");
     MHF_CHECK(code && code->text && code->text_value.empty());
     if (code) h.u.set_text(code->id, "0v0a-xkba-sjz1-vv98");
