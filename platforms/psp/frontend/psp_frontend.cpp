@@ -118,6 +118,8 @@ struct Frontend::Impl {
     std::filesystem::path friends_file, friend_actions_file;
     std::vector<Friend> friends;
     bool friends_expanded{}; // the Online tab shows every friend online, not five
+    // Friends invited lately (by key): their row says so and its button waits, so one invite goes out per press.
+    std::map<std::string, std::chrono::steady_clock::time_point> invited;
     // The hall the game is in (Runtime::adhoc_hall), looked at once a second while the menu is open, and the player's name.
     Runtime::AdhocHall hall;
     std::string nickname;
@@ -732,6 +734,8 @@ template void Frontend::set_bindings<host::KeyBindings, host::PadBindings>(const
 
 namespace {
 
+constexpr auto kInviteWait = std::chrono::seconds(30); // an invited friend's row says so this long
+
 std::uint32_t expand(std::uint32_t v, unsigned bits) {
     return bits == 5 ? (v << 3u) | (v >> 2u) : bits == 6 ? (v << 2u) | (v >> 4u) : v | (v << 4u);
 }
@@ -1130,7 +1134,10 @@ overlay::MenuTab menu_online(const Frontend::Impl &impl) {
                 const bool here = f.server == impl.server && f.room == impl.room;
                 row.detail = f.state == "launcher" ? "In the launcher" : here ? "Playing, with you: " + place : "Playing, " + place;
                 if (f.state == "playing" && !f.server.empty() && !here) row.actions.push_back("Join");
-                if (!impl.server.empty() && !here) row.actions.push_back("Invite");
+                const auto sent = impl.invited.find(f.key);
+                const bool waiting = sent != impl.invited.end() && std::chrono::steady_clock::now() - sent->second < kInviteWait;
+                if (waiting) row.detail = "Invite sent · " + row.detail;
+                if (!impl.server.empty() && !here) row.actions.push_back(waiting ? "Invited" : "Invite");
             }
             rows.push_back(std::move(row));
         }
@@ -1685,15 +1692,17 @@ void change_room(Frontend::Impl &impl, Runtime &rt, const std::string &room) {
     refresh_menu(impl);
 }
 
-// Reads the launcher's friends file again when it changed (at most once a second). True when the list changed.
+// Reads the launcher's friends file again when it changed (at most once a second). True when the list changed, or
+// when an invite's wait ended (the row shows Invite again).
 bool look_at_friends(Frontend::Impl &impl) {
     if (impl.friends_file.empty()) return false;
     const auto now = std::chrono::steady_clock::now();
     if (now - impl.friends_looked < std::chrono::seconds(1)) return false;
     impl.friends_looked = now;
+    const bool waited = std::erase_if(impl.invited, [&](const auto &i) { return now - i.second >= kInviteWait; }) > 0;
     std::error_code ec;
     const auto time = std::filesystem::last_write_time(impl.friends_file, ec);
-    if (ec || time == impl.friends_time) return false;
+    if (ec || time == impl.friends_time) return waited;
     impl.friends_time = time;
     impl.friends = read_friends(impl.friends_file);
     return true;
@@ -1735,7 +1744,12 @@ void friend_pressed(Frontend::Impl &impl, Runtime &rt, std::size_t index, const 
         if (rt.adhoc_server_pending()) impl.room_note = server_note;
         impl.room_note = "Joining " + name + ". " + impl.room_note;
         std::erase_if(impl.friends, [&](const Frontend::Impl::Friend &x) { return x.invite && x.key == f.key; });
-    } else if (action == "Invite") {
+    } else if (action == "Invite" || action == "Invited") {
+        // A press on "Invited" sends again only once the wait is over (the row was drawn before it ended).
+        const auto now = std::chrono::steady_clock::now();
+        const auto sent = impl.invited.find(f.key);
+        if (sent != impl.invited.end() && now - sent->second < kInviteWait) return;
+        impl.invited[f.key] = now;
         friend_action(impl.friend_actions_file, "invite", f.key);
         impl.room_note = "Invite sent to " + name + ".";
     } else if (action == "Not now") {
