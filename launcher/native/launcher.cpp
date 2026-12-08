@@ -976,7 +976,7 @@ std::string printable(const std::string &text, std::size_t bytes) {
 
 } // namespace
 
-void Launcher::write_game_friends(const Json &entries) {
+bool Launcher::write_game_friends(const Json &entries) {
     std::string out;
     std::size_t lines = 0;
     for (const auto &e : entries.as_array()) {
@@ -1012,9 +1012,10 @@ void Launcher::write_game_friends(const Json &entries) {
     {
         std::ofstream f(temp, std::ios::binary | std::ios::trunc);
         f << out;
-        if (!f) return;
+        if (!f) return false;
     }
-    fs::rename(temp, file, ec); // in one step: the game never reads half a file
+    fs::rename(temp, file, ec); // in one step: the game never reads half a file (Windows refuses while it reads)
+    return !ec;
 }
 
 std::vector<std::pair<std::string, std::string>> Launcher::take_friend_actions() {

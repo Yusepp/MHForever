@@ -335,7 +335,7 @@ public:
         launcher_.set_friends(friends, blocked);
         return launcher_.state();
     }
-    void set_game_friends(const Json &entries) override { launcher_.write_game_friends(entries); }
+    bool set_game_friends(const Json &entries) override { return launcher_.write_game_friends(entries); }
     void friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) override {
         link_.sync(relays, friends, blocked, status);
     }

@@ -80,7 +80,7 @@ public:
     // "invite|dismiss|accept|decline|block|remove <key>", "add|cancel <code>", "open|close -".
     [[nodiscard]] std::filesystem::path game_friends_file() const { return data_dir_ / "game_friends.txt"; }
     [[nodiscard]] std::filesystem::path friend_actions_file() const { return data_dir_ / "game_friend_actions.txt"; }
-    void write_game_friends(const Json &entries);
+    bool write_game_friends(const Json &entries); // false: not written (the game holds the file); try again
     std::vector<std::pair<std::string, std::string>> take_friend_actions();
 
     // Identifies a disc image (PARAM.SFO + SHA-1 against known good dumps) and adds it to the library.

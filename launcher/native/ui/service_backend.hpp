@@ -50,7 +50,7 @@ public:
     void scan_saves(const std::string &game, std::function<void(Json)> done) override;
     Json import_saves() override { return service_.import_saves(); }
     Json set_friends(const Json &friends, const Json &blocked) override { return service_.set_friends(friends, blocked); }
-    void set_game_friends(const Json &entries) override { service_.set_game_friends(entries); }
+    bool set_game_friends(const Json &entries) override { return service_.set_game_friends(entries); }
     void friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) override {
         if (link_) link_->sync(relays, friends, blocked, status);
     }

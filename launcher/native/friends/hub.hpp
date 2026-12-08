@@ -30,7 +30,7 @@ public:
     // Saves the friends list and the blocked keys whole; the state after.
     virtual Json set_friends(const Json &friends, const Json &blocked) = 0;
     // While the game runs: the friends and invites its menu shows (launcher.hpp, write_game_friends).
-    virtual void set_game_friends(const Json &entries) = 0;
+    virtual bool set_game_friends(const Json &entries) = 0; // false: not written, try again
     // What the network works with: the relays, the friends and blocked keys, and the player's status (a presence
     // message's fields: name, playing, game, region, server, room).
     virtual void friends_sync(const Json &relays, const Json &friends, const Json &blocked, const Json &status) = 0;

@@ -256,8 +256,7 @@ void Hub::frame(bool playing, const Json *game) {
     Json list(std::move(entries));
     std::string text = list.dump();
     if (text != game_friends_) {
-        game_friends_ = std::move(text);
-        port_.set_game_friends(list);
+        if (port_.set_game_friends(list)) game_friends_ = std::move(text); // else again at the next rebuild
     }
 }
 

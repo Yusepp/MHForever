@@ -169,7 +169,7 @@ Json Service::set_friends(const Json &friends, const Json &blocked) {
     return state();
 }
 
-void Service::set_game_friends(const Json &entries) { shared_->launcher.write_game_friends(entries); }
+bool Service::set_game_friends(const Json &entries) { return shared_->launcher.write_game_friends(entries); }
 
 std::string Service::disc_id_for(const std::string &game_id) { return shared_->launcher.disc_id_for(game_id); }
 

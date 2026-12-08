@@ -118,7 +118,10 @@ public:
         st["blocked"] = blocked;
         return st;
     }
-    void set_game_friends(const Json &entries) override { game_friends = entries; }
+    bool set_game_friends(const Json &entries) override {
+        game_friends = entries;
+        return true;
+    }
     void friends_sync(const Json &, const Json &, const Json &, const Json &status) override {
         ++syncs;
         synced_status = status;

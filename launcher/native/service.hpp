@@ -43,7 +43,7 @@ public:
     Json remove_game(const std::string &id);
     Json select_game(const std::string &disc_id);
     Json set_friends(const Json &friends, const Json &blocked);
-    void set_game_friends(const Json &entries);
+    bool set_game_friends(const Json &entries);
     // The disc id of the player's copy of `game_id`, or the chosen copy for ""; empty when there is none.
     [[nodiscard]] std::string disc_id_for(const std::string &game_id);
 
