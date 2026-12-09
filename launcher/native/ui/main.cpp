@@ -1,7 +1,8 @@
 // MHForever: the launcher's window (docs/07-launcher-ux.md), an SDL window drawn with our own painter. With a command
 // line option of the launcher without a window (cli.hpp: --play, --install, --list...) it runs that instead.
 //
-// MHForever --screenshot <file.bmp> [--size WxH] [--density D] [--time SECONDS] draws one frame and exits;
+// MHForever --screenshot <file.bmp> [--size WxH] [--density D] [--time SECONDS] [--screen NAME] draws one frame and
+// exits (NAME: home, library, settings, or game:<display|graphics|perf|gameplay|controls|audio|copy>);
 // --gallery shows every control (gallery.cpp) instead of the launcher.
 
 #include "app.hpp"
@@ -102,6 +103,7 @@ int main(int argc, char **argv) {
     int width = 1280, height = 800;
     float density = 1.0f;
     double seconds = 0.0;
+    std::string screen;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--screenshot" && i + 1 < argc) shot = argv[++i];
@@ -109,6 +111,7 @@ int main(int argc, char **argv) {
         else if (a == "--density" && i + 1 < argc) density = std::strtof(argv[++i], nullptr);
         else if (a == "--time" && i + 1 < argc) seconds = std::strtod(argv[++i], nullptr);
         else if (a == "--gallery") show_gallery = true;
+        else if (a == "--screen" && i + 1 < argc) screen = argv[++i];
     }
     if (!shot.empty()) {
         // No window: the dummy video driver is enough for a software renderer.
@@ -121,6 +124,12 @@ int main(int argc, char **argv) {
             app.set_page([state = ui::GalleryState{}](ui::Ui &u, ui::Layout &l, int root) mutable { ui::gallery(u, l, root, state); });
         } else {
             launcher = std::make_unique<Launcher>(app);
+            static constexpr const char *kTabs[] = {"display", "graphics", "perf", "gameplay", "controls", "audio", "copy"};
+            if (screen == "library") launcher->shell->start_at(ui::Screen::Library);
+            else if (screen == "settings") launcher->shell->start_at(ui::Screen::Settings);
+            for (std::size_t t = 0; t < std::size(kTabs); ++t) {
+                if (screen == std::string("game:") + kTabs[t]) launcher->shell->start_at(ui::Screen::Game, static_cast<ui::GameTab>(t));
+            }
         }
         return app.screenshot(shot, width, height, density, seconds) ? 0 : 1;
     }

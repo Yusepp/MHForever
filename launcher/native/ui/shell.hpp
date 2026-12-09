@@ -97,6 +97,8 @@ public:
     void back();
     void say(std::string text);
     void go(Screen screen);
+    // Starts on `screen` (the game settings at `tab`) with no transition: the screenshot option --screen.
+    void start_at(Screen screen, GameTab tab = GameTab::Graphics);
     // The rail's logo: premultiplied RGBA pixels (the Canvas's format), kept by the shell.
     void set_logo(std::vector<std::uint32_t> pixels, int width, int height);
 
@@ -252,6 +254,7 @@ private:
     };
     double game_mounted_ = -1;
     GameTab game_tab_ = GameTab::Graphics;
+    GameTab first_tab_ = GameTab::Graphics; // the tab the settings open at
     std::optional<Progress> helixsr_, pack_copy_;
     std::optional<std::string> sensor_busy_;
     bool helixsr_asking_ = false, pack_confirm_ = false;

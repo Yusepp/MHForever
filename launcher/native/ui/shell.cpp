@@ -202,6 +202,12 @@ void Shell::go(Screen screen) {
     profile_open_ = false;
 }
 
+void Shell::start_at(Screen screen, GameTab tab) {
+    go(screen);
+    page_.shown = page_.target = static_cast<int>(screen);
+    game_tab_ = first_tab_ = tab;
+}
+
 void Shell::back() {
     if (verify_.live && (verify_.live->phase == "done" || verify_.live->phase == "failed")) verify_.set(std::nullopt);
     else if (launch_.live && (launch_.live->phase == "failed" || launch_.live->phase == "exited")) launch_.set(std::nullopt);

@@ -289,7 +289,8 @@ void Shell::game_settings(Ui &ui, Layout &l, int page) {
     // What the page starts from each time it opens.
     if (game_mounted_ != page_mounted_) {
         game_mounted_ = page_mounted_;
-        game_tab_ = GameTab::Graphics;
+        game_tab_ = first_tab_;
+        first_tab_ = GameTab::Graphics;
         helixsr_asking_ = pack_confirm_ = false;
         pack_review_ = nullptr;
         sensor_asking_.clear();
