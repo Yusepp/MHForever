@@ -87,6 +87,7 @@ struct Frontend::Impl {
     } audio_stats;
     // The in-game menu (docs/07-launcher-ux.md section 3c): Escape (or the guide button) opens it over the running game.
     overlay::Menu menu;
+    bool menu_shots_done = false; // MHF_MENU_SHOTS
     std::unique_ptr<overlay::MenuRenderer> menu_renderer; // worker thread (GL path) or the emulation thread (software)
     std::optional<overlay::MenuView> menu_pending;        // for the worker (guarded by dialog_mutex)
     int overlay_pixel_w{1920}, overlay_pixel_h{1088};    // the size the menu and the dialogs are shown at (dialog_mutex)
@@ -1778,6 +1779,43 @@ overlay::MenuView menu_confirm_quit(const Frontend::Impl &impl) {
     return v;
 }
 
+// MHF_MENU_SHOTS=<dir> (a developer check that every label fits): once the game runs, writes each section of the menu,
+// scrolled through, and the quit question as raw premultiplied RGBA files, named <view>-<section>-<page>-<w>x<h>.rgba,
+// at a large and a small window.
+void dump_menu_shots(Frontend::Impl &impl, const std::filesystem::path &dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    overlay::MenuRenderer renderer(impl.font_directory);
+    const auto shoot = [&](const char *name, overlay::MenuView view) {
+        overlay::Menu menu;
+        menu.set(std::move(view));
+        for (int t = 0; t < static_cast<int>(menu.view().tabs.size()); ++t) {
+            menu.click_tab(t);
+            menu.scroll_by(-1e6f, renderer.layout(menu.view())); // each section from its top
+            menu.sync_scroll(0.0f);
+            for (int page = 0; page < 20; ++page) {
+                const overlay::MenuLayout layout = renderer.layout(menu.view());
+                // The size shown_size gives a 1920x1080 and a 1280x800 window: every window gets the same layout.
+                for (const auto [w, h] : {std::pair{1920, 1088}, std::pair{1280, 725}}) {
+                    std::vector<std::uint32_t> pixels;
+                    if (!renderer.render(menu.view(), w, h, pixels, true)) return;
+                    char file[96];
+                    std::snprintf(file, sizeof file, "%s-%02d-%02d-%dx%d.rgba", name, t, page, w, h);
+                    std::ofstream(dir / file, std::ios::binary)
+                        .write(reinterpret_cast<const char *>(pixels.data()),
+                               static_cast<std::streamsize>(pixels.size() * sizeof(std::uint32_t)));
+                }
+                if (layout.scroll >= layout.max_scroll) break;
+                menu.scroll_by(layout.content.h * 0.8f, layout);
+                menu.sync_scroll(std::min(layout.max_scroll, layout.scroll + layout.content.h * 0.8f));
+            }
+        }
+    };
+    shoot("main", menu_main(impl));
+    shoot("quit", menu_confirm_quit(impl));
+    std::fprintf(stderr, "[menu-shots] written to %s\n", dir.string().c_str());
+}
+
 // When the launcher asked for it, writes what the player chose in the menu (bindings, volumes, room) where it will find
 // it: the choice then survives the session (the launcher folds the file into its settings).
 void save_controls(const Frontend::Impl &impl) {
@@ -3103,6 +3141,11 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                     open_menu(*impl, *runtime);
                 }
                 impl->menu_requested = false;
+                if (static const char *shots = std::getenv("MHF_MENU_SHOTS");
+                    shots && !impl->menu_shots_done && impl->gpu_state == 1 && runtime->now_us() > 30'000'000u) {
+                    impl->menu_shots_done = true;
+                    dump_menu_shots(*impl, shots);
+                }
             }
             const std::uint64_t now = runtime->now_us();
             const std::uint64_t vblank = now / kVblankPeriodUs;
