@@ -47,6 +47,13 @@ std::string read_file(const fs::path &path, std::uintmax_t limit = kCrashFileLim
     return head + "\n[... " + std::to_string(size - limit) + " bytes of the log left out ...]\n" + end;
 }
 
+// The rest of the line from `from`, without its end (a file written in text mode on Windows ends lines with \r\n).
+std::string line_at(const std::string &text, std::size_t from) {
+    std::string line = text.substr(from, text.find('\n', from) - from);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return line;
+}
+
 void replace_all(std::string &text, const std::string &from, const std::string &to) {
     if (from.empty()) return;
     for (std::size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
@@ -289,10 +296,8 @@ Report build(const Input &input) {
         const std::size_t at = text.find("\ncrash: ");
         if (at == std::string::npos) continue;
         const std::size_t end = text.find('\n', at + 8);
-        r.what = text.substr(at + 8, end == std::string::npos ? std::string::npos : end - at - 8);
-        if (const std::size_t why = text.find("\nreason: "); why != std::string::npos) {
-            r.what += ": " + text.substr(why + 9, text.find('\n', why + 9) - why - 9);
-        }
+        r.what = line_at(text, at + 8);
+        if (const std::size_t why = text.find("\nreason: "); why != std::string::npos) r.what += ": " + line_at(text, why + 9);
     }
     if (r.what.empty() && input.exit_code) r.what = describe_exit(*input.exit_code);
     if (r.what.empty()) r.what = "an unknown crash";
@@ -326,7 +331,10 @@ Report build(const Input &input) {
 
     const fs::path folder = reports_folder(input.data_dir);
     fs::create_directories(folder, ec);
-    const fs::path out = folder / ("MHForever-crash-" + utc_now("%Y%m%d-%H%M%S") + ".zip");
+    // A second report in the same second gets a name of its own (the first may still be open on Windows).
+    const std::string stem = "MHForever-crash-" + utc_now("%Y%m%d-%H%M%S");
+    fs::path out = folder / (stem + ".zip");
+    for (int n = 2; fs::exists(out, ec); ++n) out = folder / (stem + "-" + std::to_string(n) + ".zip");
     const fs::path partial = out.string() + ".part";
     {
         std::ofstream f(partial, std::ios::binary | std::ios::trunc);
