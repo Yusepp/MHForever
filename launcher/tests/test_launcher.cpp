@@ -1125,6 +1125,35 @@ int main(int argc, char **argv) {
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--adhoc-server") == plan.args.end());
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--friends-file") != plan.args.end());
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--friend-actions-file") != plan.args.end());
+            const auto fps = std::find(plan.args.begin(), plan.args.end(), "--fps"); // Auto by default
+            CHECK(fps != plan.args.end() && fps + 1 != plan.args.end() && fps[1] == "auto");
+        }
+    }
+
+    // Freedom (mhf1) has no frame rate limit: no --fps, which its released programs cannot read as "auto".
+    {
+        const fs::path base = dir / "freedom_fps", data = base / "data";
+        fs::create_directories(data);
+        const fs::path image = base / "disc.iso";
+        std::ofstream(image) << "x";
+        const CatalogEntry *freedom = nullptr;
+        for (const auto &e : catalog()) {
+            if (std::string(e.disc_id) == "ULES00318") freedom = &e;
+        }
+        CHECK(freedom != nullptr);
+        if (freedom) {
+            std::ofstream(base / "ULES00318_EBOOT.BIN", std::ios::binary) << std::string(freedom->dev_executable_size, '\0');
+#if defined(_WIN32)
+            std::ofstream(base / "mhf1.exe") << "freedom program";
+#else
+            std::ofstream(base / "mhf1") << "freedom program";
+#endif
+            std::ofstream(data / "launcher.json") << R"({"games": [{"discId": "ULES00318", "isoPath": ")"
+                                                  << image.generic_string() << R"("}]})";
+            Launcher l(base, data);
+            const auto plan = l.plan_launch(freedom->game);
+            CHECK(plan.error.empty());
+            CHECK(std::find(plan.args.begin(), plan.args.end(), "--fps") == plan.args.end());
         }
     }
 

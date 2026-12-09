@@ -1420,7 +1420,9 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--shadow-darkness");
         plan.args.push_back(num("shadowDarkness"));
     }
-    if (s["fps"].is_number()) { // always passed: the game's own default is Auto
+    // Always passed: the game's own default is Auto. Freedom (mhf1) has no frame rate limit, and its programs built
+    // from before it stop on "--fps auto".
+    if (s["fps"].is_number() && std::string_view(entry->game) == "mhfu") {
         plan.args.push_back("--fps");
         plan.args.push_back(s["fps"].as_number() == 1.0 ? std::string("auto") : num("fps"));
     }
