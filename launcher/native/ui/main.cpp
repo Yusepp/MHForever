@@ -6,6 +6,8 @@
 // --gallery shows every control (gallery.cpp) instead of the launcher.
 
 #include "app.hpp"
+#include "crash/crash_handler.hpp"
+#include "install/data_dir.hpp"
 #include "cli.hpp"
 #include "gallery.hpp"
 #include "platform.hpp"
@@ -84,6 +86,7 @@ struct Launcher {
 } // namespace
 
 int main(int argc, char **argv) {
+    mhf::crash::install("MHForever", mhf::launcher::install::user_data_dir() / "crashes"); // crash_report.hpp
     if (argc > 1 && mhf::launcher::cli::handles(argv[1])) {
 #if defined(_WIN32)
         // A window program has no console of its own: borrow the one it was started from, but only for a stream

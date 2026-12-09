@@ -42,6 +42,8 @@ public:
     // Starts the game (events launch..., then exited or launchFailed); false when busy.
     virtual bool play(const std::string &game_id) = 0;
     virtual void copy_text(const std::string &text) = 0;
+    // Opens the folder `file` is in, with the file selected where the file manager can do that.
+    virtual void show_file(const std::string &file) = 0;
     // Asks where, then writes the identity backup; `done` gets whether it was written.
     virtual void export_identity(std::function<void(bool)> done) = 0;
     [[nodiscard]] virtual Json update_info() = 0;
@@ -123,9 +125,12 @@ public:
         Json game;
     };
     struct Launch {
-        std::string phase; // checking, starting, running, exited, failed
+        std::string phase; // checking, starting, running, exited, crashed, failed
         double started = 0, seconds = 0;
         std::string message;
+        std::string report; // crashed, and failed after a crash: the crash report's zip
+        std::string what;   // crashed: what happened, in a line
+        bool earlier = false; // crashed: found at start, from a run before this one
     };
     struct Updating {
         std::string phase; // downloading, verifying, installing, ready, failed

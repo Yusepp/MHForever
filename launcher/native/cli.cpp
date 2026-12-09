@@ -1,5 +1,8 @@
 #include "cli.hpp"
 
+#include "crash_report.hpp"
+#include "crash/crash_handler.hpp"
+
 #include "friends/crypto.hpp"
 #include "friends/hub.hpp"
 #include "launcher.hpp"
@@ -519,6 +522,7 @@ int play(const std::vector<std::string> &args) {
         return 1;
     }
     std::string error;
+    platform::set_env(crash::kFolderVariable, crash_report::crash_folder(launcher.data_dir())); // see crash_report.hpp
     auto process = platform::Process::start(plan.program, plan.args, plan.cwd, plan.log, error);
     if (!process) {
         std::fprintf(stderr, "error: %s\n", error.c_str());
@@ -549,8 +553,19 @@ int play(const std::vector<std::string> &args) {
     }
     friends.step(false);
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
+    if (code != 0 && (crash_report::is_crash_exit(code) || crash_report::pending(launcher.data_dir()))) {
+        const auto report = crash_report::build_for(launcher, "", plan.program, plan.log, code, static_cast<std::int64_t>(seconds));
+        std::fprintf(stderr, "The game crashed: %s.\n", report.what.c_str());
+        if (!report.zip.empty()) {
+            std::fprintf(stderr, "A crash report with its log, the settings and where it crashed is in %s\n"
+                                 "Nothing was sent; share it if you want to help fix the crash.\n",
+                         platform::to_utf8(report.zip).c_str());
+        }
+        return 1;
+    }
     if (code != 0 && seconds < 10) {
-        std::fprintf(stderr, "The game closed right away (code %d). Its log is in %s\n", code, platform::to_utf8(plan.log).c_str());
+        std::fprintf(stderr, "The game closed right away (%s). Its log is in %s\n", crash_report::describe_exit(code).c_str(),
+                     platform::to_utf8(plan.log).c_str());
         return 1;
     }
     launcher.import_game_controls();

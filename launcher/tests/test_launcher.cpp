@@ -10,6 +10,7 @@
 #include "platform.hpp"
 #include "service.hpp"
 #include "updater.hpp"
+#include "crash_report.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -1559,6 +1560,125 @@ int main(int argc, char **argv) {
             std::lock_guard lock(mutex);
             CHECK(events.size() == after_reset);
         }
+    }
+
+    // Crash reports (crash_report.hpp): what a crash leaves in one zip, without what is the player's own.
+    {
+        namespace cr = crash_report;
+        CHECK(cr::crc32("123456789") == 0xCBF43926u);
+        CHECK(cr::crc32("") == 0u);
+        // A stored zip: local headers, then the central directory and its end record naming both entries.
+        const std::string z = cr::zip({{"a.txt", "hello"}, {"b.bin", std::string("\0\1\2", 3)}});
+        CHECK(z.compare(0, 4, "PK\x03\x04") == 0);
+        CHECK(z.size() >= 22 && z.compare(z.size() - 22, 4, "PK\x05\x06") == 0);
+        CHECK(static_cast<unsigned char>(z[z.size() - 22 + 10]) == 2); // entries
+        CHECK(z.find("hello") != std::string::npos && z.find("b.bin") != std::string::npos);
+
+#if defined(_WIN32)
+        CHECK(cr::is_crash_exit(static_cast<int>(0xC0000005u)) && cr::is_crash_exit(3) && !cr::is_crash_exit(1));
+        CHECK(cr::describe_exit(static_cast<int>(0xC0000005u)) == "0xC0000005 (access violation)");
+#else
+        CHECK(cr::is_crash_exit(128 + 11) && cr::is_crash_exit(128 + 6) && !cr::is_crash_exit(128 + 15));
+        CHECK(!cr::is_crash_exit(0) && !cr::is_crash_exit(1) && !cr::is_crash_exit(128));
+        CHECK(cr::describe_exit(139) == "signal 11 (SIGSEGV, bad memory access)");
+#endif
+        CHECK(cr::describe_exit(1) == "code 1");
+
+        // The home folder and the player's name come out of the texts.
+#if defined(_WIN32)
+        const char *home_env = std::getenv("USERPROFILE");
+#else
+        const char *home_env = std::getenv("HOME");
+#endif
+        const std::string home = home_env ? home_env : "";
+        if (home.size() > 1) {
+            CHECK(cr::scrub("saves in " + home + "/saves", {}) == "saves in ~/saves");
+        }
+        CHECK(cr::scrub("hello Rathalos99, hello", {"Rathalos99", ""}) == "hello <private>, hello");
+
+        Json settings;
+        settings["adhocRoom"] = "ABCD1234";
+        settings["adhocServer"] = "play.example.net";
+        settings["textFont"] = "/home/someone/fonts/f.ttf";
+        settings["fps"] = 1;
+        settings["language"] = "en";
+        const Json clean = cr::sanitized_settings(settings);
+        CHECK(clean["fps"].as_number() == 1 && clean["language"].as_string() == "en");
+        CHECK(clean["textFont"].as_string() == "(a path)");
+        CHECK(!clean.as_object().contains("adhocRoom") && !clean.as_object().contains("adhocServer"));
+
+        // A report of a crashed session: the crash files go into it and leave the crash folder.
+        const fs::path data = dir / "crash_data", crashes = cr::crash_folder(data);
+        fs::create_directories(crashes);
+        std::ofstream(crashes / "crash-mhfu-100.txt") << "MHForever crash report\nprogram: mhfu\ncrash: SIGSEGV (bad memory access)\n"
+                                                        "address: 0x10\nstack:\n  " << home << "/x/mhfu(+0x10)\n";
+        std::ofstream(crashes / "crash-mhfu-100.dmp", std::ios::binary) << std::string("MDMP\0\1", 6);
+        std::ofstream(crashes / "unrelated.txt") << "not ours";
+        CHECK(cr::pending(data));
+        const fs::path log = dir / "crash_game.log";
+        std::ofstream(log) << "[friends] Rathalos99 joined\n[vk] device lost\n";
+        cr::Input in;
+        in.data_dir = data;
+        in.log = log;
+        in.game = "mhfu";
+        in.disc_id = "ULES01213";
+        in.program = "mhfu";
+        in.exit_code = 139;
+        in.seconds = 900;
+        in.settings = settings;
+        in.private_words = {"Rathalos99"};
+        const cr::Report r = cr::build(in);
+        CHECK(r.error.empty() && !r.zip.empty() && fs::is_regular_file(r.zip));
+        CHECK(r.what == "SIGSEGV (bad memory access)");
+        CHECK(r.zip.parent_path() == cr::reports_folder(data));
+        CHECK(!cr::pending(data) && fs::exists(crashes / "unrelated.txt"));
+        std::ifstream zin(r.zip, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(zin)), {});
+        for (const char *name : {"report.txt", "game.log", "settings.json", "crash-mhfu-100.txt", "crash-mhfu-100.dmp"}) {
+            CHECK(bytes.find(name) != std::string::npos);
+        }
+        CHECK(bytes.find("what happened: SIGSEGV (bad memory access)") != std::string::npos);
+        CHECK(bytes.find("game: mhfu (ULES01213)") != std::string::npos);
+        CHECK(bytes.find("device lost") != std::string::npos);
+        CHECK(bytes.find("Rathalos99") == std::string::npos && bytes.find("ABCD1234") == std::string::npos);
+        if (home.size() > 1) CHECK(bytes.find(home + "/") == std::string::npos);
+        // Without a crash file, the exit code says what happened; only the ten newest reports stay.
+        for (int i = 0; i < 12; ++i) std::ofstream(cr::reports_folder(data) / ("MHForever-crash-2000010" + std::to_string(i / 10) + "-0000" + std::to_string(i % 10) + ".zip")) << "old";
+        in.private_words.clear();
+        const cr::Report second = cr::build(in);
+        CHECK(!second.zip.empty() && second.what == cr::describe_exit(139));
+        std::size_t kept = 0;
+        for (const auto &e : fs::directory_iterator(cr::reports_folder(data))) kept += e.path().extension() == ".zip" ? 1u : 0u;
+        CHECK(kept == 10 && fs::exists(second.zip));
+
+        // At start, crash files an earlier run left become a report, and the window hears of it.
+        std::ofstream(crashes / "crash-MHForever-200.txt") << "MHForever crash report\ncrash: SIGABRT (abort)\n";
+        std::mutex mutex;
+        std::vector<Json> events;
+        {
+            Service service(dir / "crash_base", data, [&](const Json &e) {
+                std::lock_guard lock(mutex);
+                events.push_back(e);
+            }, [] {});
+            Json no_updates;
+            no_updates["checkUpdates"] = false;
+            service.set_settings(no_updates);
+            service.start();
+            for (int i = 0; i < 100; ++i) {
+                {
+                    std::lock_guard lock(mutex);
+                    if (!events.empty()) break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            std::lock_guard lock(mutex);
+            CHECK(events.size() == 1 && events[0]["type"].as_string() == "crashed" && events[0]["earlier"].as_bool());
+            CHECK(!events.empty() && events[0]["what"].as_string() == "SIGABRT (abort)");
+            CHECK(!events.empty() && fs::is_regular_file(platform::from_utf8(events[0]["report"].as_string())));
+        }
+        // The games it starts are told where to write their crash files.
+        const char *folder = std::getenv("MHF_CRASH_DIR");
+        CHECK(folder != nullptr && fs::path(folder) == crashes);
     }
 
     if (failures == 0) std::printf("launcher tests passed\n");

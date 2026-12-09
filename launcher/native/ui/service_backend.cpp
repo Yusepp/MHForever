@@ -4,12 +4,23 @@
 
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_dialog.h>
+#include <SDL3/SDL_misc.h>
 
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <ctime>
 #include <memory>
 #include <string_view>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// windows.h first
+#include <shellapi.h>
+#endif
 
 namespace mhf::launcher::ui {
 
@@ -154,6 +165,29 @@ void ServiceBackend::scan_saves(const std::string &game, std::function<void(Json
 }
 
 void ServiceBackend::copy_text(const std::string &text) { SDL_SetClipboardText(text.c_str()); }
+
+void ServiceBackend::show_file(const std::string &file) {
+    const std::filesystem::path path = platform::from_utf8(file);
+#if defined(_WIN32)
+    // Explorer opens the folder with the file selected.
+    const std::wstring args = L"/select,\"" + path.wstring() + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+#else
+    // The folder, as a file:// URL (each byte that is not plain, percent-encoded).
+    std::string url = "file://";
+    for (const unsigned char c : platform::to_utf8(path.parent_path())) {
+        if (std::isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
+            url.push_back(static_cast<char>(c));
+        } else {
+            static constexpr char kHex[] = "0123456789ABCDEF";
+            url += '%';
+            url += kHex[c >> 4];
+            url += kHex[c & 15];
+        }
+    }
+    SDL_OpenURL(url.c_str());
+#endif
+}
 
 void ServiceBackend::export_identity(std::function<void(bool)> done) {
     save_file("mhforever-identity.json",

@@ -1,6 +1,7 @@
 #include "platform.hpp"
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -31,6 +32,15 @@ fs::path from_utf8(const std::string &s) {
 std::string to_utf8(const fs::path &p) {
     const std::u8string u = p.u8string();
     return std::string(reinterpret_cast<const char *>(u.data()), u.size());
+}
+
+void set_env(const char *name, const fs::path &value) {
+#if defined(_WIN32)
+    const std::wstring wide(name, name + std::strlen(name));
+    _wputenv_s(wide.c_str(), value.wstring().c_str()); // the C runtime's copy and the process's (CreateProcessW)
+#else
+    setenv(name, value.c_str(), 1);
+#endif
 }
 
 #if defined(_WIN32)

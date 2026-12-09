@@ -54,6 +54,7 @@ public:
         return true;
     }
     void copy_text(const std::string &text) override { calls.push_back("copy " + text); }
+    void show_file(const std::string &file) override { calls.push_back("show " + file); }
     void export_identity(std::function<void(bool)> done) override { done(true); }
     Json update_info() override { return nullptr; }
     // The replies that come later, answered by the test.
@@ -264,7 +265,35 @@ void test_play() {
     shell.event(event(R"({"type":"launchFailed","message":"No executable.\nAdd the copy again."})"));
     h.settle(shell, 0.5);
     h.shot("launch-failed");
-    MHF_CHECK(shell.launch_phase() == "failed" && h.shown("launch.close"));
+    MHF_CHECK(shell.launch_phase() == "failed" && h.shown("launch.close") && !h.shown("launch.report"));
+    shell.back();
+    MHF_CHECK(shell.launch_phase().empty());
+
+    // A crash: the overlay says what happened, stays until closed, and opens the report's folder.
+    backend.calls.clear();
+    h.click(shell, "home.play");
+    shell.event(event(R"({"type":"launch","phase":"running"})"));
+    h.settle(shell, 2);
+    shell.event(event(R"j({"type":"crashed","seconds":900,"what":"SIGSEGV (bad memory access)",
+        "report":"/data/crash-reports/MHForever-crash-20261209-101500.zip","earlier":false})j"));
+    h.settle(shell, 4);
+    h.shot("launch-crashed");
+    MHF_CHECK(shell.launch_phase() == "crashed" && h.shown("launch.report") && h.shown("launch.close"));
+    h.click(shell, "launch.report");
+    MHF_CHECK(backend.calls.back() == "show /data/crash-reports/MHForever-crash-20261209-101500.zip");
+    MHF_CHECK(shell.launch_phase() == "crashed");
+    h.click(shell, "launch.close");
+    MHF_CHECK(shell.launch_phase().empty());
+    // One that closed it right away has the report too.
+    shell.event(event(R"({"type":"launchFailed","message":"The game closed right away.","report":"/r.zip"})"));
+    h.settle(shell, 0.5);
+    MHF_CHECK(shell.launch_phase() == "failed" && h.shown("launch.report"));
+    shell.back();
+    // Found at start, from an earlier run.
+    shell.event(event(R"({"type":"crashed","what":"abort","report":"/r.zip","earlier":true})"));
+    h.settle(shell, 0.5);
+    h.shot("launch-crashed-earlier");
+    MHF_CHECK(shell.launch_phase() == "crashed");
     shell.back();
     MHF_CHECK(shell.launch_phase().empty());
 }
