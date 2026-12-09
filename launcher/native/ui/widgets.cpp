@@ -374,18 +374,48 @@ int segmented(Ui &ui, Layout &layout, int parent, std::string_view key, const st
     const int n = std::max<int>(1, static_cast<int>(options.size()));
     const int group = Ui::id_of(key);
     const float pill = ui.tween(group, kSlide, static_cast<float>(std::max(0, selected)), 0.5, kSpring);
+    // Equal segments when every label fits in them; otherwise each one as wide as its label (and the room left shared
+    // out equally), and the control on its own line under the row's label, as wide as the row.
+    const float width = wide ? 480 : 360;
+    const Font font = body(700, 14);
+    constexpr float kSegmentPad = 22;
+    std::vector<float> natural(static_cast<std::size_t>(n), 0.0f);
+    float sum = 0, widest = 0;
+    for (std::size_t i = 0; i < options.size() && i < natural.size(); ++i) {
+        natural[i] = ui.canvas().measure(options[i].label, font) + kSegmentPad;
+        sum += natural[i];
+        widest = std::max(widest, natural[i]);
+    }
+    const bool equal = widest * static_cast<float>(n) <= width - 10;
+    if (equal) std::fill(natural.begin(), natural.end(), 0.0f);
     Box b;
     b.axis = Axis::Row;
-    b.width = wide ? 480 : 360;
-    b.min_w = 0;
+    if (equal) {
+        b.width = width;
+        b.min_w = 0;
+    } else {
+        b.grow = 1;
+        b.basis = 100000; // flex-basis: 100%: a line of its own
+        b.min_w = sum + 10;
+    }
     b.padding = 5; // the 1 px border and 4 px of padding
     b.opacity = disabled ? 0.45f : 1.0f;
-    b.paint = [hide_pill, pill, n](Canvas &c, const Rect &r) {
+    b.paint = [hide_pill, pill, n, natural, sum = equal ? 0.0f : sum](Canvas &c, const Rect &r) {
         c.fill(r, 14, black(0.35f));
         c.stroke(r, 14, 1, kLine);
         if (hide_pill) return;
-        const float w = (r.w - 10) / static_cast<float>(n);
-        const Rect p{r.x + 5 + pill * w, r.y + 5, w, r.h - 10};
+        // Segment i: its natural width and an equal share of the rest (all equal when natural is all zero).
+        const float extra = (r.w - 10 - sum) / static_cast<float>(n);
+        const auto left = [&](int i) {
+            float x = 0;
+            for (int k = 0; k < i && k < n; ++k) x += natural[static_cast<std::size_t>(k)] + extra;
+            return x;
+        };
+        const int at = std::clamp(static_cast<int>(std::floor(pill)), 0, n - 1);
+        const float f = pill - static_cast<float>(at);
+        const float x0 = left(at), w0 = natural[static_cast<std::size_t>(at)] + extra;
+        const float w1 = at + 1 < n ? natural[static_cast<std::size_t>(at + 1)] + extra : w0;
+        const Rect p{r.x + 5 + x0 + f * w0, r.y + 5, w0 + f * (w1 - w0), r.h - 10};
         c.shadow(p, 10, {0, 8, 24, -8, kAccent});
         c.fill(p, 10, kAccent);
     };
@@ -406,12 +436,12 @@ int segmented(Ui &ui, Layout &layout, int parent, std::string_view key, const st
         o.justify = Justify::Center;
         o.height = 40;
         o.grow = 1;
-        o.basis = 0;
-        o.min_w = 0;
+        o.basis = natural[static_cast<std::size_t>(i)];
+        o.min_w = natural[static_cast<std::size_t>(i)];
         o.target = disabled ? -1 : id;
         focus_ring(o, s, 10);
         const int ob = layout.add(box, std::move(o));
-        text(ui, layout, ob, options[static_cast<std::size_t>(i)].label, body(700, 14), mix(kMute, kOnAccent, on));
+        text(ui, layout, ob, options[static_cast<std::size_t>(i)].label, font, mix(kMute, kOnAccent, on));
     }
     return box;
 }
