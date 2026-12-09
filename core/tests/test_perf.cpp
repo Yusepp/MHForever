@@ -115,6 +115,31 @@ int main() {
         MHF_CHECK(panel.draw(snap, style, pixels, big_w, big_h) && big_h >= plain_h * 2 - 1);
     }
 
+    // The widest bar there is (every reading, a battery, frame generation and the upscaler, three-digit values) fits a
+    // 1080p screen at 100%: the monitor shrinks a bar wider than its window, but not on a common screen.
+    {
+        using namespace mhf::overlay;
+        PerfPanel panel(MHF_FONT_DIR);
+        PerfSnapshot snap;
+        snap.frames = run(60, 1, 3).summary(end);
+        snap.upscaler = "FSR4";
+        auto &sys = snap.system;
+        sys.cpu_percent = sys.cpu_peak_percent = 100.0;
+        sys.cpu_ghz = sys.cpu_peak_ghz = 5.75;
+        sys.cpu_celsius = sys.gpu_celsius = 105.0;
+        sys.ram_used = sys.ram_total = 128ull << 30;
+        sys.gpu_percent = 100.0;
+        sys.vram_used = sys.vram_total = 32ull << 30;
+        sys.cpu_watts = sys.gpu_watts = 575.0;
+        sys.battery = mhf::perf::SystemReadings::Battery{.percent = 100.0, .plugged = true, .charging = true, .watts = 100.0, .minutes = 600.0};
+        std::vector<std::uint32_t> pixels;
+        PerfStyle style;
+        style.level = PerfLevel::full;
+        int w = 0, h = 0;
+        MHF_CHECK(panel.draw(snap, style, pixels, w, h));
+        MHF_CHECK(w <= 1920);
+    }
+
     // A laptop or handheld: the battery widens the summary and full bars, and power widens the full one.
     {
         using namespace mhf::overlay;

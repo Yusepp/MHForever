@@ -68,13 +68,18 @@ void PerfMonitor::run(std::stop_token stop) {
             // As Steam detects frame generation from the frames it sees: only what is at work right now.
             if (perf.upscaling.load(std::memory_order_relaxed)) s.upscaler = "FSR4";
             s.system = readings;
-            // Its size follows the window's height (1080 lines: 100%).
-            const auto window_h = static_cast<float>(live_.window_pixels.load(std::memory_order_relaxed) & 0xFFFFFFFFu);
-            const overlay::PerfStyle look{style.level,
-                                          static_cast<float>(style.size) / 100.0f * std::max(0.5f, window_h / 1080.0f),
-                                          static_cast<float>(style.saturation) / 100.0f,
-                                          static_cast<float>(style.opacity) / 100.0f};
+            // Its size follows the window's height (1080 lines: 100%), but never wider than the window.
+            const std::uint64_t window = live_.window_pixels.load(std::memory_order_relaxed);
+            const auto window_w = static_cast<float>(window >> 32u), window_h = static_cast<float>(window & 0xFFFFFFFFu);
+            overlay::PerfStyle look{style.level,
+                                    static_cast<float>(style.size) / 100.0f * std::max(0.5f, window_h / 1080.0f),
+                                    static_cast<float>(style.saturation) / 100.0f,
+                                    static_cast<float>(style.opacity) / 100.0f};
             drawn = panel.draw(s, look, pixels, width, height);
+            if (drawn && window_w > 0.0f && static_cast<float>(width) > window_w) {
+                look.scale *= window_w / static_cast<float>(width);
+                drawn = panel.draw(s, look, pixels, width, height);
+            }
         }
         {
             std::lock_guard lock(perf.panel.mutex);
