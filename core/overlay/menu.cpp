@@ -465,6 +465,60 @@ struct MenuRenderer::Impl : Painter {
         return p;
     }
 
+    static constexpr float kDetailLine = 6.2f;
+
+    // A chip row's shape: its detail beside the label when it fits, else wrapped under it; the chips under
+    // that, onto more lines when they do not fit in one. Chip rects are relative to the card's top left.
+    struct ChoiceShape {
+        bool inline_detail = true;
+        std::vector<std::string> lines; // the detail, when under the label
+        std::vector<MenuLayout::Rect> chips;
+        float height = 31.0f;
+    };
+
+    ChoiceShape choice_shape(const MenuItem &item, float w) const {
+        ChoiceShape s;
+        float top = 14.0f;
+        if (!item.detail.empty()) {
+            const float lw = measure(item.label, kLabel, true);
+            if (measure(item.detail, kDetail) > w - 26.0f - lw) {
+                s.inline_detail = false;
+                s.lines = wrap(item.detail, kDetail, w - 16.0f);
+                top += static_cast<float>(s.lines.size()) * kDetailLine + 1.5f;
+            }
+        }
+        float x = 8.0f, y = top;
+        for (const std::string &o : item.options) {
+            const float cw = std::max(16.0f, measure(o, 5.2f, true) + 9.0f);
+            if (x > 8.0f && x + cw > w - 8.0f) { // no room left on this line
+                x = 8.0f;
+                y += 15.5f;
+            }
+            s.chips.push_back({x, y, cw, 13.0f});
+            x += cw + 2.2f;
+        }
+        s.height = y + 17.0f;
+        return s;
+    }
+
+    // What a card's right side takes from its label and detail.
+    float control_width(const MenuItem &item, float w) const {
+        switch (item.kind) {
+        case MenuItem::Kind::Slider: return w * 0.58f - 2.0f;
+        case MenuItem::Kind::Toggle: return 24.5f;
+        case MenuItem::Kind::Binding: {
+            const std::string shown = item.value != 0 ? "Press a key or button..." : (item.text.empty() ? "Not set" : item.text);
+            return std::max(30.0f, measure(shown, 5.2f, true) + 10.0f) + 8.0f;
+        }
+        case MenuItem::Kind::Button: return 10.0f;
+        default: return 0.0f;
+        }
+    }
+
+    std::vector<std::string> detail_lines(const MenuItem &item, float w) const {
+        return wrap(item.detail, kDetail, w - 16.0f - control_width(item, w));
+    }
+
     float row_height(const MenuItem &item, float w) const {
         const bool detail = !item.detail.empty();
         switch (item.kind) {
@@ -472,11 +526,13 @@ struct MenuRenderer::Impl : Painter {
         case MenuItem::Kind::Info: return static_cast<float>(std::max<std::size_t>(1, wrap(item.label, 5.2f, w - 22.0f).size())) * 7.2f + 8.0f;
         case MenuItem::Kind::Choice:
             if (!item.option_details.empty()) return item.label.empty() ? 30.0f : 40.0f;
-            return 31.0f;
+            return choice_shape(item, w).height;
         case MenuItem::Kind::Banner: return 30.0f;
         case MenuItem::Kind::Person: return 24.0f;
         case MenuItem::Kind::Text: return 28.0f;
-        default: return detail ? 26.0f : 20.0f;
+        default:
+            if (!detail) return 20.0f;
+            return 26.0f + static_cast<float>(std::max<std::size_t>(1, detail_lines(item, w).size()) - 1) * kDetailLine;
         }
     }
 
@@ -559,12 +615,7 @@ struct MenuRenderer::Impl : Painter {
                         const float w = (c.w - (n - 1.0f) * 4.0f) / std::max(n, 1.0f);
                         for (std::size_t o = 0; o < item.options.size(); ++o) options.push_back({c.x + static_cast<float>(o) * (w + 4.0f), top, w, h - (top - y)});
                     } else {
-                        float x = c.x + 8.0f;
-                        for (const std::string &o : item.options) {
-                            const float w = std::max(16.0f, measure(o, 5.2f, true) + 9.0f);
-                            options.push_back({x, y + 14.0f, w, 13.0f});
-                            x += w + 2.2f;
-                        }
+                        for (const auto &r : choice_shape(item, c.w).chips) options.push_back({c.x + r.x, y + r.y, r.w, r.h});
                     }
                     break;
                 case MenuItem::Kind::Banner: actions = buttons(item.actions, c.x + c.w - 8.0f, y + 7.0f, 16.0f); break;
@@ -793,9 +844,22 @@ struct MenuRenderer::Impl : Painter {
         }
         const float lw = text(x + 8.0f, base, fit(item.label, kLabel, w - 16.0f - control), kLabel, label_color, alpha, true);
         if (item.kind == MenuItem::Kind::Choice && !item.detail.empty()) {
-            text(x + 8.0f + lw + 5.0f, base, fit(item.detail, kDetail, w - 26.0f - lw), kDetail, kDim, 0.95f);
+            const ChoiceShape shape = choice_shape(item, w);
+            if (shape.inline_detail) {
+                text(x + 8.0f + lw + 5.0f, base, fit(item.detail, kDetail, w - 26.0f - lw), kDetail, kDim, 0.95f);
+            } else {
+                float line_y = y + 17.5f;
+                for (const std::string &line : shape.lines) {
+                    text(x + 8.0f, line_y, line, kDetail, kDim, 0.95f);
+                    line_y += kDetailLine;
+                }
+            }
         } else if (detail) {
-            text(x + 8.0f, y + 19.0f, fit(item.detail, kDetail, w - 16.0f - control), kDetail, kDim, 0.95f);
+            float line_y = y + 19.0f;
+            for (const std::string &line : detail_lines(item, w)) {
+                text(x + 8.0f, line_y, fit(line, kDetail, w - 16.0f - control), kDetail, kDim, 0.95f);
+                line_y += kDetailLine;
+            }
         }
     }
 
