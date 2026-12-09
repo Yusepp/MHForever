@@ -8,6 +8,14 @@ target_include_directories(mhf_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(mhf_core PRIVATE MHF_VERSION_STRING="${PROJECT_VERSION}")
 mhf_target_warnings(mhf_core)
 
+# What a program writes when it crashes, for the launcher's crash reports (crash/crash_handler.hpp).
+add_library(mhf_crash STATIC crash/crash_handler.cpp)
+target_link_libraries(mhf_crash PUBLIC mhf_core)
+if(WIN32)
+    target_link_libraries(mhf_crash PRIVATE dbghelp)
+endif()
+mhf_target_warnings(mhf_crash)
+
 # Rooms shared by every console's multiplayer adapter (docs/08-multiplayer.md §1.1).
 add_library(mhf_net STATIC
     net/local_network.cpp
@@ -39,6 +47,12 @@ endif()
 mhf_target_warnings(mhf_link)
 
 if(MHF_BUILD_TESTS)
+    add_executable(test_crash tests/test_crash.cpp)
+    target_include_directories(test_crash PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_crash PRIVATE mhf_crash)
+    mhf_target_warnings(test_crash)
+    add_test(NAME core_crash COMMAND test_crash)
+
     add_executable(test_link tests/test_link.cpp)
     target_include_directories(test_link PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
     target_link_libraries(test_link PRIVATE mhf_link)

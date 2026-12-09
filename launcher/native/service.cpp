@@ -1,9 +1,12 @@
 #include "service.hpp"
 
 #include "cpu_sensor.hpp"
+#include "crash_report.hpp"
 #include "platform.hpp"
 #include "probe.hpp"
 #include "updater.hpp"
+
+#include "crash/crash_handler.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -56,7 +59,20 @@ struct Service::Shared {
 
     Shared(fs::path base_dir, const std::optional<fs::path> &data_dir, Events e, std::function<void()> q)
         : launcher(data_dir ? Launcher(std::move(base_dir), *data_dir) : Launcher(std::move(base_dir))),
-          events(std::move(e)), quit(std::move(q)) {}
+          events(std::move(e)), quit(std::move(q)) {
+        // The games this launcher starts write their crash files where its reports look for them.
+        platform::set_env(crash::kFolderVariable, crash_report::crash_folder(launcher.data_dir()));
+    }
+
+    // The event that tells the UI: {type: crashed, what, report, earlier}.
+    static Json crashed_event(const crash_report::Report &r, bool earlier) {
+        Json e;
+        e["type"] = "crashed";
+        e["what"] = r.what;
+        e["report"] = platform::to_utf8(r.zip);
+        e["earlier"] = earlier;
+        return e;
+    }
 
     void emit(const Json &event) {
         std::lock_guard lock(ui_mutex);
@@ -132,6 +148,13 @@ Service::~Service() {
 
 void Service::start() {
     update::remove_old(platform::executable_dir()); // what the last update replaced, now that it is not running
+    // Crash files an earlier run left (the launcher's own, or a game's while the launcher was closed): a report of them.
+    if (crash_report::pending(shared_->launcher.data_dir())) {
+        std::thread([s = shared_] {
+            const auto report = crash_report::build_for(s->launcher, "", fs::path(), s->launcher.base_dir() / "game.log", std::nullopt, -1);
+            if (!report.zip.empty()) s->emit(Shared::crashed_event(report, true));
+        }).detach();
+    }
     if (!shared_->launcher.state()["settings"]["checkUpdates"].as_bool()) return;
     // Any failure (offline, GitHub's rate limit) just means no update this time.
     std::thread([s = shared_] {
@@ -265,15 +288,31 @@ bool Service::play(const std::string &game) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
+        // A crash (its exit code, or the crash files it wrote) leaves a report.
+        std::optional<crash_report::Report> report;
+        if (code != 0 && (crash_report::is_crash_exit(code) || crash_report::pending(s->launcher.data_dir()))) {
+            report = crash_report::build_for(s->launcher, game, plan.program, plan.log, code, static_cast<std::int64_t>(seconds));
+            if (report->zip.empty()) report.reset();
+        }
         if (code != 0 && seconds < 10) {
-            return fail("The game closed right away (code " + std::to_string(code) + "). Its log is in " +
-                        platform::to_utf8(plan.log) + ".\n\n" + tail_of_log(plan.log, 4));
+            Json e;
+            e["type"] = "launchFailed";
+            e["message"] = "The game closed right away (" + crash_report::describe_exit(code) + "). Its log is in " +
+                           platform::to_utf8(plan.log) + ".\n\n" + tail_of_log(plan.log, 4);
+            if (report) e["report"] = platform::to_utf8(report->zip);
+            s->emit(e);
+            s->busy = false;
+            return;
         }
         s->launcher.import_game_controls();
         if (seconds >= 5) s->launcher.record_session(seconds);
         Json e;
-        e["type"] = "exited";
-        e["code"] = code;
+        if (report) {
+            e = Shared::crashed_event(*report, false);
+        } else {
+            e["type"] = "exited";
+            e["code"] = code;
+        }
         e["seconds"] = static_cast<std::int64_t>(seconds);
         s->emit(e);
         s->emit_state();

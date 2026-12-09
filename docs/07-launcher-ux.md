@@ -322,3 +322,22 @@ mode, where no second window can be shown.
   (settings, library, identity). `game.log` stays next to the launcher (§3b); the saves are in
   `<Documents>/MHForever/saves/<DISC_ID>` on Windows and `$XDG_DATA_HOME/MHForever/saves/<DISC_ID>` on Linux.
 - Target: `saves/`, `logs/` and `config.toml` there too, and an option to move the folder.
+- Crash reports (2026-12-09). The launcher, `MHForever-cli` and the Freedom Unite programs install
+  `core/crash/crash_handler.hpp` first thing in `main`. On a crash it writes `crash-<program>-<unix time>.txt` into
+  `<data>/crashes`, and the summary into the log as well. The file holds the signal or exception, the address, the
+  stack's return addresses as module+offset, and on Linux the executable mappings. On Windows a minidump (`.dmp`) is
+  written next to it, from a thread of its own. The program then ends with the crash's own exit code. The launcher sets
+  `MHF_CRASH_DIR` for the games it starts. Freedom (mhf1) programs predate the handler and are told nothing new, so a
+  crash there is known only by its exit code.
+  When a session ends with a crash exit code (POSIX 128+SIGSEGV/BUS/ILL/FPE/ABRT/SYS/TRAP; Windows an error-severity
+  exception code or 3) or leaves crash files, `launcher/native/crash_report.cpp` writes
+  `<data>/crash-reports/MHForever-crash-<UTC time>.zip` and removes the crash files it took; the ten newest reports
+  are kept. The zip is stored, not compressed, and holds:
+  - `report.txt`: version, system, game and disc, exit, session length, and what happened;
+  - `game.log`: its first 1 MiB and last 3 MiB when it is longer;
+  - `settings.json`: the settings without `adhocServer`, `adhocRoom` and `friendRelays`, with any path replaced;
+  - the crash files.
+  The home folder and the pseudonym are taken out of the texts. The window shows "The game crashed" with what
+  happened and **Show crash report**, which opens the folder (Explorer selects the file). The CLI prints the zip's
+  path. Crash files found when the launcher starts (its own crash, or a game's while it was closed) become a report
+  too ("MHForever crashed last time"). Nothing is uploaded.

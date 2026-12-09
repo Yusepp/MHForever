@@ -49,6 +49,9 @@ private:
 #endif
 };
 
+// Sets an environment variable for this process and the programs it starts from now on.
+void set_env(const char *name, const std::filesystem::path &value);
+
 std::filesystem::path from_utf8(const std::string &s);
 std::string to_utf8(const std::filesystem::path &p);
 

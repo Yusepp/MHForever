@@ -23,6 +23,7 @@
 // The executable supplies the initial data sections. The launcher's installer prepares it from the player's own disc image
 // (launcher/native/install/); developer builds can also point --exe at a file that matches region.toml's dev_executable.
 
+#include "crash/crash_handler.hpp"
 #include "gathering.hpp"
 #include "gathering_game_art.hpp"
 #include "texture_pack.hpp"
@@ -1841,6 +1842,8 @@ std::string window_title(const std::filesystem::path &disc_image) {
 } // namespace
 
 int main(int argc, char **argv) {
+    // A crash writes what went wrong where the launcher's report looks (MHF_CRASH_DIR), else next to the log.
+    mhf::crash::install(argc > 0 ? std::filesystem::path(argv[0]).stem().string() : "mhfu", "crashes");
     mhf::psp::RuntimeOptions options;
     std::string exe;
     std::filesystem::path dump_folder;

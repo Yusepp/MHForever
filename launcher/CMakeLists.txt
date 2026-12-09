@@ -93,6 +93,7 @@ add_subdirectory(${CMAKE_SOURCE_DIR}/third_party/ppsspp_prx ${CMAKE_BINARY_DIR}/
 
 set(_launcher_sources
     native/launcher.cpp native/settings.cpp
+    native/crash_report.cpp
     native/json.cpp
     native/hash.cpp
     native/platform.cpp
@@ -115,7 +116,7 @@ add_executable(mhf_launcher_cli
     ${_launcher_sources}
 )
 target_include_directories(mhf_launcher_cli PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(mhf_launcher_cli PRIVATE mhf_core mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS} mhf_launcher_friends)
+target_link_libraries(mhf_launcher_cli PRIVATE mhf_core mhf_crash mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS} mhf_launcher_friends)
 target_compile_definitions(mhf_launcher_cli PRIVATE MHF_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(mhf_launcher_cli PROPERTIES OUTPUT_NAME MHForever-cli)
 if(WIN32)
@@ -170,7 +171,7 @@ if(TARGET mhf_accesskit)
     target_compile_definitions(mhf_launcher PRIVATE MHF_ACCESSKIT)
 endif()
 target_include_directories(mhf_launcher PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(mhf_launcher PRIVATE mhf_launcher_shell mhf_core_host mhf_overlay mhf_stb_image)
+target_link_libraries(mhf_launcher PRIVATE mhf_launcher_shell mhf_crash mhf_core_host mhf_overlay mhf_stb_image)
 set_target_properties(mhf_launcher PROPERTIES OUTPUT_NAME MHForever)
 if(WIN32)
     set_target_properties(mhf_launcher PROPERTIES WIN32_EXECUTABLE ON)
@@ -269,7 +270,7 @@ if(MHF_BUILD_TESTS)
                                  native/platform.cpp native/updater.cpp native/cpu_sensor.cpp native/install/data_dir.cpp
                                  native/install/executable_preparation.cpp native/install/installer.cpp
                                  native/install/prx_decryptor.cpp native/fuc_config.cpp native/fdx_config.cpp
-                                 native/probe.cpp native/service.cpp)
+                                 native/probe.cpp native/service.cpp native/crash_report.cpp)
     target_include_directories(test_launcher PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(test_launcher PRIVATE mhf_core mhf_psp_tools mhf_prx mhf_texture_pack)
     if(WIN32)

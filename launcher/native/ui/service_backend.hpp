@@ -35,6 +35,7 @@ public:
     void pick_executable(std::function<void(Json)> done) override;
     bool play(const std::string &game_id) override { return service_.play(game_id); }
     void copy_text(const std::string &text) override;
+    void show_file(const std::string &file) override;
     void export_identity(std::function<void(bool)> done) override;
     [[nodiscard]] Json update_info() override { return service_.update_info(); }
     void check_update(std::function<void(Json)> done) override;

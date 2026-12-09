@@ -1,6 +1,7 @@
 #include "shell.hpp"
 
 #include "format.hpp"
+#include "platform.hpp"
 #include "rows.hpp"
 #include "theme.hpp"
 #include "widgets.hpp"
@@ -137,11 +138,22 @@ void Shell::event(const Json &e) {
             launch_.set(std::move(l));
             launch_closes_at_ = now_ + 2.6;
         }
+    } else if (type == "crashed") {
+        Launch l;
+        l.phase = "crashed";
+        l.started = launch_.live ? launch_.live->started : now_;
+        l.seconds = e["seconds"].as_number();
+        l.report = e["report"].as_string();
+        l.what = e["what"].as_string();
+        l.earlier = e["earlier"].as_bool();
+        launch_.set(std::move(l));
+        launch_closes_at_ = -1;
     } else if (type == "launchFailed") {
         Launch l;
         l.phase = "failed";
         l.started = launch_.live ? launch_.live->started : now_;
         l.message = e["message"].as_string();
+        l.report = e["report"].as_string();
         launch_.set(std::move(l));
     } else if (type == "update") {
         Json u;
@@ -210,7 +222,9 @@ void Shell::start_at(Screen screen, GameTab tab) {
 
 void Shell::back() {
     if (verify_.live && (verify_.live->phase == "done" || verify_.live->phase == "failed")) verify_.set(std::nullopt);
-    else if (launch_.live && (launch_.live->phase == "failed" || launch_.live->phase == "exited")) launch_.set(std::nullopt);
+    else if (launch_.live && (launch_.live->phase == "failed" || launch_.live->phase == "exited" ||
+                              launch_.live->phase == "crashed"))
+        launch_.set(std::nullopt);
     else if (profile_open_) profile_open_ = false;
     else if (friends_open_) friends_open_ = false;
     else if (joining_ && screen_ == Screen::Home) joining_ = false; // the room code field's Escape
@@ -244,9 +258,18 @@ void Shell::locate_executable() {
 void Shell::play() {
     const Json *game = selected_game();
     if (game == nullptr) return;
-    launch_.set(Launch{"checking", now_, 0, ""});
+    Launch checking;
+    checking.phase = "checking";
+    checking.started = now_;
+    launch_.set(checking);
     const std::string id = (*game)["id"].as_string();
-    if (!backend_.play(id)) launch_.set(Launch{"failed", now_, 0, "A game or a copy being added is already running."});
+    if (!backend_.play(id)) {
+        Launch busy;
+        busy.phase = "failed";
+        busy.started = now_;
+        busy.message = "A game or a copy being added is already running.";
+        launch_.set(std::move(busy));
+    }
 }
 
 void Shell::install_update() {
@@ -704,7 +727,34 @@ void Shell::launch_overlay(Ui &ui, Layout &l, int o, const Launch &v) {
             overlay_line(ui, l, lines, v.message.substr(from, end - from), 560);
             from = end + 1;
         }
-        if (live) ghost_button(ui, l, o, "launch.close", "Close", [this] { launch_.set(std::nullopt); }, {.nav_default = true});
+        if (live && !v.report.empty()) {
+            const int buttons = l.add(o, row_box(12));
+            play_button(ui, l, buttons, "launch.report", "Show crash report", [this, file = v.report] { backend_.show_file(file); },
+                        {.icon = Icon::Folder, .nav_default = true});
+            ghost_button(ui, l, buttons, "launch.close", "Close", [this] { launch_.set(std::nullopt); });
+        } else if (live) {
+            ghost_button(ui, l, o, "launch.close", "Close", [this] { launch_.set(std::nullopt); }, {.nav_default = true});
+        }
+    } else if (v.phase == "crashed") {
+        const int badge = badge_big(l, o, true);
+        icon(l, badge, Icon::Alert, 50, kOnAccent);
+        overlay_title(ui, l, o, v.earlier ? "MHForever crashed last time" : "The game crashed");
+        const int lines = l.add(o, column_box(0));
+        l[lines].align = Align::Center;
+        if (!v.what.empty()) overlay_line(ui, l, lines, "What happened: " + v.what + ".", 560);
+        if (!v.earlier && v.seconds > 0) overlay_line(ui, l, lines, "Session: " + hours(v.seconds), 560);
+        const std::string file = platform::to_utf8(platform::from_utf8(v.report).filename());
+        overlay_line(ui, l, lines,
+                     "A crash report was saved as " + file +
+                         ". It holds the game's log, your settings and where it crashed, without your folders, name or "
+                         "online room. Nothing was sent: share it with the developers to help fix the crash.",
+                     560);
+        if (live) {
+            const int buttons = l.add(o, row_box(12));
+            play_button(ui, l, buttons, "launch.report", "Show crash report", [this, file = v.report] { backend_.show_file(file); },
+                        {.icon = Icon::Folder, .nav_default = true});
+            ghost_button(ui, l, buttons, "launch.close", "Close", [this] { launch_.set(std::nullopt); });
+        }
     } else if (v.phase == "running" || v.phase == "exited") {
         const int id = Ui::id_of(v.phase == "running" ? "launch.badge.running" : "launch.badge.exited");
         const int badge = badge_big(l, o, false);
