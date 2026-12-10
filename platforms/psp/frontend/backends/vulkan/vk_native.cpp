@@ -481,9 +481,9 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                              seq, pass_us(Timing::Froxel), pass_us(Timing::Gather), pass_us(Timing::Exposure),
                              pass_us(Timing::Denoise), pass_us(Timing::Composite), pass_us(Timing::Weather),
                              pass_us(Timing::Fire), pass_us(Timing::WeatherParticles), pass_us(Timing::Aa));
-                std::fprintf(stderr, "[vk][native-gpu-gather] seq=%llu gtao_us=%.2f vol2d_us=%.2f "
+                std::fprintf(stderr, "[vk][native-gpu-gather] seq=%llu gtao_us=%.2f "
                                      "bloom_extract_us=%.2f ssgi_us=%.2f\n",
-                             seq, pass_us(Timing::Gtao), pass_us(Timing::Volumetric2d),
+                             seq, pass_us(Timing::Gtao),
                              pass_us(Timing::BloomExtract), pass_us(Timing::Ssgi));
             }
         }

@@ -1,5 +1,5 @@
 // One fog medium: the density, wind, lighting and colour formulas shared by froxel_inject.comp (3D fog),
-// ground_mist.comp (the Swamp ground layer), lighting_composite.comp and volumetric_fog.comp.
+// ground_mist.comp (the Swamp ground layer) and lighting_composite.comp (the analytic height fog).
 // Include after the bindless u_textures[] / u_samplers[] declarations.
 #ifndef FOG_MEDIUM_GLSL
 #define FOG_MEDIUM_GLSL

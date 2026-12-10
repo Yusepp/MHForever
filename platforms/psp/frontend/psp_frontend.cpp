@@ -1751,8 +1751,8 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
             add_toggle(kVkPbrMaterials, "PBR material packs", "Uses optional _n normal, _r roughness/metallic, and _e emissive pack maps.", (mask & LiveSettings::kVkEffectPbrMaterials) != 0u);
             add_toggle(kVkWaterReflections, "Water waves & reflections", "Area-aware animated water ripples, Beer-Lambert depth tint, and screen-space reflections.", (mask & LiveSettings::kVkEffectWaterReflections) != 0u);
             vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Atmosphere & world VFX"));
-            add_toggle(kVkVolumetricFog, "Volumetric fog & shafts", "Biome height fog, outdoor sun shafts, and cave doorway rays.", (mask & LiveSettings::kVkEffectVolumetricFog) != 0u);
-            add_toggle(kVkFroxelFog, "3D froxel volumetrics", "3D frustum fog grid with shadow-occluded shafts and firelight mist glow.", (mask & LiveSettings::kVkEffectFroxelFog) != 0u);
+            add_toggle(kVkVolumetricFog, "Volumetric fog", "Biome height fog, Swamp ground mist and distant haze.", (mask & LiveSettings::kVkEffectVolumetricFog) != 0u);
+            add_toggle(kVkFroxelFog, "High-quality fog (3D)", "3D fog volume with drifting fog banks, shadowed sun shafts and firelight glow. Off: lighter height fog.", (mask & LiveSettings::kVkEffectFroxelFog) != 0u);
             add_toggle(kVkWeather, "3D weather & rain ripples", "Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen.", (mask & LiveSettings::kVkEffectWeather) != 0u);
             add_toggle(kVkSoftParticles, "Soft 3D particles", "Depth-softened smoke, snow, fire, and monster breath.", (mask & LiveSettings::kVkEffectSoftParticles) != 0u);
             add_toggle(kVkCombatVfx, "3D combat hit VFX", "120 Hz blood arcs, crit slash flares, and elemental hit bursts.", (mask & LiveSettings::kVkEffectCombatVfx) != 0u);

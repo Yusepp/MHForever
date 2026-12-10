@@ -127,7 +127,7 @@ public:
                   void *inject_cpu, VkDeviceAddress inject_bda,
                   void *integ_cpu, VkDeviceAddress integ_bda,
                   void *fluid_cpu, VkDeviceAddress fluid_bda,
-                  float out_ground_info[4], float out_hf_info[4]);
+                  float out_ground_info[4], float out_hf_info[4], bool volume = true);
 
 private:
     VkSampler sampler3d_ = VK_NULL_HANDLE;

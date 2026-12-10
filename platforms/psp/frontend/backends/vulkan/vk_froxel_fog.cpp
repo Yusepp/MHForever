@@ -371,7 +371,7 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
                          void *inject_cpu, VkDeviceAddress inject_bda,
                          void *integ_cpu, VkDeviceAddress integ_bda,
                          void *fluid_cpu, VkDeviceAddress fluid_bda,
-                         float out_ground_info[4], float out_hf_info[4]) {
+                         float out_ground_info[4], float out_hf_info[4], bool volume) {
     if (!ready() || !view_mat || !inv_view || !inject_cpu || !integ_cpu || !fluid_cpu) return false;
     ensure_fallback(cmd);
 
@@ -645,7 +645,14 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         }
     }
 
-    // 2. 3D Froxel Volume (160x90x64) for upper-air valley atmosphere, sun shafts & point lights.
+    // 2. 3D Froxel Volume (160x90x80) for upper-air valley atmosphere, sun shafts & point lights. Low fog quality
+    //    skips it: only the ground mist's fluid runs, and the composite draws the air analytically. The volume
+    //    still has to be in a sampled layout, since the composite's set 2 binds it.
+    if (!volume) {
+        trans(integ_vol_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        history_valid_ = false;
+        return true;
+    }
     const int cur = ping_;
     const int prev = 1 - ping_;
     trans(scatter_vol_[prev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);

@@ -124,7 +124,7 @@ void main() {
     //     - Driven DIRECTLY by the 256x256 incompressible Navier-Stokes smoke density (fl.b) & vorticity (fl.a)!
     //     - Fur-shell heightfield slicing: denser piled-up vortex ridges billow higher into the upper shells,
     //       while parted walk-through trails open cleanly down to the ground and curl into Karman vortices!
-    if ((p.ext_slots.w & 32u) != 0u && p.env_time.w > 0.5 && p.ground_fog_info.w > 1.0 && p.mist_tint.w > 0.5) {
+    if ((p.ext_slots.w & 2048u) != 0u && p.env_time.w > 0.5 && p.ground_fog_info.w > 1.0 && p.mist_tint.w > 0.5) {
         vec2 ndc_g = uv * 2.0 - 1.0;
         vec3 ray_psp = normalize(vec3(ndc_g.x * p.proj_info.x, -ndc_g.y * p.proj_info.y, -1.0));
         vec3 cam_w = p.inv_view[3].xyz;

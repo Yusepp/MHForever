@@ -83,7 +83,7 @@ static_assert(std::size(kBiomePresets) == static_cast<std::size_t>(BiomeKind::Ar
 
 enum PassSlot : std::size_t {
     kPassGtao = 0,
-    kPassVol = 1,
+    // Slot 1 is spare (was the 2D volumetric fog).
     kPassBloom = 2,
     kPassSsgi = 3,
     kPassGtaoDenoise = 4,
@@ -136,7 +136,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     if (vkAllocateDescriptorSets(ctx.device, &dsai, sets.data()) != VK_SUCCESS) return false;
     gtao_set_ = sets[0];
     gtao_blur_set_ = sets[1];
-    vol_set_ = sets[2];
+    // sets[2] is spare (was the 2D volumetric fog).
     bloom_set_ = sets[3];
     bloom_blur_set_ = sets[4];
     ssgi_set_ = sets[5];
@@ -217,7 +217,6 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     gtao_denoise_pipe_ = make_pipe(shaders::kGtaoDenoiseCompSpv);
     temporal_resolve_pipe_ = make_pipe(shaders::kTemporalResolveCompSpv);
     temporal_ssgi_pipe_ = make_pipe(shaders::kTemporalResolveSsgiCompSpv);
-    vol_pipe_ = make_pipe(shaders::kVolumetricFogCompSpv);
     bloom_pipe_ = make_pipe(shaders::kBloomExtractCompSpv);
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
     ssgi_source_pipe_ = make_pipe(shaders::kSsgiSourceCompSpv);
@@ -489,7 +488,6 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     gtao_tex_.destroy_now(ctx, &desc);
     gtao_blur_tex_.destroy_now(ctx, &desc);
-    vol_tex_.destroy_now(ctx, &desc);
     bloom_tex_.destroy_now(ctx, &desc);
     bloom_blur_tex_.destroy_now(ctx, &desc);
     ssgi_tex_.destroy_now(ctx, &desc);
@@ -522,7 +520,6 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(gtao_denoise_pipe_);
     kill_pipe(temporal_resolve_pipe_);
     kill_pipe(temporal_ssgi_pipe_);
-    kill_pipe(vol_pipe_);
     kill_pipe(bloom_pipe_);
     kill_pipe(ssgi_pipe_);
     kill_pipe(ssgi_source_pipe_);
@@ -734,7 +731,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
     };
     const bool any_recreate =
         needs_recreate(gtao_tex_, hw, hh) || needs_recreate(gtao_blur_tex_, hw, hh) ||
-        needs_recreate(vol_tex_, qw, qh) || needs_recreate(bloom_tex_, qw, qh) ||
+        needs_recreate(bloom_tex_, qw, qh) ||
         needs_recreate(bloom_blur_tex_, qw, qh) || needs_recreate(ssgi_tex_, qw, qh) ||
         needs_recreate(ssgi_blur_tex_, qw, qh) || needs_recreate(ssgi_source_tex_, qw, qh) ||
         needs_recreate(mist_tex_, hw, hh) ||
@@ -743,7 +740,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
     ssgi_valid_ = false;
 
     // A resolution change rewrites the storage sets below in place, so no submitted frame may still use them.
-    const std::array existing{gtao_tex_.image, gtao_blur_tex_.image, vol_tex_.image, bloom_tex_.image,
+    const std::array existing{gtao_tex_.image, gtao_blur_tex_.image, bloom_tex_.image,
                               bloom_blur_tex_.image, ssgi_tex_.image, ssgi_blur_tex_.image, ssgi_source_tex_.image, mist_tex_.image,
                               exposure_tex_.image};
     if (std::ranges::any_of(existing, [](VkImage image) { return image != VK_NULL_HANDLE; }))
@@ -768,7 +765,6 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
 
     return make_target(gtao_tex_, "lighting gtao", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_set_) &&
            make_target(gtao_blur_tex_, "lighting gtao blur", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_blur_set_) &&
-           make_target(vol_tex_, "lighting volumetrics", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, vol_set_) &&
            make_target(bloom_tex_, "lighting bloom", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_set_) &&
            make_target(bloom_blur_tex_, "lighting bloom blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT,
                        bloom_blur_set_) &&
@@ -1660,7 +1656,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.tex_slots[0] = src_color_slot;
     base.tex_slots[1] = scene_depth_slot;
     base.tex_slots[2] = need_gtao_pass ? gtao_blur_tex_.bindless_slot : 0u;
-    base.tex_slots[3] = want_vol ? vol_tex_.bindless_slot : 0u;
+    base.tex_slots[3] = 0u;
     base.aux_slots[0] = want_bloom ? bloom_blur_tex_.bindless_slot : 0u;
     base.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
     base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.bindless_slot : 0u;
@@ -1765,12 +1761,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.mist_tint[2]  = active_mist.tint[2];
     base.mist_tint[3]  = active_mist.enabled ? 1.0f : 0.0f;
 
-    const bool use_3d_froxel = want_vol && want_froxel && froxel_.ready() && (fog_view != nullptr);
-    const bool run_2d_vol    = want_vol && !use_3d_froxel;
-    if (use_3d_froxel) {
-        base.ext_slots[3] |= 32u;
-        base.tex_slots[3] = 0u;
-    }
+    // Volumetric fog on: the fog sim runs (ground mist fluid) and the composite draws the base air. High quality
+    // (kVkEffectFroxelFog) adds the 3D froxel volume (banks, shafts, light glow) out to 60 m; Low draws the air
+    // as the analytic height fog over the whole view.
+    const bool run_fog_sim   = want_vol && froxel_.ready() && (fog_view != nullptr);
+    const bool use_3d_froxel = run_fog_sim && want_froxel;
+    if (run_fog_sim) base.ext_slots[3] |= 2048u;
+    if (use_3d_froxel) base.ext_slots[3] |= 32u;
 
     auto *slots = reinterpret_cast<LightingComputeParams *>(params_cpu_ptr);
     slots[kPassGtao]        = base; slots[kPassGtao].aux_slots[2]        = gtao_tex_.width;       slots[kPassGtao].aux_slots[3]        = gtao_tex_.height;
@@ -1779,7 +1776,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // frame and SSGI stays still, as before.
     const float temporal_seed = want_temporal ? static_cast<float>(native_frame_counter_++ & 63u) * 5.588238f : 0.0f;
     slots[kPassGtao].sun_screen[3] = want_temporal ? temporal_seed : static_cast<float>(in.frame_index & 63u) * 7.31f;
-    slots[kPassVol]         = base; slots[kPassVol].aux_slots[2]         = vol_tex_.width;        slots[kPassVol].aux_slots[3]         = vol_tex_.height;
     slots[kPassBloom]       = base; slots[kPassBloom].aux_slots[2]       = bloom_tex_.width;      slots[kPassBloom].aux_slots[3]       = bloom_tex_.height;
     slots[kPassSsgi]        = base; slots[kPassSsgi].aux_slots[2]        = ssgi_tex_.width;       slots[kPassSsgi].aux_slots[3]        = ssgi_tex_.height;
     slots[kPassSsgi].tex_slots[0] = ssgi_source_tex_.bindless_slot; // the taps read the quarter-res copy
@@ -1862,7 +1858,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     if (run_temporal_ao) queue_to_general(ao_hist_.out().image);
     if (run_temporal_ssgi) queue_to_general(ssgi_hist_.out().image);
-    if (run_2d_vol)     queue_to_general(vol_tex_.image);
     if (need_bloom_src) queue_to_general(bloom_tex_.image);
     if (want_bloom)     queue_to_general(bloom_blur_tex_.image);
     if (run_ssgi) {
@@ -1886,7 +1881,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // temporal reprojection + Frostbite analytical integration.
     const VkDescriptorSet bindless_set = desc.set();
     bool froxel_dispatched = false;
-    if (use_3d_froxel) {
+    if (run_fog_sim) {
         auto srgb_to_lin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
         const float fog_lin[4] = {
             srgb_to_lin(base.fog_color[0]), srgb_to_lin(base.fog_color[1]), srgb_to_lin(base.fog_color[2]),
@@ -1936,7 +1931,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
-                ground_info, hf_info);
+                ground_info, hf_info, use_3d_froxel);
             timing.mark(cmd, LightingGpuTiming::Froxel, true);
             if (froxel_dispatched) {
                 froxel_has_valid_ = true;
@@ -1973,7 +1968,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         run_pass(pipe, set, w, h, idx);
         timing.mark(cmd, pass, true);
     };
-    const bool run_gather = need_gtao_pass || run_2d_vol || need_bloom_src || run_ssgi;
+    const bool run_gather = need_gtao_pass || need_bloom_src || run_ssgi;
     if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, false);
     if (run_ssgi) {
         // The bounce reads its quarter-res source; the other gather passes wait for it too (it is short).
@@ -1983,8 +1978,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     if (need_gtao_pass)
         run_timed_gather(LightingGpuTiming::Gtao, gtao_pipe_, gtao_set_, gtao_tex_.width, gtao_tex_.height, kPassGtao);
-    if (run_2d_vol)
-        run_timed_gather(LightingGpuTiming::Volumetric2d, vol_pipe_, vol_set_, vol_tex_.width, vol_tex_.height, kPassVol);
     if (need_bloom_src)
         run_timed_gather(LightingGpuTiming::BloomExtract, bloom_pipe_, bloom_set_, bloom_tex_.width, bloom_tex_.height, kPassBloom);
     if (run_ssgi)
@@ -2030,7 +2023,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
     // Barrier batch: transition produced targets -> SHADER_READ_ONLY.
     if (need_gtao_pass) queue_to_read(gtao_blur_tex_.image);
-    if (run_2d_vol)     queue_to_read(vol_tex_.image);
     if (want_bloom)     queue_to_read(bloom_blur_tex_.image);
     if (run_ssgi) {
         queue_to_read(ssgi_blur_tex_.image);
@@ -2209,7 +2201,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassComposite].ext_slots[1] = weather_pack;
     // Ground mist runs at half res in its own pass when the composite would draw it (the shader's own test).
     const LightingComputeParams &cp = slots[kPassComposite];
-    const bool run_mist = (cp.ext_slots[3] & 32u) != 0u && cp.env_time[3] > 0.5f && cp.ground_fog_info[3] > 1.0f &&
+    const bool run_mist = (cp.ext_slots[3] & 2048u) != 0u && cp.env_time[3] > 0.5f && cp.ground_fog_info[3] > 1.0f &&
                           cp.mist_tint[3] > 0.5f;
     slots[kPassComposite].mist_motion[1] = run_mist ? static_cast<float>(mist_tex_.bindless_slot) : 0.0f;
 
