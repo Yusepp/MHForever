@@ -59,6 +59,15 @@ bool GpuInterpolator::init(const Context &ctx) {
             return false;
         }
     }
+    if (!plane_history_.create(ctx, "water plane history", 16u,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                               device_memory()) ||
+        plane_history_.address == 0) {
+        shutdown(ctx);
+        return false;
+    }
+    plane_history_clear_ = true;
     return true;
 }
 
@@ -67,6 +76,7 @@ void GpuInterpolator::shutdown(const Context &ctx) {
         out_buf_[i].destroy_now(ctx);
         motion_buf_[i].destroy_now(ctx);
     }
+    plane_history_.destroy_now(ctx);
     if (pipe_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx.device, pipe_, nullptr);
         pipe_ = VK_NULL_HANDLE;
@@ -129,10 +139,14 @@ bool GpuInterpolator::dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDevi
                                            std::uint32_t range_count, VkDeviceAddress mirror_bda, float target_w,
                                            float target_h) {
     if (plane_pipe_ == VK_NULL_HANDLE || range_count == 0) return false;
-    // place_v2's output, and the host-written ranges and mirror params, to this pass.
+    if (plane_history_clear_) {
+        vkCmdFillBuffer(cmd, plane_history_.buffer, 0, 16u, 0u);
+        plane_history_clear_ = false;
+    }
+    // place_v2's output, the host-written ranges and mirror params, and the last dispatch's history, to this pass.
     VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    before.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    before.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    before.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    before.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
     before.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     before.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -141,7 +155,8 @@ bool GpuInterpolator::dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDevi
     vkCmdPipelineBarrier2(cmd, &dep);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plane_pipe_);
-    WaterPlanePush push{out_buf_[slot & 1].address, ranges_bda, mirror_bda, range_count, target_w, target_h, 0u};
+    WaterPlanePush push{out_buf_[slot & 1].address, ranges_bda, mirror_bda, range_count, target_w, target_h, 0u,
+                        plane_history_.address};
     vkCmdPushConstants(cmd, plane_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, 1u, 1u, 1u);
 

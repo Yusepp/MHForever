@@ -58,8 +58,9 @@ struct WaterPlanePush {
     float target_w{480.0f};
     float target_h{272.0f};
     std::uint32_t pad{0};
+    VkDeviceAddress history{0}; // vec4: last height, valid, rival streak, unused (water_plane.comp)
 };
-static_assert(sizeof(WaterPlanePush) == 40);
+static_assert(sizeof(WaterPlanePush) == 48);
 
 class GpuInterpolator {
 public:
@@ -96,6 +97,8 @@ private:
     // One per frame in flight, so consecutive native frames never overwrite a stream the GPU still reads.
     Buffer out_buf_[kOutSlots];
     Buffer motion_buf_[kOutSlots];
+    Buffer plane_history_; // the mirror plane of the last dispatch, so one frame's stray peak cannot move it
+    bool plane_history_clear_ = true;
     std::uint32_t max_in_vertices_ = 262144u; // 256K input verts -> 512K output verts (~18.8 MB device-local per slot)
 };
 

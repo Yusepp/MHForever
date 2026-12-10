@@ -34,6 +34,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) buffer MirrorBuf {
     vec4 plane;
 };
 
+// The last dispatch's plane: x = height, y = 1 when valid, z = frames another layer has outweighed it.
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer HistoryBuf {
+    vec4 last;
+};
+
 layout(push_constant) uniform WaterPlanePush {
     PlacedBuf placed;
     RangeBuf ranges;
@@ -41,7 +46,15 @@ layout(push_constant) uniform WaterPlanePush {
     uint range_count;
     float target_w;
     float target_h;
+    uint pad;
+    HistoryBuf history;
 } pc;
+
+// Frames another water layer must outweigh the current one before the mirror moves to it.
+const float kSwitchFrames = 4.0;
+// Half the window around the last height that counts as the same layer: the camp sea's layers lie 40-65 apart, and
+// the camera moves a few units a frame.
+const float kLayerCm = 24.0;
 
 const uint kBins = 256u;
 const float kBinCm = 32.0;
@@ -51,6 +64,7 @@ shared uint s_hist[kBins];
 shared float s_w[256];
 shared float s_wh[256];
 shared uint s_peak;
+shared float s_lo, s_hi; // the height window whose mean is the plane
 
 vec3 eye_of(GpuVertexOut v, vec2 proj_xy) {
     float w = 1.0 / v.inv_w;
@@ -98,6 +112,38 @@ void main() {
             }
         }
         s_peak = best_w >= 64u ? best : 0xFFFFFFFFu;
+        // Hysteresis: where the sea has several layers (Jungle camp), the peak flips to another one for single
+        // frames, and the mirror's reflection jumps with it. Keep the layer of the last frame while it still has
+        // weight near its height (the camera moves well under a bin a frame), unless another one has won for
+        // kSwitchFrames frames in a row.
+        vec4 hist = pc.history.last;
+        // Default window: a bin either side of the peak.
+        s_lo = kLowCm + (float(best) - 1.0) * kBinCm;
+        s_hi = s_lo + 3.0 * kBinCm;
+        bool keep = false;
+        if (s_peak != 0xFFFFFFFFu && hist.y > 0.5) {
+            int lo_bin = int(floor((hist.x - kLayerCm - kLowCm) / kBinCm));
+            int hi_bin = int(floor((hist.x + kLayerCm - kLowCm) / kBinCm));
+            uint near_w = 0u;
+            for (int i = max(lo_bin, 0); i <= min(hi_bin, int(kBins) - 1); ++i) near_w = max(near_w, s_hist[i]);
+            float best_h = kLowCm + (float(best) + 0.5) * kBinCm;
+            if (near_w >= 64u && abs(best_h - hist.x) > kLayerCm + 0.5 * kBinCm) {
+                hist.z += 1.0;
+                keep = hist.z < kSwitchFrames;
+                if (!keep) hist.z = 0.0;
+            } else {
+                hist.z = 0.0;
+                keep = near_w >= 64u && abs(best_h - hist.x) <= kLayerCm + 0.5 * kBinCm;
+            }
+        } else {
+            hist.z = 0.0;
+        }
+        if (keep) {
+            // Same layer as last frame: average only it, not a neighbouring layer a bin away.
+            s_lo = hist.x - kLayerCm;
+            s_hi = hist.x + kLayerCm;
+        }
+        pc.history.last.z = hist.z;
     }
     barrier();
     if (s_peak == 0xFFFFFFFFu) {
@@ -106,7 +152,7 @@ void main() {
     }
 
     // The mean height within a bin of the peak.
-    float lo = kLowCm + (float(s_peak) - 1.0) * kBinCm, hi = lo + 3.0 * kBinCm;
+    float lo = s_lo, hi = s_hi;
     float sw = 0.0, swh = 0.0;
     for (uint r = 0u; r < pc.range_count; ++r) {
         uvec2 range = pc.ranges.items[r];
@@ -131,5 +177,6 @@ void main() {
     if (t == 0u) {
         pc.mirror.plane.w = s_w[0] > 0.0 ? s_wh[0] / s_w[0] : kLowCm + (float(s_peak) + 0.5) * kBinCm;
         pc.mirror.depth.z = 1.0;
+        pc.history.last.xy = vec2(pc.mirror.plane.w, 1.0);
     }
 }
