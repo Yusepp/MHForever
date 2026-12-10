@@ -21,7 +21,7 @@ public:
     // Sampler index encoding: bit 0 = linear, bit 1 = mipmap, bit 2 = clamp_s, bit 3 = clamp_t, bits 4..5 = aniso tier (0=1x, 1=4x, 2=8x, 3=16x)
     static constexpr std::uint32_t kSamplerCount = 65u;
     // After the 64 encoded samplers: depth comparison (LESS_OR_EQUAL, bilinear where the depth format allows it,
-    // white border) for hardware PCF on the sun shadow map. lighting_composite.comp uses this index.
+    // white border) for hardware PCF on the sun shadow map. sun_shadow_common.glsl mirrors this index.
     static constexpr std::uint32_t kShadowCompareSampler = 64u;
 
     bool init(const Context &ctx);

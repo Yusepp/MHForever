@@ -53,8 +53,7 @@ layout(push_constant) uniform FroxelPush {
     FroxelParamsBuf buf;
 } pc;
 
-// vk_descriptors.hpp BindlessDescriptors::kShadowCompareSampler.
-const uint kShadowCompareSampler = 64u;
+#include "sun_shadow_common.glsl"
 const float kFroxelW = 160.0;
 const float kFroxelH = 90.0;
 const float kFroxelD = 64.0;
@@ -185,7 +184,7 @@ void main() {
         if (p.rt_and_flags.x != 0u) {
             sun_vis = texture(sampler2D(u_textures[p.rt_and_flags.x], u_samplers[p.slots.y]), uv_jit).a;
         } else if (p.slots.z != 0u) {
-            // Near map inside 0.9 of its half-size, else the far cascade (vk_shadows.hpp kFarXy / kFarZ), so the
+            // Near map inside 0.9 of its half-size, else the far cascade, so the
             // shafts follow distant cliffs and trees too. One hardware-bilinear compare tap each.
             vec4 sc = p.shadow_from_view * vec4(P_psp, 1.0);
             uint far_slot = p.slots.w >> 8u;
@@ -193,7 +192,7 @@ void main() {
                 sun_vis = texture(sampler2DShadow(u_textures[p.slots.z], u_samplers[kShadowCompareSampler]),
                                   vec3(sc.xy * 0.5 + 0.5, sc.z - 0.002));
             } else if (far_slot != 0u) {
-                vec3 c1 = vec3(sc.xy * 0.25, (sc.z - 0.5) * 0.4 + 0.5);
+                vec3 c1 = far_cascade_clip(sc.xyz);
                 if (max(abs(c1.x), abs(c1.y)) < 0.99 && c1.z > 0.0 && c1.z < 1.0)
                     sun_vis = texture(sampler2DShadow(u_textures[far_slot], u_samplers[kShadowCompareSampler]),
                                       vec3(c1.xy * 0.5 + 0.5, c1.z - 0.002));
