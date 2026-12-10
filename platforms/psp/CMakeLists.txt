@@ -155,4 +155,10 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_region_data PRIVATE mhf_psp_recomp)
     mhf_target_warnings(test_region_data)
     add_test(NAME psp_region_data COMMAND test_region_data)
+
+    add_executable(test_weather_wind tests/test_weather_wind.cpp)
+    target_include_directories(test_weather_wind PRIVATE ${PROJECT_SOURCE_DIR}/tests/support
+                                                         ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends/vulkan)
+    mhf_target_warnings(test_weather_wind)
+    add_test(NAME psp_weather_wind COMMAND test_weather_wind)
 endif()
