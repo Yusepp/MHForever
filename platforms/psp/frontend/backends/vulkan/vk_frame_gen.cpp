@@ -262,10 +262,10 @@ bool VkBackend::fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t
         }
         mvp.slots[3] = 1u;
         auto &obj_motion = scratch().obj_motion;
-        if (fsr_obj_motion_slot_ != 0u && obj_motion.bindless_slot == fsr_obj_motion_slot_) {
+        if (obj_motion_slot_ != 0u && obj_motion.bindless_slot == obj_motion_slot_) {
             transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            mvp.obj_slots[0] = fsr_obj_motion_slot_;
+            mvp.obj_slots[0] = obj_motion_slot_;
         }
     }
     std::memcpy(slice.ptr, &mvp, sizeof(mvp));

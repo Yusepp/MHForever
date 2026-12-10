@@ -35,14 +35,16 @@ void main() {
     ivec2 full_max = ivec2(p.vz_and_size.zw) - ivec2(1);
 
     vec4 raw = texelFetch(u_textures[p.ext_slots.y], gid, 0);
-    float d = texelFetch(u_textures[p.tex_slots.y], clamp(gid * 2, ivec2(0), full_max), 0).r;
+    ivec2 full_px = clamp(gid * 2, ivec2(0), full_max);
+    float d = texelFetch(u_textures[p.tex_slots.y], full_px, 0).r;
     if (d >= 0.99992 || d <= 0.00001) { // sky or nothing drawn: no history
         imageStore(u_hist_out, gid, vec4(raw.r, raw.a, 1.0, 0.0));
         return;
     }
     float z = linear_eye_z(p, d);
 
-    vec4 hist = sample_history(p, gid, gsize, z);
+    float reactive; // AO and contact come from depth alone: blended draws do not change them
+    vec4 hist = sample_history(p, gid, gsize, z, full_px, reactive);
     vec2 hist_ac = hist.xy;
     float hist_len = hist.w;
 

@@ -393,6 +393,12 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                 for (int col = 0; col < 4; ++col) r.rows[row][col] = m[static_cast<std::size_t>(col * 4 + row)];
             if (std::fabs(native_prev_proj_[0]) > 1e-5f) r.prev_p00 = native_prev_proj_[0];
             if (std::fabs(native_prev_proj_[5]) > 1e-5f) r.prev_p11 = native_prev_proj_[5];
+            auto &obj_motion = images.obj_motion;
+            if (obj_motion_slot_ != 0u && obj_motion.bindless_slot == obj_motion_slot_) {
+                transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                r.obj_motion_slot = obj_motion_slot_;
+            }
         }
         active_lighting().set_temporal_reprojection(reproj);
         if (active_lighting().dispatch(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.view, rt.color.bindless_slot,
@@ -482,10 +488,10 @@ bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, s
             mvp.row2[0] = prev_from_curr[2]; mvp.row2[1] = prev_from_curr[6]; mvp.row2[2] = prev_from_curr[10]; mvp.row2[3] = prev_from_curr[14];
             valid_mv = true;
             auto &obj_motion = scratch().obj_motion;
-            if (fsr_obj_motion_slot_ != 0u && obj_motion.bindless_slot == fsr_obj_motion_slot_) {
+            if (obj_motion_slot_ != 0u && obj_motion.bindless_slot == obj_motion_slot_) {
                 transition_resource(obj_motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                mvp.obj_slots[0] = fsr_obj_motion_slot_;
+                mvp.obj_slots[0] = obj_motion_slot_;
             }
         }
     }
@@ -708,10 +714,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     }
     interp_rt_.address = blend_older_.shown_addr;
 
-    // Object motion (frame generation, FSR): how much further back toward the previous scene the last native
+    // Object motion (frame generation, FSR, the temporal filter): how much further back toward the previous scene the last native
     // frame drew the paired objects. Frames of one scene differ by their phases; the next scene adds one whole step.
     // A frame drawn unpaired showed its scene's newest endpoint, phase 1.
-    const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();
+    const bool want_obj_motion = (use_fsr || frame_gen_active() || want_vk_effect(LiveSettings::kVkEffectTemporalFilter)) &&
+                                 native_prev_from_curr_.has_value();
     float obj_motion_dphase = 0.0f;
     if (want_obj_motion && native_paired) {
         const std::uint64_t scenes = blend_older_.scene - native_motion_scene_;
@@ -1027,7 +1034,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
     const bool obj_motion = want_obj_motion && pass_hdr && ensure_obj_motion_target(pw, ph);
-    fsr_obj_motion_slot_ = obj_motion ? images.obj_motion.bindless_slot : 0u;
+    obj_motion_slot_ = obj_motion ? images.obj_motion.bindless_slot : 0u;
     std::array<VkRenderingAttachmentInfo, 3> color_atts{};
     color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;

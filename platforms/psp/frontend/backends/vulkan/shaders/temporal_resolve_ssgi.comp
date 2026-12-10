@@ -37,13 +37,15 @@ void main() {
 
     vec3 raw = texelFetch(u_textures[p.ext_slots.y], gid, 0).rgb;
     // The depth ssgi_bounce.comp used for this texel (the centre of its 4x4 block).
-    float d = texelFetch(u_textures[p.tex_slots.y], clamp(gid * 4 + ivec2(2), ivec2(0), full_max), 0).r;
+    ivec2 full_px = clamp(gid * 4 + ivec2(2), ivec2(0), full_max);
+    float d = texelFetch(u_textures[p.tex_slots.y], full_px, 0).r;
     if (d >= 0.99992 || d <= 0.00001) {
         imageStore(u_hist_out, gid, vec4(raw, 1.0));
         return;
     }
     float z = linear_eye_z(p, d);
-    vec4 hist = sample_history(p, gid, gsize, z);
+    float reactive;
+    vec4 hist = sample_history(p, gid, gsize, z, full_px, reactive);
 
     // Variance clipping (gamma 1) against this frame's 3x3 bounce.
     vec3 m1 = vec3(0.0), m2 = vec3(0.0);
@@ -58,7 +60,8 @@ void main() {
     vec3 sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0)));
     vec3 hist_rgb = clamp(hist.rgb, m1 - sigma, m1 + sigma);
 
-    float len = min(hist.w + 1.0, kMaxLen);
+    // Blended draws (fire, particles) light their surroundings anew each frame: their history restarts.
+    float len = mix(min(hist.w + 1.0, kMaxLen), 1.0, clamp(reactive, 0.0, 1.0));
     vec3 rgb = mix(hist_rgb, raw, 1.0 / len);
     imageStore(u_hist_out, gid, vec4(rgb, pack_depth_len(z, len)));
 }

@@ -56,6 +56,7 @@ static_assert(sizeof(ViewPointLight) == 32);
 struct TemporalReprojection {
     float rows[3][4]{};
     float prev_p00 = 1.35f, prev_p11 = 2.40f;
+    std::uint32_t obj_motion_slot = 0; // render-res eye-space object motion to the previous frame (0 = camera only)
 };
 
 // A ping-pong pair of history images for one temporal resolve, each with its storage set (sets are the

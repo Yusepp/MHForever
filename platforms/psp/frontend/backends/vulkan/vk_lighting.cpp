@@ -1762,6 +1762,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
         t.shadow_info[0] = h.in().bindless_slot;
         t.shadow_info[1] = usable ? 1u : 0u;
+        t.shadow_info[2] = usable ? temporal_reproj_->obj_motion_slot : 0u;
     };
     if (run_temporal_ao) {
         fill_resolve(kPassTemporalAo, ao_hist_, ao_hist_usable, gtao_tex_);

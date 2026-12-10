@@ -27,7 +27,7 @@ struct LightingParams {
     vec4 row1;
     vec4 row2;
     vec4 prev_proj;     // x = previous proj00, y = previous proj11
-    uvec4 history;      // x = previous history slot, y = 1 when the history is usable
+    uvec4 history;      // x = previous history slot, y = 1 when the history is usable, z = object motion slot
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -51,13 +51,22 @@ float linear_eye_z(LightingParams p, float d) {
 bool history_texel(uint slot, ivec2 tp, out vec4 v, out float z);
 
 // The history at this pixel's surface in the previous frame: (value, length), or length 0 when there is none.
-// Reprojected as motion_vectors.comp does (PSP eye space, +Y up); bilinear over the four texels, keeping only
-// those at the reprojected depth (disocclusion).
-vec4 sample_history(LightingParams p, ivec2 gid, ivec2 gsize, float z) {
+// Reprojected as motion_vectors.comp does (PSP eye space, +Y up), with the object's own motion at render pixel
+// `full_px`; bilinear over the four texels, keeping only those at the reprojected depth (disocclusion).
+// `reactive` is the blended-draw mask there (particles, fire: 0..1).
+vec4 sample_history(LightingParams p, ivec2 gid, ivec2 gsize, float z, ivec2 full_px, out float reactive) {
+    reactive = 0.0;
     if (p.history.y == 0u) return vec4(0.0);
+    vec4 obj = vec4(0.0);
+    if (p.history.z != 0u) {
+        ivec2 omax = textureSize(u_textures[p.history.z], 0) - ivec2(1);
+        obj = texelFetch(u_textures[p.history.z], clamp(full_px, ivec2(0), omax), 0);
+        reactive = obj.w;
+    }
     vec2 uv = (vec2(gid) + 0.5) / vec2(gsize);
     vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     vec4 view = vec4(ndc.x * p.proj_info.x * z, ndc.y * p.proj_info.y * z, -z, 1.0);
+    view.xyz += obj.xyz;
     vec3 prev = vec3(dot(p.row0, view), dot(p.row1, view), dot(p.row2, view));
     float prev_z = max(-prev.z, 1e-4);
     vec2 prev_ndc = vec2(prev.x * p.prev_proj.x, prev.y * p.prev_proj.y) / prev_z;
