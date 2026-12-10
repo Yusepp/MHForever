@@ -76,9 +76,9 @@ void main() {
     float z0 = linear_eye_z(p, d0);
     vec2 uv0 = (vec2(ip) + 0.5) / p.vz_and_size.zw;
 
-    // Static spatial 8-tap golden-spiral bounce gather (NO frame-index rotation -> zero fire/torch flicker!).
-    // Paired with quarter-res glow_blur.comp for silky-smooth indirect firelight & lava bounce.
-    float noise = ign(vec2(gid));
+    // 8-tap golden-spiral bounce gather. Its rotation is static (no flicker on fire and torches) unless the
+    // temporal filter accumulates it: then sun_screen.w moves it every native frame (vk_lighting.cpp), else 0.
+    float noise = ign(vec2(gid) + p.sun_screen.w);
     float base_ang = noise * 6.2831853;
     float max_rad = clamp(0.072 * (20.0 / max(z0 * 0.08, 1.0)), 0.020, 0.090);
 

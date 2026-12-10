@@ -15,50 +15,15 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D u_hist_out;
 
-// LightingComputeParams up to shadow_info. In this pass's slot, shadow_from_view carries the reprojection
-// and shadow_info the history inputs (vk_lighting.cpp, kPassTemporalAo).
-struct LightingParams {
-    vec4 proj_info;     // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
-    vec4 vz_and_size;   // x = vz_scale, y = vz_center, z = full_w, w = full_h
-    vec4 sun_dir_view;
-    vec4 sun_screen;
-    vec4 shadow_tint;
-    vec4 fog_color;
-    vec4 scatter_color;
-    vec4 bloom_rim;
-    vec4 world_up_view;
-    vec4 ground_bounce;
-    vec4 spec_contact;
-    uvec4 tex_slots;    // y = depth_slot
-    uvec4 aux_slots;    // zw = half-res size
-    uvec4 ext_slots;    // y = raw GTAO slot
-    uvec4 phase1_slots;
-    uvec2 lights_bda;
-    uint light_count;
-    uint lights_pad;
-    vec4 row0;          // prev_from_curr 3x4 rows (eye space of this frame -> the previous native frame)
-    vec4 row1;
-    vec4 row2;
-    vec4 prev_proj;     // x = previous proj00, y = previous proj11
-    uvec4 history;      // x = previous history slot, y = 1 when the history is usable
-};
+#include "temporal_common.glsl"
 
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
-    LightingParams p;
-};
+const float kMaxLen = 12.0; // the blend weight never drops under 1/12
 
-layout(push_constant) uniform LightingPush {
-    LightingParamsBuf buf;
-} pc;
-
-const float kMaxLen = 12.0;      // the blend weight never drops under 1/12
-const float kDepthReject = 0.06; // relative eye-depth difference that counts as another surface
-
-float linear_eye_z(LightingParams p, float d) {
-    float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
-    float denom = zn + p.proj_info.z;
-    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
-    return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
+bool history_texel(uint slot, ivec2 tp, out vec4 v, out float z) {
+    vec4 h = texelFetch(u_textures[slot], tp, 0);
+    v = vec4(h.r, h.g, 0.0, h.b);
+    z = h.a;
+    return h.a > 0.0;
 }
 
 void main() {
@@ -77,38 +42,9 @@ void main() {
     }
     float z = linear_eye_z(p, d);
 
-    vec2 hist_ac = vec2(0.0);
-    float hist_len = 0.0;
-    if (p.history.y != 0u) {
-        // Into the previous frame, as motion_vectors.comp does (PSP eye space, +Y up).
-        vec2 uv = (vec2(gid) + 0.5) / vec2(gsize);
-        vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        vec4 view = vec4(ndc.x * p.proj_info.x * z, ndc.y * p.proj_info.y * z, -z, 1.0);
-        vec3 prev = vec3(dot(p.row0, view), dot(p.row1, view), dot(p.row2, view));
-        float prev_z = max(-prev.z, 1e-4);
-        vec2 prev_ndc = vec2(prev.x * p.prev_proj.x, prev.y * p.prev_proj.y) / prev_z;
-        vec2 prev_px = vec2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5) * vec2(gsize) - 0.5;
-
-        // Bilinear over the four history texels, keeping only those on the same surface.
-        ivec2 base = ivec2(floor(prev_px));
-        vec2 f = prev_px - vec2(base);
-        float wsum = 0.0;
-        vec3 acc = vec3(0.0);
-        for (int i = 0; i < 4; ++i) {
-            ivec2 o = ivec2(i & 1, i >> 1);
-            ivec2 tp = base + o;
-            if (any(lessThan(tp, ivec2(0))) || any(greaterThan(tp, gmax))) continue;
-            vec4 h = texelFetch(u_textures[p.history.x], tp, 0);
-            if (h.a <= 0.0 || abs(h.a - prev_z) > kDepthReject * prev_z) continue;
-            float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
-            acc += h.rgb * w;
-            wsum += w;
-        }
-        if (wsum > 0.01) {
-            hist_ac = acc.rg / wsum;
-            hist_len = acc.b / wsum;
-        }
-    }
+    vec4 hist = sample_history(p, gid, gsize, z);
+    vec2 hist_ac = hist.xy;
+    float hist_len = hist.w;
 
     // The history may not leave the range of this frame's raw neighbourhood (stale shading after a change).
     vec2 lo = vec2(raw.r, raw.a), hi = lo;

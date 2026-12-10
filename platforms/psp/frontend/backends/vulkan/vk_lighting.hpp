@@ -58,6 +58,23 @@ struct TemporalReprojection {
     float prev_p00 = 1.35f, prev_p11 = 2.40f;
 };
 
+// A ping-pong pair of history images for one temporal resolve, each with its storage set (sets are the
+// owner's; images are created on first use and recreated on a size change).
+struct TemporalHistory {
+    std::array<Image, 2> images;
+    std::array<VkDescriptorSet, 2> sets{};
+    std::uint32_t cur = 0; // the image written next
+    bool valid = false;    // images[cur ^ 1] holds the previous dispatch's result
+
+    [[nodiscard]] Image &out() noexcept { return images[cur]; }
+    [[nodiscard]] const Image &in() const noexcept { return images[cur ^ 1u]; }
+    [[nodiscard]] VkDescriptorSet out_set() const noexcept { return sets[cur]; }
+    bool ensure(const Context &ctx, BindlessDescriptors &desc, const char *name, std::uint32_t w, std::uint32_t h,
+                VkFormat format);
+    void advance() noexcept { valid = true; cur ^= 1u; }
+    void destroy(const Context &ctx, BindlessDescriptors &desc);
+};
+
 struct alignas(16) LightingComputeParams {
     float proj_info[4]{};         // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
     float vz_and_size[4]{};       // x = vz_scale, y = vz_center, z = full_w, w = full_h
@@ -303,12 +320,11 @@ public:
     // Number of LightingComputeParams structs needed per dispatch
     // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire
     // + 1 SSGI source).
-    static constexpr std::size_t kParamSlotsPerDispatch = 24;
+    static constexpr std::size_t kParamSlotsPerDispatch = 25;
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
-    bool ensure_ao_history(const Context &ctx, BindlessDescriptors &desc, std::uint32_t half_w, std::uint32_t half_h);
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
@@ -335,7 +351,6 @@ private:
     VkDescriptorPool storage_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet gtao_set_ = VK_NULL_HANDLE;
     VkDescriptorSet gtao_blur_set_ = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, 2> ao_hist_sets_{};
     VkDescriptorSet vol_set_ = VK_NULL_HANDLE;
     VkDescriptorSet bloom_set_ = VK_NULL_HANDLE;
     VkDescriptorSet bloom_blur_set_ = VK_NULL_HANDLE;
@@ -363,6 +378,7 @@ private:
     VkPipeline gtao_pipe_ = VK_NULL_HANDLE;
     VkPipeline gtao_denoise_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_resolve_pipe_ = VK_NULL_HANDLE;
+    VkPipeline temporal_ssgi_pipe_ = VK_NULL_HANDLE;
     VkPipeline vol_pipe_ = VK_NULL_HANDLE;
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
@@ -416,10 +432,10 @@ private:
     bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets
     bool ssgi_parity_ = false;
     std::uint32_t native_frame_counter_ = 0; // dispatches with the temporal filter on: its noise seed
-    // Temporal filter: half-res RGBA16F (ao, contact, history length, eye depth), ping-pong; created on first use.
-    std::array<Image, 2> ao_hist_;
-    std::uint32_t ao_hist_cur_ = 0;   // the one written next
-    bool ao_hist_valid_ = false;      // ao_hist_[ao_hist_cur_ ^ 1] holds the previous dispatch's result
+    // Temporal filter histories: half-res RGBA16F (ao, contact, length, eye depth) and quarter-res RGBA32F
+    // (bounce rgb, packed eye depth and length; temporal_resolve_ssgi.comp).
+    TemporalHistory ao_hist_;
+    TemporalHistory ssgi_hist_;
     std::optional<TemporalReprojection> temporal_reproj_;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
     Image smaa_edges_tex_;   // full-res RGBA8 SMAA edges (rg used)

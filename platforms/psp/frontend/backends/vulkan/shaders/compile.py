@@ -31,6 +31,7 @@ SHADERS = [
     ("kGtaoCompSpv", "gtao.comp"),
     ("kGtaoDenoiseCompSpv", "gtao_denoise.comp"),
     ("kTemporalResolveCompSpv", "temporal_resolve.comp"),
+    ("kTemporalResolveSsgiCompSpv", "temporal_resolve_ssgi.comp"),
     ("kVolumetricFogCompSpv", "volumetric_fog.comp"),
     ("kFroxelInjectCompSpv", "froxel_inject.comp"),
     ("kFroxelIntegrateCompSpv", "froxel_integrate.comp"),
