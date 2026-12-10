@@ -17,6 +17,7 @@ layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D u_mist_out;
 layout(set = 2, binding = 0) uniform sampler3D u_froxel_vol;
 layout(set = 2, binding = 1) uniform sampler2D u_ground_fluid;
 layout(set = 2, binding = 2) uniform sampler2D u_ground_height;
+layout(set = 2, binding = 3) uniform sampler2D u_ground_ambient; // mist_ambient_bake.comp: 3x the box, same centre
 layout(set = 3, binding = 0) uniform utexture2D u_mat_id;
 
 struct ViewPointLight {
@@ -178,23 +179,28 @@ void main() {
 
             // Vary the crest gently across the basin using a stationary world-space sample.
             float inv_ray_y = 1.0 / ray_w.y;
+            float plane_shift = 0.0;
             if (nslot != 0u && dens_scale > 0.005) {
                 float floor_t = (floor_y - cam_w.y) * inv_ray_y;
                 if (floor_t > 28.0 && floor_t < 4800.0) {
                     vec2 floor_xz = (cam_w + ray_w * floor_t).xz;
                     float crest = sample_vapor_noise(nslot, lsamp, vec3(floor_xz * 0.0015, 0.37));
                     max_h_cm *= mix(0.84, 1.0, crest);
+                    plane_shift = crest - 0.5;
                 }
             }
 
-            const int kPlanes = 8;
+            // A shell every ~7 cm (8..20): the tall surge doesn't split into a few separate sheets. The shells
+            // also rise and fall a little with the crest noise, so they don't read as flat parallel slabs.
+            const int kPlanes = clamp(int(ceil(max_h_cm / 7.0)), 8, 20);
+            float plane_alpha = 8.0 / float(kPlanes);
             vec3 g_scatter = vec3(0.0);
             float g_trans = 1.0;
 
             if (dens_scale > 0.005) {
             for (int pi = kPlanes - 1; pi >= 0; --pi) {
                 float lf = (float(pi) + 0.5) / float(kPlanes);
-                float plane_y = floor_y + 6.0 + lf * max_h_cm;
+                float plane_y = floor_y + 6.0 + (lf + plane_shift * 0.9 / float(kPlanes)) * max_h_cm;
                 float t_k = (plane_y - cam_w.y) * inv_ray_y;
 
                 // True 3D depth occlusion against walls, hills, rocks, trees, and the hunter's body!
@@ -228,9 +234,16 @@ void main() {
                     sim_vort = clamp(fl.a * 0.16, 0.0, 0.85) * in_sim;
                 }
 
-                float shell_w = fog_mist_shell(Q.xz, sim_vel, sim_d, sim_vort, in_sim, lf, surge, p.env_time.x, nslot, lsamp);
+                // Resting field, carried by the ground wind for the time since it was baked with the fluid step.
+                float ambient_d = 0.0;
+                if (in_sim < 0.999) {
+                    vec2 Qr = Q.xz - fog_wind_drift(clamp(p.mist_motion.x, 0.0, 0.1), kFogWindGround).xz;
+                    ambient_d = texture(u_ground_ambient, ((Qr - orig_xz) * inv_wsize + 1.0) / 3.0).r;
+                }
+                float shell_w = fog_mist_shell(Q.xz, sim_vel, sim_d, ambient_d, sim_vort, in_sim, lf, surge,
+                                               p.env_time.x, nslot, lsamp);
 
-                float alpha = clamp(shell_w * env_w * dens_scale * (1.0 - lf * 0.28), 0.0, 0.16);
+                float alpha = clamp(shell_w * env_w * dens_scale * (1.0 - lf * 0.28) * plane_alpha, 0.0, 0.16 * plane_alpha);
                 if (alpha > 0.002) {
                     // Lit curling vortex tops + moody mud-hugging undersides!
                     float lit = clamp(0.28 + 0.72 * lf * (0.50 + 0.50 * rt_sun) + sim_vort * 0.40, 0.0, 1.35);

@@ -9,7 +9,7 @@
 // so features move with the wind. Banks aloft keep their old speed; the ground detail moves with the fluid.
 const vec2 kFogWindDir = vec2(0.884, 0.468);
 const float kFogWindAloft = 36.0;  // cm/s: froxel vapour banks, 2D fallback fog
-const float kFogWindGround = 12.0; // cm/s: ground mist detail
+const float kFogWindGround = 40.0; // cm/s: ground mist (fluid_advect.comp's resting field drifts the same)
 vec3 fog_wind_drift(float seconds, float speed) {
     vec2 d = kFogWindDir * (speed * seconds);
     return vec3(d.x, 0.0, d.y);
@@ -48,6 +48,19 @@ vec3 srgb_to_linear_hdr(vec3 c) {
 // Thin base haze, thinning out over ~10 m above the floor.
 float fog_air_density(float rel_y, float vapor_str) {
     return 0.000022 * vapor_str * exp(-max(rel_y, 0.0) / 950.0);
+}
+
+// Optical depth of the base air between heights rel_y0 and rel_y0 + dir_y * len above the floor: the exponential
+// integral above the floor, constant density below it.
+float fog_air_optical_depth(float rel_y0, float dir_y, float len, float vapor_str) {
+    const float kH = 950.0;
+    float a = 0.000022 * vapor_str;
+    float ya = max(rel_y0, 0.0);
+    float yb = max(rel_y0 + dir_y * len, 0.0);
+    float above_len = abs(dir_y) > 1e-4 ? abs(yb - ya) / abs(dir_y) : (rel_y0 > 0.0 ? len : 0.0);
+    float od_above = abs(dir_y) > 1e-4 ? a * kH * abs(exp(-ya / kH) - exp(-yb / kH)) / abs(dir_y)
+                                       : a * exp(-ya / kH) * above_len;
+    return od_above + a * max(len - above_len, 0.0);
 }
 
 // World-locked macro (~14 m cells: banks and clear pockets pinned to the terrain) and meso (~4.5 m, wind-advected
@@ -107,6 +120,15 @@ vec3 fog_bank_albedo(vec3 fog_rgb, float self_lit) {
     return mix(shadow_col, crest_col, clamp(self_lit, 0.0, 1.0));
 }
 
+// Radiance of air-only fog (no banks: self-lit 0.60, sun fully visible), as froxel_inject.comp scatters it per
+// unit extinction. cos_sun is between the view ray and the sun, both +Y-down view space.
+float fog_phase(float cos_sun) {
+    return clamp(hg_phase(cos_sun, 0.72) * 1.15 + 0.22, 0.0, 3.0);
+}
+vec3 fog_air_radiance(vec3 fog_lin, vec3 scat_lin, float scatter_strength, float cos_sun) {
+    return fog_bank_albedo(fog_lin, 0.60) + scat_lin * (0.60 * fog_phase(clamp(cos_sun, -1.0, 1.0)) * scatter_strength * 2.2);
+}
+
 // ---- Ground layer (Swamp mist) ----
 
 // Surge 0..1: from the fog intensity (vstr), or the host's explicit surge (phase1_slots.w = surge * 1024 + 1).
@@ -132,16 +154,18 @@ void fog_mist_colours(vec3 fog_rgb, vec3 scatter_rgb, vec3 tint, float surge,
 
 // Coverage of one fur shell at layer lf (0 bottom .. 1 top): the fluid density inside the simulated box, noise
 // outside it, with piled-up vortex crests reaching the higher shells and parted wakes staying clear.
-float fog_mist_shell(vec2 Q_xz, vec2 sim_vel, float sim_d, float sim_vort, float in_sim, float lf, float surge,
+// ambient_d is the resting field (mist_ambient.glsl) at Q, which the sim relaxes to: outside the sim box the mist is
+// that field, so the box edge blends like with like as it moves with the hunter.
+float fog_mist_shell(vec2 Q_xz, vec2 sim_vel, float sim_d, float ambient_d, float sim_vort, float in_sim, float lf, float surge,
                      float seconds, uint nslot, uint lsamp) {
     // Seamless fallback outside the 32m Navier-Stokes box + crisp fine smoke tendrils inside.
     float detail = 0.55;
     if (nslot != 0u) {
         vec2 Qa = Q_xz - sim_vel * (2.4 + lf * 1.8) - fog_wind_drift(seconds, kFogWindGround).xz;
-        detail = sample_vapor_noise(nslot, lsamp, vec3(Qa.x * 0.0020, lf * 0.42 + seconds * 0.0024, Qa.y * 0.0020));
+        // Neighbouring shells sample nearby noise so wisps stack into one body instead of separate sheets.
+        detail = sample_vapor_noise(nslot, lsamp, vec3(Qa.x * 0.0020, lf * 0.22 + seconds * 0.0060, Qa.y * 0.0020));
     }
-    float far_d = smoothstep(0.30, 0.76, detail);
-    float smoke_d = mix(far_d, sim_d * (0.78 + 0.45 * detail), in_sim);
+    float smoke_d = mix(ambient_d, sim_d, in_sim) * (0.78 + 0.45 * detail);
     // High enough that only the denser parts of the field are mist: wisps with clear gaps, not a sheet.
     float shell_thresh = mix(0.42, 0.36, surge) + lf * 0.30 - sim_vort * 0.28;
     // Wide, noise-broken edge so the mist fades out softly instead of ending in a crisp outline.

@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+// Bakes the ground mist's resting field (mist_ambient.glsl) once per fluid step into a 512x512 R16F map covering
+// 96 m centred on the 32 m fluid box, so ground_mist.comp reads one texel per shell instead of evaluating the
+// field's noise. Texel (i, j) covers world origin - 3200 cm + (i + 0.5) * 18.75 cm (FroxelFog::kAmbientWorldSize).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r16f) uniform writeonly image2D u_ambient_out;
+
+struct FluidActor {
+    vec4 pos_rad;  // x = world_x, y = foot_y, z = world_z, w = radius (cm)
+    vec4 vel_pad;  // x = vx (cm/s), y = vy, z = vz (cm/s), w = speed (cm/s)
+};
+
+struct FroxelFluidParams {
+    vec4 grid_info;    // x = origin_x (cm), y = origin_z (cm), z = world_size (cm), w = dt (sec)
+    vec4 shift_and_t;  // x = shift_texels_x, y = shift_texels_z, z = elapsed_sec, w = reset_flag
+    vec4 wind_info;    // x = wind_x (texels/s), y = wind_z (texels/s), z = 0, w = 0
+    uvec4 counts;      // x = actor_count (<=8), y = 0, z = 0, w = 0
+    FluidActor actors[8];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer FluidParamsBuf {
+    FroxelFluidParams p;
+};
+
+layout(push_constant) uniform FluidPush {
+    FluidParamsBuf buf;
+} pc;
+
+#include "mist_ambient.glsl"
+
+const float kAmbientN = 512.0;
+const float kAmbientWorld = 9600.0;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= int(kAmbientN) || gid.y >= int(kAmbientN)) return;
+    FroxelFluidParams p = pc.buf.p;
+    vec2 box_centre = p.grid_info.xy + 0.5 * p.grid_info.z;
+    vec2 world_xz = box_centre - 0.5 * kAmbientWorld + (vec2(gid) + 0.5) * (kAmbientWorld / kAmbientN);
+    imageStore(u_ambient_out, gid, vec4(ambient_mist_target(world_xz, p.shift_and_t.z), 0.0, 0.0, 0.0));
+}

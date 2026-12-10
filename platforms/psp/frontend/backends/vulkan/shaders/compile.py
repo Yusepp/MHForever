@@ -36,6 +36,7 @@ SHADERS = [
     ("kFroxelInjectCompSpv", "froxel_inject.comp"),
     ("kFroxelIntegrateCompSpv", "froxel_integrate.comp"),
     ("kFluidAdvectCompSpv", "fluid_advect.comp"),
+    ("kMistAmbientBakeCompSpv", "mist_ambient_bake.comp"),
     ("kFluidVortDivCompSpv", "fluid_vort_div.comp"),
     ("kFluidJacobiCompSpv", "fluid_jacobi.comp"),
     ("kFluidProjectCompSpv", "fluid_project.comp"),

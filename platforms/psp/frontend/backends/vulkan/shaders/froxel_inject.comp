@@ -55,9 +55,10 @@ layout(push_constant) uniform FroxelPush {
 
 #include "sun_shadow_common.glsl"
 #include "fog_medium.glsl"
+#include "froxel_grid.glsl"
 const float kFroxelW = 160.0;
 const float kFroxelH = 90.0;
-const float kFroxelD = 64.0;
+const float kFroxelD = float(kFroxelSlices);
 
 float ign3(vec3 p) {
     return fract(52.9829189 * fract(dot(p, vec3(0.06711056, 0.00583715, 0.1319283))));
@@ -116,7 +117,7 @@ void main() {
     vec3 ray_v = normalize(P_view_ydown);
     float cos_sun = clamp(dot(ray_v, sun_v), -1.0, 1.0);
     // Dual-lobe Henyey-Greenstein: strong forward silver-lining (g=0.72) + soft isotropic back-scatter.
-    float phase = clamp(hg_phase(cos_sun, 0.72) * 1.15 + 0.22, 0.0, 3.0);
+    float phase = fog_phase(cos_sun);
 
     // 2-tap directional Beer-Lambert self-shadowing toward the sun/sky: bright glowing mist crests, deep shaded interiors!
     float self_lit = fog_bank_self_lit(bank, rel_y, sun_w, p.slots.x, p.slots.y);
