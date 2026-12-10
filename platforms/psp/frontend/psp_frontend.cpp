@@ -1016,7 +1016,7 @@ enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
-    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx,
+    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter,
     kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
@@ -1744,6 +1744,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
             add_toggle(kVkDynamicLights, "Dynamic point lights", "World-space lights for fireballs, campfires, combat hits, and boss auras.", (mask & LiveSettings::kVkEffectDynamicLights) != 0u);
             add_toggle(kVkAo, "Ambient occlusion", "Multi-bounce horizon shading inside crevices and corners.", (mask & LiveSettings::kVkEffectAo) != 0u);
             add_toggle(kVkSsgi, "Indirect bounce (SSGI)", "Subtle colored bounce light from nearby illuminated surfaces.", (mask & LiveSettings::kVkEffectSsgi) != 0u);
+            add_toggle(kVkTemporalFilter, "Temporal denoise", "Reuses previous frames to steady AO, contact shadows and bounce light. Not TAA.", (mask & LiveSettings::kVkEffectTemporalFilter) != 0u);
             add_toggle(kVkSpecular, "Hemisphere bounce", "Sky and ground ambient hemisphere tinting per biome.", (mask & LiveSettings::kVkEffectSpecular) != 0u);
             vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Materials & water"));
             add_toggle(kVkPbrMaterials, "PBR material packs", "Uses optional _n normal, _r roughness/metallic, and _e emissive pack maps.", (mask & LiveSettings::kVkEffectPbrMaterials) != 0u);
@@ -2463,7 +2464,8 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         case kVkRayTracing:
         case kVkWaterReflections:
         case kVkWeather:
-        case kVkCombatVfx: {
+        case kVkCombatVfx:
+        case kVkTemporalFilter: {
             const std::uint32_t bit = 1u << static_cast<unsigned>(e.id - kVkAo);
             std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             if (e.value != 0) m |= bit;

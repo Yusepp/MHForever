@@ -402,6 +402,7 @@ private:
     bool ssgi_alternate_ = false;
     bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets
     bool ssgi_parity_ = false;
+    std::uint32_t native_frame_counter_ = 0; // dispatches with the temporal filter on: its noise seed
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
     Image smaa_edges_tex_;   // full-res RGBA8 SMAA edges (rg used)
     Image smaa_weights_tex_; // full-res RGBA8 SMAA blending weights

@@ -7,6 +7,7 @@
 #include "rows.hpp"
 #include "theme.hpp"
 #include "widgets.hpp"
+#include "vulkan_effects.hpp"
 
 #include <algorithm>
 #include <array>
@@ -31,21 +32,22 @@ template <class T> Choices numbers(std::initializer_list<T> values, std::string 
 }
 
 // The settings the graphics presets set (vkPresetMasks): their order is the effects' below.
-constexpr std::array<const char *, 17> kEffects{
+constexpr std::array<const char *, 18> kEffects{
     "vkSunShadows",    "vkRayTracing", "vkContactShadows", "vkDynamicLights", "vkAo",           "vkSsgi",
     "vkSpecular",      "vkPbrMaterials", "vkWaterReflections", "vkVolumetricFog", "vkFroxelFog", "vkWeather",
-    "vkSoftParticles", "vkCombatVfx",  "vkBloom",          "vkKillcamDof",    "vkVignette"};
+    "vkSoftParticles", "vkCombatVfx",  "vkBloom",          "vkKillcamDof",    "vkVignette",
+    "vkTemporalFilter"};
 struct Preset {
     const char *name;
     bool lighting;
     int aa;
-    std::array<bool, 17> effects;
+    std::array<bool, 18> effects;
 };
 constexpr Preset kPresets[] = {
     {"Original", false, 0, {}},
-    {"Medium", true, 1, {true, false, false, true, true, false, true, false, true, false, false, true, true, true, true, false, false}},
-    {"High", true, 1, {true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
-    {"Ultra", true, 2, {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
+    {"Medium", true, 1, {true, false, false, true, true, false, true, false, true, false, false, true, true, true, true, false, false, false}},
+    {"High", true, 1, {true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false}},
+    {"Ultra", true, 2, {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
 };
 constexpr const char *kPresetHelp[] = {
     "Classic PSP presentation with modern resolution scaling and no post-processing.",
@@ -60,7 +62,12 @@ int aa_mode(const Json &s) {
     const int aa = static_cast<int>(s["aaMode"].as_number(1));
     return aa <= 0 ? 0 : aa == 1 ? 1 : 2;
 }
-bool effect_on(const Json &s, const char *key) { return s[key].as_bool(std::string_view(key) != "vkRayTracing"); }
+// An effect's default when launcher.json lacks it: its bit in kVkEffectDefault.
+bool effect_default(std::string_view key) {
+    const auto *e = std::ranges::find(psp::kVulkanEffectSettings, key, &psp::VulkanEffectSetting::key);
+    return e == std::end(psp::kVulkanEffectSettings) || (psp::kVkEffectDefault & e->bit) != 0u;
+}
+bool effect_on(const Json &s, const char *key) { return s[key].as_bool(effect_default(key)); }
 
 // The preset the settings match (0..3), or 4: custom.
 int preset_of(const Json &s) {
@@ -85,6 +92,7 @@ constexpr Effect kLighting[] = {
     {"vkDynamicLights", "Dynamic point lights", "World-space lights for fireballs, campfires, combat hits, and boss auras."},
     {"vkAo", "Ambient occlusion", "Multi-bounce horizon shading inside crevices and corners."},
     {"vkSsgi", "Indirect bounce (SSGI)", "Subtle colored bounce light from nearby illuminated surfaces."},
+    {"vkTemporalFilter", "Temporal denoise", "Reuses previous frames to steady AO, contact shadows and bounce light. Not TAA."},
     {"vkSpecular", "Hemisphere bounce", "Sky and ground ambient hemisphere tinting per biome."},
 };
 constexpr Effect kMaterials[] = {
@@ -497,7 +505,7 @@ void Shell::graphics_tab(Ui &ui, Layout &l, int parent) {
         end_section(l, sec);
     }
     const auto effects = [&](int sec, const auto &list) {
-        for (const Effect &e : list) toggle_row(ui, l, sec, e.key, e.label, e.help, std::string_view(e.key) != "vkRayTracing");
+        for (const Effect &e : list) toggle_row(ui, l, sec, e.key, e.label, e.help, effect_default(e.key));
     };
     if (lighting) {
         const auto group = [&](const char *title, double delay, const auto &list) {

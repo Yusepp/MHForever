@@ -23,13 +23,15 @@ enum VulkanEffectBits : std::uint32_t {
     kVkEffectWaterReflections = 1u << 15,
     kVkEffectWeather        = 1u << 16,
     kVkEffectCombatVfx      = 1u << 17,
+    kVkEffectTemporalFilter = 1u << 18, // AO/contact/SSGI history accumulation (not TAA)
     kVkEffectComputeMask    = kVkEffectAo | kVkEffectContactShadows | kVkEffectVolumetricFog |
                               kVkEffectBloom | kVkEffectSsgi | kVkEffectSpecular |
                               kVkEffectFxaa | kVkEffectVignette | kVkEffectSunShadows |
                               kVkEffectDynamicLights | kVkEffectFroxelFog | kVkEffectRayTracing |
-                              kVkEffectWaterReflections | kVkEffectWeather | kVkEffectCombatVfx,
-    kVkEffectDefault        = 0x3BFFFu, // all ON except opt-in Ultra Ray Tracing
-    kVkEffectAll            = 0x3FFFFu,
+                              kVkEffectWaterReflections | kVkEffectWeather | kVkEffectCombatVfx |
+                              kVkEffectTemporalFilter,
+    kVkEffectDefault        = 0x3BFFFu, // all ON except opt-in Ultra Ray Tracing and the temporal filter (until its look check)
+    kVkEffectAll            = 0x7FFFFu,
 };
 
 // These keys travel from launcher.json to --vulkan-effects-mask and back through the game's controls file.
@@ -57,6 +59,7 @@ inline constexpr VulkanEffectSetting kVulkanEffectSettings[] = {
     {"vkWaterReflections", kVkEffectWaterReflections},
     {"vkWeather", kVkEffectWeather},
     {"vkCombatVfx", kVkEffectCombatVfx},
+    {"vkTemporalFilter", kVkEffectTemporalFilter},
 };
 
 } // namespace mhf::psp

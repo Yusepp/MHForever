@@ -1503,6 +1503,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool want_aa      = aa != AaPass::None;
     const bool want_vig     = (mask & LiveSettings::kVkEffectVignette) != 0u;
     const bool want_froxel  = (mask & LiveSettings::kVkEffectFroxelFog) != 0u;
+    const bool want_temporal = (mask & LiveSettings::kVkEffectTemporalFilter) != 0u;
     const bool want_water   = (mask & LiveSettings::kVkEffectWaterReflections) != 0u;
     const bool want_pbr     = (mask & LiveSettings::kVkEffectPbrMaterials) != 0u;
 
@@ -1678,6 +1679,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
     auto *slots = reinterpret_cast<LightingComputeParams *>(params_cpu_ptr);
     slots[kPassGtao]        = base; slots[kPassGtao].aux_slots[2]        = gtao_tex_.width;       slots[kPassGtao].aux_slots[3]        = gtao_tex_.height;
+    // The GTAO noise offset. Without the temporal filter it follows the 30 Hz game frame, as before. With it, it
+    // moves on every dispatch by the golden-ratio IGN step (Jimenez 2014), so each native frame adds new samples.
+    slots[kPassGtao].sun_screen[3] = want_temporal ? static_cast<float>(native_frame_counter_++ & 63u) * 5.588238f
+                                                   : static_cast<float>(in.frame_index & 63u) * 7.31f;
     slots[kPassVol]         = base; slots[kPassVol].aux_slots[2]         = vol_tex_.width;        slots[kPassVol].aux_slots[3]         = vol_tex_.height;
     slots[kPassBloom]       = base; slots[kPassBloom].aux_slots[2]       = bloom_tex_.width;      slots[kPassBloom].aux_slots[3]       = bloom_tex_.height;
     slots[kPassSsgi]        = base; slots[kPassSsgi].aux_slots[2]        = ssgi_tex_.width;       slots[kPassSsgi].aux_slots[3]        = ssgi_tex_.height;
