@@ -104,7 +104,8 @@ struct alignas(16) LightingComputeParams {
     float mist_tint[4]{};           // rgb = multiplicative mist tint, w = mist_enabled (1.0 or 0.0)
     float ground_hf_info[4]{};      // x = hf_origin_x, y = hf_origin_z, z = hf_cell_size, w = hf_grid_n (64.0 or 0.0)
     float snow_grid_info[4]{};      // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
-    float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot
+    float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot,
+                                    // z = temporal debug history slot, w = sun penumbra scale (biome, storm)
 };
 static_assert(sizeof(LightingComputeParams) == 512);
 

@@ -17,10 +17,10 @@ std::uint32_t BindlessDescriptors::sampler_index(bool linear, bool mips, bool cl
 }
 
 bool BindlessDescriptors::init(const Context &ctx) {
-    // 1. Pre-create all 64 immutable samplers.
+    // 1. Pre-create all immutable samplers: the 64 encoded ones, then the shadow comparison sampler.
     samplers_.resize(kSamplerCount, VK_NULL_HANDLE);
     constexpr float kAnisoLevels[4] = {1.0f, 4.0f, 8.0f, 16.0f};
-    for (std::uint32_t i = 0; i < kSamplerCount; ++i) {
+    for (std::uint32_t i = 0; i < kShadowCompareSampler; ++i) {
         const bool linear = (i & 1u) != 0u;
         const bool mips = (i & 2u) != 0u;
         const bool clamp_s = (i & 4u) != 0u;
@@ -40,6 +40,28 @@ bool BindlessDescriptors::init(const Context &ctx) {
         sci.maxLod = mips ? VK_LOD_CLAMP_NONE : 0.0f;
         if (vkCreateSampler(ctx.device, &sci, nullptr, &samplers_[i]) != VK_SUCCESS) {
             std::fprintf(stderr, "[vk] failed to create sampler %u\n", i);
+            shutdown(ctx);
+            return false;
+        }
+    }
+
+    {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(ctx.physical_device, VK_FORMAT_D16_UNORM, &fp);
+        const bool linear = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0u;
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sci.minFilter = sci.magFilter;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+        sci.compareEnable = VK_TRUE;
+        sci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+        if (vkCreateSampler(ctx.device, &sci, nullptr, &samplers_[kShadowCompareSampler]) != VK_SUCCESS) {
+            std::fprintf(stderr, "[vk] failed to create the shadow comparison sampler\n");
             shutdown(ctx);
             return false;
         }

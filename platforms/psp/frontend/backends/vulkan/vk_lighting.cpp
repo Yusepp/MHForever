@@ -1288,6 +1288,23 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
     p.sun_screen[2] = active_is_cave_ ? 0.0f : sun_facing;
     p.sun_screen[3] = static_cast<float>(in.frame_index & 63u);
 
+    // Sun penumbra scale for the soft shadows: hard under a clear desert or volcano sky, wider under the overcast
+    // swamp and forest, widest in a full storm.
+    {
+        float penumbra = 1.0f;
+        switch (active_biome_) {
+        case BiomeKind::Desert: case BiomeKind::DesertSandstorm: case BiomeKind::Volcano: penumbra = 0.6f; break;
+        case BiomeKind::SnowyPeak: case BiomeKind::PokkeVillage: penumbra = 0.8f; break;
+        case BiomeKind::Swamp: case BiomeKind::ForestHills: case BiomeKind::GreatForest: penumbra = 1.6f; break;
+        default: break;
+        }
+        WeatherKind wk = WeatherKind::None;
+        float w_int = 0.0f, w_flash = 0.0f;
+        resolve_active_weather(in, wk, w_int, w_flash);
+        if (wk == WeatherKind::Rain) penumbra += (2.2f - penumbra) * std::clamp(w_int, 0.0f, 1.0f);
+        p.mist_motion[3] = penumbra;
+    }
+
     // Load biome-tuned lighting, AO, contact shadows, hemisphere bounce, specular, SSGI, fog & bloom preset.
     const std::size_t bidx = std::min(static_cast<std::size_t>(active_biome_), std::size(kBiomePresets) - 1u);
     BiomePreset m = kBiomePresets[bidx];

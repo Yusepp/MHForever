@@ -84,6 +84,9 @@ vec3 multi_bounce_ao(float ao, vec3 albedo) {
     return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
 }
 
+// vk_descriptors.hpp BindlessDescriptors::kShadowCompareSampler.
+const uint kShadowCompareSampler = 64u;
+
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
@@ -395,24 +398,50 @@ void main() {
             if (suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99 && sc.z > 0.0 && sc.z < 1.0) {
                 float edge = max(abs(sc.x), abs(sc.y));
                 float border_fade = 1.0 - smoothstep(0.82, 0.99, edge);
-                float texel = 1.0 / 2048.0;
+                // Contact-hardening soft shadow (PCSS): sharp where the caster touches the receiver, wider with the
+                // caster's height above it. The map is orthographic (vk_shadows.cpp): 1.42 units per texel, depth
+                // over 4800 units, so the penumbra is linear in the blocker-receiver depth gap.
+                const float kTexel = 1.0 / 2048.0;
+                const float kDepthUnits = 4800.0;
+                const float kUnitsPerTexel = 2900.0 / 2048.0;
                 float ang = ign(vec2(ip)) * 6.2831853;
                 float ca = cos(ang), sa = sin(ang);
-                const vec2 kPoisson4[4] = vec2[4](
-                    vec2(-0.613,  0.342), vec2( 0.728,  0.221),
-                    vec2(-0.241, -0.785), vec2( 0.412, -0.619)
-                );
-                float lit = 0.0;
+                mat2 rot = mat2(ca, sa, -sa, ca);
                 float bias = 0.0018 + (1.0 - sh_ndotl) * 0.0024;
-                for (int s = 0; s < 4; ++s) {
-                    vec2 d = kPoisson4[s];
-                    vec2 rot = vec2(d.x * ca - d.y * sa, d.x * sa + d.y * ca) * (1.75 * texel);
-                    float sd = texture(sampler2D(u_textures[p.shadow_info.x],
-                                                 u_samplers[p.shadow_info.y]),
-                                       suv + rot).r;
-                    lit += (sc.z - bias <= sd) ? 1.0 : 0.0;
+                float z_recv = sc.z - bias;
+                float k_sun = clamp(p.mist_motion.w, 0.3, 3.0);
+                const vec2 kPoisson8[8] = vec2[8](
+                    vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696,  0.457), vec2(-0.203,  0.621),
+                    vec2( 0.962, -0.195), vec2( 0.473, -0.480), vec2( 0.519,  0.767), vec2( 0.185, -0.893)
+                );
+                // 1. Blocker search: the mean depth of the occluders within the widest penumbra (4 texels a gather).
+                float search = clamp(10.0 * k_sun, 4.0, 16.0) * kTexel;
+                float blk_sum = 0.0, blk_n = 0.0;
+                for (int s = 0; s < 8; ++s) {
+                    vec4 g = textureGather(sampler2D(u_textures[p.shadow_info.x], u_samplers[p.shadow_info.y]),
+                                           suv + rot * kPoisson8[s] * search, 0);
+                    vec4 is_blk = vec4(lessThan(g, vec4(z_recv)));
+                    blk_sum += dot(g, is_blk);
+                    blk_n += dot(is_blk, vec4(1.0));
                 }
-                sun_shadow = mix(1.0, lit * 0.25, border_fade);
+                float lit = 1.0;
+                if (blk_n > 0.0) {
+                    // 2. Penumbra width in texels from the gap, 3. hardware-PCF Poisson filter over it.
+                    float gap_units = (z_recv - blk_sum / blk_n) * kDepthUnits;
+                    float pen = clamp(gap_units * 0.012 * k_sun / kUnitsPerTexel, 1.0, 12.0) * kTexel;
+                    const vec2 kPoisson12[12] = vec2[12](
+                        vec2(-0.613,  0.342), vec2( 0.728,  0.221), vec2(-0.241, -0.785), vec2( 0.412, -0.619),
+                        vec2(-0.094,  0.106), vec2( 0.153,  0.857), vec2(-0.874, -0.294), vec2( 0.951, -0.227),
+                        vec2(-0.452,  0.807), vec2( 0.388,  0.398), vec2(-0.566, -0.402), vec2( 0.054, -0.344)
+                    );
+                    lit = 0.0;
+                    for (int s = 0; s < 12; ++s) {
+                        lit += texture(sampler2DShadow(u_textures[p.shadow_info.x], u_samplers[kShadowCompareSampler]),
+                                       vec3(suv + rot * kPoisson12[s] * pen, z_recv));
+                    }
+                    lit *= 1.0 / 12.0;
+                }
+                sun_shadow = mix(1.0, lit, border_fade);
             }
         }
         // Fetch categorical MaterialClass (low 4 bits) + surface opacity (high 4 bits) from R8_UINT MRT.
