@@ -1248,6 +1248,7 @@ void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float
 }
 
 void LightingPipeline::fill_biome_params(LightingComputeParams &p, const LightingFrameInput &in) noexcept {
+    moonlit_ = false;
     // Projection info for view-space reconstruction.
     const float p00 = std::fabs(in.proj[0]) > 1e-4f ? in.proj[0] : 1.0f;
     const float p11 = std::fabs(in.proj[5]) > 1e-4f ? in.proj[5] : 1.76f;
@@ -1345,6 +1346,8 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
         // Night fog keeps the biome's day colour: the game's dark night fog colour only blended the scene toward
         // black, so the fog couldn't be seen.
         const bool night_fog = is_night(in) && active_biome_ != BiomeKind::Volcano && !active_is_cave_;
+        const ZoneInfo::Sun *moon = active_zone_sun(in);
+        moonlit_ = night_fog && moon != nullptr && moon == &zones_[static_cast<std::size_t>(active_zone_)].night_sun;
         if (!night_fog) {
             for (int c = 0; c < 3; ++c) {
                 m.fog_rgb[c] = m.fog_rgb[c] * 0.45f + in.psp_fog_rgb[c] * 0.55f;
@@ -1352,6 +1355,14 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
         }
         // Dark night sky/fog: tone down sun shafts gently and cool down scatter into moonlight.
         if (night_fog) {
+            // A moonlit area dims the day hue to between the day's brightness and the game's own night fog (their
+            // geometric mean), so a light haze doesn't lift its blacks. Other night areas keep the full day-hue fog.
+            if (moonlit_) {
+                const float day_luma = m.fog_rgb[0] * 0.2126f + m.fog_rgb[1] * 0.7152f + m.fog_rgb[2] * 0.0722f;
+                const float dim =
+                    std::clamp(std::sqrt(std::max(psp_luma, 0.02f) / std::max(day_luma, 0.05f)), 0.35f, 1.0f);
+                for (float &c : m.fog_rgb) c *= dim;
+            }
             m.scat_str *= 0.55f;
             m.scat_rgb[0] = 0.72f;
             m.scat_rgb[1] = 0.82f;
@@ -1360,6 +1371,14 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
             m.ssgi_str = std::max(m.ssgi_str, 0.30f);
             // Swamp nights are dry: the stage's weather state that rains by day thickens the fog instead.
             if (active_biome_ == BiomeKind::Swamp && in.fog_camera.stage_effect_mode == 1u) m.fog_dens *= 1.45f;
+            // An area with its own moon (a night: zone sun) is moonlit, not sunlit: a softer key, rim and sky fill,
+            // and deeper shadow, so the moonlit side reads against the dark instead of the whole area lifting.
+            if (moonlit_) {
+                m.key_str *= 0.6f;
+                m.rim_str *= 0.6f;
+                m.hemi_str *= 0.6f;
+                for (float &c : m.shadow_rgb) c *= 0.75f;
+            }
         }
     }
 
@@ -1666,7 +1685,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.tex_slots[0] = src_color_slot;
     base.tex_slots[1] = scene_depth_slot;
     base.tex_slots[2] = need_gtao_pass ? gtao_blur_tex_.bindless_slot : 0u;
-    base.tex_slots[3] = 0u; // free since the 2D fog went (was its volume)
+    base.tex_slots[3] = moonlit_ ? 1u : 0u; // 1 = the moonlit grade (was the 2D fog's volume)
     base.aux_slots[0] = want_bloom ? bloom_blur_tex_.bindless_slot : 0u;
     base.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
     base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.bindless_slot : 0u;

@@ -410,6 +410,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                view_mat != nullptr ? view_mat->data() : nullptr, elapsed_sec,
                                mat_view, soft_dslot, had_water, lighting_timing)) {
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
+            lit_moonlit_ = active_lighting().moonlit();
         }
     } else if (aa != vk::AaPass::None) {
         auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams), 16);
