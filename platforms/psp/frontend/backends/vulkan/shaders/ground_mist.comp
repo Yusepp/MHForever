@@ -139,7 +139,6 @@ void main() {
         if (abs(ray_w.y) > 0.008 && max_h_cm > 1.0 && dens_scale > 0.005) {
             vec2 orig_xz = p.ground_fog_info.xz;
             float inv_wsize = 1.0 / p.ground_fog_info.w;
-            float t_wind = p.env_time.x * kFogWindMist;
 
             vec3 mist_shadow, mist_crest, scat_lin;
             fog_mist_colours(p.fog_color.rgb, p.scatter_color.rgb, p.mist_tint.rgb, surge, mist_shadow, mist_crest, scat_lin);
@@ -229,7 +228,7 @@ void main() {
                     sim_vort = clamp(fl.a * 0.16, 0.0, 0.85) * in_sim;
                 }
 
-                float shell_w = fog_mist_shell(Q.xz, sim_vel, sim_d, sim_vort, in_sim, lf, surge, t_wind, nslot, lsamp);
+                float shell_w = fog_mist_shell(Q.xz, sim_vel, sim_d, sim_vort, in_sim, lf, surge, p.env_time.x, nslot, lsamp);
 
                 float alpha = clamp(shell_w * env_w * dens_scale * (1.0 - lf * 0.28), 0.0, 0.16);
                 if (alpha > 0.002) {

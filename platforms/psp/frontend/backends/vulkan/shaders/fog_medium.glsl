@@ -4,10 +4,16 @@
 #ifndef FOG_MEDIUM_GLSL
 #define FOG_MEDIUM_GLSL
 
-// Wind: seconds -> noise-space time, per layer (to be unified).
-const float kFogWindFroxel = 0.016;
-const float kFogWindMist = 0.020;
-const float kFogWindVolumetric = 0.032;
+// One wind for every fog layer: a world-space drift in cm/s along the Swamp fluid's default breeze
+// (semantic_scene.hpp wind_x/z = 0.85/0.45 texels/s, 12.5 cm a texel). Layers sample their noise at P - drift,
+// so features move with the wind. Banks aloft keep their old speed; the ground detail moves with the fluid.
+const vec2 kFogWindDir = vec2(0.884, 0.468);
+const float kFogWindAloft = 36.0;  // cm/s: froxel vapour banks, 2D fallback fog
+const float kFogWindGround = 12.0; // cm/s: ground mist detail
+vec3 fog_wind_drift(float seconds, float speed) {
+    vec2 d = kFogWindDir * (speed * seconds);
+    return vec3(d.x, 0.0, d.y);
+}
 
 // Fast trilinear sample of our 32x32x32 Perlin-Worley vapor noise atlas (256x128 = 8x4 tiles, L1-cached).
 float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
@@ -53,17 +59,16 @@ struct FogBank {
     vec3 uvw_meso;
 };
 
-FogBank fog_bank(vec3 P_world, float rel_y, float t_wind, float vapor_str, uint nslot, uint lsamp, bool enabled) {
+FogBank fog_bank(vec3 P_world, float rel_y, float seconds, float vapor_str, uint nslot, uint lsamp, bool enabled) {
     FogBank b;
     b.dens = 0.0;
     b.top = 120.0;
     b.uvw_macro = vec3(0.0);
     b.uvw_meso = vec3(0.0);
     if (!enabled) return b;
-    b.uvw_macro = vec3(P_world.x * 0.00018, rel_y * 0.00045, P_world.z * 0.00018)
-                + vec3(t_wind * 0.35, 0.0, t_wind * 0.22);
-    b.uvw_meso  = vec3(P_world.x * 0.00062, rel_y * 0.00110, P_world.z * 0.00062)
-                + vec3(t_wind * 1.15, -t_wind * 0.14, t_wind * 0.78);
+    vec3 Pw = P_world - fog_wind_drift(seconds, kFogWindAloft);
+    b.uvw_macro = vec3(Pw.x * 0.00018, rel_y * 0.00045, Pw.z * 0.00018);
+    b.uvw_meso  = vec3(Pw.x * 0.00062, rel_y * 0.00110 - seconds * 0.00224, Pw.z * 0.00062);
     float n_macro = 0.5;
     float n_meso = 0.5;
     if (nslot != 0u) {
@@ -128,13 +133,12 @@ void fog_mist_colours(vec3 fog_rgb, vec3 scatter_rgb, vec3 tint, float surge,
 // Coverage of one fur shell at layer lf (0 bottom .. 1 top): the fluid density inside the simulated box, noise
 // outside it, with piled-up vortex crests reaching the higher shells and parted wakes staying clear.
 float fog_mist_shell(vec2 Q_xz, vec2 sim_vel, float sim_d, float sim_vort, float in_sim, float lf, float surge,
-                     float t_wind, uint nslot, uint lsamp) {
+                     float seconds, uint nslot, uint lsamp) {
     // Seamless fallback outside the 32m Navier-Stokes box + crisp fine smoke tendrils inside.
     float detail = 0.55;
     if (nslot != 0u) {
-        vec2 Qa = Q_xz - sim_vel * (2.4 + lf * 1.8);
-        detail = sample_vapor_noise(nslot, lsamp,
-            vec3(Qa.x * 0.0020 + t_wind * 0.45, lf * 0.42 + t_wind * 0.12, Qa.y * 0.0020 - t_wind * 0.28));
+        vec2 Qa = Q_xz - sim_vel * (2.4 + lf * 1.8) - fog_wind_drift(seconds, kFogWindGround).xz;
+        detail = sample_vapor_noise(nslot, lsamp, vec3(Qa.x * 0.0020, lf * 0.42 + seconds * 0.0024, Qa.y * 0.0020));
     }
     float far_d = smoothstep(0.30, 0.76, detail);
     float smoke_d = mix(far_d, sim_d * (0.78 + 0.45 * detail), in_sim);

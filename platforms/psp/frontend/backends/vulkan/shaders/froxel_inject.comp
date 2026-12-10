@@ -105,7 +105,7 @@ void main() {
     float near_fade = smoothstep(near_z + 120.0, near_z + 520.0, z_jit);
     float vapor_str = p.world_env.z;
     float base_air = fog_air_density(rel_y, vapor_str);
-    FogBank bank = fog_bank(P_world, rel_y, p.world_env.x * kFogWindFroxel, vapor_str, p.slots.x, p.slots.y,
+    FogBank bank = fog_bank(P_world, rel_y, p.world_env.x, vapor_str, p.slots.x, p.slots.y,
                             p.rt_and_flags.w == 0u);
     float bank_dens = bank.dens;
     float sigma_t = (base_air + bank_dens) * near_fade;

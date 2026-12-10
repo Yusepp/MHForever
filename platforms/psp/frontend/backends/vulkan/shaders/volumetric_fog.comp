@@ -134,7 +134,8 @@ void main() {
             // Physical extinction coefficient scaled for visible billowing vapor banks (~150-350 cm thick).
             float base_sigma = 0.00165 * vapor_str;
             float floor_y = p.env_time.y - 160.0; // ground/water plane beneath camera
-            float t_wind = p.env_time.x * kFogWindVolumetric;
+            vec3 drift = fog_wind_drift(p.env_time.x, kFogWindAloft);
+            float t_evolve = p.env_time.x * 0.032;
 
             // Lit vapor crest tint (cool moonlit/sunlit mist) vs shadowed vapor trough tint.
             vec3 vapor_lit_col = mix(p.fog_color.rgb * 1.35 + vec3(0.10, 0.12, 0.14), p.scatter_color.rgb, 0.35);
@@ -170,8 +171,8 @@ void main() {
                     float env_mask = clamp(h_band + far_mist, 0.0, 1.15);
 
                     // 2-octave sculpted billowing 3D Perlin-Worley vapor with clear-air pockets!
-                    vec3 uvw1 = P_world * 0.0017 + vec3(t_wind, -t_wind * 0.18, t_wind * 0.72);
-                    vec3 uvw2 = P_world * 0.0040 + vec3(-t_wind * 0.65, t_wind * 0.28, t_wind * 1.15);
+                    vec3 uvw1 = (P_world - drift) * 0.0017 + vec3(0.0, -t_evolve * 0.18, 0.0);
+                    vec3 uvw2 = (P_world - drift) * 0.0040 + vec3(0.0, t_evolve * 0.28, 0.0);
                     float n1 = sample_vapor_noise(p.shadow_info.w, p.aux_slots.y, uvw1);
                     float n2 = sample_vapor_noise(p.shadow_info.w, p.aux_slots.y, uvw2);
                     float raw_wisp = n1 * 0.68 + n2 * 0.32;
