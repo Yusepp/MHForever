@@ -2,7 +2,7 @@
 
 // Vulkan 1.3+ Compute Lighting & Atmosphere Pipeline:
 // - Half-res multi-bounce horizon GTAO + two-scale contact/projected sun shadows + bilateral denoise
-// - Quarter-res zone-aware volumetric height fog & sun/doorway shafts (volumetric_fog.comp)
+// - Fog: 3D froxel volume (vk_froxel_fog) or analytic height fog, plus the half-res Swamp ground mist
 // - Quarter-res 13-tap Karis emissive bloom, SSGI-lite indirect bounce, Kawase blur & 4x2 dynamic flash
 // - Full-res unified composite (AO, hemisphere bounce, specular/rim, fog, bloom, vignette, debanding)
 // - Full-res pre-HUD FXAA 3.11 edge anti-aliasing (fxaa_prehud.comp)
@@ -177,7 +177,7 @@ enum class AaPass : std::uint8_t { None, Fxaa, Smaa };
 struct LightingGpuTiming {
     enum Pass : std::uint32_t {
         Froxel, Gather, Exposure, Denoise, Composite, Weather, Fire, WeatherParticles, Aa,
-        Gtao, Volumetric2d, BloomExtract, Ssgi, Count
+        Gtao, BloomExtract, Ssgi, Count
     };
     VkQueryPool pool = VK_NULL_HANDLE;
     std::uint32_t first_query = 0;
@@ -241,7 +241,7 @@ public:
 
     [[nodiscard]] bool ready() const noexcept {
         return gtao_pipe_ != VK_NULL_HANDLE && gtao_denoise_pipe_ != VK_NULL_HANDLE &&
-               vol_pipe_ != VK_NULL_HANDLE && bloom_pipe_ != VK_NULL_HANDLE &&
+               bloom_pipe_ != VK_NULL_HANDLE &&
                ssgi_pipe_ != VK_NULL_HANDLE && ssgi_source_pipe_ != VK_NULL_HANDLE && mist_pipe_ != VK_NULL_HANDLE &&
                glow_blur_pipe_ != VK_NULL_HANDLE &&
                comp_pipe_ != VK_NULL_HANDLE &&
@@ -355,7 +355,6 @@ private:
     VkDescriptorPool storage_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet gtao_set_ = VK_NULL_HANDLE;
     VkDescriptorSet gtao_blur_set_ = VK_NULL_HANDLE;
-    VkDescriptorSet vol_set_ = VK_NULL_HANDLE;
     VkDescriptorSet bloom_set_ = VK_NULL_HANDLE;
     VkDescriptorSet bloom_blur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_set_ = VK_NULL_HANDLE;
@@ -383,7 +382,6 @@ private:
     VkPipeline gtao_denoise_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_resolve_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_ssgi_pipe_ = VK_NULL_HANDLE;
-    VkPipeline vol_pipe_ = VK_NULL_HANDLE;
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_source_pipe_ = VK_NULL_HANDLE;
@@ -417,7 +415,6 @@ private:
 
     Image gtao_tex_;       // half-res RGBA8 (ao, nx, ny, contact_shadow)
     Image gtao_blur_tex_;  // half-res RGBA8 (denoised ao, crisp nx, ny, denoised contact_shadow)
-    Image vol_tex_;        // quarter-res RGBA16F (in_scatter.rgb, transmittance)
     Image bloom_tex_;      // quarter-res RGBA16F (Karis-extracted emissive bloom.rgb)
     Image bloom_blur_tex_; // quarter-res RGBA16F (Kawase-smoothed bloom.rgb)
     Image ssgi_tex_;       // quarter-res RGBA16F (colored indirect bounce.rgb)
@@ -453,11 +450,20 @@ private:
     struct ZoneInfo {
         BiomeKind biome = BiomeKind::DefaultOutdoor;
         bool is_cave = false;
-        float sun_height_deg = -1.0f;
-        float sun_darkness = -1.0f;
-        float sun_turn = 0.0f;
+        // The host's per-zone sun (shadow_zone_suns): height in degrees (<= 0: the game's light), darkness 0..1
+        // (< 0: default), turn in degrees. Night quests use the zone's "night:" entry when it has one.
+        struct Sun {
+            float height_deg = -1.0f;
+            float darkness = -1.0f;
+            float turn = 0.0f;
+        };
+        Sun sun{};
+        Sun night_sun{};
+        bool has_night_sun = false;
         GroundMistProfile mist{};
     };
+    // The active zone's sun for this frame (day or night entry), or nullptr outside the zone table.
+    [[nodiscard]] const ZoneInfo::Sun *active_zone_sun(const LightingFrameInput &in) const noexcept;
     std::vector<ZoneInfo> zones_;
     std::unordered_map<std::uint32_t, int> tex_to_zone_;
     // Clean-room MaterialClass lookup keyed by (data_hash, clut_hash) + optional zone_hint.
@@ -518,6 +524,7 @@ private:
     mutable float held_sun_[3]{};
     mutable bool has_held_sun_ = false;
     mutable int held_sun_zone_ = -1;
+    mutable bool held_sun_night_ = false;
     int pending_zone_ = -1;
     std::uint32_t pending_zone_streak_ = 0;
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;

@@ -83,7 +83,7 @@ static_assert(std::size(kBiomePresets) == static_cast<std::size_t>(BiomeKind::Ar
 
 enum PassSlot : std::size_t {
     kPassGtao = 0,
-    kPassVol = 1,
+    // Slot 1 is spare (was the 2D volumetric fog).
     kPassBloom = 2,
     kPassSsgi = 3,
     kPassGtaoDenoise = 4,
@@ -136,7 +136,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     if (vkAllocateDescriptorSets(ctx.device, &dsai, sets.data()) != VK_SUCCESS) return false;
     gtao_set_ = sets[0];
     gtao_blur_set_ = sets[1];
-    vol_set_ = sets[2];
+    // sets[2] is spare (was the 2D volumetric fog).
     bloom_set_ = sets[3];
     bloom_blur_set_ = sets[4];
     ssgi_set_ = sets[5];
@@ -217,7 +217,6 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     gtao_denoise_pipe_ = make_pipe(shaders::kGtaoDenoiseCompSpv);
     temporal_resolve_pipe_ = make_pipe(shaders::kTemporalResolveCompSpv);
     temporal_ssgi_pipe_ = make_pipe(shaders::kTemporalResolveSsgiCompSpv);
-    vol_pipe_ = make_pipe(shaders::kVolumetricFogCompSpv);
     bloom_pipe_ = make_pipe(shaders::kBloomExtractCompSpv);
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
     ssgi_source_pipe_ = make_pipe(shaders::kSsgiSourceCompSpv);
@@ -453,9 +452,11 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 zones_[i].is_cave = is_cave;
             }
             if (auto it = suns.find(zname); it != suns.end()) {
-                zones_[i].sun_height_deg = it->second[0];
-                zones_[i].sun_darkness = it->second[1];
-                zones_[i].sun_turn = it->second[2];
+                zones_[i].sun = {it->second[0], it->second[1], it->second[2]};
+            }
+            if (auto it = suns.find("night:" + zname); it != suns.end()) {
+                zones_[i].night_sun = {it->second[0], it->second[1], it->second[2]};
+                zones_[i].has_night_sun = true;
             }
             if (i < live->shadow_zone_mist_profiles.size()) {
                 zones_[i].mist = live->shadow_zone_mist_profiles[i];
@@ -489,7 +490,6 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     gtao_tex_.destroy_now(ctx, &desc);
     gtao_blur_tex_.destroy_now(ctx, &desc);
-    vol_tex_.destroy_now(ctx, &desc);
     bloom_tex_.destroy_now(ctx, &desc);
     bloom_blur_tex_.destroy_now(ctx, &desc);
     ssgi_tex_.destroy_now(ctx, &desc);
@@ -522,7 +522,6 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(gtao_denoise_pipe_);
     kill_pipe(temporal_resolve_pipe_);
     kill_pipe(temporal_ssgi_pipe_);
-    kill_pipe(vol_pipe_);
     kill_pipe(bloom_pipe_);
     kill_pipe(ssgi_pipe_);
     kill_pipe(ssgi_source_pipe_);
@@ -734,7 +733,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
     };
     const bool any_recreate =
         needs_recreate(gtao_tex_, hw, hh) || needs_recreate(gtao_blur_tex_, hw, hh) ||
-        needs_recreate(vol_tex_, qw, qh) || needs_recreate(bloom_tex_, qw, qh) ||
+        needs_recreate(bloom_tex_, qw, qh) ||
         needs_recreate(bloom_blur_tex_, qw, qh) || needs_recreate(ssgi_tex_, qw, qh) ||
         needs_recreate(ssgi_blur_tex_, qw, qh) || needs_recreate(ssgi_source_tex_, qw, qh) ||
         needs_recreate(mist_tex_, hw, hh) ||
@@ -743,7 +742,7 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
     ssgi_valid_ = false;
 
     // A resolution change rewrites the storage sets below in place, so no submitted frame may still use them.
-    const std::array existing{gtao_tex_.image, gtao_blur_tex_.image, vol_tex_.image, bloom_tex_.image,
+    const std::array existing{gtao_tex_.image, gtao_blur_tex_.image, bloom_tex_.image,
                               bloom_blur_tex_.image, ssgi_tex_.image, ssgi_blur_tex_.image, ssgi_source_tex_.image, mist_tex_.image,
                               exposure_tex_.image};
     if (std::ranges::any_of(existing, [](VkImage image) { return image != VK_NULL_HANDLE; }))
@@ -768,7 +767,6 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
 
     return make_target(gtao_tex_, "lighting gtao", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_set_) &&
            make_target(gtao_blur_tex_, "lighting gtao blur", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_blur_set_) &&
-           make_target(vol_tex_, "lighting volumetrics", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, vol_set_) &&
            make_target(bloom_tex_, "lighting bloom", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_set_) &&
            make_target(bloom_blur_tex_, "lighting bloom blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT,
                        bloom_blur_set_) &&
@@ -1140,6 +1138,16 @@ void LightingPipeline::fill_water_frame_params(WaterFrameParams &out, const Ligh
     }
 }
 
+namespace {
+// Night: the quest's own time of day (host, quest record) when a quest is running; otherwise the game's live fog
+// colour, which is dark on night maps.
+bool is_night(const LightingFrameInput &in) noexcept {
+    if (in.fog_camera.quest_night >= 0) return in.fog_camera.quest_night == 1;
+    if (!in.has_psp_fog) return false;
+    return in.psp_fog_rgb[0] * 0.2126f + in.psp_fog_rgb[1] * 0.7152f + in.psp_fog_rgb[2] * 0.0722f < 0.22f;
+}
+} // namespace
+
 void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, WeatherKind &out_kind,
                                               float &out_intensity, float &out_flash) const noexcept {
     out_kind = WeatherKind::None;
@@ -1150,6 +1158,8 @@ void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, Weat
     if (active_is_cave_ && active_biome_ != BiomeKind::Volcano) return;
 
     out_flash = std::clamp(in.fog_camera.weather_flash, 0.0f, 1.0f);
+    // MHFU's Swamp rains only by day; at night it is dry and foggy (fill_biome_params thickens the fog instead).
+    if (active_biome_ == BiomeKind::Swamp && is_night(in)) return;
     if (in.fog_camera.weather_kind != WeatherKind::None && in.fog_camera.weather_intensity > 0.01f) {
         out_kind = in.fog_camera.weather_kind;
         out_intensity = std::clamp(in.fog_camera.weather_intensity, 0.0f, 1.0f);
@@ -1195,16 +1205,20 @@ void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, Weat
     }
 }
 
+const LightingPipeline::ZoneInfo::Sun *LightingPipeline::active_zone_sun(const LightingFrameInput &in) const noexcept {
+    if (active_zone_ < 0 || static_cast<std::size_t>(active_zone_) >= zones_.size()) return nullptr;
+    const ZoneInfo &z = zones_[static_cast<std::size_t>(active_zone_)];
+    return (z.has_night_sun && is_night(in)) ? &z.night_sun : &z.sun;
+}
+
 void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept {
     float wx = 0.34f, wy = 0.78f, wz = 0.52f;
     if (active_is_cave_) {
         wx = 0.14f; wy = 0.95f; wz = 0.28f;
-    } else if (active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < zones_.size() &&
-               zones_[static_cast<std::size_t>(active_zone_)].sun_height_deg > 0.0f) {
+    } else if (const ZoneInfo::Sun *zs = active_zone_sun(in); zs != nullptr && zs->height_deg > 0.0f) {
         // Prefer deterministic per-zone sun angle so shadows never swing when per-object GE light0 changes!
-        const auto &z = zones_[static_cast<std::size_t>(active_zone_)];
-        const float elev = std::clamp(z.sun_height_deg, 18.0f, 75.0f) * (3.14159265f / 180.0f);
-        const float azim = z.sun_turn * (3.14159265f / 180.0f);
+        const float elev = std::clamp(zs->height_deg, 18.0f, 75.0f) * (3.14159265f / 180.0f);
+        const float azim = zs->turn * (3.14159265f / 180.0f);
         const float ce = std::cos(elev);
         wx = ce * std::sin(azim);
         wy = std::sin(elev);
@@ -1222,10 +1236,12 @@ void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float
     // frame to frame (by 1e-4, sometimes by a degree or two) though the sun of an area never moves. Each change turns
     // the sun shadow map's basis and its texel grid, and shadow edges flicker. Hold one direction per zone; take a new
     // one in another zone or when the light really turns (> 10 deg: a cutscene's own lighting).
-    if (!has_held_sun_ || held_sun_zone_ != active_zone_ ||
+    const bool night = is_night(in);
+    if (!has_held_sun_ || held_sun_zone_ != active_zone_ || held_sun_night_ != night ||
         wx * held_sun_[0] + wy * held_sun_[1] + wz * held_sun_[2] < 0.98481f) {
         held_sun_[0] = wx; held_sun_[1] = wy; held_sun_[2] = wz;
         held_sun_zone_ = active_zone_;
+        held_sun_night_ = night;
         has_held_sun_ = true;
     }
     out[0] = held_sun_[0]; out[1] = held_sun_[1]; out[2] = held_sun_[2];
@@ -1314,8 +1330,8 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
     }
 
     // Modulate contact shadow & AO contrast gently using MHFU's hand-tuned per-zone sun darkness (when present).
-    if (active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < zones_.size()) {
-        const float zd = zones_[static_cast<std::size_t>(active_zone_)].sun_darkness;
+    if (const ZoneInfo::Sun *zs = active_zone_sun(in); zs != nullptr) {
+        const float zd = zs->darkness;
         if (zd > 0.05f) {
             const float scale = std::clamp(0.65f + zd * 0.85f, 0.75f, 1.20f);
             m.contact_str = std::clamp(m.contact_str * scale, 0.0f, 0.72f);
@@ -1326,17 +1342,24 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
     // Blend with the game's live PSP kFogColor so day vs. night quests adapt automatically.
     if (in.has_psp_fog) {
         const float psp_luma = in.psp_fog_rgb[0] * 0.2126f + in.psp_fog_rgb[1] * 0.7152f + in.psp_fog_rgb[2] * 0.0722f;
-        for (int c = 0; c < 3; ++c) {
-            m.fog_rgb[c] = m.fog_rgb[c] * 0.45f + in.psp_fog_rgb[c] * 0.55f;
+        // Night fog keeps the biome's day colour: the game's dark night fog colour only blended the scene toward
+        // black, so the fog couldn't be seen.
+        const bool night_fog = is_night(in) && active_biome_ != BiomeKind::Volcano && !active_is_cave_;
+        if (!night_fog) {
+            for (int c = 0; c < 3; ++c) {
+                m.fog_rgb[c] = m.fog_rgb[c] * 0.45f + in.psp_fog_rgb[c] * 0.55f;
+            }
         }
         // Dark night sky/fog: tone down sun shafts gently and cool down scatter into moonlight.
-        if (psp_luma < 0.22f && active_biome_ != BiomeKind::Volcano && !active_is_cave_) {
+        if (night_fog) {
             m.scat_str *= 0.55f;
             m.scat_rgb[0] = 0.72f;
             m.scat_rgb[1] = 0.82f;
             m.scat_rgb[2] = 1.00f;
             m.contact_str *= 0.75f;
             m.ssgi_str = std::max(m.ssgi_str, 0.30f);
+            // Swamp nights are dry: the stage's weather state that rains by day thickens the fog instead.
+            if (active_biome_ == BiomeKind::Swamp && in.fog_camera.stage_effect_mode == 1u) m.fog_dens *= 1.45f;
         }
     }
 
@@ -1643,7 +1666,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.tex_slots[0] = src_color_slot;
     base.tex_slots[1] = scene_depth_slot;
     base.tex_slots[2] = need_gtao_pass ? gtao_blur_tex_.bindless_slot : 0u;
-    base.tex_slots[3] = want_vol ? vol_tex_.bindless_slot : 0u;
+    base.tex_slots[3] = 0u; // free since the 2D fog went (was its volume)
     base.aux_slots[0] = want_bloom ? bloom_blur_tex_.bindless_slot : 0u;
     base.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
     base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.bindless_slot : 0u;
@@ -1736,6 +1759,11 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     base.mist_shape[0] = active_mist.base_height_cm;
     base.mist_shape[1] = active_mist.surge_height_cm;
+    // Swamp nights are dry and foggy: the resting mist stands about halfway to its surge height (~40 -> ~90 cm);
+    // the surge itself still rises to the same top.
+    if (active_biome_ == BiomeKind::Swamp && is_night(in) && in.fog_camera.stage_effect_mode == 1u) {
+        base.mist_shape[0] += (active_mist.surge_height_cm - active_mist.base_height_cm) * 0.5f;
+    }
     base.mist_shape[2] = active_mist.base_density;
     base.mist_shape[3] = active_mist.surge_density;
     base.mist_tint[0]  = active_mist.tint[0];
@@ -1743,12 +1771,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.mist_tint[2]  = active_mist.tint[2];
     base.mist_tint[3]  = active_mist.enabled ? 1.0f : 0.0f;
 
-    const bool use_3d_froxel = want_vol && want_froxel && froxel_.ready() && (fog_view != nullptr);
-    const bool run_2d_vol    = want_vol && !use_3d_froxel;
-    if (use_3d_froxel) {
-        base.ext_slots[3] |= 32u;
-        base.tex_slots[3] = 0u;
-    }
+    // Volumetric fog on: the fog sim runs (ground mist fluid) and the composite draws the base air. High quality
+    // (kVkEffectFroxelFog) adds the 3D froxel volume (banks, shafts, light glow) out to 60 m; Low draws the air
+    // as the analytic height fog over the whole view.
+    const bool run_fog_sim   = want_vol && froxel_.ready() && (fog_view != nullptr);
+    const bool use_3d_froxel = run_fog_sim && want_froxel;
+    if (run_fog_sim) base.ext_slots[3] |= 2048u;
+    if (use_3d_froxel) base.ext_slots[3] |= 32u;
 
     auto *slots = reinterpret_cast<LightingComputeParams *>(params_cpu_ptr);
     slots[kPassGtao]        = base; slots[kPassGtao].aux_slots[2]        = gtao_tex_.width;       slots[kPassGtao].aux_slots[3]        = gtao_tex_.height;
@@ -1757,7 +1786,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // frame and SSGI stays still, as before.
     const float temporal_seed = want_temporal ? static_cast<float>(native_frame_counter_++ & 63u) * 5.588238f : 0.0f;
     slots[kPassGtao].sun_screen[3] = want_temporal ? temporal_seed : static_cast<float>(in.frame_index & 63u) * 7.31f;
-    slots[kPassVol]         = base; slots[kPassVol].aux_slots[2]         = vol_tex_.width;        slots[kPassVol].aux_slots[3]         = vol_tex_.height;
     slots[kPassBloom]       = base; slots[kPassBloom].aux_slots[2]       = bloom_tex_.width;      slots[kPassBloom].aux_slots[3]       = bloom_tex_.height;
     slots[kPassSsgi]        = base; slots[kPassSsgi].aux_slots[2]        = ssgi_tex_.width;       slots[kPassSsgi].aux_slots[3]        = ssgi_tex_.height;
     slots[kPassSsgi].tex_slots[0] = ssgi_source_tex_.bindless_slot; // the taps read the quarter-res copy
@@ -1840,7 +1868,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     if (run_temporal_ao) queue_to_general(ao_hist_.out().image);
     if (run_temporal_ssgi) queue_to_general(ssgi_hist_.out().image);
-    if (run_2d_vol)     queue_to_general(vol_tex_.image);
     if (need_bloom_src) queue_to_general(bloom_tex_.image);
     if (want_bloom)     queue_to_general(bloom_blur_tex_.image);
     if (run_ssgi) {
@@ -1864,7 +1891,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // temporal reprojection + Frostbite analytical integration.
     const VkDescriptorSet bindless_set = desc.set();
     bool froxel_dispatched = false;
-    if (use_3d_froxel) {
+    if (run_fog_sim) {
         auto srgb_to_lin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
         const float fog_lin[4] = {
             srgb_to_lin(base.fog_color[0]), srgb_to_lin(base.fog_color[1]), srgb_to_lin(base.fog_color[2]),
@@ -1914,7 +1941,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
-                ground_info, hf_info);
+                ground_info, hf_info, use_3d_froxel);
             timing.mark(cmd, LightingGpuTiming::Froxel, true);
             if (froxel_dispatched) {
                 froxel_has_valid_ = true;
@@ -1951,7 +1978,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         run_pass(pipe, set, w, h, idx);
         timing.mark(cmd, pass, true);
     };
-    const bool run_gather = need_gtao_pass || run_2d_vol || need_bloom_src || run_ssgi;
+    const bool run_gather = need_gtao_pass || need_bloom_src || run_ssgi;
     if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, false);
     if (run_ssgi) {
         // The bounce reads its quarter-res source; the other gather passes wait for it too (it is short).
@@ -1961,8 +1988,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     if (need_gtao_pass)
         run_timed_gather(LightingGpuTiming::Gtao, gtao_pipe_, gtao_set_, gtao_tex_.width, gtao_tex_.height, kPassGtao);
-    if (run_2d_vol)
-        run_timed_gather(LightingGpuTiming::Volumetric2d, vol_pipe_, vol_set_, vol_tex_.width, vol_tex_.height, kPassVol);
     if (need_bloom_src)
         run_timed_gather(LightingGpuTiming::BloomExtract, bloom_pipe_, bloom_set_, bloom_tex_.width, bloom_tex_.height, kPassBloom);
     if (run_ssgi)
@@ -2008,7 +2033,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
     // Barrier batch: transition produced targets -> SHADER_READ_ONLY.
     if (need_gtao_pass) queue_to_read(gtao_blur_tex_.image);
-    if (run_2d_vol)     queue_to_read(vol_tex_.image);
     if (want_bloom)     queue_to_read(bloom_blur_tex_.image);
     if (run_ssgi) {
         queue_to_read(ssgi_blur_tex_.image);
@@ -2187,7 +2211,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassComposite].ext_slots[1] = weather_pack;
     // Ground mist runs at half res in its own pass when the composite would draw it (the shader's own test).
     const LightingComputeParams &cp = slots[kPassComposite];
-    const bool run_mist = (cp.ext_slots[3] & 32u) != 0u && cp.env_time[3] > 0.5f && cp.ground_fog_info[3] > 1.0f &&
+    const bool run_mist = (cp.ext_slots[3] & 2048u) != 0u && cp.env_time[3] > 0.5f && cp.ground_fog_info[3] > 1.0f &&
                           cp.mist_tint[3] > 0.5f;
     slots[kPassComposite].mist_motion[1] = run_mist ? static_cast<float>(mist_tex_.bindless_slot) : 0.0f;
 

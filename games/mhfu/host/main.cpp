@@ -1256,6 +1256,7 @@ void on_swamp_effect13_update(Runtime &rt, Context &ctx) {
 
 std::uint32_t g_stage_effect_mode = 0u;
 std::uint32_t g_stage_flash_word = 0u;
+std::int8_t g_stage_quest_night = -1;
 std::uint16_t g_stage_weather_area = 0u;
 std::uint64_t g_stage_weather_sample_us = 0u;
 
@@ -1268,8 +1269,18 @@ void on_stage_fog_draw(Runtime &rt, Context &ctx) {
     const std::uint32_t effect_mode = memory.load32(stage + 0x444);
     g_stage_effect_mode = effect_mode;
     g_stage_flash_word = flash_word;
-    g_stage_weather_area = g_monster_tracker.player_area();
-    g_stage_weather_sample_us = rt.now_us();
+    // The active quest's time of day: quest record byte 0x67 (0 = day, 1 = night; 0x66 is the map). The record
+    // starts 4 bytes before its "2NDG" magic, as guild_scaling.cpp reads it.
+    g_stage_quest_night = -1;
+    if constexpr (region::mh_quest_manager) {
+        const std::uint32_t qm_ptr = *region::mh_quest_manager;
+        const std::uint32_t qm = memory.contains(qm_ptr, 4u) ? memory.load32(qm_ptr) : 0u;
+        const std::uint32_t header = (qm != 0u && memory.contains(qm + 0x4Cu, 4u)) ? memory.load32(qm + 0x4Cu) : 0u;
+        if (header != 0u && (header & 3u) == 0u && memory.contains(header, 0x68u) &&
+            memory.load32(header + 4u) == 0x47444E32u) {
+            g_stage_quest_night = memory.load8(header + 0x67u) != 0u ? 1 : 0;
+        }
+    }
 }
 
 // World-locked per-area 64x64 cached terrain heightfield probed progressively via HitManager::GetGroundHit().
@@ -1440,6 +1451,7 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
         if (g_stage_weather_area == pose.ground_area && g_stage_weather_sample_us != 0 &&
             now >= g_stage_weather_sample_us && now - g_stage_weather_sample_us < 500'000u) {
             pose.stage_effect_mode = g_stage_effect_mode;
+            pose.quest_night = g_stage_quest_night;
             const std::uint32_t flash_val = g_stage_flash_word & 0xFFFFu;
             if (flash_val > 0u) {
                 pose.weather_flash = std::clamp(static_cast<float>(flash_val) / 255.0f, 0.0f, 1.0f);

@@ -180,26 +180,10 @@ float eon_diffuse_ratio(float ndotl, float ndotv, float ldotv, float rough) {
     return clamp(f_ss * e_comp, 0.84, 1.16);
 }
 
-float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
-    vec3 f = fract(uvw);
-    float zf = f.z * 32.0;
-    float z0 = floor(zf);
-    float z1 = mod(z0 + 1.0, 32.0);
-    float zt = fract(zf);
-    vec2 tile0 = vec2(mod(z0, 8.0), floor(z0 / 8.0));
-    vec2 tile1 = vec2(mod(z1, 8.0), floor(z1 / 8.0));
-    vec2 local_uv = (f.xy * 30.0 + 1.0) / 32.0;
-    vec2 uv0 = (tile0 + local_uv) / vec2(8.0, 4.0);
-    vec2 uv1 = (tile1 + local_uv) / vec2(8.0, 4.0);
-    float v0 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv0).r;
-    float v1 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv1).r;
-    return mix(v0, v1, zt);
-}
+#include "fog_medium.glsl"
+#include "froxel_grid.glsl"
 
-vec3 srgb_to_linear_hdr(vec3 c) {
-    vec3 a = max(c, vec3(0.0));
-    return a * (a * (a * 0.305306011 + 0.682171111) + 0.012522878);
-}
+
 
 vec3 linear_to_srgb(vec3 c) {
     vec3 a = max(c, vec3(0.0));
@@ -761,6 +745,31 @@ void main() {
         }
     }
 
+    // 5. The base air haze as an analytic height-fog integral, behind the mist and the froxel volume: beyond the
+    //    froxel grid (60 m) with high-quality fog, so distant hills keep getting hazier; over the whole view with
+    //    low-quality fog (ext_slots.w: 2048 = fog on, 32 = 3D froxel volume).
+    bool fog_volume = (p.ext_slots.w & 32u) != 0u;
+    if ((p.ext_slots.w & 2048u) != 0u && !is_sky && (!fog_volume || z_eye > kFroxelFar) && p.env_time.w > 0.5 &&
+        p.env_time.z > 0.0) {
+        vec2 ndc_t = uv * 2.0 - 1.0;
+        vec3 P_psp_t = vec3(ndc_t.x * p.proj_info.x * z_eye, -ndc_t.y * p.proj_info.y * z_eye, -z_eye);
+        vec3 cam_w = p.inv_view[3].xyz;
+        vec3 seg = (p.inv_view * vec4(P_psp_t, 1.0)).xyz - cam_w;
+        float ray_len = length(seg);
+        vec3 dir = seg / max(ray_len, 1e-3);
+        float t0 = fog_volume ? ray_len * (kFroxelFar / z_eye) : 0.0;
+        float rel_y0 = cam_w.y + dir.y * t0 - p.ground_fog_info.y;
+        float od = fog_air_optical_depth(rel_y0, dir.y, ray_len - t0, p.env_time.z);
+        float tail_t = max(exp(-od), 0.08);
+        vec3 fog_lin = pow(clamp(p.fog_color.rgb, 0.0, 1.0), vec3(2.2));
+        vec3 scat_lin = pow(clamp(p.scatter_color.rgb, 0.0, 1.0), vec3(2.2));
+        vec3 view_ray = normalize(vec3(ndc_t.x * p.proj_info.x, ndc_t.y * p.proj_info.y, -1.0));
+        float sun_on = (p.sun_dir_view.w < 0.5 && p.scatter_color.a > 0.001) ? 1.0 : 0.0;
+        vec3 air_col = fog_air_radiance(fog_lin, scat_lin, p.scatter_color.a * sun_on,
+                                        dot(view_ray, normalize(p.sun_dir_view.xyz)));
+        col_lin = col_lin * tail_t + air_col * (1.0 - tail_t);
+    }
+
     // 5a. Ground mist: depth-aware upsample of ground_mist.comp's half-res scatter + transmittance.
     uint mist_slot = uint(p.mist_motion.y);
     if (mist_slot != 0u) {
@@ -786,18 +795,12 @@ void main() {
         col_lin = col_lin * m.a + m.rgb;
     }
 
-    // 5b. True 3D Frostbite/Wronski Froxel Volumetric Fog (single hardware trilinear lookup at exact pixel depth!),
-    //     or fallback to quarter-res 2D volumetric fog when Froxel Fog is OFF.
-    if ((p.ext_slots.w & 32u) != 0u) {
-        float z_sample = is_sky ? 2200.0 : clamp(z_eye, 70.0, 2200.0);
-        float fw = log(z_sample / 70.0) / log(2200.0 / 70.0);
+    // 5b. True 3D Frostbite/Wronski Froxel Volumetric Fog (single hardware trilinear lookup at exact pixel depth!).
+    if (fog_volume) {
+        float z_sample = is_sky ? kFroxelSkyDepth : clamp(z_eye, kFroxelNear, kFroxelFar);
+        float fw = froxel_w(z_sample);
         vec4 froxel = texture(u_froxel_vol, vec3(uv, clamp(fw, 0.0, 1.0)));
         col_lin = col_lin * froxel.a + froxel.rgb;
-    } else if (p.tex_slots.w != 0u) {
-        vec4 vol = texture(sampler2D(u_textures[p.tex_slots.w],
-                                     u_samplers[p.aux_slots.y]),
-                           uv);
-        col_lin = col_lin * vol.a + srgb_to_linear_hdr(vol.rgb);
     }
 
     // 6. Selective HDR emissive bloom + subtle rising heat-shimmer on warm fire/lava halos.

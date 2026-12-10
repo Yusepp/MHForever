@@ -66,6 +66,8 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
         !fluid_press_[1].create(ctx, nullptr, "fog fluid pressure", kFluidSize, kFluidSize, VK_FORMAT_R16G16_SFLOAT,
                                 vol_usage, color) ||
         !fallback_fluid_.create(ctx, nullptr, "fog fallback", 1u, 1u, VK_FORMAT_R16G16B16A16_SFLOAT, fb_usage, color) ||
+        !ambient_tex_.create(ctx, nullptr, "fog mist ambient", kAmbientSize, kAmbientSize, VK_FORMAT_R16_SFLOAT,
+                             vol_usage, color) ||
         !heightfield_tex_.create(ctx, nullptr, "fog heightfield", hf, hf, VK_FORMAT_R32_SFLOAT, fb_usage, color) ||
         !fallback_hf_.create(ctx, nullptr, "fog fallback", 1u, 1u, VK_FORMAT_R32_SFLOAT, fb_usage, color)) {        shutdown(ctx);
         return false;
@@ -103,12 +105,14 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     pb[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo pdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, pb};
 
-    // Layout 4 (Set 2 for lighting_composite.comp): 3 combined samplers (3D froxel + 2D Navier-Stokes fluid + 2D heightfield).
-    VkDescriptorSetLayoutBinding sb[3]{};
+    // Layout 4 (Set 2 for lighting_composite.comp and ground_mist.comp): 4 combined samplers (3D froxel + 2D
+    // Navier-Stokes fluid + 2D heightfield + 2D resting mist field).
+    VkDescriptorSetLayoutBinding sb[4]{};
     sb[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     sb[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     sb[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo sdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, sb};
+    sb[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo sdsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, sb};
 
     if (vkCreateDescriptorSetLayout(ctx.device, &wdsl, nullptr, &work_set_layout_) != VK_SUCCESS ||
         vkCreateDescriptorSetLayout(ctx.device, &vdsl, nullptr, &vort_div_layout_) != VK_SUCCESS ||
@@ -118,27 +122,28 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
         return false;
     }
 
-    // 15 descriptor sets total: 4 froxel + 2 advect + 2 vort_div + 2 jacobi + 2 project + 3 sample.
+    // 16 descriptor sets total: 4 froxel + 2 advect + 2 vort_div + 2 jacobi + 2 project + 3 sample + 1 ambient.
     VkDescriptorPoolSize psizes[2]{
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16u},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 27u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 17u},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 31u},
     };
-    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 15u, 2u, psizes};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 16u, 2u, psizes};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &pool_) != VK_SUCCESS) {
         shutdown(ctx);
         return false;
     }
 
-    VkDescriptorSetLayout alloc_layouts[15] = {
+    VkDescriptorSetLayout alloc_layouts[16] = {
         work_set_layout_, work_set_layout_, work_set_layout_, work_set_layout_,
         work_set_layout_, work_set_layout_,
         vort_div_layout_, vort_div_layout_,
         work_set_layout_, work_set_layout_,
         project_layout_,  project_layout_,
         sample_set_layout_, sample_set_layout_, sample_set_layout_,
+        work_set_layout_,
     };
-    VkDescriptorSet alloc_sets[15]{};
-    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, 15u, alloc_layouts};
+    VkDescriptorSet alloc_sets[16]{};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, 16u, alloc_layouts};
     if (vkAllocateDescriptorSets(ctx.device, &dsai, alloc_sets) != VK_SUCCESS) {
         shutdown(ctx);
         return false;
@@ -158,6 +163,7 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     sample_sets_[0]      = alloc_sets[12];
     sample_sets_[1]      = alloc_sets[13];
     fallback_sample_set_ = alloc_sets[14];
+    ambient_set_         = alloc_sets[15];
 
     auto write_work = [&](VkDescriptorSet ds, VkImageView out_v, VkSampler in_s, VkImageView in_v) {
         VkDescriptorImageInfo out_i{VK_NULL_HANDLE, out_v, VK_IMAGE_LAYOUT_GENERAL};
@@ -175,6 +181,8 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     write_work(advect_sets_[1], fluid_state_[1].view, sampler2d_, fluid_state_[0].view);
     write_work(jacobi_sets_[0], fluid_press_[1].view, sampler2d_, fluid_press_[0].view);
     write_work(jacobi_sets_[1], fluid_press_[0].view, sampler2d_, fluid_press_[1].view);
+    // The bake only writes binding 0; binding 1 just has to be valid.
+    write_work(ambient_set_,    ambient_tex_.view,    sampler2d_, fluid_state_[0].view);
 
     auto write_vort_div = [&](VkDescriptorSet ds, VkImageView st_out, VkImageView div_out, VkImageView st_in) {
         VkDescriptorImageInfo o0{VK_NULL_HANDLE, st_out, VK_IMAGE_LAYOUT_GENERAL};
@@ -204,19 +212,23 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     write_project(project_sets_[0], fluid_state_[0].view, fluid_state_[1].view, fluid_press_[0].view);
     write_project(project_sets_[1], fluid_state_[1].view, fluid_state_[0].view, fluid_press_[0].view);
 
-    auto write_sample = [&](VkDescriptorSet ds, VkImageView vol3d_v, VkImageView fluid2d_v, VkImageView hf_v) {
+    auto write_sample = [&](VkDescriptorSet ds, VkImageView vol3d_v, VkImageView fluid2d_v, VkImageView hf_v,
+                            VkImageView ambient_v) {
         VkDescriptorImageInfo i3{sampler3d_, vol3d_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo i2{sampler2d_, fluid2d_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo ih{sampler_nearest_, hf_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w[3]{};
+        VkDescriptorImageInfo ia{sampler2d_, ambient_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w[4]{};
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i3, nullptr, nullptr};
         w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i2, nullptr, nullptr};
         w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ih, nullptr, nullptr};
-        vkUpdateDescriptorSets(ctx.device, 3, w, 0, nullptr);
+        w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ia, nullptr, nullptr};
+        vkUpdateDescriptorSets(ctx.device, 4, w, 0, nullptr);
     };
-    write_sample(sample_sets_[0],      integ_vol_.view,    fluid_state_[0].view, heightfield_tex_.view);
-    write_sample(sample_sets_[1],      integ_vol_.view,    fluid_state_[1].view, heightfield_tex_.view);
-    write_sample(fallback_sample_set_, fallback_vol_.view, fallback_fluid_.view, fallback_hf_.view);
+    write_sample(sample_sets_[0],      integ_vol_.view,    fluid_state_[0].view, heightfield_tex_.view, ambient_tex_.view);
+    write_sample(sample_sets_[1],      integ_vol_.view,    fluid_state_[1].view, heightfield_tex_.view, ambient_tex_.view);
+    write_sample(fallback_sample_set_, fallback_vol_.view, fallback_fluid_.view, fallback_hf_.view,
+                 fallback_fluid_.view);
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress)};
     VkDescriptorSetLayout inj_layouts[2] = {bindless_layout, work_set_layout_};
@@ -254,6 +266,7 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     vort_div_pipe_  = make_pipe(shaders::kFluidVortDivCompSpv,    vort_div_pipe_layout_);
     jacobi_pipe_    = make_pipe(shaders::kFluidJacobiCompSpv,     jacobi_pipe_layout_);
     project_pipe_   = make_pipe(shaders::kFluidProjectCompSpv,    project_pipe_layout_);
+    ambient_pipe_   = make_pipe(shaders::kMistAmbientBakeCompSpv, advect_pipe_layout_);
     if (!ready()) {
         shutdown(ctx);
         return false;
@@ -265,7 +278,7 @@ void FroxelFog::shutdown(const Context &ctx) {
     auto dp = [&](VkPipeline &p) { if (p) { vkDestroyPipeline(ctx.device, p, nullptr); p = VK_NULL_HANDLE; } };
     auto dl = [&](VkPipelineLayout &l) { if (l) { vkDestroyPipelineLayout(ctx.device, l, nullptr); l = VK_NULL_HANDLE; } };
     auto ds = [&](VkDescriptorSetLayout &l) { if (l) { vkDestroyDescriptorSetLayout(ctx.device, l, nullptr); l = VK_NULL_HANDLE; } };
-    dp(inject_pipe_); dp(integrate_pipe_); dp(advect_pipe_); dp(vort_div_pipe_); dp(jacobi_pipe_); dp(project_pipe_);
+    dp(inject_pipe_); dp(integrate_pipe_); dp(advect_pipe_); dp(vort_div_pipe_); dp(jacobi_pipe_); dp(project_pipe_); dp(ambient_pipe_);
     dl(inject_pipe_layout_); dl(integ_pipe_layout_); dl(advect_pipe_layout_);
     dl(vort_div_pipe_layout_); dl(jacobi_pipe_layout_); dl(project_pipe_layout_);
     if (pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, pool_, nullptr); pool_ = VK_NULL_HANDLE; }
@@ -280,6 +293,7 @@ void FroxelFog::shutdown(const Context &ctx) {
     fluid_state_[0].destroy_now(ctx, nullptr); fluid_state_[1].destroy_now(ctx, nullptr);
     fluid_press_[0].destroy_now(ctx, nullptr); fluid_press_[1].destroy_now(ctx, nullptr);
     fallback_fluid_.destroy_now(ctx, nullptr);
+    ambient_tex_.destroy_now(ctx, nullptr);
     heightfield_tex_.destroy_now(ctx, nullptr);
     fallback_hf_.destroy_now(ctx, nullptr);
     history_valid_ = false;
@@ -357,7 +371,7 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
                          void *inject_cpu, VkDeviceAddress inject_bda,
                          void *integ_cpu, VkDeviceAddress integ_bda,
                          void *fluid_cpu, VkDeviceAddress fluid_bda,
-                         float out_ground_info[4], float out_hf_info[4]) {
+                         float out_ground_info[4], float out_hf_info[4], bool volume) {
     if (!ready() || !view_mat || !inv_view || !inject_cpu || !integ_cpu || !fluid_cpu) return false;
     ensure_fallback(cmd);
 
@@ -572,6 +586,14 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         vkCmdDispatch(cmd, gx, gy, 1u);
 
         trans(fluid_state_[fcur], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+        // Stage 5: the resting mist field around the box, for the shells ground_mist.comp draws outside it.
+        trans(ambient_tex_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ambient_pipe_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, advect_pipe_layout_, 0, 1, &ambient_set_, 0, nullptr);
+        vkCmdPushConstants(cmd, advect_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fluid_bda), &fluid_bda);
+        vkCmdDispatch(cmd, (kAmbientSize + 7u) / 8u, (kAmbientSize + 7u) / 8u, 1u);
+        trans(ambient_tex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         last_fluid_idx_ = fcur;
         fluid_ping_ = 1 - fluid_ping_;
         fluid_valid_ = true;
@@ -623,7 +645,14 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         }
     }
 
-    // 2. 3D Froxel Volume (160x90x64) for upper-air valley atmosphere, sun shafts & point lights.
+    // 2. 3D Froxel Volume (160x90x80) for upper-air valley atmosphere, sun shafts & point lights. Low fog quality
+    //    skips it: only the ground mist's fluid runs, and the composite draws the air analytically. The volume
+    //    still has to be in a sampled layout, since the composite's set 2 binds it.
+    if (!volume) {
+        trans(integ_vol_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        history_valid_ = false;
+        return true;
+    }
     const int cur = ping_;
     const int prev = 1 - ping_;
     trans(scatter_vol_[prev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);

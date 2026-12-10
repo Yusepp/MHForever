@@ -36,34 +36,7 @@ layout(push_constant) uniform FluidPush {
 
 const float kN = 256.0;
 
-// Smooth 2D value noise for Bridson divergence-free curl-noise potential psi(x, z, t).
-float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float vnoise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
-float fbm2(vec2 p) {
-    float v = 0.0;
-    float a = 0.52;
-    for (int i = 0; i < 3; ++i) {
-        v += a * vnoise(p);
-        p = mat2(1.6, 1.2, -1.2, 1.6) * p + vec2(13.7, 7.3);
-        a *= 0.5;
-    }
-    return v;
-}
+#include "mist_ambient.glsl"
 
 // Bridson (2007) divergence-free curl noise: u = (d_psi/dz, -d_psi/dx).
 vec2 curl_noise(vec2 world_xz, float t) {
@@ -77,15 +50,6 @@ vec2 curl_noise(vec2 world_xz, float t) {
 }
 
 // Natural wispy equilibrium density field in pure world space (bold swirling mist ribbons + clear dark gaps).
-float ambient_mist_target(vec2 world_xz, float t) {
-    vec2 p1 = world_xz * 0.0020 + vec2(t * 0.018, t * 0.012);
-    vec2 p2 = world_xz * 0.0052 + vec2(-t * 0.026, t * 0.020);
-    // Domain warp for organic curling smoke filaments!
-    vec2 w = vec2(fbm2(p1) - 0.5, fbm2(p1 + vec2(5.2, 1.3)) - 0.5);
-    float n = fbm2(p1 + w * 1.15) * 0.65 + fbm2(p2 + w * 0.85) * 0.35;
-    return smoothstep(0.18, 0.88, n) * 1.15; // wide ramp: soft-edged banks, not crisp blobs
-}
-
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= int(kN) || gid.y >= int(kN)) return;

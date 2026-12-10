@@ -137,6 +137,7 @@ struct SceneCamera {
     float weather_intensity = 0.0f;    // 0..1 precipitation density/strength
     float weather_flash = 0.0f;        // 0..1 lightning flash intensity (from stage flash state)
     std::uint32_t stage_effect_mode = 0u;
+    std::int8_t quest_night = -1;      // the active quest's time: 1 = night, 0 = day, -1 = unknown (no quest)
     std::array<SceneWakeActor, kMaxWakeActors> wake_actors{};
     std::uint32_t wake_actor_count = 0u;
     std::array<SceneSnowImpact, kMaxSnowImpacts> snow_impacts{};

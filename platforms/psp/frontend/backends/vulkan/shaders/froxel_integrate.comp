@@ -3,7 +3,7 @@
 #extension GL_EXT_scalar_block_layout : require
 
 // Frostbite / Wronski True 3D Froxel Volumetric Fog — Pass 2: Closed-Form Analytical Z-Integration.
-// Marches z = 0..63 along each of the 160x90 froxel columns in registers (~0.04 ms on 890M),
+// Marches every slice along each of the 160x90 froxel columns in registers (~0.04 ms on 890M),
 // outputting (accumulated_in_scatter.rgb, transmittance) to a 160x90x64 RGBA16F 3D texture for
 // single-tap full-resolution hardware trilinear lookup in lighting_composite.comp!
 
@@ -26,7 +26,8 @@ layout(push_constant) uniform FroxelIntegPush {
 
 const int kFroxelW = 160;
 const int kFroxelH = 90;
-const int kFroxelD = 64;
+#include "froxel_grid.glsl"
+const int kFroxelD = kFroxelSlices;
 
 float slice_depth(float s, float near_z, float far_z) {
     return near_z * pow(far_z / near_z, s / float(kFroxelD));

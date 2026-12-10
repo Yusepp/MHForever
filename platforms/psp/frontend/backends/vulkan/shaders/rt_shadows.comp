@@ -11,7 +11,7 @@
 //   R = 4-spp soft-penumbra outdoor sun shadow (0 in caves skipped)
 //   G = 2-spp dominant dynamic point-light shadow (campfires, torches, fireballs, caves!)
 //   B = 2-spp short-range (140 cm) RT Ambient Occlusion (halo-free 3D grounding outdoors & in caves!)
-//   A = 4-slice RT volumetric sun-shaft visibility for volumetric_fog.comp god-rays!
+//   A = 4-slice RT sun visibility along the view ray (lights the ground mist)
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 

@@ -200,8 +200,26 @@ Extends the projected sun shadow map (`SunShadowMap`, `vkSunShadows`; hardware R
 - **Contact hardening (PCSS)** in `lighting_composite.comp`: 8 `textureGather` taps find the mean blocker depth, the blocker-receiver gap sets the penumbra (1-12 texels), and 12 IGN-rotated Poisson taps filter over it. Shadows stay sharp where the caster touches the ground and soften with height.
 - **Per-biome sun size** (`mist_motion.w`): Desert, Volcano 0.6; Snowy Peak, Pokke 0.8; Swamp, Forest and Hills, Great Forest 1.6; others 1.0; full rain widens any biome to 2.2.
 - **Far cascade:** a second 2048² `D16` map from the same draws, about 116 m across (the near map covers 29 m). Both share the centre (snapped to the far texel, 4 near texels) and the light basis, so the far map's clip space is the near one's scaled: xy × 0.25, z → (z − 0.5) × 0.4 + 0.5 (`SunShadowMap::kFarXy`, `kFarZ`, hardcoded in `sun_shadow.vert` via a push-constant cascade index and in the shaders that sample it). The composite blends from the near map to 4 PCF taps on the far map across 0.8-0.9 of the near half-size. The far slot rides above the nearest-sampler byte of `shadow_info.y`.
-- **Fog shafts:** `froxel_inject.comp` and the fallback `volumetric_fog.comp` read the near map inside its range and the far map beyond it.
+- **Fog shafts:** `froxel_inject.comp` reads the near map inside its range and the far map beyond it.
 - **Cost** (jungle replay, RT off): sun shadows as a whole add about 0.11 ms to the composite over sun shadows off; the far map adds 8 µs to the composite and 9 µs to the shadow pass, so the planned static-geometry cache was not needed.
+
+### 4.10 Fog ("Volumetric fog", `vkVolumetricFog`; "High-quality fog (3D)", `vkFroxelFog`)
+One fog medium drawn in up to three layers. `vkVolumetricFog` turns fog on; `vkFroxelFog` picks the quality. Both are on by default. The game's own PSP distance fog (in the scene draws) stays as the far seam.
+- **One medium** (`shaders/fog_medium.glsl`): the base air density (`fog_air_density`, an exponential above the zone floor, 9.5 m scale height, driven by the vapour strength `env_time.z`) and its closed-form optical depth, the 3D fog banks, the self-lit colour and sun phase, the Swamp mist colours and shell shape, and one wind for every layer (`kFogWindDir`; 36 cm/s aloft, 40 cm/s at the ground).
+- **3D volume, High quality** (`FroxelFog`, `froxel_inject.comp` + `froxel_integrate.comp`): 160×90×80 `RGBA16F` froxels, log slices from 0.7 m to 60 m (`shaders/froxel_grid.glsl` mirrors `kNearZ`/`kFarZ`/`kDepth`). The inject pass adds the air and banks, sun shafts through the shadow maps (near and far cascade) or RT shadows, and point-light glow, and reprojects the previous frame. It steps every other native frame and the composite samples it on every frame (`ext_slots.w` bit 32). Sky pixels sample it at 22 m, which keeps the sky's haze unchanged.
+- **Analytic height fog** (`lighting_composite.comp` step 5): the same base air integrated in closed form along the view ray, lit by `fog_air_radiance` (no shadows). With High quality it covers only what lies beyond the 60 m grid, so distant terrain keeps getting hazier. With Low quality it covers the whole view and replaces the volume (no banks, shafts or light glow). It needs the fog on (`ext_slots.w` bit 2048) and a non-zero vapour strength.
+- **Swamp ground mist** (`ground_mist.comp`, half res, both qualities): 8-20 terrain-draped shells (one every ~7 cm of mist height, rising and falling with the crest noise) over the per-area height cache, fed by a 32 m 256² Navier-Stokes fluid that follows the hunter (`fluid_*.comp`: advection, vorticity, 12 Jacobi iterations, projection; actor wakes part it). The sim relaxes to a resting field (`shaders/mist_ambient.glsl`) that drifts with the ground wind and slowly changes shape. `mist_ambient_bake.comp` bakes that field once per fluid step into a 512² `R16F` map, 96 m across, and the shells outside the sim box read it, so the box edge doesn't show as the hunter walks. Per-zone heights and densities come from the host (`shadow_zone_mist_profiles`: Swamp areas 4-6, resting 85-90 cm, surge 130-140 cm). The fluid runs whenever fog is on, with or without the 3D volume.
+- **Swamp weather:** the fog surge (`white_surge`, `translucent_fog_signal`, `ground_mist_weather`) is unchanged. MHFU's Swamp rains only by day: at night (dark PSP fog colour) no rain is drawn, and the stage's weather state instead thickens the fog ×1.45 and raises the resting mist halfway to its surge height. Outdoor night fog keeps the biome's day fog colour instead of the game's near-black one.
+- **Composite order:** analytic fog, then ground mist, then the 3D volume (`col = col × T + L`).
+- **Cost** (Swamp replay, composite includes the mist and the analytic fog; froxel includes the fluid):
+
+  | | Composite p50 / p90 | Froxel + fluid p50 / p90 |
+  |---|---|---|
+  | High | 0.72 / 1.03 ms | 0.42 / 0.57 ms (every other frame) |
+  | Low | 0.62 / 0.90 ms | fluid only, p90 0.11 ms |
+  | Off | 0.57 / 0.64 ms | none |
+
+  The 2D quarter-res fallback (`volumetric_fog.comp`) was removed: Low quality is the analytic fog plus the mist.
 
 ---
 

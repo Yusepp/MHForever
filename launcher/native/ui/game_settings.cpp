@@ -102,8 +102,8 @@ constexpr Effect kMaterials[] = {
      "Area-aware animated water ripples, Beer-Lambert depth tint, and screen-space reflections."},
 };
 constexpr Effect kAtmosphere[] = {
-    {"vkVolumetricFog", "Volumetric fog & shafts", "Biome height fog, outdoor sun shafts, and cave doorway rays."},
-    {"vkFroxelFog", "3D froxel volumetrics", "3D frustum fog grid with shadow-occluded shafts and firelight mist glow."},
+    {"vkVolumetricFog", "Volumetric fog", "Biome height fog, Swamp ground mist and distant haze."},
+    {"vkFroxelFog", "High-quality fog (3D)", "3D fog volume with drifting fog banks, shadowed sun shafts and firelight glow. Off: lighter height fog."},
     {"vkWeather", "3D weather & rain ripples",
      "Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen."},
     {"vkSoftParticles", "Soft 3D particles", "Depth-softened smoke, snow, fire, and monster breath."},

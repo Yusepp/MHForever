@@ -17,6 +17,7 @@ layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D u_mist_out;
 layout(set = 2, binding = 0) uniform sampler3D u_froxel_vol;
 layout(set = 2, binding = 1) uniform sampler2D u_ground_fluid;
 layout(set = 2, binding = 2) uniform sampler2D u_ground_height;
+layout(set = 2, binding = 3) uniform sampler2D u_ground_ambient; // mist_ambient_bake.comp: 3x the box, same centre
 layout(set = 3, binding = 0) uniform utexture2D u_mat_id;
 
 struct ViewPointLight {
@@ -67,26 +68,9 @@ layout(push_constant) uniform LightingPush {
     LightingParamsBuf buf;
 } pc;
 
-float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
-    vec3 f = fract(uvw);
-    float zf = f.z * 32.0;
-    float z0 = floor(zf);
-    float z1 = mod(z0 + 1.0, 32.0);
-    float zt = fract(zf);
-    vec2 tile0 = vec2(mod(z0, 8.0), floor(z0 / 8.0));
-    vec2 tile1 = vec2(mod(z1, 8.0), floor(z1 / 8.0));
-    vec2 local_uv = (f.xy * 30.0 + 1.0) / 32.0;
-    vec2 uv0 = (tile0 + local_uv) / vec2(8.0, 4.0);
-    vec2 uv1 = (tile1 + local_uv) / vec2(8.0, 4.0);
-    float v0 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv0).r;
-    float v1 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv1).r;
-    return mix(v0, v1, zt);
-}
 
-vec3 srgb_to_linear_hdr(vec3 c) {
-    vec3 a = max(c, vec3(0.0));
-    return a * (a * (a * 0.305306011 + 0.682171111) + 0.012522878);
-}
+
+#include "fog_medium.glsl"
 
 float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info, out float void_frac) {
     void_frac = 0.0;
@@ -140,7 +124,7 @@ void main() {
     //     - Driven DIRECTLY by the 256x256 incompressible Navier-Stokes smoke density (fl.b) & vorticity (fl.a)!
     //     - Fur-shell heightfield slicing: denser piled-up vortex ridges billow higher into the upper shells,
     //       while parted walk-through trails open cleanly down to the ground and curl into Karman vortices!
-    if ((p.ext_slots.w & 32u) != 0u && p.env_time.w > 0.5 && p.ground_fog_info.w > 1.0 && p.mist_tint.w > 0.5) {
+    if ((p.ext_slots.w & 2048u) != 0u && p.env_time.w > 0.5 && p.ground_fog_info.w > 1.0 && p.mist_tint.w > 0.5) {
         vec2 ndc_g = uv * 2.0 - 1.0;
         vec3 ray_psp = normalize(vec3(ndc_g.x * p.proj_info.x, -ndc_g.y * p.proj_info.y, -1.0));
         vec3 cam_w = p.inv_view[3].xyz;
@@ -149,25 +133,16 @@ void main() {
 
         float basin_y = p.ground_fog_info.y;
         float fog_int = clamp(p.env_time.z, 0.0, 1.40);
-        float surge = smoothstep(0.48, 1.05, fog_int);
-        if (p.phase1_slots.w != 0u) {
-            surge = float(p.phase1_slots.w - 1u) / 1024.0;
-        }
+        float surge = fog_mist_surge(fog_int, p.phase1_slots.w);
         float max_h_cm   = mix(p.mist_shape.x, p.mist_shape.y, surge);
         float dens_scale = mix(p.mist_shape.z, p.mist_shape.w, surge);
 
         if (abs(ray_w.y) > 0.008 && max_h_cm > 1.0 && dens_scale > 0.005) {
             vec2 orig_xz = p.ground_fog_info.xz;
             float inv_wsize = 1.0 / p.ground_fog_info.w;
-            float t_wind = p.env_time.x * 0.020;
 
-            vec3 fog_lin = srgb_to_linear_hdr(p.fog_color.rgb) * p.mist_tint.rgb;
-            // Grey-white mist: half way from the (often blue) fog colour to its own grey.
-            fog_lin = mix(fog_lin, vec3(dot(fog_lin, vec3(0.2126, 0.7152, 0.0722))), 0.5);
-            vec3 scat_lin = srgb_to_linear_hdr(p.scatter_color.rgb) * p.mist_tint.rgb;
-            // Close to the fog colour: in rain the fog is already pale, and anything brighter reads as snow.
-            vec3 mist_shadow = fog_lin * 0.70;
-            vec3 mist_crest  = mix(fog_lin * 1.05, fog_lin * 1.15, surge);
+            vec3 mist_shadow, mist_crest, scat_lin;
+            fog_mist_colours(p.fog_color.rgb, p.scatter_color.rgb, p.mist_tint.rgb, surge, mist_shadow, mist_crest, scat_lin);
 
             float rt_sun = 1.0;
             if (p.shadow_info.z != 0u && !is_cave) {
@@ -204,23 +179,28 @@ void main() {
 
             // Vary the crest gently across the basin using a stationary world-space sample.
             float inv_ray_y = 1.0 / ray_w.y;
+            float plane_shift = 0.0;
             if (nslot != 0u && dens_scale > 0.005) {
                 float floor_t = (floor_y - cam_w.y) * inv_ray_y;
                 if (floor_t > 28.0 && floor_t < 4800.0) {
                     vec2 floor_xz = (cam_w + ray_w * floor_t).xz;
                     float crest = sample_vapor_noise(nslot, lsamp, vec3(floor_xz * 0.0015, 0.37));
                     max_h_cm *= mix(0.84, 1.0, crest);
+                    plane_shift = crest - 0.5;
                 }
             }
 
-            const int kPlanes = 8;
+            // A shell every ~7 cm (8..20): the tall surge doesn't split into a few separate sheets. The shells
+            // also rise and fall a little with the crest noise, so they don't read as flat parallel slabs.
+            const int kPlanes = clamp(int(ceil(max_h_cm / 7.0)), 8, 20);
+            float plane_alpha = 8.0 / float(kPlanes);
             vec3 g_scatter = vec3(0.0);
             float g_trans = 1.0;
 
             if (dens_scale > 0.005) {
             for (int pi = kPlanes - 1; pi >= 0; --pi) {
                 float lf = (float(pi) + 0.5) / float(kPlanes);
-                float plane_y = floor_y + 6.0 + lf * max_h_cm;
+                float plane_y = floor_y + 6.0 + (lf + plane_shift * 0.9 / float(kPlanes)) * max_h_cm;
                 float t_k = (plane_y - cam_w.y) * inv_ray_y;
 
                 // True 3D depth occlusion against walls, hills, rocks, trees, and the hunter's body!
@@ -254,23 +234,16 @@ void main() {
                     sim_vort = clamp(fl.a * 0.16, 0.0, 0.85) * in_sim;
                 }
 
-                // Seamless fallback outside the 32m Navier-Stokes box + crisp fine smoke tendrils inside.
-                float detail = 0.55;
-                if (nslot != 0u) {
-                    vec2 Q_xz = Q.xz - sim_vel * (2.4 + lf * 1.8);
-                    detail = sample_vapor_noise(nslot, lsamp,
-                        vec3(Q_xz.x * 0.0020 + t_wind * 0.45, lf * 0.42 + t_wind * 0.12, Q_xz.y * 0.0020 - t_wind * 0.28));
+                // Resting field, carried by the ground wind for the time since it was baked with the fluid step.
+                float ambient_d = 0.0;
+                if (in_sim < 0.999) {
+                    vec2 Qr = Q.xz - fog_wind_drift(clamp(p.mist_motion.x, 0.0, 0.1), kFogWindGround).xz;
+                    ambient_d = texture(u_ground_ambient, ((Qr - orig_xz) * inv_wsize + 1.0) / 3.0).r;
                 }
-                float far_d = smoothstep(0.30, 0.76, detail);
-                float smoke_d = mix(far_d, sim_d * (0.78 + 0.45 * detail), in_sim);
+                float shell_w = fog_mist_shell(Q.xz, sim_vel, sim_d, ambient_d, sim_vort, in_sim, lf, surge,
+                                               p.env_time.x, nslot, lsamp);
 
-                // Fur-shell heightfield slicing: piled-up vortex crests reach higher shells, parted wakes stay clear!
-                // High enough that only the denser parts of the field are mist: wisps with clear gaps, not a sheet.
-                float shell_thresh = mix(0.42, 0.36, surge) + lf * 0.30 - sim_vort * 0.28;
-                // Wide, noise-broken edge so the mist fades out softly instead of ending in a crisp outline.
-                float shell_w = smoothstep(shell_thresh - 0.12, shell_thresh + 0.45, smoke_d) * mix(0.45, 1.0, detail);
-
-                float alpha = clamp(shell_w * env_w * dens_scale * (1.0 - lf * 0.28), 0.0, 0.16);
+                float alpha = clamp(shell_w * env_w * dens_scale * (1.0 - lf * 0.28) * plane_alpha, 0.0, 0.16 * plane_alpha);
                 if (alpha > 0.002) {
                     // Lit curling vortex tops + moody mud-hugging undersides!
                     float lit = clamp(0.28 + 0.72 * lf * (0.50 + 0.50 * rt_sun) + sim_vort * 0.40, 0.0, 1.35);

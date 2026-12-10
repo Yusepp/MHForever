@@ -6,9 +6,10 @@
 //     2. fluid_vort_div.comp : Fedkiw vorticity confinement + velocity divergence
 //     3. fluid_jacobi.comp   : Harris GPU Gems Jacobi pressure Poisson solver (12 iterations)
 //     4. fluid_project.comp  : Stam Helmholtz-Hodge incompressible projection (div u == 0)
-// - 160x90x64 3D Froxel Volume (froxel_inject.comp + froxel_integrate.comp) for upper-air valley
+// - 160x90x80 3D Froxel Volume (to 60 m) (froxel_inject.comp + froxel_integrate.comp) for upper-air valley
 //   atmosphere, RT/shadow-map god-ray shafts & dynamic point lights.
-// - Set 2 exposes u_froxel_vol (binding 0, sampler3D) and u_ground_fluid (binding 1, sampler2D)
+// - Set 2 exposes u_froxel_vol (binding 0, sampler3D), u_ground_fluid (binding 1, sampler2D), u_ground_height
+//   (binding 2) and u_ground_ambient (binding 3: the mist's resting field baked by mist_ambient_bake.comp)
 //   to lighting_composite.comp for 8-plane stacked static world-space ground-mist rendering!
 
 #include "vk_context.hpp"
@@ -66,13 +67,16 @@ class FroxelFog {
 public:
     static constexpr std::uint32_t kWidth = 160u;
     static constexpr std::uint32_t kHeight = 90u;
-    static constexpr std::uint32_t kDepth = 64u;
+    static constexpr std::uint32_t kDepth = 80u; // shaders/froxel_grid.glsl mirrors kDepth, kNearZ, kFarZ
     static constexpr float kNearZ = 70.0f;
-    static constexpr float kFarZ = 2200.0f;
+    static constexpr float kFarZ = 6000.0f;
 
     static constexpr std::uint32_t kFluidSize = 256u;
     static constexpr float kFluidWorldSize = 3200.0f; // 32m x 32m world-locked Navier-Stokes grid (12.5 cm/texel)
     static constexpr int kJacobiIters = 12;
+    // Resting mist field around the fluid box: 96 m (three boxes) wide at 18.75 cm, centred on the box.
+    static constexpr std::uint32_t kAmbientSize = 512u;
+    static constexpr float kAmbientWorldSize = 9600.0f;
     static constexpr std::size_t kMaxActors = 8u;
 
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout);
@@ -82,7 +86,7 @@ public:
     [[nodiscard]] bool ready() const noexcept {
         return inject_pipe_ != VK_NULL_HANDLE && integrate_pipe_ != VK_NULL_HANDLE &&
                advect_pipe_ != VK_NULL_HANDLE && vort_div_pipe_ != VK_NULL_HANDLE &&
-               jacobi_pipe_ != VK_NULL_HANDLE && project_pipe_ != VK_NULL_HANDLE &&
+               jacobi_pipe_ != VK_NULL_HANDLE && project_pipe_ != VK_NULL_HANDLE && ambient_pipe_ != VK_NULL_HANDLE &&
                integ_vol_.view != VK_NULL_HANDLE && sampler3d_ != VK_NULL_HANDLE &&
                sampler2d_ != VK_NULL_HANDLE;
     }
@@ -123,7 +127,7 @@ public:
                   void *inject_cpu, VkDeviceAddress inject_bda,
                   void *integ_cpu, VkDeviceAddress integ_bda,
                   void *fluid_cpu, VkDeviceAddress fluid_bda,
-                  float out_ground_info[4], float out_hf_info[4]);
+                  float out_ground_info[4], float out_hf_info[4], bool volume = true);
 
 private:
     VkSampler sampler3d_ = VK_NULL_HANDLE;
@@ -143,6 +147,7 @@ private:
     VkDescriptorSet project_sets_[2]{};
     VkDescriptorSet sample_sets_[2]{};
     VkDescriptorSet fallback_sample_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet ambient_set_ = VK_NULL_HANDLE;
 
     VkPipelineLayout inject_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout integ_pipe_layout_ = VK_NULL_HANDLE;
@@ -157,6 +162,7 @@ private:
     VkPipeline vort_div_pipe_ = VK_NULL_HANDLE;
     VkPipeline jacobi_pipe_ = VK_NULL_HANDLE;
     VkPipeline project_pipe_ = VK_NULL_HANDLE;
+    VkPipeline ambient_pipe_ = VK_NULL_HANDLE;
 
     Image scatter_vol_[2]{};
     Image integ_vol_{};
@@ -164,6 +170,7 @@ private:
     Image fluid_state_[2]{}; // 256x256 RGBA16F: RG=vel, B=smoke density, A=|vorticity|
     Image fluid_press_[2]{}; // 256x256 RG16F:   R=pressure, G=divergence
     Image fallback_fluid_{};
+    Image ambient_tex_{}; // 512x512 R16F resting mist density (kAmbientWorldSize around the fluid box)
     Image heightfield_tex_{}; // 64x64 R32F world-locked terrain collision heightfield
     Image fallback_hf_{};
     Buffer hf_stage_[2]; // one per frame in flight, so an upload never overwrites a copy still in flight
