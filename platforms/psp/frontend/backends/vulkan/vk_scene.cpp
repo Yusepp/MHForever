@@ -714,11 +714,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     }
     interp_rt_.address = blend_older_.shown_addr;
 
-    // Object motion (frame generation, FSR, the temporal filter): how much further back toward the previous scene the last native
+    // Object motion (frame generation, FSR; the temporal filter reuses it when present): how much further back toward the previous scene the last native
     // frame drew the paired objects. Frames of one scene differ by their phases; the next scene adds one whole step.
     // A frame drawn unpaired showed its scene's newest endpoint, phase 1.
-    const bool want_obj_motion = (use_fsr || frame_gen_active() || want_vk_effect(LiveSettings::kVkEffectTemporalFilter)) &&
-                                 native_prev_from_curr_.has_value();
+    // The temporal filter alone does not pay for the extra 3D target (+0.34 ms): it reprojects with the camera only.
+    const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();
     float obj_motion_dphase = 0.0f;
     if (want_obj_motion && native_paired) {
         const std::uint64_t scenes = blend_older_.scene - native_motion_scene_;
