@@ -1137,8 +1137,10 @@ void LightingPipeline::fill_water_frame_params(WaterFrameParams &out, const Ligh
 }
 
 namespace {
-// The game's live fog colour is dark on night quests (the same test resolve_mood uses for moonlight).
-bool psp_fog_is_night(const LightingFrameInput &in) noexcept {
+// Night: the quest's own time of day (host, quest record) when a quest is running; otherwise the game's live fog
+// colour, which is dark on night maps.
+bool is_night(const LightingFrameInput &in) noexcept {
+    if (in.fog_camera.quest_night >= 0) return in.fog_camera.quest_night == 1;
     if (!in.has_psp_fog) return false;
     return in.psp_fog_rgb[0] * 0.2126f + in.psp_fog_rgb[1] * 0.7152f + in.psp_fog_rgb[2] * 0.0722f < 0.22f;
 }
@@ -1155,7 +1157,7 @@ void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, Weat
 
     out_flash = std::clamp(in.fog_camera.weather_flash, 0.0f, 1.0f);
     // MHFU's Swamp rains only by day; at night it is dry and foggy (fill_biome_params thickens the fog instead).
-    if (active_biome_ == BiomeKind::Swamp && psp_fog_is_night(in)) return;
+    if (active_biome_ == BiomeKind::Swamp && is_night(in)) return;
     if (in.fog_camera.weather_kind != WeatherKind::None && in.fog_camera.weather_intensity > 0.01f) {
         out_kind = in.fog_camera.weather_kind;
         out_intensity = std::clamp(in.fog_camera.weather_intensity, 0.0f, 1.0f);
@@ -1334,7 +1336,7 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
         const float psp_luma = in.psp_fog_rgb[0] * 0.2126f + in.psp_fog_rgb[1] * 0.7152f + in.psp_fog_rgb[2] * 0.0722f;
         // Night fog keeps the biome's day colour: the game's dark night fog colour only blended the scene toward
         // black, so the fog couldn't be seen.
-        const bool night_fog = psp_luma < 0.22f && active_biome_ != BiomeKind::Volcano && !active_is_cave_;
+        const bool night_fog = is_night(in) && active_biome_ != BiomeKind::Volcano && !active_is_cave_;
         if (!night_fog) {
             for (int c = 0; c < 3; ++c) {
                 m.fog_rgb[c] = m.fog_rgb[c] * 0.45f + in.psp_fog_rgb[c] * 0.55f;
@@ -1751,7 +1753,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.mist_shape[1] = active_mist.surge_height_cm;
     // Swamp nights are dry and foggy: the resting mist stands about halfway to its surge height (~40 -> ~90 cm);
     // the surge itself still rises to the same top.
-    if (active_biome_ == BiomeKind::Swamp && psp_fog_is_night(in) && in.fog_camera.stage_effect_mode == 1u) {
+    if (active_biome_ == BiomeKind::Swamp && is_night(in) && in.fog_camera.stage_effect_mode == 1u) {
         base.mist_shape[0] += (active_mist.surge_height_cm - active_mist.base_height_cm) * 0.5f;
     }
     base.mist_shape[2] = active_mist.base_density;
