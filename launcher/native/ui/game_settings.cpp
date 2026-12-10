@@ -32,22 +32,22 @@ template <class T> Choices numbers(std::initializer_list<T> values, std::string 
 }
 
 // The settings the graphics presets set (vkPresetMasks): their order is the effects' below.
-constexpr std::array<const char *, 18> kEffects{
+constexpr std::array<const char *, 19> kEffects{
     "vkSunShadows",    "vkRayTracing", "vkContactShadows", "vkDynamicLights", "vkAo",           "vkSsgi",
     "vkSpecular",      "vkPbrMaterials", "vkWaterReflections", "vkVolumetricFog", "vkFroxelFog", "vkWeather",
     "vkSoftParticles", "vkCombatVfx",  "vkBloom",          "vkKillcamDof",    "vkVignette",
-    "vkTemporalFilter"};
+    "vkTemporalFilter", "vkSoftShadows"};
 struct Preset {
     const char *name;
     bool lighting;
     int aa;
-    std::array<bool, 18> effects;
+    std::array<bool, 19> effects;
 };
 constexpr Preset kPresets[] = {
     {"Original", false, 0, {}},
-    {"Medium", true, 1, {true, false, false, true, true, false, true, false, true, false, false, true, true, true, true, false, false, false}},
-    {"High", true, 1, {true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
-    {"Ultra", true, 2, {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
+    {"Medium", true, 1, {true, false, false, true, true, false, true, false, true, false, false, true, true, true, true, false, false, false, false}},
+    {"High", true, 1, {true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
+    {"Ultra", true, 2, {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
 };
 constexpr const char *kPresetHelp[] = {
     "Classic PSP presentation with modern resolution scaling and no post-processing.",
@@ -87,6 +87,7 @@ struct Effect {
 };
 constexpr Effect kLighting[] = {
     {"vkSunShadows", "Projected sun shadows", "2048×2048 orthographic 3D shadows cast by monsters, hunter, and terrain."},
+    {"vkSoftShadows", "Soft & far sun shadows", "Sharp at contact, softer with distance (per biome); a second map reaches about 116 m."},
     {"vkRayTracing", "Hardware RT shadows (Ultra)", "VK_KHR_ray_query ray-traced sun shadows via partitioned Static+Dynamic BVH."},
     {"vkContactShadows", "Contact shadows", "Short-range screen-space grounding under feet and props."},
     {"vkDynamicLights", "Dynamic point lights", "World-space lights for fireballs, campfires, combat hits, and boss auras."},

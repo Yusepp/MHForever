@@ -1636,7 +1636,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |
                         (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
                         (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u) |
-                        (s_debug_temporal ? 512u : 0u);
+                        (s_debug_temporal ? 512u : 0u) |
+                        ((mask & LiveSettings::kVkEffectSoftShadows) != 0u ? 1024u : 0u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);
     base.tex_slots[0] = src_color_slot;

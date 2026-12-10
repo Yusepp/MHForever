@@ -194,6 +194,15 @@ Reuses previous native frames for the noisy screen-space lighting terms: GTAO's 
 - **Cost** (jungle replay): the resolves add about 0.1 ms to the lighting passes.
 - **Debug:** `MHF_VK_DEBUG_TEMPORAL=1` tints the AO history length in the composite: red = just restarted, green = full.
 
+### 4.9 Soft and Far Sun Shadows ("Soft & far sun shadows", `vkSoftShadows`)
+Extends the projected sun shadow map (`SunShadowMap`, `vkSunShadows`; hardware RT shadows replace it when on). On by default (High and Ultra presets). Off keeps one map and a fixed 4-tap filter.
+- **Comparison sampler:** bindless sampler slot 64 (`BindlessDescriptors::kShadowCompareSampler`): `LESS_OR_EQUAL`, bilinear where `D16_UNORM` allows it, white border. All shadow-map taps are hardware PCF.
+- **Contact hardening (PCSS)** in `lighting_composite.comp`: 8 `textureGather` taps find the mean blocker depth, the blocker-receiver gap sets the penumbra (1-12 texels), and 12 IGN-rotated Poisson taps filter over it. Shadows stay sharp where the caster touches the ground and soften with height.
+- **Per-biome sun size** (`mist_motion.w`): Desert, Volcano 0.6; Snowy Peak, Pokke 0.8; Swamp, Forest and Hills, Great Forest 1.6; others 1.0; full rain widens any biome to 2.2.
+- **Far cascade:** a second 2048² `D16` map from the same draws, about 116 m across (the near map covers 29 m). Both share the centre (snapped to the far texel, 4 near texels) and the light basis, so the far map's clip space is the near one's scaled: xy × 0.25, z → (z − 0.5) × 0.4 + 0.5 (`SunShadowMap::kFarXy`, `kFarZ`, hardcoded in `sun_shadow.vert` via a push-constant cascade index and in the shaders that sample it). The composite blends from the near map to 4 PCF taps on the far map across 0.8-0.9 of the near half-size. The far slot rides above the nearest-sampler byte of `shadow_info.y`.
+- **Fog shafts:** `froxel_inject.comp` and the fallback `volumetric_fog.comp` read the near map inside its range and the far map beyond it.
+- **Cost** (jungle replay, RT off): sun shadows as a whole add about 0.11 ms to the composite over sun shadows off; the far map adds 8 µs to the composite and 9 µs to the shadow pass, so the planned static-geometry cache was not needed.
+
 ---
 
 ## 5. Phased Implementation Roadmap & Verification Gates

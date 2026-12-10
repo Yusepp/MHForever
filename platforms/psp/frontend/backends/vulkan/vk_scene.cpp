@@ -257,7 +257,8 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
     float sun_dir[3]{};
     active_lighting().resolve_sun_dir_world(light_in, sun_dir);
     sun_shadows.render(recording_cmd(), descriptors_.set(), view_mat.data(), sun_dir, verts, batches,
-                       f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb);
+                       f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb,
+                       want_vk_effect(LiveSettings::kVkEffectSoftShadows));
     if (native && native_admission_trace_)
         std::fprintf(stderr, "[vk][native-shadow-record] scene=%llu batches=%zu bytes=%zu record_us=%lld\n",
                      static_cast<unsigned long long>(blend_older_.scene), nb, vbytes,

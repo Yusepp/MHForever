@@ -54,7 +54,7 @@ public:
         return pipe_ != VK_NULL_HANDLE && depth_.image != VK_NULL_HANDLE && depth_.bindless_slot != 0u;
     }
     [[nodiscard]] std::uint32_t map_slot() const noexcept { return valid_ ? depth_.bindless_slot : 0u; }
-    [[nodiscard]] std::uint32_t far_slot() const noexcept { return valid_ ? far_.bindless_slot : 0u; }
+    [[nodiscard]] std::uint32_t far_slot() const noexcept { return valid_ && far_valid_ ? far_.bindless_slot : 0u; }
     [[nodiscard]] bool valid() const noexcept { return valid_; }
     [[nodiscard]] const float *shadow_vp() const noexcept { return shadow_vp_; }
 
@@ -67,7 +67,7 @@ public:
                 const float view_mat[16], const float sun_dir_world[3],
                 const std::vector<ShadowVertex> &verts, const std::vector<ShadowBatch> &batches,
                 VkBuffer vb_handle, VkDeviceSize vb_offset,
-                void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches);
+                void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches, bool far);
 
     // Computes column-major `out_shadow_from_view = shadow_vp * inverse(view_mat)` for sampling in lighting_composite.
     void compute_shadow_from_view(const float view_mat[16], float out_shadow_from_view[16]) const noexcept;
@@ -88,6 +88,7 @@ private:
 
     float shadow_vp_[16]{};
     bool valid_ = false;
+    bool far_valid_ = false; // the far cascade was drawn this frame (Soft & far sun shadows)
 };
 
 } // namespace mhf::psp::vk

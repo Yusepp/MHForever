@@ -233,7 +233,7 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
                           const float view_mat[16], const float sun_dir_world[3],
                           const std::vector<ShadowVertex> &verts, const std::vector<ShadowBatch> &batches,
                           VkBuffer vb_handle, VkDeviceSize vb_offset,
-                          void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) {
+                          void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches, bool far) {
     if (!ready() || verts.empty() || batches.empty() || !params_cpu || params_bda == 0) {
         valid_ = false;
         return false;
@@ -324,7 +324,8 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
     }
     // 5. Cascade 0, then cascade 1 from the same draws: the vertex shader rescales clip space for the far map.
     render_cascade(cmd, bindless_set, depth_, 0u, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
-    render_cascade(cmd, bindless_set, far_, 1u, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
+    if (far) render_cascade(cmd, bindless_set, far_, 1u, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
+    far_valid_ = far;
     valid_ = true;
     return true;
 }
