@@ -116,7 +116,7 @@ public:
                   float wind_x, float wind_z,
                   const GroundHeightField *heightfield,
                   std::uint32_t noise3d_slot, std::uint32_t linear_sampler,
-                  std::uint32_t shadow_map_slot, std::uint32_t nearest_sampler,
+                  std::uint32_t shadow_map_slot, std::uint32_t nearest_sampler /* | far cascade slot << 8 */,
                   const float *shadow_from_view, std::uint32_t rt_shadow_slot,
                   VkDeviceAddress lights_bda, std::uint32_t light_count,
                   const FogActor *actors, std::uint32_t actor_count,

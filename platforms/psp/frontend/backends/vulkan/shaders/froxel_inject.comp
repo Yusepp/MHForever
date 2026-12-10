@@ -38,7 +38,8 @@ struct FroxelParams {
     vec4 fog_color;       // rgb = biome fog color (linear), a = base_density
     vec4 scatter_color;   // rgb = sun scatter color (linear), a = scatter_strength
     vec4 world_env;       // x = elapsed_sec, y = fixed_zone_floor_y, z = vapor_strength, w = frame_idx
-    uvec4 slots;          // x = noise3d_slot, y = linear_sampler, z = shadow_map_slot, w = nearest_sampler
+    uvec4 slots;          // x = noise3d_slot, y = linear_sampler, z = shadow_map_slot,
+                          // w = nearest_sampler (low byte) | far cascade slot << 8
     uvec4 rt_and_flags;   // x = rt_shadow_slot, y = reset_history, z = light_count, w = ground_mist_only
     LightListBuf lights;
     uvec2 pad_bda;
@@ -52,6 +53,8 @@ layout(push_constant) uniform FroxelPush {
     FroxelParamsBuf buf;
 } pc;
 
+// vk_descriptors.hpp BindlessDescriptors::kShadowCompareSampler.
+const uint kShadowCompareSampler = 64u;
 const float kFroxelW = 160.0;
 const float kFroxelH = 90.0;
 const float kFroxelD = 64.0;
@@ -182,11 +185,18 @@ void main() {
         if (p.rt_and_flags.x != 0u) {
             sun_vis = texture(sampler2D(u_textures[p.rt_and_flags.x], u_samplers[p.slots.y]), uv_jit).a;
         } else if (p.slots.z != 0u) {
+            // Near map inside 0.9 of its half-size, else the far cascade (vk_shadows.hpp kFarXy / kFarZ), so the
+            // shafts follow distant cliffs and trees too. One hardware-bilinear compare tap each.
             vec4 sc = p.shadow_from_view * vec4(P_psp, 1.0);
-            vec2 suv = sc.xy * 0.5 + 0.5;
-            if (suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99 && sc.z > 0.0 && sc.z < 1.0) {
-                float sd = texture(sampler2D(u_textures[p.slots.z], u_samplers[p.slots.w]), suv).r;
-                sun_vis = (sc.z - 0.002 <= sd) ? 1.0 : 0.0;
+            uint far_slot = p.slots.w >> 8u;
+            if (max(abs(sc.x), abs(sc.y)) < 0.9 && sc.z > 0.0 && sc.z < 1.0) {
+                sun_vis = texture(sampler2DShadow(u_textures[p.slots.z], u_samplers[kShadowCompareSampler]),
+                                  vec3(sc.xy * 0.5 + 0.5, sc.z - 0.002));
+            } else if (far_slot != 0u) {
+                vec3 c1 = vec3(sc.xy * 0.25, (sc.z - 0.5) * 0.4 + 0.5);
+                if (max(abs(c1.x), abs(c1.y)) < 0.99 && c1.z > 0.0 && c1.z < 1.0)
+                    sun_vis = texture(sampler2DShadow(u_textures[far_slot], u_samplers[kShadowCompareSampler]),
+                                      vec3(c1.xy * 0.5 + 0.5, c1.z - 0.002));
             }
         }
         in_scatter += p.scatter_color.rgb * (sun_vis * self_lit * phase * p.scatter_color.a * sigma_t * 2.2);

@@ -221,10 +221,20 @@ void main() {
                     vec4 sc = sh_orig + sh_step * z_mid;
                     vec2 suv = sc.xy * 0.5 + 0.5;
                     float vis = 1.0;
-                    if (suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99 && sc.z > 0.0 && sc.z < 1.0) {
+                    uint far_slot = p.shadow_info.y >> 8u;
+                    if (suv.x > 0.05 && suv.x < 0.95 && suv.y > 0.05 && suv.y < 0.95 && sc.z > 0.0 && sc.z < 1.0) {
                         float sd = texture(sampler2D(u_textures[p.shadow_info.x],
                                                      u_samplers[p.shadow_info.y & 0xFFu]), suv).r;
                         vis = (sc.z - 0.002 <= sd) ? 1.0 : 0.0;
+                    } else if (far_slot != 0u) {
+                        // Far cascade (vk_shadows.hpp kFarXy / kFarZ).
+                        vec3 c1 = vec3(sc.xy * 0.25, (sc.z - 0.5) * 0.4 + 0.5);
+                        vec2 fuv = c1.xy * 0.5 + 0.5;
+                        if (fuv.x > 0.01 && fuv.x < 0.99 && fuv.y > 0.01 && fuv.y < 0.99 && c1.z > 0.0 && c1.z < 1.0) {
+                            float sd = texture(sampler2D(u_textures[far_slot], u_samplers[p.shadow_info.y & 0xFFu]),
+                                               fuv).r;
+                            vis = (c1.z - 0.002 <= sd) ? 1.0 : 0.0;
+                        }
                     }
                     slice_in += p.scatter_color.rgb * (vis * sun_phase * p.scatter_color.a * 0.58);
                 }

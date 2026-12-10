@@ -1905,7 +1905,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
                 active_mist.wind_x, active_mist.wind_z,
                 in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
-                noise3d_tex_.bindless_slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1] & 0xFFu,
+                noise3d_tex_.bindless_slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
                 (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
                 lights_bda, base.light_count,
                 use_host_actors ? wake_buf.data() : in.fog_actors,
