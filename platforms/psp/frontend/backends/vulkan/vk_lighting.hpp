@@ -450,11 +450,20 @@ private:
     struct ZoneInfo {
         BiomeKind biome = BiomeKind::DefaultOutdoor;
         bool is_cave = false;
-        float sun_height_deg = -1.0f;
-        float sun_darkness = -1.0f;
-        float sun_turn = 0.0f;
+        // The host's per-zone sun (shadow_zone_suns): height in degrees (<= 0: the game's light), darkness 0..1
+        // (< 0: default), turn in degrees. Night quests use the zone's "night:" entry when it has one.
+        struct Sun {
+            float height_deg = -1.0f;
+            float darkness = -1.0f;
+            float turn = 0.0f;
+        };
+        Sun sun{};
+        Sun night_sun{};
+        bool has_night_sun = false;
         GroundMistProfile mist{};
     };
+    // The active zone's sun for this frame (day or night entry), or nullptr outside the zone table.
+    [[nodiscard]] const ZoneInfo::Sun *active_zone_sun(const LightingFrameInput &in) const noexcept;
     std::vector<ZoneInfo> zones_;
     std::unordered_map<std::uint32_t, int> tex_to_zone_;
     // Clean-room MaterialClass lookup keyed by (data_hash, clut_hash) + optional zone_hint.
@@ -515,6 +524,7 @@ private:
     mutable float held_sun_[3]{};
     mutable bool has_held_sun_ = false;
     mutable int held_sun_zone_ = -1;
+    mutable bool held_sun_night_ = false;
     int pending_zone_ = -1;
     std::uint32_t pending_zone_streak_ = 0;
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;

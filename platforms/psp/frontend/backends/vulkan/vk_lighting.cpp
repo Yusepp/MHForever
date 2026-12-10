@@ -452,9 +452,11 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 zones_[i].is_cave = is_cave;
             }
             if (auto it = suns.find(zname); it != suns.end()) {
-                zones_[i].sun_height_deg = it->second[0];
-                zones_[i].sun_darkness = it->second[1];
-                zones_[i].sun_turn = it->second[2];
+                zones_[i].sun = {it->second[0], it->second[1], it->second[2]};
+            }
+            if (auto it = suns.find("night:" + zname); it != suns.end()) {
+                zones_[i].night_sun = {it->second[0], it->second[1], it->second[2]};
+                zones_[i].has_night_sun = true;
             }
             if (i < live->shadow_zone_mist_profiles.size()) {
                 zones_[i].mist = live->shadow_zone_mist_profiles[i];
@@ -1203,16 +1205,20 @@ void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, Weat
     }
 }
 
+const LightingPipeline::ZoneInfo::Sun *LightingPipeline::active_zone_sun(const LightingFrameInput &in) const noexcept {
+    if (active_zone_ < 0 || static_cast<std::size_t>(active_zone_) >= zones_.size()) return nullptr;
+    const ZoneInfo &z = zones_[static_cast<std::size_t>(active_zone_)];
+    return (z.has_night_sun && is_night(in)) ? &z.night_sun : &z.sun;
+}
+
 void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept {
     float wx = 0.34f, wy = 0.78f, wz = 0.52f;
     if (active_is_cave_) {
         wx = 0.14f; wy = 0.95f; wz = 0.28f;
-    } else if (active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < zones_.size() &&
-               zones_[static_cast<std::size_t>(active_zone_)].sun_height_deg > 0.0f) {
+    } else if (const ZoneInfo::Sun *zs = active_zone_sun(in); zs != nullptr && zs->height_deg > 0.0f) {
         // Prefer deterministic per-zone sun angle so shadows never swing when per-object GE light0 changes!
-        const auto &z = zones_[static_cast<std::size_t>(active_zone_)];
-        const float elev = std::clamp(z.sun_height_deg, 18.0f, 75.0f) * (3.14159265f / 180.0f);
-        const float azim = z.sun_turn * (3.14159265f / 180.0f);
+        const float elev = std::clamp(zs->height_deg, 18.0f, 75.0f) * (3.14159265f / 180.0f);
+        const float azim = zs->turn * (3.14159265f / 180.0f);
         const float ce = std::cos(elev);
         wx = ce * std::sin(azim);
         wy = std::sin(elev);
@@ -1230,10 +1236,12 @@ void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float
     // frame to frame (by 1e-4, sometimes by a degree or two) though the sun of an area never moves. Each change turns
     // the sun shadow map's basis and its texel grid, and shadow edges flicker. Hold one direction per zone; take a new
     // one in another zone or when the light really turns (> 10 deg: a cutscene's own lighting).
-    if (!has_held_sun_ || held_sun_zone_ != active_zone_ ||
+    const bool night = is_night(in);
+    if (!has_held_sun_ || held_sun_zone_ != active_zone_ || held_sun_night_ != night ||
         wx * held_sun_[0] + wy * held_sun_[1] + wz * held_sun_[2] < 0.98481f) {
         held_sun_[0] = wx; held_sun_[1] = wy; held_sun_[2] = wz;
         held_sun_zone_ = active_zone_;
+        held_sun_night_ = night;
         has_held_sun_ = true;
     }
     out[0] = held_sun_[0]; out[1] = held_sun_[1]; out[2] = held_sun_[2];
@@ -1322,8 +1330,8 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
     }
 
     // Modulate contact shadow & AO contrast gently using MHFU's hand-tuned per-zone sun darkness (when present).
-    if (active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < zones_.size()) {
-        const float zd = zones_[static_cast<std::size_t>(active_zone_)].sun_darkness;
+    if (const ZoneInfo::Sun *zs = active_zone_sun(in); zs != nullptr) {
+        const float zd = zs->darkness;
         if (zd > 0.05f) {
             const float scale = std::clamp(0.65f + zd * 0.85f, 0.75f, 1.20f);
             m.contact_str = std::clamp(m.contact_str * scale, 0.0f, 0.72f);
@@ -1658,7 +1666,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.tex_slots[0] = src_color_slot;
     base.tex_slots[1] = scene_depth_slot;
     base.tex_slots[2] = need_gtao_pass ? gtao_blur_tex_.bindless_slot : 0u;
-    base.tex_slots[3] = 0u;
+    base.tex_slots[3] = 0u; // free since the 2D fog went (was its volume)
     base.aux_slots[0] = want_bloom ? bloom_blur_tex_.bindless_slot : 0u;
     base.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
     base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.bindless_slot : 0u;
