@@ -41,6 +41,11 @@ static_assert(sizeof(ShadowDrawParams) == 96);
 class SunShadowMap {
 public:
     static constexpr std::uint32_t kMapSize = 2048u;
+    // Cascade 1 (far map): same size, centre and light basis as cascade 0, 4x the footprint (116 m) and 2.5x the
+    // depth range, so its clip coordinates are cascade 0's scaled: xy * kFarXy, (z - 0.5) * kFarZ + 0.5.
+    // lighting_composite.comp hardcodes both.
+    static constexpr float kFarXy = 0.25f;
+    static constexpr float kFarZ = 0.4f;
 
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, BindlessDescriptors &desc);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
@@ -49,6 +54,7 @@ public:
         return pipe_ != VK_NULL_HANDLE && depth_.image != VK_NULL_HANDLE && depth_.bindless_slot != 0u;
     }
     [[nodiscard]] std::uint32_t map_slot() const noexcept { return valid_ ? depth_.bindless_slot : 0u; }
+    [[nodiscard]] std::uint32_t far_slot() const noexcept { return valid_ ? far_.bindless_slot : 0u; }
     [[nodiscard]] bool valid() const noexcept { return valid_; }
     [[nodiscard]] const float *shadow_vp() const noexcept { return shadow_vp_; }
 
@@ -67,6 +73,9 @@ public:
     void compute_shadow_from_view(const float view_mat[16], float out_shadow_from_view[16]) const noexcept;
 
 private:
+    void render_cascade(VkCommandBuffer cmd, VkDescriptorSet bindless_set, Image &img, std::uint32_t cascade,
+                        const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
+                        void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches);
     void record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set, const std::vector<ShadowBatch> &batches,
                       VkBuffer vb_handle, VkDeviceSize vb_offset,
                       void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const;
@@ -74,7 +83,8 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
 
-    Image depth_; // 2048x2048 D16 sun shadow map
+    Image depth_; // 2048x2048 D16 sun shadow map, cascade 0 (29 m)
+    Image far_;   // 2048x2048 D16 cascade 1 (116 m)
 
     float shadow_vp_[16]{};
     bool valid_ = false;

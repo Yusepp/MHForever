@@ -401,6 +401,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
             }
         }
         active_lighting().set_temporal_reprojection(reproj);
+        active_lighting().set_far_shadow_slot(shadow_slot != 0u ? sun_shadows.far_slot() : 0u);
         if (active_lighting().dispatch(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.view, rt.color.bindless_slot,
                                rt.depth.bindless_slot, w, h, fin, pslice.ptr, pslice.address, aa,
                                hdr_slot, 0u, lights_bda, light_cnt, shadow_slot,

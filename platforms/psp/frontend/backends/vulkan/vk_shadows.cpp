@@ -52,13 +52,19 @@ bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layou
                        VK_IMAGE_ASPECT_DEPTH_BIT)) {
         return false;
     }
-    if (depth_.bindless_slot == 0u) {
+    if (!far_.create(ctx, &desc, "sun shadow map far", kMapSize, kMapSize, VK_FORMAT_D16_UNORM,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_DEPTH_BIT)) {
+        shutdown(ctx, desc);
+        return false;
+    }
+    if (depth_.bindless_slot == 0u || far_.bindless_slot == 0u) {
         shutdown(ctx, desc);
         return false;
     }
 
-    // 2. Depth-only graphics pipeline (push constant = 8-byte BDA to ShadowDrawParams).
-    VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkDeviceAddress)};
+    // 2. Depth-only graphics pipeline (push constant = 8-byte BDA to ShadowDrawParams, then the cascade index).
+    VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16u};
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plci.setLayoutCount = 1;
@@ -146,6 +152,7 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         layout_ = VK_NULL_HANDLE;
     }
     depth_.destroy_now(ctx, &desc);
+    far_.destroy_now(ctx, &desc);
     valid_ = false;
 }
 
@@ -177,6 +184,49 @@ void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_se
         vkCmdDraw(cmd, b.v_count, 1u, b.v_offset, 0u);
     }
 
+}
+
+void SunShadowMap::render_cascade(VkCommandBuffer cmd, VkDescriptorSet bindless_set, Image &img, std::uint32_t cascade,
+                                  const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
+                                  void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) {
+    // 5. Transition shadow map -> DEPTH_ATTACHMENT_OPTIMAL and clear to 1.0.
+    Context::cmd_transition_image(
+        cmd, img.image, VK_IMAGE_ASPECT_DEPTH_BIT, img.layout, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        img.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+                                                   : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        img.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    img.layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+
+    VkRenderingAttachmentInfo depth_att{};
+    depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    depth_att.imageView = img.view;
+    depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth_att.clearValue.depthStencil = {1.0f, 0u};
+
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea = {{0, 0}, {kMapSize, kMapSize}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 0;
+    ri.pDepthAttachment = &depth_att;
+
+    vkCmdBeginRendering(cmd, &ri);
+    vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 8u, 4u, &cascade);
+    record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
+
+    vkCmdEndRendering(cmd);
+
+    // 6. Transition shadow map -> SHADER_READ_ONLY_OPTIMAL for sampling in lighting_composite.
+    Context::cmd_transition_image(
+        cmd, img.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
 bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
@@ -232,7 +282,8 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
     const float half_z  = 2400.0f; // 48m depth range along sun ray
 
     // Texel-snap center along right & up axes to prevent shadow crawling when moving!
-    const float texel_world = (2.0f * half_xy) / static_cast<float>(kMapSize);
+    // Snap to the far cascade's texel, 4 near texels, so both cascades share the centre and stay stable.
+    const float texel_world = (2.0f * half_xy) / (kFarXy * static_cast<float>(kMapSize));
     const float c_r = std::floor((cx * rx + cy * ry + cz * rz) / texel_world) * texel_world;
     const float c_u = std::floor((cx * ux + cy * uy + cz * uz) / texel_world) * texel_world;
     const float c_l = cx * lx + cy * ly + cz * lz;
@@ -266,48 +317,14 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
     shadow_vp_[14] =  (lx * cx + ly * cy + lz * cz) * inv_2z + 0.5f;
     shadow_vp_[15] =  1.0f;
 
-    // 5. Transition shadow map -> DEPTH_ATTACHMENT_OPTIMAL and clear to 1.0.
-    Context::cmd_transition_image(
-        cmd, depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, depth_.layout, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-        depth_.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
-                                                   : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        depth_.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-    depth_.layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-
-    VkRenderingAttachmentInfo depth_att{};
-    depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    depth_att.imageView = depth_.view;
-    depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    depth_att.clearValue.depthStencil = {1.0f, 0u};
-
-    VkRenderingInfo ri{};
-    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    ri.renderArea = {{0, 0}, {kMapSize, kMapSize}};
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = 0;
-    ri.pDepthAttachment = &depth_att;
-
     auto *dst_params = static_cast<ShadowDrawParams *>(params_cpu);
     for (std::size_t i = 0, n = std::min(batches.size(), max_batches); i < n; ++i) {
         if (batches[i].v_count != 0u)
             std::memcpy(dst_params[i].shadow_vp, shadow_vp_, sizeof(shadow_vp_));
     }
-    vkCmdBeginRendering(cmd, &ri);
-    record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
-
-    vkCmdEndRendering(cmd);
-
-    // 6. Transition shadow map -> SHADER_READ_ONLY_OPTIMAL for sampling in lighting_composite.
-    Context::cmd_transition_image(
-        cmd, depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    depth_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    // 5. Cascade 0, then cascade 1 from the same draws: the vertex shader rescales clip space for the far map.
+    render_cascade(cmd, bindless_set, depth_, 0u, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
+    render_cascade(cmd, bindless_set, far_, 1u, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
     valid_ = true;
     return true;
 }

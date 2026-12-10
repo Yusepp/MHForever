@@ -1657,7 +1657,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (shadow_map_slot != 0u && shadow_from_view != nullptr && !active_is_cave_) {
         std::memcpy(base.shadow_from_view, shadow_from_view, sizeof(base.shadow_from_view));
         base.shadow_info[0] = shadow_map_slot;
-        base.shadow_info[1] = BindlessDescriptors::sampler_index(false, false, true, true, 1);
+        // Low byte: nearest sampler. Above it: the far cascade's slot (0 = none).
+        base.shadow_info[1] = BindlessDescriptors::sampler_index(false, false, true, true, 1) | (far_shadow_slot_ << 8u);
     } else {
         base.shadow_info[0] = 0u;
         base.shadow_info[1] = 0u;
@@ -1904,7 +1905,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
                 active_mist.wind_x, active_mist.wind_z,
                 in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
-                noise3d_tex_.bindless_slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
+                noise3d_tex_.bindless_slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1] & 0xFFu,
                 (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
                 lights_bda, base.light_count,
                 use_host_actors ? wake_buf.data() : in.fog_actors,

@@ -16,6 +16,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Sh
 
 layout(push_constant) uniform ShadowPush {
     ShadowDrawParamsBuf buf;
+    uint cascade; // 1 = far map (vk_shadows.hpp kFarXy / kFarZ)
 } pc;
 
 layout(location = 0) in vec3 a_world;
@@ -26,5 +27,6 @@ layout(location = 0) out vec2 v_uv;
 void main() {
     ShadowDrawParams p = pc.buf.p;
     gl_Position = p.shadow_vp * vec4(a_world, 1.0);
+    if (pc.cascade != 0u) gl_Position.xyz = vec3(gl_Position.xy * 0.25, (gl_Position.z - 0.5) * 0.4 + 0.5);
     v_uv = a_uv * p.uv_xform.xy + p.uv_xform.zw;
 }

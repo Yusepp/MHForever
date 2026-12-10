@@ -262,6 +262,8 @@ public:
     // The camera change since this pipeline's previous dispatch; absent (cuts, non-native frames) restarts the
     // temporal filter's history.
     void set_temporal_reprojection(const std::optional<TemporalReprojection> &r) noexcept { temporal_reproj_ = r; }
+    // Bindless slot of the far sun-shadow cascade (SunShadowMap::far_slot), 0 = cascade 0 only.
+    void set_far_shadow_slot(std::uint32_t slot) noexcept { far_shadow_slot_ = slot; }
     void set_scene_environment(int zone, const LightingFrameInput &in) noexcept;
 
     // Runs enabled lighting/atmosphere compute passes on `scene_color` using `kParamSlotsPerDispatch`
@@ -439,6 +441,7 @@ private:
     TemporalHistory ao_hist_;
     TemporalHistory ssgi_hist_;
     std::optional<TemporalReprojection> temporal_reproj_;
+    std::uint32_t far_shadow_slot_ = 0u;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
     Image smaa_edges_tex_;   // full-res RGBA8 SMAA edges (rg used)
     Image smaa_weights_tex_; // full-res RGBA8 SMAA blending weights
