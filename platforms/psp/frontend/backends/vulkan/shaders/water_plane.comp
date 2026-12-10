@@ -121,29 +121,24 @@ void main() {
         s_lo = kLowCm + (float(best) - 1.0) * kBinCm;
         s_hi = s_lo + 3.0 * kBinCm;
         bool keep = false;
+        float streak = 0.0;
         if (s_peak != 0xFFFFFFFFu && hist.y > 0.5) {
             int lo_bin = int(floor((hist.x - kLayerCm - kLowCm) / kBinCm));
             int hi_bin = int(floor((hist.x + kLayerCm - kLowCm) / kBinCm));
             uint near_w = 0u;
             for (int i = max(lo_bin, 0); i <= min(hi_bin, int(kBins) - 1); ++i) near_w = max(near_w, s_hist[i]);
-            float best_h = kLowCm + (float(best) + 0.5) * kBinCm;
-            if (near_w >= 64u && abs(best_h - hist.x) > kLayerCm + 0.5 * kBinCm) {
-                hist.z += 1.0;
-                keep = hist.z < kSwitchFrames;
-                if (!keep) hist.z = 0.0;
-            } else {
-                hist.z = 0.0;
-                keep = near_w >= 64u && abs(best_h - hist.x) <= kLayerCm + 0.5 * kBinCm;
-            }
-        } else {
-            hist.z = 0.0;
+            bool present = near_w >= 64u; // the last layer is still on screen
+            bool rival = abs(kLowCm + (float(best) + 0.5) * kBinCm - hist.x) > kLayerCm + 0.5 * kBinCm;
+            streak = present && rival ? hist.z + 1.0 : 0.0;
+            keep = present && streak < kSwitchFrames;
+            if (streak >= kSwitchFrames) streak = 0.0; // the rival has won: move to it
         }
         if (keep) {
             // Same layer as last frame: average only it, not a neighbouring layer a bin away.
             s_lo = hist.x - kLayerCm;
             s_hi = hist.x + kLayerCm;
         }
-        pc.history.last.z = hist.z;
+        pc.history.last.z = streak;
     }
     barrier();
     if (s_peak == 0xFFFFFFFFu) {
@@ -151,7 +146,7 @@ void main() {
         return;
     }
 
-    // The mean height within a bin of the peak.
+    // The mean height within the window: a bin either side of the peak, or the held layer.
     float lo = s_lo, hi = s_hi;
     float sw = 0.0, swh = 0.0;
     for (uint r = 0u; r < pc.range_count; ++r) {

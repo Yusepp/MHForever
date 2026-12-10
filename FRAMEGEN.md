@@ -7,7 +7,8 @@ settings → Video) or the in-game Display menu.
 ## 1. Native render clock (real frames at the GPU's rate)
 
 Always on with the Vulkan renderer. The game's own 30 Hz frame is shown only where no native frame can be drawn
-(menus and other 2D screens, loading, cuts, frames the game reads back) and by the software renderer.
+(menus and other 2D screens, loading, frames the game reads back) and by the software renderer. A camera cut is
+drawn natively at the new camera only, with no blend across it.
 
 - Each game tick's 3D scene is kept (`vk_native.cpp`: retained scenes). A native render worker draws it again as often
   as the GPU allows, with the camera sampled at the frame's own time inside the window between two ticks.
