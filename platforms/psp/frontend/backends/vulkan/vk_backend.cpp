@@ -1410,6 +1410,24 @@ void VkBackend::draw_batch() {
     const bool is_soft_particle = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                   !is_water_surf && !is_water_sparkle && setup_.soft_billboard &&
                                   want_vk_effect(LiveSettings::kVkEffectSoftParticles);
+    // A moonlit area's own haze (the game's screen-wide camera-facing sheets, a quad or two at low alpha) veils the
+    // whole view: thin it to half, so the moonlit field keeps its contrast. Swamp area 8 at night.
+    if (!clear && !setup_.through && is_shown_target(setup_.target) && setup_.soft_billboard &&
+        !setup_.is_additive_vfx && (R(kAlphaBlendEnable) & 1u) && (R(kZWriteDisable) & 1u) && !batch_.empty() &&
+        batch_.size() <= 12u && lit_moonlit_ &&
+        want_vk_effect(LiveSettings::kVkEffectVolumetricFog)) {
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (const auto &v : batch_) {
+            x0 = std::min(x0, v.x); x1 = std::max(x1, v.x); y0 = std::min(y0, v.y); y1 = std::max(y1, v.y);
+        }
+        if (x0 <= 24.0f && x1 >= 456.0f && y0 <= 14.0f && y1 >= 258.0f) { // covers the 480x272 screen
+            for (auto &v : batch_) v.color[3] = static_cast<std::uint8_t>(v.color[3] / 2u);
+            for (std::size_t i = cur_raw_batch_start_; i < cur_snap_.raw_verts.size(); ++i) {
+                std::uint32_t &c = cur_snap_.raw_verts[i].color_rgba;
+                c = (c & 0x00FFFFFFu) | (((c >> 24u) / 2u) << 24u);
+            }
+        }
+    }
     if (is_soft_particle && !main_depth_snapped_) {
         snapshot_soft_depth(rt);
         main_depth_snapped_ = true;

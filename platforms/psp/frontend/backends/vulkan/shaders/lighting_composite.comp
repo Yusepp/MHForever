@@ -46,7 +46,7 @@ struct LightingParams {
     vec4 world_up_view; // xyz = normalized world-up in view space, w = ssgi_strength
     vec4 ground_bounce; // rgb = biome ground/magma bounce tint, a = hemi_strength
     vec4 spec_contact;  // x = spec_strength, y = spec_gloss, z = contact_shadow_str, w = vibrance
-    uvec4 tex_slots;    // x = color_slot, y = depth_slot, z = gtao_slot, w = vol_slot
+    uvec4 tex_slots;    // x = color_slot, y = depth_slot, z = gtao_slot, w = 1 in a moonlit area
     uvec4 aux_slots;    // x = bloom_slot, y = linear_sampler, z = out_w, w = out_h
     uvec4 ext_slots;    // x = ssgi_slot, y = gtao_raw_slot, z = biome_id, w = flags
     uvec4 phase1_slots; // x = gbuf_normal_slot, y = exposure_slot, z = hdr_flags, w = 0
@@ -829,6 +829,11 @@ void main() {
         }
     }
 
+    // 7b. Moonlit grade: an area with its own moon at night stays moonlit but a step darker, so its lit side
+    //     stands out against the dark instead of the whole area reading as overcast day.
+    bool moonlit = p.tex_slots.w == 1u;
+    if (moonlit) col_lin *= 0.80;
+
     // 8. Rich SDR-calibrated hue-preserving highlight shoulder -> sRGB.
     vec3 col = linear_to_srgb(sdr_rich_tonemap(col_lin));
 
@@ -841,7 +846,7 @@ void main() {
         float vib = (p.spec_contact.w + 0.05) * (1.0 - clamp(sat, 0.0, 1.0));
         col = mix(vec3(luma), col, 1.0 + vib);
         vec3 scurve = col * col * (3.0 - 2.0 * col);
-        col = mix(col, scurve, is_cave ? 0.14 : 0.07);
+        col = mix(col, scurve, is_cave ? 0.14 : (moonlit ? 0.30 : 0.07)); // moonlit: deeper darks, same highlights
     }
 
     // 10. Aspect-corrected, luminance-preserving cinematic vignette.

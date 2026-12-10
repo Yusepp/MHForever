@@ -1193,6 +1193,7 @@ private:
     interpolation::Matrix cur_view_mat_{interpolation::identity()};
     bool has_cur_view_mat_ = false;
     std::vector<SemanticPointLight> cur_vfx_lights_;
+    bool lit_moonlit_ = false; // the last lit frame was in a moonlit area (its haze sheets are thinned)
     float batch_world_sum_[3]{0.0f, 0.0f, 0.0f};
     float batch_world_min_[3]{1e20f, 1e20f, 1e20f};
     float batch_world_max_[3]{-1e20f, -1e20f, -1e20f};

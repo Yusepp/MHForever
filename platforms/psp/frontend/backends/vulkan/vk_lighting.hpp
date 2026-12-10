@@ -301,6 +301,8 @@ public:
     [[nodiscard]] bool active_is_ice_cave() const noexcept { return active_biome_ == BiomeKind::IceCave; }
     [[nodiscard]] bool active_is_snowy_peak() const noexcept { return active_biome_ == BiomeKind::SnowyPeak; }
     [[nodiscard]] bool active_weather_is_rain() const noexcept { return active_weather_is_rain_; }
+    // The area has its own moon at night (a night: zone sun): the moonlit grade and thinner haze sheets.
+    [[nodiscard]] bool moonlit() const noexcept { return moonlit_; }
     [[nodiscard]] int active_zone() const noexcept { return active_zone_; }
     [[nodiscard]] std::uint32_t noise3d_slot() const noexcept { return noise3d_tex_.bindless_slot; }
     void fill_water_frame_params(struct WaterFrameParams &out, const LightingFrameInput &in,
@@ -530,6 +532,7 @@ private:
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;
     bool active_is_cave_ = false;
     bool active_weather_is_rain_ = false;
+    bool moonlit_ = false; // this frame's area has its own moon at night (set by fill_biome_params)
     struct ActiveCombatHit {
         SceneCombatHit hit{};
         float birth_sec = -100.0f;
