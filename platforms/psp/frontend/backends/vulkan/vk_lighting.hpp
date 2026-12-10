@@ -20,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +51,12 @@ struct alignas(16) ViewPointLight {
     float color_intensity[4]{}; // rgb = linear HDR color, w = intensity
 };
 static_assert(sizeof(ViewPointLight) == 32);
+
+// For the temporal filter: rows of prev_from_curr (3x4) and the previous projection's proj00/proj11.
+struct TemporalReprojection {
+    float rows[3][4]{};
+    float prev_p00 = 1.35f, prev_p11 = 2.40f;
+};
 
 struct alignas(16) LightingComputeParams {
     float proj_info[4]{};         // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
@@ -233,6 +240,9 @@ public:
     // Native display renders several times per game frame: refresh SSGI (soft indirect bounce) every other
     // dispatch and reuse the previous result in between.
     void set_ssgi_alternate(bool alternate) noexcept { ssgi_alternate_ = alternate; }
+    // The camera change since this pipeline's previous dispatch; absent (cuts, non-native frames) restarts the
+    // temporal filter's history.
+    void set_temporal_reprojection(const std::optional<TemporalReprojection> &r) noexcept { temporal_reproj_ = r; }
     void set_scene_environment(int zone, const LightingFrameInput &in) noexcept;
 
     // Runs enabled lighting/atmosphere compute passes on `scene_color` using `kParamSlotsPerDispatch`
@@ -293,11 +303,12 @@ public:
     // Number of LightingComputeParams structs needed per dispatch
     // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire
     // + 1 SSGI source).
-    static constexpr std::size_t kParamSlotsPerDispatch = 23;
+    static constexpr std::size_t kParamSlotsPerDispatch = 24;
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
+    bool ensure_ao_history(const Context &ctx, BindlessDescriptors &desc, std::uint32_t half_w, std::uint32_t half_h);
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
@@ -324,6 +335,7 @@ private:
     VkDescriptorPool storage_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet gtao_set_ = VK_NULL_HANDLE;
     VkDescriptorSet gtao_blur_set_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> ao_hist_sets_{};
     VkDescriptorSet vol_set_ = VK_NULL_HANDLE;
     VkDescriptorSet bloom_set_ = VK_NULL_HANDLE;
     VkDescriptorSet bloom_blur_set_ = VK_NULL_HANDLE;
@@ -350,6 +362,7 @@ private:
     float froxel_last_hf_info_[4]{};
     VkPipeline gtao_pipe_ = VK_NULL_HANDLE;
     VkPipeline gtao_denoise_pipe_ = VK_NULL_HANDLE;
+    VkPipeline temporal_resolve_pipe_ = VK_NULL_HANDLE;
     VkPipeline vol_pipe_ = VK_NULL_HANDLE;
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
@@ -403,6 +416,11 @@ private:
     bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets
     bool ssgi_parity_ = false;
     std::uint32_t native_frame_counter_ = 0; // dispatches with the temporal filter on: its noise seed
+    // Temporal filter: half-res RGBA16F (ao, contact, history length, eye depth), ping-pong; created on first use.
+    std::array<Image, 2> ao_hist_;
+    std::uint32_t ao_hist_cur_ = 0;   // the one written next
+    bool ao_hist_valid_ = false;      // ao_hist_[ao_hist_cur_ ^ 1] holds the previous dispatch's result
+    std::optional<TemporalReprojection> temporal_reproj_;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;
     Image smaa_edges_tex_;   // full-res RGBA8 SMAA edges (rg used)
     Image smaa_weights_tex_; // full-res RGBA8 SMAA blending weights

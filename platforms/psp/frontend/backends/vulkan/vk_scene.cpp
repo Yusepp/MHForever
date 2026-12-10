@@ -383,6 +383,18 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
         const std::uint32_t soft_dslot = (images.soft_depth_copy.image != VK_NULL_HANDLE && images.soft_depth_copy.bindless_slot != 0)
                                              ? images.soft_depth_copy.bindless_slot
                                              : 0u;
+        // The temporal filter reprojects with the camera change since the previous native frame; cuts and the
+        // game's own frames have none, which restarts its history.
+        std::optional<vk::TemporalReprojection> reproj;
+        if (recording_native_ && native_prev_from_curr_) {
+            const auto &m = *native_prev_from_curr_;
+            auto &r = reproj.emplace();
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 4; ++col) r.rows[row][col] = m[static_cast<std::size_t>(col * 4 + row)];
+            if (std::fabs(native_prev_proj_[0]) > 1e-5f) r.prev_p00 = native_prev_proj_[0];
+            if (std::fabs(native_prev_proj_[5]) > 1e-5f) r.prev_p11 = native_prev_proj_[5];
+        }
+        active_lighting().set_temporal_reprojection(reproj);
         if (active_lighting().dispatch(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.view, rt.color.bindless_slot,
                                rt.depth.bindless_slot, w, h, fin, pslice.ptr, pslice.address, aa,
                                hdr_slot, 0u, lights_bda, light_cnt, shadow_slot,

@@ -30,6 +30,7 @@ SHADERS = [
     ("kWaterPlaneCompSpv", "water_plane.comp"),
     ("kGtaoCompSpv", "gtao.comp"),
     ("kGtaoDenoiseCompSpv", "gtao_denoise.comp"),
+    ("kTemporalResolveCompSpv", "temporal_resolve.comp"),
     ("kVolumetricFogCompSpv", "volumetric_fog.comp"),
     ("kFroxelInjectCompSpv", "froxel_inject.comp"),
     ("kFroxelIntegrateCompSpv", "froxel_integrate.comp"),

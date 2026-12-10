@@ -94,6 +94,7 @@ enum PassSlot : std::size_t {
     kPassAa = 9,
     kPassExposure = 10,
     kPassSsgiSource = 22, // after the froxel, snow and effect slots (11-21)
+    kPassTemporalAo = 23,
 };
 
 } // namespace
@@ -122,7 +123,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &storage_layout_) != VK_SUCCESS) return false;
 
-    constexpr std::uint32_t kTotalSets = 15u + static_cast<std::uint32_t>(kSceneSetCount);
+    constexpr std::uint32_t kTotalSets = 17u + static_cast<std::uint32_t>(kSceneSetCount);
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kTotalSets, 1, &ps};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &storage_pool_) != VK_SUCCESS) return false;
@@ -147,8 +148,9 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     snow_sets_[1] = sets[12];
     ssgi_source_set_ = sets[13];
     mist_set_ = sets[14];
+    ao_hist_sets_ = {sets[15], sets[16]};
     for (std::size_t i = 0; i < kSceneSetCount; ++i) {
-        scene_sets_[i] = sets[15 + i];
+        scene_sets_[i] = sets[17 + i];
     }
     scene_set_cursor_ = 0;
 
@@ -211,6 +213,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 
     gtao_pipe_ = make_pipe(shaders::kGtaoCompSpv);
     gtao_denoise_pipe_ = make_pipe(shaders::kGtaoDenoiseCompSpv);
+    temporal_resolve_pipe_ = make_pipe(shaders::kTemporalResolveCompSpv);
     vol_pipe_ = make_pipe(shaders::kVolumetricFogCompSpv);
     bloom_pipe_ = make_pipe(shaders::kBloomExtractCompSpv);
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
@@ -491,6 +494,8 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     ssgi_source_tex_.destroy_now(ctx, &desc);
     mist_tex_.destroy_now(ctx, &desc);
     lit_tmp_tex_.destroy_now(ctx, &desc);
+    for (Image &h : ao_hist_) h.destroy_now(ctx, &desc);
+    ao_hist_valid_ = false;
     exposure_tex_.destroy_now(ctx, &desc);
     noise3d_tex_.destroy_now(ctx, &desc);
     fire_noise_tex_.destroy_now(ctx, &desc);
@@ -512,6 +517,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     };
     kill_pipe(gtao_pipe_);
     kill_pipe(gtao_denoise_pipe_);
+    kill_pipe(temporal_resolve_pipe_);
     kill_pipe(vol_pipe_);
     kill_pipe(bloom_pipe_);
     kill_pipe(ssgi_pipe_);
@@ -786,6 +792,25 @@ bool LightingPipeline::ensure_lit_tmp(const Context &ctx, BindlessDescriptors &d
     }
     write_storage_image(ctx, lit_tmp_set_, lit_tmp_tex_.view);
     return lit_tmp_tex_.bindless_slot != 0;
+}
+
+bool LightingPipeline::ensure_ao_history(const Context &ctx, BindlessDescriptors &desc,
+                                         std::uint32_t half_w, std::uint32_t half_h) {
+    if (ao_hist_[0].image != VK_NULL_HANDLE && ao_hist_[0].width == half_w && ao_hist_[0].height == half_h) return true;
+    // The storage sets are rewritten in place (resolution change only), so no submitted frame may still use them.
+    if (ao_hist_[0].image != VK_NULL_HANDLE) ctx.wait_idle();
+    ao_hist_valid_ = false;
+    for (std::size_t i = 0; i < ao_hist_.size(); ++i) {
+        Image &h = ao_hist_[i];
+        h.destroy_now(ctx, &desc);
+        if (!h.create(ctx, &desc, "lighting ao history", half_w, half_h, VK_FORMAT_R16G16B16A16_SFLOAT,
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
+            h.bindless_slot == 0) {
+            return false;
+        }
+        write_storage_image(ctx, ao_hist_sets_[i], h.view);
+    }
+    return true;
 }
 
 bool LightingPipeline::ensure_fire_half(const Context &ctx, BindlessDescriptors &desc,
@@ -1517,6 +1542,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     (void)has_water_draws;
     (void)soft_depth_slot;
     if (want_aa && !ensure_lit_tmp(ctx, desc, scene_w, scene_h)) return false;
+    // Temporal filter on AO/contact. Without a usable history it still runs, as a one-frame pass-through.
+    const bool run_temporal_ao = want_temporal && need_gtao_pass && (want_ao || want_contact) &&
+                                 temporal_resolve_pipe_ != VK_NULL_HANDLE &&
+                                 ensure_ao_history(ctx, desc, std::max(scene_w / 2u, 1u), std::max(scene_h / 2u, 1u));
+    if (!run_temporal_ao) ao_hist_valid_ = false;
+    const bool ao_hist_usable = run_temporal_ao && ao_hist_valid_ && temporal_reproj_.has_value() && !exposure_reset_;
+    Image &ao_hist_out = ao_hist_[ao_hist_cur_];
+    const Image &ao_hist_in = ao_hist_[ao_hist_cur_ ^ 1u];
     if (aa == AaPass::Smaa && !ensure_smaa_targets(cmd, ctx, desc, scene_w, scene_h)) return false;
     const std::uint32_t src_color_slot = use_hdr_src ? hdr_input_slot : scene_color_slot;
 
@@ -1563,9 +1596,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const char *v = std::getenv("MHF_VK_DEBUG_MAT");
         return v != nullptr && v[0] == '1';
     }();
+    static const bool s_debug_temporal = [] {
+        const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");
+        return v != nullptr && v[0] == '1';
+    }();
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |
                         (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
-                        (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u);
+                        (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u) |
+                        (s_debug_temporal ? 512u : 0u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);
     base.tex_slots[0] = src_color_slot;
@@ -1692,13 +1730,29 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassBloomBlur]   = base; slots[kPassBloomBlur].aux_slots[0]   = bloom_tex_.bindless_slot;   slots[kPassBloomBlur].aux_slots[2]   = bloom_blur_tex_.width; slots[kPassBloomBlur].aux_slots[3] = bloom_blur_tex_.height;
     slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.bindless_slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.width;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.height;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
+    if (run_temporal_ao) {
+        // The resolve's own slot: shadow_from_view carries the reprojection, shadow_info the previous history.
+        LightingComputeParams &t = slots[kPassTemporalAo];
+        t = base;
+        t.aux_slots[2] = gtao_tex_.width;
+        t.aux_slots[3] = gtao_tex_.height;
+        if (ao_hist_usable) {
+            std::memcpy(t.shadow_from_view, temporal_reproj_->rows, sizeof(temporal_reproj_->rows));
+            t.shadow_from_view[12] = temporal_reproj_->prev_p00;
+            t.shadow_from_view[13] = temporal_reproj_->prev_p11;
+        }
+        t.shadow_info[0] = ao_hist_in.bindless_slot;
+        t.shadow_info[1] = ao_hist_usable ? 1u : 0u;
+        slots[kPassGtaoDenoise].ext_slots[0] = ao_hist_out.bindless_slot;
+        if (s_debug_temporal) slots[kPassComposite].mist_motion[2] = static_cast<float>(ao_hist_out.bindless_slot);
+    }
     if (aa == AaPass::Fxaa) {
         slots[kPassAa] = base; slots[kPassAa].aux_slots[0] = lit_tmp_tex_.bindless_slot; slots[kPassAa].aux_slots[2] = scene_w; slots[kPassAa].aux_slots[3] = scene_h;
     }
     slots[kPassExposure]    = base; slots[kPassExposure].aux_slots[2]    = 1u;                slots[kPassExposure].aux_slots[3]    = 1u;
 
     // Batch image layout transitions into one vkCmdPipelineBarrier2 per stage boundary.
-    std::array<VkImageMemoryBarrier2, 12> barriers{};
+    std::array<VkImageMemoryBarrier2, 16> barriers{};
     std::uint32_t barrier_count = 0;
     auto push_barrier = [&](VkImage img, VkImageLayout old_l, VkImageLayout new_l,
                             VkAccessFlags2 src_access, VkAccessFlags2 dst_access) {
@@ -1738,6 +1792,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         queue_to_general(gtao_tex_.image);
         queue_to_general(gtao_blur_tex_.image);
     }
+    if (run_temporal_ao) queue_to_general(ao_hist_out.image);
     if (run_2d_vol)     queue_to_general(vol_tex_.image);
     if (need_bloom_src) queue_to_general(bloom_tex_.image);
     if (want_bloom)     queue_to_general(bloom_blur_tex_.image);
@@ -1887,6 +1942,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     flush_barriers();
     const bool run_denoise = need_gtao_pass || want_bloom || run_ssgi;
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, false);
+    if (run_temporal_ao) {
+        run_pass(temporal_resolve_pipe_, ao_hist_sets_[ao_hist_cur_], ao_hist_out.width, ao_hist_out.height, kPassTemporalAo);
+        queue_to_read(ao_hist_out.image);
+        flush_barriers();
+        ao_hist_valid_ = true;
+        ao_hist_cur_ ^= 1u;
+    }
     if (need_gtao_pass) run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.width, gtao_blur_tex_.height, kPassGtaoDenoise);
     if (want_bloom)     run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.width, bloom_blur_tex_.height, kPassBloomBlur);
     if (run_ssgi) {
