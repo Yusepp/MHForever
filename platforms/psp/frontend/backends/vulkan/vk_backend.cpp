@@ -2975,6 +2975,9 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         if (rt.color.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             last_shown_slot_ = rt.color.bindless_slot;
             last_shown_scene_ = rt.content_scene;
+            // The first 3D-less frame of an area exit arrives while the native window is open; it shows the game's
+            // bare transition image (a white haze under the HUD), so it counts as unlit too.
+            last_shown_unlit_ = guest_unlit_ || (!frame_had_3d_ && native_camera_window_.has_value());
             last_shown_uv_[0] = std::min(1.0f, 480.0f / static_cast<float>(rt.width));
             last_shown_uv_[1] = std::min(1.0f, 272.0f / static_cast<float>(rt.height));
             last_shown_linear_ = true;
@@ -3002,6 +3005,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         if (upload_texture_2d(cpu_display_tex_, 480u, 272u, decode_buf_.data())) {
             last_shown_slot_ = cpu_display_tex_.bindless_slot;
             last_shown_scene_ = frame_number_;
+            last_shown_unlit_ = false;
             last_shown_uv_[0] = 1.0f;
             last_shown_uv_[1] = 1.0f;
             last_shown_linear_ = true;
@@ -3055,7 +3059,13 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         ++pace_stall_skips_;
     } else if (native_scene_pending_) {
         // The consumer activates the scene on its next render opportunity.
+    } else if ((guest_unlit_ || last_shown_unlit_) && unlit_holds_ < 4) {
+        // The native renderer was to replace this frame's 3D, so its lighting was skipped, but the scene could not
+        // be published (or the frame only redraws the HUD over it): keep the last native frame on screen rather
+        // than show the unlit guest copy. Capped, so a screen that never clears still appears.
+        ++unlit_holds_;
     } else {
+        unlit_holds_ = 0;
         if (it != targets_.end()) {
             maybe_save_vk_snapshot(it->second.color,
                                    std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),

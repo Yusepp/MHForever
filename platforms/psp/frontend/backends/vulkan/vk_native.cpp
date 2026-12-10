@@ -265,8 +265,14 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
         if (frame_trace_ && (angle > cut.max_camera_angle_degrees || distance > cut.max_camera_distance))
             std::fprintf(stderr, "[vk][native-camera-cut] flip=%llu angle=%.2f distance=%.1f\n",
                          static_cast<unsigned long long>(guest_flip), angle, distance);
-        if (angle > cut.max_camera_angle_degrees || distance > cut.max_camera_distance) return reject("cut");
-        window.stationary = angle < 0.005f && distance < 0.05f;
+        if (angle > cut.max_camera_angle_degrees || distance > cut.max_camera_distance) {
+            // A cut is drawn at the new camera only, like a camera switch. Rejecting it would show this guest
+            // frame, whose lighting was already skipped because the native window was still open: a
+            // blown-out flash at every fall or knockback cut.
+            window.endpoint_only = true;
+        } else {
+            window.stationary = angle < 0.005f && distance < 0.05f;
+        }
     }
 
     const auto period = std::chrono::microseconds(pacer_.tick_period_us());
@@ -335,7 +341,7 @@ bool VkBackend::activate_native_scene() {
     if (!ready) {
         blend_newer_.clear();
         native_camera_window_.reset();
-        if (last_shown_slot_ != 0)
+        if (last_shown_slot_ != 0 && !last_shown_unlit_)
             present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
                              {SampleKind::Guest, last_shown_scene_});
         return false;

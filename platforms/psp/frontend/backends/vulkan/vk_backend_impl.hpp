@@ -837,6 +837,8 @@ private:
     unsigned pace_acquire_retries_{}, pace_present_retries_{};
     std::size_t pace_raw_bytes_{}, pace_flat_bytes_{};
     std::uint64_t last_shown_scene_{};
+    bool last_shown_unlit_ = false; // the shown guest frame holds 3D whose lighting the native renderer replaced
+    int unlit_holds_ = 0;           // consecutive guest frames held back for that reason
     struct NativeCameraWindow {
         RenderCameraInput previous, current;
         interpolation::Matrix inverse_current;

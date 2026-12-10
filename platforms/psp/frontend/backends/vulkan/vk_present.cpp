@@ -844,7 +844,8 @@ void VkBackend::service_display(bool native_only) {
         const bool needs_fallback = native_camera_window_->last_phase < 0.0f;
         native_camera_window_.reset();
         native_test_deadline_ = {};
-        if (!native_scene_pending_ && needs_fallback && last_shown_slot_ != 0) {
+        // An unlit guest frame stays hidden: the last native frame remains on screen until the next guest frame.
+        if (!native_scene_pending_ && needs_fallback && last_shown_slot_ != 0 && !last_shown_unlit_) {
             present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
                              {SampleKind::Guest, last_shown_scene_});
             return;
