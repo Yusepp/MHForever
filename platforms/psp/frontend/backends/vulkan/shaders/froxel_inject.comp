@@ -54,6 +54,7 @@ layout(push_constant) uniform FroxelPush {
 } pc;
 
 #include "sun_shadow_common.glsl"
+#include "fog_medium.glsl"
 const float kFroxelW = 160.0;
 const float kFroxelH = 90.0;
 const float kFroxelD = 64.0;
@@ -62,32 +63,11 @@ float ign3(vec3 p) {
     return fract(52.9829189 * fract(dot(p, vec3(0.06711056, 0.00583715, 0.1319283))));
 }
 
-float hg_phase(float cos_theta, float g) {
-    float g2 = g * g;
-    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
-}
 
 float slice_depth(float s, float near_z, float far_z) {
     return near_z * pow(far_z / near_z, s / kFroxelD);
 }
 
-// Fast trilinear sample of our 32x32x32 Perlin-Worley vapor noise atlas (256x128 = 8x4 tiles, L1-cached).
-float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
-    vec3 f = fract(uvw);
-    float zf = f.z * 32.0;
-    float z0 = floor(zf);
-    float z1 = mod(z0 + 1.0, 32.0);
-    float zt = fract(zf);
-    vec2 tile0 = vec2(mod(z0, 8.0), floor(z0 / 8.0));
-    vec2 tile1 = vec2(mod(z1, 8.0), floor(z1 / 8.0));
-    vec2 local_uv = (f.xy * 30.0 + 1.0) / 32.0;
-    vec2 uv0 = (tile0 + local_uv) / vec2(8.0, 4.0);
-    vec2 uv1 = (tile1 + local_uv) / vec2(8.0, 4.0);
-    float v0 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv0).r;
-    float v1 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv1).r;
-    return mix(v0, v1, zt);
-}
 
 void main() {
     ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
@@ -124,30 +104,10 @@ void main() {
 
     float near_fade = smoothstep(near_z + 120.0, near_z + 520.0, z_jit);
     float vapor_str = p.world_env.z;
-    float base_air = 0.000022 * vapor_str * exp(-max(rel_y, 0.0) / 950.0); // haze thins out over ~10 m
-    float bank_dens = 0.0;
-    vec3 uvw_macro = vec3(0.0);
-    vec3 uvw_meso  = vec3(0.0);
-    float bank_top = 120.0;
-    if (p.rt_and_flags.w == 0u) {
-        float t_wind = p.world_env.x * 0.016;
-        uvw_macro = vec3(P_world.x * 0.00018, rel_y * 0.00045, P_world.z * 0.00018)
-                  + vec3(t_wind * 0.35, 0.0, t_wind * 0.22);
-        uvw_meso  = vec3(P_world.x * 0.00062, rel_y * 0.00110, P_world.z * 0.00062)
-                  + vec3(t_wind * 1.15, -t_wind * 0.14, t_wind * 0.78);
-        float n_macro = 0.5;
-        float n_meso = 0.5;
-        if (p.slots.x != 0u) {
-            n_macro = sample_vapor_noise(p.slots.x, p.slots.y, uvw_macro);
-            n_meso  = sample_vapor_noise(p.slots.x, p.slots.y, uvw_meso);
-        }
-        bank_top = 190.0 + n_macro * 330.0; // 1.9 m to 5.2 m tall banks
-        float height_mask = (1.0 - smoothstep(bank_top * 0.50, bank_top, rel_y)) * smoothstep(-80.0, 20.0, rel_y);
-        float raw_cloud = n_macro * 0.68 + n_meso * 0.32;
-        float billow = smoothstep(0.42, 0.78, raw_cloud);
-        billow = billow * billow * (3.0 - 2.0 * billow);
-        bank_dens = 0.00038 * billow * height_mask * vapor_str;
-    }
+    float base_air = fog_air_density(rel_y, vapor_str);
+    FogBank bank = fog_bank(P_world, rel_y, p.world_env.x * kFogWindFroxel, vapor_str, p.slots.x, p.slots.y,
+                            p.rt_and_flags.w == 0u);
+    float bank_dens = bank.dens;
     float sigma_t = (base_air + bank_dens) * near_fade;
 
     // 2. Physical In-Scattering: Beer-Lambert Directional Self-Shadowing + Silver-Lining Sun Shafts + Point Lights!
@@ -159,23 +119,8 @@ void main() {
     float phase = clamp(hg_phase(cos_sun, 0.72) * 1.15 + 0.22, 0.0, 3.0);
 
     // 2-tap directional Beer-Lambert self-shadowing toward the sun/sky: bright glowing mist crests, deep shaded interiors!
-    float self_lit = 0.60;
-    if (p.slots.x != 0u && bank_dens > 0.00005) {
-        vec3 sun_step_m = vec3(sun_w.x * 0.00018, sun_w.y * 0.00045, sun_w.z * 0.00018) * 260.0;
-        vec3 sun_step_s = vec3(sun_w.x * 0.00062, sun_w.y * 0.00110, sun_w.z * 0.00062) * 110.0;
-        float occ_m = sample_vapor_noise(p.slots.x, p.slots.y, uvw_macro + sun_step_m);
-        float occ_s = sample_vapor_noise(p.slots.x, p.slots.y, uvw_meso  + sun_step_s);
-        float occ_cloud = smoothstep(0.36, 0.78, occ_m * 0.65 + occ_s * 0.35);
-        // Beer-Lambert + powder effect (bright outer edges of billowing banks!).
-        float beer = exp(-occ_cloud * 2.2);
-        float height_lit = smoothstep(-20.0, bank_top * 0.85, rel_y);
-        self_lit = clamp(beer * (0.45 + 0.75 * height_lit), 0.14, 1.35);
-    }
-
-    // Neutral grey-white banks: soft grey interiors, near-white lit crests (no blue cast added on top of the fog colour).
-    vec3 shadow_col = p.fog_color.rgb * 0.52;
-    vec3 crest_col  = p.fog_color.rgb * 1.40 + vec3(0.11);
-    vec3 ambient_col = mix(shadow_col, crest_col, clamp(self_lit, 0.0, 1.0));
+    float self_lit = fog_bank_self_lit(bank, rel_y, sun_w, p.slots.x, p.slots.y);
+    vec3 ambient_col = fog_bank_albedo(p.fog_color.rgb, self_lit);
     vec3 in_scatter = ambient_col * sigma_t;
 
     // Direct sun/moon volumetric shafts (occluded by RT god-rays or shadow map — carves real 3D beams through mist!).

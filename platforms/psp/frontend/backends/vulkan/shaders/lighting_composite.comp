@@ -180,26 +180,9 @@ float eon_diffuse_ratio(float ndotl, float ndotv, float ldotv, float rough) {
     return clamp(f_ss * e_comp, 0.84, 1.16);
 }
 
-float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
-    vec3 f = fract(uvw);
-    float zf = f.z * 32.0;
-    float z0 = floor(zf);
-    float z1 = mod(z0 + 1.0, 32.0);
-    float zt = fract(zf);
-    vec2 tile0 = vec2(mod(z0, 8.0), floor(z0 / 8.0));
-    vec2 tile1 = vec2(mod(z1, 8.0), floor(z1 / 8.0));
-    vec2 local_uv = (f.xy * 30.0 + 1.0) / 32.0;
-    vec2 uv0 = (tile0 + local_uv) / vec2(8.0, 4.0);
-    vec2 uv1 = (tile1 + local_uv) / vec2(8.0, 4.0);
-    float v0 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv0).r;
-    float v1 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv1).r;
-    return mix(v0, v1, zt);
-}
+#include "fog_medium.glsl"
 
-vec3 srgb_to_linear_hdr(vec3 c) {
-    vec3 a = max(c, vec3(0.0));
-    return a * (a * (a * 0.305306011 + 0.682171111) + 0.012522878);
-}
+
 
 vec3 linear_to_srgb(vec3 c) {
     vec3 a = max(c, vec3(0.0));

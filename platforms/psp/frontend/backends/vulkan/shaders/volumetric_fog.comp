@@ -67,29 +67,7 @@ float linear_eye_z(LightingParams p, float d) {
     return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
 }
 
-// Henyey-Greenstein phase function for forward atmospheric scattering.
-float hg_phase(float cos_theta, float g) {
-    float g2 = g * g;
-    float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
-}
-
-// Fast trilinear sample of our 32x32x32 Perlin-Worley vapor noise atlas (256x128 = 8x4 tiles, 32 KB L1-cached!).
-float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
-    vec3 f = fract(uvw);
-    float zf = f.z * 32.0;
-    float z0 = floor(zf);
-    float z1 = mod(z0 + 1.0, 32.0);
-    float zt = fract(zf);
-    vec2 tile0 = vec2(mod(z0, 8.0), floor(z0 / 8.0));
-    vec2 tile1 = vec2(mod(z1, 8.0), floor(z1 / 8.0));
-    vec2 local_uv = (f.xy * 30.0 + 1.0) / 32.0;
-    vec2 uv0 = (tile0 + local_uv) / vec2(8.0, 4.0);
-    vec2 uv1 = (tile1 + local_uv) / vec2(8.0, 4.0);
-    float v0 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv0).r;
-    float v1 = texture(sampler2D(u_textures[nslot], u_samplers[lsamp]), uv1).r;
-    return mix(v0, v1, zt);
-}
+#include "fog_medium.glsl"
 
 void main() {
     LightingParams p = pc.buf.p;
@@ -156,7 +134,7 @@ void main() {
             // Physical extinction coefficient scaled for visible billowing vapor banks (~150-350 cm thick).
             float base_sigma = 0.00165 * vapor_str;
             float floor_y = p.env_time.y - 160.0; // ground/water plane beneath camera
-            float t_wind = p.env_time.x * 0.032;
+            float t_wind = p.env_time.x * kFogWindVolumetric;
 
             // Lit vapor crest tint (cool moonlit/sunlit mist) vs shadowed vapor trough tint.
             vec3 vapor_lit_col = mix(p.fog_color.rgb * 1.35 + vec3(0.10, 0.12, 0.14), p.scatter_color.rgb, 0.35);
