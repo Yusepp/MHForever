@@ -1269,6 +1269,8 @@ void on_stage_fog_draw(Runtime &rt, Context &ctx) {
     const std::uint32_t effect_mode = memory.load32(stage + 0x444);
     g_stage_effect_mode = effect_mode;
     g_stage_flash_word = flash_word;
+    g_stage_weather_area = g_monster_tracker.player_area();
+    g_stage_weather_sample_us = rt.now_us();
     // The active quest's time of day: quest record byte 0x67 (0 = day, 1 = night; 0x66 is the map). The record
     // starts 4 bytes before its "2NDG" magic, as guild_scaling.cpp reads it.
     g_stage_quest_night = -1;
