@@ -183,6 +183,17 @@ This directly solves the #1 performance ceiling of native frames above 30 fps:
      - **Graphics Pass (`vkCmdBeginRendering`):** Renders the interpolated 3D scene + shadows + 2D HUD + overlay + menu blur directly from that device-local vertex buffer and presents to the swapchain (`vkQueuePresentKHR`).
 - **Impact:** Zero CPU `place_v2` vertex loops on native frames, zero CPU→GPU vertex re-uploads on intermediate frames, and zero GE-thread stalls from presentation!
 
+### 4.8 Temporal Filter for Lighting Terms ("Temporal denoise", `vkTemporalFilter`)
+Reuses previous native frames for the noisy screen-space lighting terms: GTAO's ambient occlusion and contact shadows, and the SSGI bounce. It is **not** TAA: scene colour never accumulates, and the anti-aliasing modes stay Off / FXAA / SMAA or FSR4. On by default (High and Ultra presets); off restores the previous look exactly.
+- **Per-frame noise:** With the filter on, the GTAO and SSGI sample rotations step by the golden-ratio IGN offset on every lighting dispatch (`native_frame_counter_`), so each native frame adds new samples. Off, GTAO follows the 30 Hz game frame and SSGI stays still, as before. Fog jitter and heat shimmer keep game time.
+- **Resolves** (`temporal_resolve.comp` at half res, `temporal_resolve_ssgi.comp` at quarter res; shared code in `temporal_common.glsl`): reproject each pixel into the previous native frame with `native_prev_from_curr_` and the previous projection (the same math as `motion_vectors.comp`), take a bilinear history sample that keeps only texels at the reprojected depth (6 %: disocclusion), clamp it to the current neighbourhood (3×3 min/max for AO/contact; mean ± σ for SSGI) and blend at `1/length`, down to 1/12 (AO) or 1/8 (SSGI). The bilateral denoise and the SSGI blur then read the accumulated result.
+- **History:** `TemporalHistory` owns each ping-pong pair: half-res `RGBA16F` (ao, contact, length, eye depth) and quarter-res `RGBA32F` (bounce rgb; eye depth and length packed in alpha). Created on first use; recreated on a size change.
+- **Restarts:** camera cuts and the first frame after non-native frames (no `native_prev_from_curr_`), area changes (`exposure_reset_`), the game's own frames (the guest lighting pipeline never gets a reprojection), and a toggle or size change.
+- **Object motion:** when FSR or frame generation already draws the eye-space object motion target, the resolves add it, so moving hunters and monsters keep their own history, and SSGI restarts under blended draws (reactive mask). Otherwise the filter reprojects with the camera alone: the target would cost the 3D pass 0.34 ms.
+- **SSGI every frame:** the native path runs SSGI on every dispatch while the filter is on, instead of every other frame with a hold.
+- **Cost** (jungle replay): the resolves add about 0.1 ms to the lighting passes.
+- **Debug:** `MHF_VK_DEBUG_TEMPORAL=1` tints the AO history length in the composite: red = just restarted, green = full.
+
 ---
 
 ## 5. Phased Implementation Roadmap & Verification Gates

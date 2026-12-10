@@ -46,7 +46,7 @@ struct Preset {
 constexpr Preset kPresets[] = {
     {"Original", false, 0, {}},
     {"Medium", true, 1, {true, false, false, true, true, false, true, false, true, false, false, true, true, true, true, false, false, false}},
-    {"High", true, 1, {true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false}},
+    {"High", true, 1, {true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
     {"Ultra", true, 2, {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
 };
 constexpr const char *kPresetHelp[] = {

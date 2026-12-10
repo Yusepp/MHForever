@@ -30,7 +30,7 @@ enum VulkanEffectBits : std::uint32_t {
                               kVkEffectDynamicLights | kVkEffectFroxelFog | kVkEffectRayTracing |
                               kVkEffectWaterReflections | kVkEffectWeather | kVkEffectCombatVfx |
                               kVkEffectTemporalFilter,
-    kVkEffectDefault        = 0x3BFFFu, // all ON except opt-in Ultra Ray Tracing and the temporal filter (until its look check)
+    kVkEffectDefault        = 0x7BFFFu, // all ON except opt-in Ultra Ray Tracing
     kVkEffectAll            = 0x7FFFFu,
 };
 
