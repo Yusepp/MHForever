@@ -57,9 +57,10 @@ struct alignas(16) RtGiParams {
     float sky_rgb[4]{};               // linear sky radiance
     std::int32_t origin_cell[4]{};    // xyz = the grid's lowest world cell
     std::uint32_t dims[4]{};          // xyz = probes per axis, w = update divisor
-    float grid[4]{};                  // x = spacing (cm), y = hysteresis, z = ray length (cm)
+    float grid[4]{};                  // x = spacing (cm), y = hysteresis, z = ray length (cm), w = strength
     std::uint32_t phase[4]{};         // x = update phase, y = epoch, z = flags (bit0 = albedo set)
     VkDeviceAddress irr_bda = 0;
+    VkDeviceAddress depth_bda = 0;
     VkDeviceAddress state_bda = 0;
     VkDeviceAddress albedo_bda = 0;
     VkDeviceAddress static_vtx_bda = 0;
@@ -72,7 +73,9 @@ struct RtGiLight {
     float sun_dir_world[3]{0.0f, 1.0f, 0.0f};
     float sun_rgb[3]{};
     float sky_rgb[3]{};
-    bool sun = true; // false in caves
+    bool sun = true;       // false in caves
+    float strength = 0.6f; // how far the composite moves the game's ambient toward the probes' (0..1)
+    bool apply = true;     // false: update the probes only (a debug view shows them)
 };
 
 class RayTracedShadows {
@@ -126,7 +129,10 @@ public:
     bool update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, VkDescriptorSet bindless_set,
                    int frame_slot, std::uint32_t full_w, std::uint32_t full_h, const float view_mat[16],
                    const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda);
-    [[nodiscard]] static bool gi_debug_view() noexcept;
+    // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies.
+    [[nodiscard]] static int gi_debug_view() noexcept;
+    // The half-res probe GI output (lighting_composite's rt_gi) of the last trace(), 0 when it wrote none.
+    [[nodiscard]] std::uint32_t gi_slot() const noexcept { return gi_written_ ? gi_out_.bindless_slot : 0u; }
 
     // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis).
     bool trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -215,7 +221,10 @@ private:
 
     // Probe GI grid (rt_gi_common.glsl). Device-local, shared by both slots: each update orders after the last.
     Buffer gi_irr_;
+    Buffer gi_depth_;
     Buffer gi_state_;
+    bool gi_apply_ = false;   // this frame's update_gi asked the composite to use the probes
+    bool gi_written_ = false; // the last trace() wrote gi_out_
     bool gi_cleared_ = false;
     std::int32_t gi_epoch_ = 1;
     std::uint32_t gi_frame_ = 0u;
@@ -223,6 +232,7 @@ private:
 
     Retirer *retirer_ = nullptr;
     Image out_; // half-res RGBA8 result, shared by both slots; lighting samples its bindless slot
+    Image gi_out_; // half-res RGBA8 probe GI ambient factor (rt_shadows.comp's u_rt_gi_out), as out_
 };
 
 } // namespace mhf::psp::vk

@@ -4,15 +4,24 @@
 // The grid is a camera-centred clipmap of dims.xyz probes, `spacing` cm apart, in the trace's world (+Y up). Cell c
 // (integer world cell) lives in storage slot c mod dims, so a probe keeps its slot while the grid scrolls; the slot's
 // state records which cell and which epoch (zone) its irradiance belongs to, and a mismatch means "not valid yet".
-// Each probe stores kGiIrrTexels x kGiIrrTexels octahedral texels of cosine-weighted radiance (RGB half floats).
+// Each probe stores kGiIrrTexels x kGiIrrTexels octahedral texels of cosine-weighted radiance (RGB half floats) and
+// kGiDepthTexels x kGiDepthTexels texels of ray-distance moments (mean, mean^2 in grid spacings) for a Chebyshev
+// visibility test, so light never comes from a probe behind a wall.
 #ifndef RT_GI_COMMON_GLSL
 #define RT_GI_COMMON_GLSL
 
 const int kGiIrrTexels = 6;
 const int kGiIrrTexelCount = kGiIrrTexels * kGiIrrTexels;
+const int kGiDepthTexels = 8;
+const int kGiDepthTexelCount = kGiDepthTexels * kGiDepthTexels;
+const float kGiMaxDepth = 1.5; // grid spacings: a ray that travels further (or escapes) counts as this far
 
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer GiIrrBuf {
     uvec2 texels[]; // probe slot * kGiIrrTexelCount + texel: packHalf2x16(r, g), packHalf2x16(b, 0)
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer GiDepthBuf {
+    uint texels[]; // probe slot * kGiDepthTexelCount + texel: packHalf2x16(mean, mean^2), in grid spacings
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer GiStateBuf {
@@ -34,9 +43,10 @@ struct RtGiParams {
     vec4 sky_rgb;         // linear sky radiance (a ray that escapes)
     ivec4 origin_cell;    // xyz = the grid's lowest world cell
     uvec4 dims;           // xyz = probes per axis, w = update divisor (a probe updates every w-th frame)
-    vec4 grid;            // x = spacing (cm), y = hysteresis, z = ray length (cm)
+    vec4 grid;            // x = spacing (cm), y = hysteresis, z = ray length (cm), w = strength (composite)
     uvec4 phase;          // x = this frame's update phase (0..w-1), y = epoch, z = flags (bit0 = albedo is set)
     GiIrrBuf irr;
+    GiDepthBuf depth;
     GiStateBuf state;
     GiAlbedoBuf albedo;
     GiVertexBuf static_vtx;
@@ -98,17 +108,37 @@ vec3 gi_probe_irradiance(RtGiParams g, uint slot, vec3 n) {
     return mix(mix(c[0], c[1], f.x), mix(c[2], c[3], f.x), f.y);
 }
 
-// Irradiance at world point `pos` with normal `n` from the 8 surrounding probes (trilinear, weighted toward probes
-// in front of the surface; no visibility test yet). Returns (rgb, total weight); weight 0 = no valid probe.
-vec4 gi_sample(RtGiParams g, vec3 pos, vec3 n) {
+// Bilinear distance moments of one probe slot toward `dir` (grid spacings).
+vec2 gi_probe_moments(RtGiParams g, uint slot, vec3 dir) {
+    vec2 uv = (gi_oct_encode(dir) * 0.5 + 0.5) * float(kGiDepthTexels) - 0.5;
+    vec2 f = fract(uv);
+    ivec2 t0 = ivec2(floor(uv));
+    uint base = slot * uint(kGiDepthTexelCount);
+    vec2 m[4];
+    for (int i = 0; i < 4; ++i) {
+        ivec2 t = clamp(t0 + ivec2(i & 1, i >> 1), ivec2(0), ivec2(kGiDepthTexels - 1));
+        m[i] = unpackHalf2x16(g.depth.texels[base + uint(t.y * kGiDepthTexels + t.x)]);
+    }
+    return mix(mix(m[0], m[1], f.x), mix(m[2], m[3], f.x), f.y);
+}
+
+// Irradiance at world point `pos` with normal `n`, seen from direction `v` (toward the camera), from the 8
+// surrounding probes (DDGI: trilinear, facing and Chebyshev visibility weights, with the self-shadow bias).
+// `conf` (0..1) says how much of it the grid covers: 0 outside the grid or before its probes have light, fading
+// over the outer two cells.
+vec3 gi_sample(RtGiParams g, vec3 pos, vec3 n, vec3 v, out float conf) {
     float spacing = g.grid.x;
-    vec3 gp = pos / spacing - 0.5;
+    vec3 biased = pos + (n * 0.2 + v * 0.8) * (0.75 * spacing * 0.3);
+    vec3 gp = biased / spacing - 0.5;
     ivec3 base = ivec3(floor(gp));
     vec3 f = gp - vec3(base);
     ivec3 lo = g.origin_cell.xyz;
     ivec3 hi = lo + ivec3(g.dims.xyz) - 1;
+    vec3 edge = min(gp - vec3(lo), vec3(hi) - gp);
+    float fade = clamp(min(min(edge.x, edge.y), edge.z) * 0.5, 0.0, 1.0);
     vec3 sum = vec3(0.0);
     float wsum = 0.0;
+    float covered = 0.0;
     for (int i = 0; i < 8; ++i) {
         ivec3 off = ivec3(i & 1, (i >> 1) & 1, i >> 2);
         ivec3 cell = base + off;
@@ -117,14 +147,41 @@ vec4 gi_sample(RtGiParams g, vec3 pos, vec3 n) {
         ivec4 st = g.state.probes[slot];
         if (st.xyz != cell || st.w != int(g.phase.y)) continue;
         vec3 tri = mix(vec3(1.0) - f, f, vec3(off));
-        float w = tri.x * tri.y * tri.z;
-        vec3 to_probe = normalize(gi_probe_pos(cell, spacing) - pos);
+        float w_tri = tri.x * tri.y * tri.z;
+        covered += w_tri;
+        vec3 probe = gi_probe_pos(cell, spacing);
+        vec3 to_probe = normalize(probe - pos);
         float facing = (dot(to_probe, n) + 1.0) * 0.5;
-        w *= facing * facing + 0.2;
+        float w = facing * facing + 0.2;
+        // Chebyshev: the chance the probe sees the biased point, from its ray distances toward it.
+        vec3 from_probe = biased - probe;
+        float dist = length(from_probe) / spacing;
+        vec2 mom = gi_probe_moments(g, slot, from_probe / max(dist * spacing, 1e-4));
+        if (dist > mom.x) {
+            float variance = max(abs(mom.x * mom.x - mom.y), 1e-4);
+            float d = dist - mom.x;
+            float cheb = variance / (variance + d * d);
+            w *= max(cheb * cheb * cheb, 0.05);
+        }
+        w = max(w, 1e-6);
+        const float kCrush = 0.2; // DDGI: crush tiny weights so a barely-visible probe cannot leak
+        if (w < kCrush) w *= w * w / (kCrush * kCrush);
+        w *= w_tri;
         sum += gi_probe_irradiance(g, slot, n) * w;
         wsum += w;
     }
-    return vec4(wsum > 0.0 ? sum / wsum : vec3(0.0), wsum);
+    conf = wsum > 0.0 ? clamp(covered, 0.0, 1.0) * fade : 0.0;
+    return wsum > 0.0 ? sum / wsum : vec3(0.0);
+}
+
+// The irradiance an open, unshadowed spot with normal `n` gets from the probes' own light model: sky above, sunlit
+// ground of typical albedo below. GI / this is 1 in the open, below 1 where geometry blocks the sky, tinted where
+// a coloured surface bounces light.
+vec3 gi_open_reference(RtGiParams g, vec3 n) {
+    float up = 0.5 + 0.5 * n.y;
+    vec3 sky = g.sky_rgb.rgb;
+    vec3 ground = 0.3 * (sky * 0.70 + g.sun_rgb.rgb * max(g.sun_dir.y, 0.0) * g.sun_dir.w);
+    return max(sky * up + ground * (1.0 - up), vec3(1e-3));
 }
 
 #endif

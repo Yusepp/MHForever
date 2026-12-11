@@ -350,18 +350,17 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                 if (rtslice.ptr) {
                     float sun_dir[3]{};
                     active_lighting().resolve_sun_dir_world(fin, sun_dir);
-                    // Probe GI (item 10a, in development): MHF_VK_RTGI=1 or its debug view runs the probe update.
-                    static const bool s_want_gi = [] {
-                        const char *v = std::getenv("MHF_VK_RTGI");
-                        return (v != nullptr && v[0] == '1') || vk::RayTracedShadows::gi_debug_view();
-                    }();
-                    if (s_want_gi) {
+                    // Probe GI (vkRtGi, needs RT): its debug views also run the probes with the toggle off.
+                    const bool apply_gi = want_vk_effect(LiveSettings::kVkEffectRtGi);
+                    if (apply_gi || vk::RayTracedShadows::gi_debug_view() != 0) {
                         auto gislice = f.params.allocate(sizeof(vk::RtGiParams), 16);
                         if (gislice.ptr) {
                             vk::RtGiLight light{};
                             std::copy_n(sun_dir, 3, light.sun_dir_world);
                             light.sun = !active_lighting().active_is_cave();
                             active_lighting().gi_light(light.sun_rgb, light.sky_rgb);
+                            light.strength = light.sun ? 0.6f : 0.5f;
+                            light.apply = apply_gi;
                             lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtGi, false);
                             rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(),
                                                  active_rt_slot(), w, h, view_mat->data(), light, gislice.ptr,
@@ -375,6 +374,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                           active_lighting().active_is_cave(), want_vk_effect(LiveSettings::kVkEffectFroxelFog),
                                           lights_bda, light_cnt, rtslice.ptr, rtslice.address)) {
                         rt_slot = rt_shadows.shadow_slot();
+                        fin.rt_gi_slot = rt_shadows.gi_slot();
                     }
                     lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtShadows, true);
                 }

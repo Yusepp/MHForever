@@ -1,4 +1,5 @@
 #include "vk_lighting.hpp"
+#include "vk_raytracing.hpp"
 #include "vk_grading.hpp"
 #include "vk_pipelines.hpp"
 #include "vk_shaders_spv.hpp"
@@ -1830,8 +1831,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // The RT pass's debug views (MHF_VK_DEBUG_RTALBEDO, MHF_VK_DEBUG_RTGI) replace its output; show it.
     static const bool s_debug_rt_albedo = [] {
         const char *a = std::getenv("MHF_VK_DEBUG_RTALBEDO");
-        const char *g = std::getenv("MHF_VK_DEBUG_RTGI");
-        return (a != nullptr && a[0] == '1') || (g != nullptr && g[0] == '1');
+        return (a != nullptr && a[0] == '1') || RayTracedShadows::gi_debug_view() != 0;
     }();
     static const bool s_debug_temporal = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");
@@ -1978,6 +1978,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassBloomBlur]   = base; slots[kPassBloomBlur].aux_slots[0]   = bloom_tex_.bindless_slot;   slots[kPassBloomBlur].aux_slots[2]   = bloom_blur_tex_.width; slots[kPassBloomBlur].aux_slots[3] = bloom_blur_tex_.height;
     slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.bindless_slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.width;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.height;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
+    slots[kPassComposite].rt_gi[0] = in.rt_gi_slot;
     // A resolve's own slot: raw input and size, shadow_from_view the reprojection, shadow_info the previous history.
     const auto fill_resolve = [&](std::size_t idx, const TemporalHistory &h, bool usable, const Image &raw) {
         LightingComputeParams &t = slots[idx];

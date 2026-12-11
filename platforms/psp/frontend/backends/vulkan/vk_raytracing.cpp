@@ -76,8 +76,8 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     vkGetPhysicalDeviceProperties2(ctx.physical_device, &props);
     scratch_alignment_ = as_props.minAccelerationStructureScratchOffsetAlignment;
 
-    // Set 1: binding 0 = TLAS, binding 1 = R8_UNORM storage image.
-    VkDescriptorSetLayoutBinding bindings[2]{};
+    // Set 1: binding 0 = TLAS, binding 1 = RGBA8 shadow output, binding 2 = RGBA8 probe GI output.
+    VkDescriptorSetLayoutBinding bindings[3]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     bindings[0].descriptorCount = 1;
@@ -86,13 +86,15 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     bindings[1].descriptorCount = 1;
     bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[2] = bindings[1];
+    bindings[2].binding = 2;
 
-    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bindings};
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bindings};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &rt_set_layout_) != VK_SUCCESS) return false;
 
     VkDescriptorPoolSize psizes[2]{
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, static_cast<std::uint32_t>(kRingSlots)},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<std::uint32_t>(kRingSlots)},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<std::uint32_t>(2 * kRingSlots)},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
                                     static_cast<std::uint32_t>(kRingSlots), 2, psizes};
@@ -151,6 +153,7 @@ void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     if (pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
     if (gi_pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, gi_pipe_, nullptr); gi_pipe_ = VK_NULL_HANDLE; }
     gi_irr_.destroy_now(ctx);
+    gi_depth_.destroy_now(ctx);
     gi_state_.destroy_now(ctx);
     gi_cleared_ = false;
     if (pipe_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(ctx.device, pipe_layout_, nullptr); pipe_layout_ = VK_NULL_HANDLE; }
@@ -173,6 +176,7 @@ void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     active_static_slot_ = -1;
     reset_zone_cache();
     out_.destroy_now(ctx, &desc);
+    gi_out_.destroy_now(ctx, &desc);
 }
 
 bool RayTracedShadows::ensure_buf(const Context &ctx, Buffer &b, const char *name, VkDeviceSize needed,
@@ -537,15 +541,19 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
 }
 
 bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh) {
-    if (out_.bindless_slot != 0u && out_.width == hw && out_.height == hh) return true;
-    // Lighting samples the slot, and a retained scene may still record it.
+    if (out_.bindless_slot != 0u && out_.width == hw && out_.height == hh && gi_out_.bindless_slot != 0u) return true;
+    // Lighting samples the slots, and a retained scene may still record them. The GI output always exists: the
+    // shader's binding must be valid even with the probes off.
     retirer_->retire(out_, &desc, after_retained_scenes(ctx));
-    if (!out_.create(ctx, &desc, "rt shadow output", hw, hh, VK_FORMAT_R8G8B8A8_UNORM,
-                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
-        return false;
-    }
-    if (out_.bindless_slot == 0u) {
+    retirer_->retire(gi_out_, &desc, after_retained_scenes(ctx));
+    constexpr VkImageUsageFlags kUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!out_.create(ctx, &desc, "rt shadow output", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, kUsage,
+                     VK_IMAGE_ASPECT_COLOR_BIT) ||
+        !gi_out_.create(ctx, &desc, "rt gi output", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, kUsage,
+                        VK_IMAGE_ASPECT_COLOR_BIT) ||
+        out_.bindless_slot == 0u || gi_out_.bindless_slot == 0u) {
         out_.destroy_now(ctx, &desc);
+        gi_out_.destroy_now(ctx, &desc);
         return false;
     }
     for (int i = 0; i < kRingSlots; ++i) rt_desc_dirty_[i] = true;
@@ -558,7 +566,8 @@ void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
     VkWriteDescriptorSetAccelerationStructureKHR asw{
         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_[fs]};
     VkDescriptorImageInfo dii{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[2]{};
+    VkDescriptorImageInfo gii{VK_NULL_HANDLE, gi_out_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[3]{};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].pNext = &asw;
     writes[0].dstSet = rt_sets_[fs];
@@ -571,7 +580,10 @@ void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
     writes[1].descriptorCount = 1;
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[1].pImageInfo = &dii;
-    vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
+    writes[2] = writes[1];
+    writes[2].dstBinding = 2;
+    writes[2].pImageInfo = &gii;
+    vkUpdateDescriptorSets(ctx.device, 3, writes, 0, nullptr);
     rt_desc_dirty_[fs] = false;
 }
 
@@ -580,9 +592,10 @@ namespace {
 // The probe grid (rt_gi_common.glsl): a camera-centred 24 x 8 x 24 clipmap, 2.5 m apart.
 constexpr std::uint32_t kGiDims[3]{24u, 8u, 24u};
 constexpr std::uint32_t kGiProbes = kGiDims[0] * kGiDims[1] * kGiDims[2];
-constexpr std::uint32_t kGiIrrTexels = 36u; // 6 x 6 octahedral
+constexpr std::uint32_t kGiIrrTexels = 36u;   // 6 x 6 octahedral
+constexpr std::uint32_t kGiDepthTexels = 64u; // 8 x 8 octahedral
 constexpr float kGiSpacing = 250.0f;
-constexpr float kGiHysteresis = 0.9f; // per probe update
+constexpr float kGiHysteresis = 0.95f; // per probe update
 constexpr float kGiRayLength = 6000.0f;
 
 // How many frames a full grid update takes (MHF_VK_GI_DIV, 1..16; default 6).
@@ -620,12 +633,12 @@ void random_rotation(std::uint32_t n, float out[12]) {
 
 } // namespace
 
-bool RayTracedShadows::gi_debug_view() noexcept {
-    static const bool on = [] {
+int RayTracedShadows::gi_debug_view() noexcept {
+    static const int mode = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_RTGI");
-        return v != nullptr && v[0] == '1';
+        return v != nullptr && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0;
     }();
-    return on;
+    return mode;
 }
 
 bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -642,13 +655,17 @@ bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, Bindle
     if (!ensure_output(ctx, desc, std::max(full_w / 2u, 1u), std::max(full_h / 2u, 1u))) return false;
     refresh_rt_set(ctx, fs);
 
-    const VkDeviceAddress irr_before = gi_irr_.address, state_before = gi_state_.address;
+    const VkDeviceAddress irr_before = gi_irr_.address, depth_before = gi_depth_.address;
+    const VkDeviceAddress state_before = gi_state_.address;
     constexpr VkBufferUsageFlags kUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (!ensure_buf(ctx, gi_irr_, "rt gi irradiance", VkDeviceSize{kGiProbes} * kGiIrrTexels * 8u, kUsage, false) ||
+        !ensure_buf(ctx, gi_depth_, "rt gi depth", VkDeviceSize{kGiProbes} * kGiDepthTexels * 4u, kUsage, false) ||
         !ensure_buf(ctx, gi_state_, "rt gi probe state", VkDeviceSize{kGiProbes} * 16u, kUsage, false)) {
         return false;
     }
-    if (gi_irr_.address != irr_before || gi_state_.address != state_before) gi_cleared_ = false;
+    if (gi_irr_.address != irr_before || gi_depth_.address != depth_before || gi_state_.address != state_before) {
+        gi_cleared_ = false;
+    }
     if (!gi_cleared_) {
         // A zero state holds epoch 0, which no grid uses: every probe starts "not valid yet".
         vkCmdFillBuffer(cmd, gi_state_.buffer, 0, VK_WHOLE_SIZE, 0u);
@@ -683,10 +700,12 @@ bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, Bindle
     gp.grid[0] = kGiSpacing;
     gp.grid[1] = kGiHysteresis;
     gp.grid[2] = kGiRayLength;
+    gp.grid[3] = light.strength;
     gp.phase[0] = gi_frame_ % div;
     gp.phase[1] = static_cast<std::uint32_t>(gi_epoch_);
     gp.phase[2] = tlas_albedo_[fs] != 0u ? 1u : 0u;
     gp.irr_bda = gi_irr_.address;
+    gp.depth_bda = gi_depth_.address;
     gp.state_bda = gi_state_.address;
     gp.albedo_bda = tlas_albedo_[fs];
     gp.static_vtx_bda = tlas_static_vtx_[fs];
@@ -714,6 +733,7 @@ bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, Bindle
     VkDependencyInfo dep_after{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &after, 0, nullptr, 0, nullptr};
     vkCmdPipelineBarrier2(cmd, &dep_after);
     gi_params_for_trace_ = params_bda;
+    gi_apply_ = light.apply;
     return true;
 }
 
@@ -733,12 +753,15 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
 
     refresh_rt_set(ctx, fs);
 
-    const bool fresh = out_.layout == VK_IMAGE_LAYOUT_UNDEFINED;
-    Context::cmd_transition_image(cmd, out_.image, VK_IMAGE_ASPECT_COLOR_BIT, out_.layout, VK_IMAGE_LAYOUT_GENERAL,
-                                  fresh ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                  fresh ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    out_.layout = VK_IMAGE_LAYOUT_GENERAL;
+    for (Image *img : {&out_, &gi_out_}) {
+        const bool fresh = img->layout == VK_IMAGE_LAYOUT_UNDEFINED;
+        Context::cmd_transition_image(cmd, img->image, VK_IMAGE_ASPECT_COLOR_BIT, img->layout, VK_IMAGE_LAYOUT_GENERAL,
+                                      fresh ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+                                            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                      fresh ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        img->layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
 
     RtShadowParams rp{};
     invert_rigid_col(view_mat, rp.inv_view);
@@ -766,8 +789,11 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
         const char *v = std::getenv("MHF_VK_DEBUG_RTALBEDO");
         return v != nullptr && v[0] == '1';
     }();
+    const bool have_gi = gi_params_for_trace_ != 0u;
+    gi_written_ = have_gi && gi_apply_;
     rp.flags = (is_cave ? 1u : 0u) | (want_godrays ? 2u : 0u) | (s_debug_albedo ? 4u : 0u) |
-               (tlas_albedo_[fs] != 0u ? 8u : 0u) | (gi_debug_view() && gi_params_for_trace_ != 0u ? 16u : 0u);
+               (tlas_albedo_[fs] != 0u ? 8u : 0u) | (have_gi && gi_debug_view() == 1 ? 16u : 0u) |
+               (gi_written_ ? 32u : 0u) | (have_gi && gi_debug_view() == 2 ? 64u : 0u);
     rp.albedo_bda = tlas_albedo_[fs];
     rp.gi_bda = gi_params_for_trace_;
     gi_params_for_trace_ = 0u;
@@ -779,11 +805,13 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params_bda), &params_bda);
     vkCmdDispatch(cmd, (hw + 7u) / 8u, (hh + 7u) / 8u, 1u);
 
-    Context::cmd_transition_image(cmd, out_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    for (Image *img : {&out_, &gi_out_}) {
+        Context::cmd_transition_image(cmd, img->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
     return true;
 }
 

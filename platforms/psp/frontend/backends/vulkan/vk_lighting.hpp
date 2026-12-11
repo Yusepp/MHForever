@@ -113,8 +113,9 @@ struct alignas(16) LightingComputeParams {
                                     // z = temporal debug history slot, w = sun penumbra scale (biome, storm)
     std::uint32_t grade_info[4]{};  // x = grade LUT atlas slot (0 = no grading), y = LUT row A | row B << 8 |
                                     // rows << 16, z = weight of B (0..65535), w = overlay row | weight << 16
+    std::uint32_t rt_gi[4]{};       // x = half-res probe GI output slot (0 = off), yzw unused
 };
-static_assert(sizeof(LightingComputeParams) == 528);
+static_assert(sizeof(LightingComputeParams) == 544);
 
 struct alignas(16) SnowDeformParams {
     float grid_info[4]{};            // origin_x, origin_z, world_size, heal_rate
@@ -224,6 +225,7 @@ struct LightingFrameInput {
     float translucent_fog_signal = 0.0f;
     std::uint64_t frame_index = 0; // Authoritative 30 Hz sim_tick_id (fluid, snow, hit spawns, exposure)
     std::uint64_t render_seq = 0;  // Per-present monotonic render_seq_id (RT blue-noise seed, temporal passes)
+    std::uint32_t rt_gi_slot = 0;  // RayTracedShadows::gi_slot() of this frame's trace (0 = no probe GI)
     FogActor fog_actors[FroxelFog::kMaxActors]{};
     std::uint32_t fog_actor_count = 0u;
     static constexpr std::size_t kMaxFireVolumes = 16;

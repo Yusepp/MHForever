@@ -65,6 +65,7 @@ struct LightingParams {
     vec4 mist_motion;      // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot (0 = none)
     uvec4 grade_info;      // x = grade LUT atlas slot (0 = none), y = row A | row B << 8 | rows << 16,
                            // z = B weight * 65535, w = overlay row | overlay weight * 65535 << 16
+    uvec4 rt_gi;           // x = half-res probe GI output slot (0 = off)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -517,6 +518,15 @@ void main() {
         vec3 tinted_cs = mix(cs_floor, vec3(1.0), contact_mat);
         vec3 tinted_sun_sh = mix(sun_floor, vec3(1.0), sun_shadow);
         col_lin *= tinted_ao * tinted_cs * tinted_sun_sh;
+
+        // Ray-traced probe GI (vkRtGi): the probes' light against an open spot's moves the ambient share of the game's
+        // baked lighting (all of it in shade, about half in full sun) toward it: darker where geometry hides the sky,
+        // tinted where coloured surfaces bounce light. Water, foliage and emissives keep their look, as with AO.
+        if (p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
+            vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
+            float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
+            col_lin *= mix(vec3(1.0), gi.rgb * 2.0, gi.a * (1.0 - 0.5 * sun_part));
+        }
 
         // 2. World-up Hemisphere Ambient Bounce (soft, never highlights individual flat polygons).
         if (p.ground_bounce.a > 0.001) {
