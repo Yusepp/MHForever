@@ -359,8 +359,10 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                             std::copy_n(sun_dir, 3, light.sun_dir_world);
                             light.sun = !active_lighting().active_is_cave();
                             active_lighting().gi_light(light.sun_rgb, light.sky_rgb);
-                            light.strength = light.sun ? 0.6f : 0.5f;
+                            light.strength = 0.8f;
                             light.apply = apply_gi;
+                            light.lights = view_lights;
+                            light.light_count = view_lights != nullptr ? view_light_count : 0u;
                             lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtGi, false);
                             rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(),
                                                  active_rt_slot(), w, h, view_mat->data(), light, gislice.ptr,

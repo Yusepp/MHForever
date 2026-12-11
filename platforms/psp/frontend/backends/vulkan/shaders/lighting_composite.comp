@@ -525,7 +525,7 @@ void main() {
         if (p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
             vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
             float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
-            col_lin *= mix(vec3(1.0), gi.rgb * 2.0, gi.a * (1.0 - 0.5 * sun_part));
+            col_lin *= mix(vec3(1.0), gi.rgb * 2.5, gi.a * (1.0 - 0.5 * sun_part));
         }
 
         // 2. World-up Hemisphere Ambient Bounce (soft, never highlights individual flat polygons).

@@ -27,6 +27,7 @@ SHADERS = [
     ("kSunShadowFragSpv", "sun_shadow.frag"),
     ("kRtShadowsCompSpv", "rt_shadows.comp"),
     ("kRtGiProbesCompSpv", "rt_gi_probes.comp"),
+    ("kRtGiReduceCompSpv", "rt_gi_reduce.comp"),
     ("kPlaceV2CompSpv", "place_v2.comp"),
     ("kWaterPlaneCompSpv", "water_plane.comp"),
     ("kGtaoCompSpv", "gtao.comp"),

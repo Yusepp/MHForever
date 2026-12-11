@@ -58,15 +58,23 @@ struct alignas(16) RtGiParams {
     std::int32_t origin_cell[4]{};    // xyz = the grid's lowest world cell
     std::uint32_t dims[4]{};          // xyz = probes per axis, w = update divisor
     float grid[4]{};                  // x = spacing (cm), y = hysteresis, z = ray length (cm), w = strength
-    std::uint32_t phase[4]{};         // x = update phase, y = epoch, z = flags (bit0 = albedo set)
+    std::uint32_t phase[4]{};         // x = update phase, y = epoch, z = flags (bit0 = albedo set), w = lights
     VkDeviceAddress irr_bda = 0;
     VkDeviceAddress depth_bda = 0;
     VkDeviceAddress state_bda = 0;
     VkDeviceAddress albedo_bda = 0;
     VkDeviceAddress static_vtx_bda = 0;
     VkDeviceAddress dyn_vtx_bda = 0;
+    VkDeviceAddress avg_bda = 0;      // GiAvgBuf: the lit-surface probes' average (rt_gi_reduce.comp)
+    std::uint32_t pad[2]{};
+    struct Light {
+        float pos_radius[4]; // xyz = world position (cm), w = radius (cm)
+        float color[4];      // rgb = linear colour x intensity
+    };
+    static constexpr std::uint32_t kMaxLights = 16u;
+    Light lights[kMaxLights]{};       // the game's dynamic point lights, in world space
 };
-static_assert(sizeof(RtGiParams) == 208);
+static_assert(sizeof(RtGiParams) == 736);
 
 // The light a probe ray's hit receives (linear), from the lighting pipeline's mood.
 struct RtGiLight {
@@ -76,6 +84,8 @@ struct RtGiLight {
     bool sun = true;       // false in caves
     float strength = 0.6f; // how far the composite moves the game's ambient toward the probes' (0..1)
     bool apply = true;     // false: update the probes only (a debug view shows them)
+    const ViewPointLight *lights = nullptr; // the frame's dynamic point lights (view space, +Y down)
+    std::uint32_t light_count = 0u;
 };
 
 class RayTracedShadows {
@@ -129,10 +139,12 @@ public:
     bool update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, VkDescriptorSet bindless_set,
                    int frame_slot, std::uint32_t full_w, std::uint32_t full_h, const float view_mat[16],
                    const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda);
-    // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies.
+    // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies, 3 probe states.
     [[nodiscard]] static int gi_debug_view() noexcept;
     // The half-res probe GI output (lighting_composite's rt_gi) of the last trace(), 0 when it wrote none.
     [[nodiscard]] std::uint32_t gi_slot() const noexcept { return gi_written_ ? gi_out_.bindless_slot : 0u; }
+    // Point lights the last update_gi gave the probes (trace logs).
+    [[nodiscard]] std::uint32_t gi_light_count() const noexcept { return gi_lights_; }
 
     // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis).
     bool trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -223,8 +235,11 @@ private:
     Buffer gi_irr_;
     Buffer gi_depth_;
     Buffer gi_state_;
+    Buffer gi_avg_;
+    VkPipeline gi_reduce_pipe_ = VK_NULL_HANDLE;
     bool gi_apply_ = false;   // this frame's update_gi asked the composite to use the probes
     bool gi_written_ = false; // the last trace() wrote gi_out_
+    std::uint32_t gi_lights_ = 0u;
     bool gi_cleared_ = false;
     std::int32_t gi_epoch_ = 1;
     std::uint32_t gi_frame_ = 0u;

@@ -1941,6 +1941,10 @@ std::uint32_t VkBackend::rt_hit_albedo(const gpu::Vertex &a, const gpu::Vertex &
         const float v = std::clamp(base * (1.0f - kHueStrength + kHueStrength * hue), 0.0f, 1.0f);
         packed |= static_cast<std::uint32_t>(std::lround(v * 255.0f)) << (8 * i);
     }
+    // Alpha marks a surface that glows (probe GI rays pick up its light): lava.
+    if (static_cast<MaterialClass>(setup_.material_id) == MaterialClass::Lava) {
+        packed = (packed & 0x00FFFFFFu) | 0x40000000u;
+    }
     return packed;
 }
 

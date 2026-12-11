@@ -24,12 +24,39 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer GiDepthBuf {
     uint texels[]; // probe slot * kGiDepthTexelCount + texel: packHalf2x16(mean, mean^2), in grid spacings
 };
 
-layout(buffer_reference, scalar, buffer_reference_align = 16) buffer GiStateBuf {
-    ivec4 probes[]; // xyz = world cell whose irradiance the slot holds, w = epoch (0 = never written)
+// Probe flags. Off: buried (under the terrain or inside a solid), not sampled. Stale: just moved, its stored light is
+// from the old spot until its next update. Surface: something lies within reach (the probes lit surfaces sample).
+const uint kGiProbeOff = 1u;
+const uint kGiProbeStale = 2u;
+const uint kGiProbeSurface = 4u;
+
+struct GiProbeState {
+    ivec4 cell_epoch; // xyz = world cell whose irradiance the slot holds, w = epoch (0 = never written)
+    vec3 offset;      // cm from the cell centre (relocation away from nearby surfaces)
+    uint flags;       // kGiProbe*
 };
 
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer GiStateBuf {
+    GiProbeState probes[];
+};
+
+// The average irradiance of the lit-surface probes (rt_gi_reduce.comp), blended over frames: the "typical" light of
+// the area, which the composite compares each pixel's probe light to.
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer GiAvgBuf {
+    vec4 up;    // rgb = toward +Y, w = probes averaged
+    vec4 down;  // toward -Y
+    vec4 side;  // around the horizon
+    ivec4 info; // x = epoch of the blend (0 = empty)
+};
+
+struct GiLight {
+    vec4 pos_radius; // xyz = world position (cm), w = radius (cm)
+    vec4 color;      // rgb = linear colour x intensity
+};
+const int kGiMaxLights = 16;
+
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer GiAlbedoBuf {
-    uint rgba8[]; // one sRGB colour per static BLAS triangle (primitive index)
+    uint rgba8[]; // one sRGB colour per static BLAS triangle (primitive index); alpha 0x40 = glows (lava)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer GiVertexBuf {
@@ -44,13 +71,17 @@ struct RtGiParams {
     ivec4 origin_cell;    // xyz = the grid's lowest world cell
     uvec4 dims;           // xyz = probes per axis, w = update divisor (a probe updates every w-th frame)
     vec4 grid;            // x = spacing (cm), y = hysteresis, z = ray length (cm), w = strength (composite)
-    uvec4 phase;          // x = this frame's update phase (0..w-1), y = epoch, z = flags (bit0 = albedo is set)
+    uvec4 phase;          // x = this frame's update phase (0..w-1), y = epoch, z = flags (bit0 = albedo is set),
+                          // w = light count
     GiIrrBuf irr;
     GiDepthBuf depth;
     GiStateBuf state;
     GiAlbedoBuf albedo;
     GiVertexBuf static_vtx;
     GiVertexBuf dyn_vtx;
+    GiAvgBuf avg;
+    uint pad[2];
+    GiLight lights[kGiMaxLights]; // the game's dynamic point lights, in world space
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RtGiParamsBuf {
@@ -144,12 +175,13 @@ vec3 gi_sample(RtGiParams g, vec3 pos, vec3 n, vec3 v, out float conf) {
         ivec3 cell = base + off;
         if (any(lessThan(cell, lo)) || any(greaterThan(cell, hi))) continue;
         uint slot = gi_slot_of_cell(cell, g.dims.xyz);
-        ivec4 st = g.state.probes[slot];
-        if (st.xyz != cell || st.w != int(g.phase.y)) continue;
+        GiProbeState st = g.state.probes[slot];
         vec3 tri = mix(vec3(1.0) - f, f, vec3(off));
         float w_tri = tri.x * tri.y * tri.z;
-        covered += w_tri;
-        vec3 probe = gi_probe_pos(cell, spacing);
+        if (st.cell_epoch.xyz != cell || st.cell_epoch.w != int(g.phase.y)) continue;
+        covered += w_tri; // a buried probe still counts as covered: its neighbours stand in for it
+        if ((st.flags & (kGiProbeOff | kGiProbeStale)) != 0u) continue;
+        vec3 probe = gi_probe_pos(cell, spacing) + st.offset;
         vec3 to_probe = normalize(probe - pos);
         float facing = (dot(to_probe, n) + 1.0) * 0.5;
         float w = facing * facing + 0.2;
@@ -174,10 +206,16 @@ vec3 gi_sample(RtGiParams g, vec3 pos, vec3 n, vec3 v, out float conf) {
     return wsum > 0.0 ? sum / wsum : vec3(0.0);
 }
 
-// The irradiance an open, unshadowed spot with normal `n` gets from the probes' own light model: sky above, sunlit
-// ground of typical albedo below. GI / this is 1 in the open, below 1 where geometry blocks the sky, tinted where
-// a coloured surface bounces light.
-vec3 gi_open_reference(RtGiParams g, vec3 n) {
+// The irradiance a typical lit surface of the area gets with normal `n`: the average of the lit-surface probes
+// (rt_gi_reduce.comp), or, before there is one, an open, unshadowed spot's (sky above, sunlit ground below). GI / this
+// is 1 for typical light, below where geometry blocks it, above near light sources, tinted by coloured bounces.
+vec3 gi_reference(RtGiParams g, vec3 n) {
+    GiAvgBuf avg = g.avg;
+    if (avg.info.x == int(g.phase.y) && avg.up.w > 0.0) {
+        float vert = abs(n.y);
+        vec3 pole = n.y >= 0.0 ? avg.up.rgb : avg.down.rgb;
+        return max(mix(avg.side.rgb, pole, vert * vert), vec3(1e-3));
+    }
     float up = 0.5 + 0.5 * n.y;
     vec3 sky = g.sky_rgb.rgb;
     vec3 ground = 0.3 * (sky * 0.70 + g.sun_rgb.rgb * max(g.sun_dir.y, 0.0) * g.sun_dir.w);

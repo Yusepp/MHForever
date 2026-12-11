@@ -2,6 +2,7 @@
 #include "vk_shaders_spv.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -146,13 +147,33 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
         vkDestroyShaderModule(ctx.device, gi_mod, nullptr);
         cpci.stage.pNext = nullptr;
     }
+    if (gi_pipe_ != VK_NULL_HANDLE) {
+        if (VkShaderModule red_mod = ctx.create_shader_module(shaders::kRtGiReduceCompSpv)) {
+            cpci.stage.module = red_mod;
+            if (vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &gi_reduce_pipe_) !=
+                VK_SUCCESS) {
+                gi_reduce_pipe_ = VK_NULL_HANDLE;
+            }
+            vkDestroyShaderModule(ctx.device, red_mod, nullptr);
+        }
+        // The probes and the composite's reference come as a pair.
+        if (gi_reduce_pipe_ == VK_NULL_HANDLE) {
+            vkDestroyPipeline(ctx.device, gi_pipe_, nullptr);
+            gi_pipe_ = VK_NULL_HANDLE;
+        }
+    }
     return true;
 }
 
 void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     if (pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
     if (gi_pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, gi_pipe_, nullptr); gi_pipe_ = VK_NULL_HANDLE; }
+    if (gi_reduce_pipe_ != VK_NULL_HANDLE) {
+        vkDestroyPipeline(ctx.device, gi_reduce_pipe_, nullptr);
+        gi_reduce_pipe_ = VK_NULL_HANDLE;
+    }
     gi_irr_.destroy_now(ctx);
+    gi_avg_.destroy_now(ctx);
     gi_depth_.destroy_now(ctx);
     gi_state_.destroy_now(ctx);
     gi_cleared_ = false;
@@ -636,7 +657,7 @@ void random_rotation(std::uint32_t n, float out[12]) {
 int RayTracedShadows::gi_debug_view() noexcept {
     static const int mode = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_RTGI");
-        return v != nullptr && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0;
+        return v != nullptr && v[0] >= '1' && v[0] <= '3' ? v[0] - '0' : 0;
     }();
     return mode;
 }
@@ -656,19 +677,22 @@ bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, Bindle
     refresh_rt_set(ctx, fs);
 
     const VkDeviceAddress irr_before = gi_irr_.address, depth_before = gi_depth_.address;
-    const VkDeviceAddress state_before = gi_state_.address;
+    const VkDeviceAddress state_before = gi_state_.address, avg_before = gi_avg_.address;
     constexpr VkBufferUsageFlags kUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (!ensure_buf(ctx, gi_irr_, "rt gi irradiance", VkDeviceSize{kGiProbes} * kGiIrrTexels * 8u, kUsage, false) ||
         !ensure_buf(ctx, gi_depth_, "rt gi depth", VkDeviceSize{kGiProbes} * kGiDepthTexels * 4u, kUsage, false) ||
-        !ensure_buf(ctx, gi_state_, "rt gi probe state", VkDeviceSize{kGiProbes} * 16u, kUsage, false)) {
+        !ensure_buf(ctx, gi_state_, "rt gi probe state", VkDeviceSize{kGiProbes} * 32u, kUsage, false) ||
+        !ensure_buf(ctx, gi_avg_, "rt gi average", 64u, kUsage, false)) {
         return false;
     }
-    if (gi_irr_.address != irr_before || gi_depth_.address != depth_before || gi_state_.address != state_before) {
+    if (gi_irr_.address != irr_before || gi_depth_.address != depth_before || gi_state_.address != state_before ||
+        gi_avg_.address != avg_before) {
         gi_cleared_ = false;
     }
     if (!gi_cleared_) {
-        // A zero state holds epoch 0, which no grid uses: every probe starts "not valid yet".
+        // A zero state holds epoch 0, which no grid uses: every probe (and the average) starts "not valid yet".
         vkCmdFillBuffer(cmd, gi_state_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        vkCmdFillBuffer(cmd, gi_avg_.buffer, 0, VK_WHOLE_SIZE, 0u);
         VkMemoryBarrier2 fill{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_CLEAR_BIT,
                               VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                               VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
@@ -710,6 +734,35 @@ bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, Bindle
     gp.albedo_bda = tlas_albedo_[fs];
     gp.static_vtx_bda = tlas_static_vtx_[fs];
     gp.dyn_vtx_bda = tlas_dyn_vtx_[fs];
+    gp.avg_bda = gi_avg_.address;
+    // The strongest of the game's point lights, from view space (+Y down) to the trace world.
+    std::uint32_t n_lights = 0u;
+    if (light.lights != nullptr) {
+        std::array<std::uint32_t, 64> order{};
+        const std::uint32_t total =
+            std::min<std::uint32_t>(light.light_count, static_cast<std::uint32_t>(order.size()));
+        for (std::uint32_t l = 0u; l < total; ++l) order[l] = l;
+        const auto power = [&](std::uint32_t l) {
+            const ViewPointLight &vl = light.lights[l];
+            return vl.color_intensity[3] * vl.pos_radius[3] *
+                   (vl.color_intensity[0] + vl.color_intensity[1] + vl.color_intensity[2]);
+        };
+        std::partial_sort(order.begin(), order.begin() + std::min(total, RtGiParams::kMaxLights),
+                          order.begin() + total, [&](std::uint32_t a, std::uint32_t b) { return power(a) > power(b); });
+        for (std::uint32_t k = 0u; k < std::min(total, RtGiParams::kMaxLights); ++k) {
+            const ViewPointLight &vl = light.lights[order[k]];
+            if (vl.pos_radius[3] <= 0.0f || vl.color_intensity[3] <= 0.0f) continue;
+            const float v[3]{vl.pos_radius[0], -vl.pos_radius[1], vl.pos_radius[2]};
+            RtGiParams::Light &dst = gp.lights[n_lights++];
+            for (int a = 0; a < 3; ++a) {
+                dst.pos_radius[a] = inv_v[a] * v[0] + inv_v[4 + a] * v[1] + inv_v[8 + a] * v[2] + inv_v[12 + a];
+                dst.color[a] = vl.color_intensity[a] * vl.color_intensity[3];
+            }
+            dst.pos_radius[3] = vl.pos_radius[3];
+        }
+    }
+    gp.phase[3] = n_lights;
+    gi_lights_ = n_lights;
     std::memcpy(params_cpu, &gp, sizeof(gp));
     ++gi_frame_;
 
@@ -726,6 +779,15 @@ bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, Bindle
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, sets, 0, nullptr);
     vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params_bda), &params_bda);
     vkCmdDispatch(cmd, (kGiProbes - gp.phase[0] + div - 1u) / div, 1u, 1u);
+
+    // Then the lit-surface average the composite compares against.
+    VkMemoryBarrier2 mid{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+    VkDependencyInfo dep_mid{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mid, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dep_mid);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gi_reduce_pipe_);
+    vkCmdDispatch(cmd, 1u, 1u, 1u);
 
     VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -793,7 +855,8 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     gi_written_ = have_gi && gi_apply_;
     rp.flags = (is_cave ? 1u : 0u) | (want_godrays ? 2u : 0u) | (s_debug_albedo ? 4u : 0u) |
                (tlas_albedo_[fs] != 0u ? 8u : 0u) | (have_gi && gi_debug_view() == 1 ? 16u : 0u) |
-               (gi_written_ ? 32u : 0u) | (have_gi && gi_debug_view() == 2 ? 64u : 0u);
+               (gi_written_ ? 32u : 0u) | (have_gi && gi_debug_view() == 2 ? 64u : 0u) |
+               (have_gi && gi_debug_view() == 3 ? 128u : 0u);
     rp.albedo_bda = tlas_albedo_[fs];
     rp.gi_bda = gi_params_for_trace_;
     gi_params_for_trace_ = 0u;
