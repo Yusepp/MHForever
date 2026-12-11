@@ -5,6 +5,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+
+namespace {
+
+float from_half(std::uint16_t h) {
+    const int exp = (h >> 10) & 0x1F;
+    const float mant = float(h & 0x3FF);
+    return exp == 0 ? std::ldexp(mant, -24) : std::ldexp(1.0f + mant / 1024.0f, exp - 15);
+}
+
+} // namespace
 
 int main() {
     using namespace mhf::psp::vk;
@@ -17,21 +28,23 @@ int main() {
                   std::abs(rgb[2] - v * 0.5f) < 1e-6f);
     }
 
-    // An identity table bakes to an identity LUT: each texel holds its own coordinates, within 1/255.
+    // An identity table bakes to an identity LUT: each texel holds its own coordinates, within 0.25/255.
     const std::vector<GradeParams> table(2);
-    const std::vector<std::uint8_t> atlas = bake_grade_atlas(table);
-    MHF_CHECK(atlas.size() == std::size_t(kGradeAtlasWidth) * kGradeLutSize * 2u * 4u);
-    int worst = 0;
+    const std::vector<std::uint8_t> bytes = bake_grade_atlas(table);
+    const std::size_t texels = std::size_t(kGradeAtlasWidth) * kGradeLutSize * 2u;
+    MHF_CHECK(bytes.size() == texels * 4u * sizeof(std::uint16_t));
+    std::vector<std::uint16_t> atlas(texels * 4u);
+    std::memcpy(atlas.data(), bytes.data(), bytes.size());
+    float worst = 0.0f;
     for (std::uint32_t y = 0; y < kGradeLutSize * 2u; ++y) {
         for (std::uint32_t x = 0; x < kGradeAtlasWidth; ++x) {
-            const std::uint8_t *px = &atlas[(std::size_t(y) * kGradeAtlasWidth + x) * 4u];
-            const int want[3]{int(std::lround((x % kGradeLutSize) * 255.0 / 31.0)),
-                              int(std::lround((y % kGradeLutSize) * 255.0 / 31.0)),
-                              int(std::lround((x / kGradeLutSize) * 255.0 / 31.0))};
-            for (int c = 0; c < 3; ++c) worst = std::max(worst, std::abs(int(px[c]) - want[c]));
+            const std::uint16_t *px = &atlas[(std::size_t(y) * kGradeAtlasWidth + x) * 4u];
+            const float want[4]{float(x % kGradeLutSize) / 31.0f, float(y % kGradeLutSize) / 31.0f,
+                                float(x / kGradeLutSize) / 31.0f, 1.0f};
+            for (int c = 0; c < 4; ++c) worst = std::max(worst, std::abs(from_half(px[c]) - want[c]));
         }
     }
-    MHF_CHECK(worst <= 1);
+    MHF_CHECK(worst < 0.25f / 255.0f);
 
     // A grade changes the result: more saturation pushes a colour away from its grey.
     GradeParams vivid;

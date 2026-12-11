@@ -431,7 +431,7 @@ private:
     Image lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
     Image exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
     Image noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
-    Image grade_lut_tex_;  // 1024 x (32 * biomes) RGBA8 colour grade LUT atlas (vk_grading.hpp, 2 MB)
+    Image grade_lut_tex_;  // 1024 x (32 * biomes) RGBA16F colour grade LUT atlas (vk_grading.hpp, 4 MB)
     // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
     Image fire_noise_tex_;
     Image fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)

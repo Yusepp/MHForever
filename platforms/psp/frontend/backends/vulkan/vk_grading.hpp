@@ -3,7 +3,8 @@
 // Biome colour grading: a small parameter table baked once into 32x32x32 colour lookup tables (LUTs), applied by
 // lighting_composite.comp after tone mapping, in sRGB. One LUT per BiomeKind, stored as one 2D atlas: LUT `row`
 // is the 1024x32 strip at y = row * 32, its blue slices side by side (slice b at x = b * 32, red along x, green
-// along y), so the composite reads it from the bindless 2D textures with two bilinear fetches.
+// along y), so the composite reads it from the bindless 2D textures with two bilinear fetches. Texels are half
+// floats (RGBA16F): 8-bit texels would move an identity grade by up to 1/255.
 
 #include <cstdint>
 #include <vector>
@@ -31,7 +32,8 @@ void apply_grade(const GradeParams &g, float rgb[3]) noexcept;
 // The grade table: one entry per BiomeKind, in its order.
 [[nodiscard]] const std::vector<GradeParams> &grade_table();
 
-// Bakes `table` into the RGBA8 atlas described above: kGradeAtlasWidth x (kGradeLutSize * table.size()).
+// Bakes `table` into the RGBA16F atlas described above, kGradeAtlasWidth x (kGradeLutSize * table.size()), as the
+// raw little-endian bytes of its half floats.
 [[nodiscard]] std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table);
 
 } // namespace mhf::psp::vk

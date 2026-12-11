@@ -1,7 +1,9 @@
 #include "vk_grading.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstring>
 
 namespace mhf::psp::vk {
 
@@ -31,9 +33,24 @@ const std::vector<GradeParams> &grade_table() {
     return kTable;
 }
 
+namespace {
+
+// IEEE half float for a value in 0..1, rounded to nearest.
+std::uint16_t to_half(float f) noexcept {
+    if (f < 6.103515625e-05f) return static_cast<std::uint16_t>(std::lround(f * 16777216.0f)); // subnormal
+    const auto bits = std::bit_cast<std::uint32_t>(f);
+    const std::uint32_t exp = ((bits >> 23u) & 0xFFu) - 112u;
+    const std::uint32_t mant = bits & 0x7FFFFFu;
+    std::uint32_t h = (exp << 10u) | (mant >> 13u);
+    if ((mant & 0x1000u) != 0u) ++h; // a carry into the exponent is still correct
+    return static_cast<std::uint16_t>(h);
+}
+
+} // namespace
+
 std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table) {
     constexpr std::uint32_t n = kGradeLutSize;
-    std::vector<std::uint8_t> out(static_cast<std::size_t>(kGradeAtlasWidth) * n * table.size() * 4u);
+    std::vector<std::uint16_t> texels(static_cast<std::size_t>(kGradeAtlasWidth) * n * table.size() * 4u);
     for (std::size_t row = 0; row < table.size(); ++row) {
         for (std::uint32_t b = 0; b < n; ++b) {
             for (std::uint32_t gi = 0; gi < n; ++gi) {
@@ -42,13 +59,15 @@ std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table
                     apply_grade(table[row], rgb);
                     const std::size_t x = static_cast<std::size_t>(b) * n + r;
                     const std::size_t y = row * n + gi;
-                    std::uint8_t *px = &out[(y * kGradeAtlasWidth + x) * 4u];
-                    for (int c = 0; c < 3; ++c) px[c] = static_cast<std::uint8_t>(std::lround(rgb[c] * 255.0f));
-                    px[3] = 255u;
+                    std::uint16_t *px = &texels[(y * kGradeAtlasWidth + x) * 4u];
+                    for (int c = 0; c < 3; ++c) px[c] = to_half(rgb[c]);
+                    px[3] = to_half(1.0f);
                 }
             }
         }
     }
+    std::vector<std::uint8_t> out(texels.size() * sizeof(std::uint16_t));
+    std::memcpy(out.data(), texels.data(), out.size());
     return out;
 }
 

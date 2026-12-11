@@ -1599,7 +1599,7 @@ bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, B
 bool LightingPipeline::ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
     if (grade_lut_tex_.image != VK_NULL_HANDLE && grade_lut_tex_.bindless_slot != 0u) return true;
     const auto &table = grade_table();
-    return upload_static_texture(cmd, ctx, desc, grade_lut_tex_, "colour grade LUTs", VK_FORMAT_R8G8B8A8_UNORM,
+    return upload_static_texture(cmd, ctx, desc, grade_lut_tex_, "colour grade LUTs", VK_FORMAT_R16G16B16A16_SFLOAT,
                                  kGradeAtlasWidth, kGradeLutSize * static_cast<std::uint32_t>(table.size()),
                                  bake_grade_atlas(table));
 }
