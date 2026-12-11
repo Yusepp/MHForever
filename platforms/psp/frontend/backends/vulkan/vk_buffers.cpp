@@ -5,29 +5,16 @@
 namespace mhf::psp::vk {
 
 bool MappedRingBuffer::create(const Context &ctx, const char *name, std::size_t bytes, VkBufferUsageFlags usage) {
-    VkBufferCreateInfo bci{};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = bytes;
-    bci.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    VmaAllocationCreateInfo vaci{};
-    vaci.usage = VMA_MEMORY_USAGE_AUTO;
-    vaci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    vaci.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-
-    VmaAllocationInfo info{};
-    if (const VkResult r = vmaCreateBuffer(ctx.allocator, &bci, &vaci, &buffer, &allocation, &info); r != VK_SUCCESS) {
-        std::fprintf(stderr, "[vk] vmaCreateBuffer (%zu bytes) failed (%d)\n", bytes, static_cast<int>(r));
+    if (!storage.empty()) destroy(ctx);
+    if (!storage.create(ctx, name, bytes, usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, upload_memory())) {
+        std::fprintf(stderr, "[vk] ring buffer '%s' (%zu bytes) creation failed\n", name ? name : "", bytes);
         return false;
     }
-    vmaSetAllocationName(ctx.allocator, allocation, name);
-    mapped = static_cast<std::uint8_t *>(info.pMappedData);
+    buffer = storage.buffer;
+    mapped = static_cast<std::uint8_t *>(storage.mapped);
+    device_address = storage.address;
     capacity = bytes;
     offset = 0;
-
-    VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
-    device_address = vkGetBufferDeviceAddress(ctx.device, &bdai);
     if (mapped == nullptr || device_address == 0) {
         destroy(ctx);
         return false;
@@ -36,11 +23,8 @@ bool MappedRingBuffer::create(const Context &ctx, const char *name, std::size_t 
 }
 
 void MappedRingBuffer::destroy(const Context &ctx) {
-    if (buffer != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(ctx.allocator, buffer, allocation);
-        buffer = VK_NULL_HANDLE;
-        allocation = VK_NULL_HANDLE;
-    }
+    storage.destroy_now(ctx);
+    buffer = VK_NULL_HANDLE;
     mapped = nullptr;
     device_address = 0;
     capacity = 0;

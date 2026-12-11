@@ -13,19 +13,48 @@
 
 namespace mhf::host {
 
+namespace {
+
+struct SdlScope {
+    bool active = false;
+    SdlScope() = default;
+    SdlScope(const SdlScope &) = delete;
+    SdlScope &operator=(const SdlScope &) = delete;
+    ~SdlScope() {
+        if (active) SDL_Quit();
+    }
+};
+
+struct WindowDeleter { void operator()(SDL_Window *p) const noexcept { SDL_DestroyWindow(p); } };
+struct RendererDeleter { void operator()(SDL_Renderer *p) const noexcept { SDL_DestroyRenderer(p); } };
+struct TextureDeleter { void operator()(SDL_Texture *p) const noexcept { SDL_DestroyTexture(p); } };
+struct AudioStreamDeleter { void operator()(SDL_AudioStream *p) const noexcept { SDL_DestroyAudioStream(p); } };
+struct GamepadDeleter { void operator()(SDL_Gamepad *p) const noexcept { SDL_CloseGamepad(p); } };
+struct SdlMemDeleter { void operator()(void *p) const noexcept { SDL_free(p); } };
+
+using WindowPtr = std::unique_ptr<SDL_Window, WindowDeleter>;
+using RendererPtr = std::unique_ptr<SDL_Renderer, RendererDeleter>;
+using TexturePtr = std::unique_ptr<SDL_Texture, TextureDeleter>;
+using AudioStreamPtr = std::unique_ptr<SDL_AudioStream, AudioStreamDeleter>;
+using GamepadPtr = std::unique_ptr<SDL_Gamepad, GamepadDeleter>;
+template <typename T> using SdlMemPtr = std::unique_ptr<T, SdlMemDeleter>;
+
+} // namespace
+
 struct SdlHost::Impl {
-    SDL_Window *window{};
-    SDL_Renderer *renderer{};
-    SDL_Texture *texture{};
-    SDL_AudioStream *audio{};
-    std::vector<SDL_Gamepad *> gamepads;
+    // Declaration order controls reverse destruction: gamepads -> audio -> texture -> renderer -> window -> SDL_Quit.
+    SdlScope sdl;
+    WindowPtr window;
+    RendererPtr renderer;
+    TexturePtr texture;
+    AudioStreamPtr audio;
+    std::vector<GamepadPtr> gamepads;
     HostOptions options;
     int audio_rate{44100};
     std::vector<KeyEvent> keys;
     std::vector<MouseEvent> mouse;
     bool mouse_events = false;
     bool text_input{};
-    bool initialized{};
     KeyScancodes bindings = resolve_keymap(KeyBindings{});
     PadMapping pad = resolve_padmap(PadBindings{});
     bool capture = false;
@@ -36,41 +65,37 @@ struct SdlHost::Impl {
 };
 
 SdlHost::SdlHost() : impl_(std::make_unique<Impl>()) {}
-
-SdlHost::~SdlHost() {
-    for (auto *g : impl_->gamepads) SDL_CloseGamepad(g);
-    if (impl_->audio) SDL_DestroyAudioStream(impl_->audio);
-    if (impl_->texture) SDL_DestroyTexture(impl_->texture);
-    if (impl_->renderer) SDL_DestroyRenderer(impl_->renderer);
-    if (impl_->window) SDL_DestroyWindow(impl_->window);
-    if (impl_->initialized) SDL_Quit();
-}
+SdlHost::~SdlHost() = default;
 
 bool SdlHost::create_renderer(unsigned long long flags) {
     const auto &options = impl_->options;
-    if (impl_->window == nullptr) {
+    if (!impl_->window) {
+        SDL_Window *w = nullptr;
+        SDL_Renderer *r = nullptr;
         if (!SDL_CreateWindowAndRenderer(options.title, options.width * options.scale, options.height * options.scale,
-                                         static_cast<SDL_WindowFlags>(flags), &impl_->window, &impl_->renderer)) {
+                                         static_cast<SDL_WindowFlags>(flags), &w, &r)) {
             std::fprintf(stderr, "[host] cannot create the window: %s\n", SDL_GetError());
             return false;
         }
-    } else if (impl_->renderer == nullptr) {
-        impl_->renderer = SDL_CreateRenderer(impl_->window, nullptr);
-        if (impl_->renderer == nullptr) {
+        impl_->window.reset(w);
+        impl_->renderer.reset(r);
+    } else if (!impl_->renderer) {
+        impl_->renderer.reset(SDL_CreateRenderer(impl_->window.get(), nullptr));
+        if (!impl_->renderer) {
             std::fprintf(stderr, "[host] cannot create a renderer: %s\n", SDL_GetError());
             return false;
         }
     }
-    SDL_SetRenderLogicalPresentation(impl_->renderer, options.width, options.height,
+    SDL_SetRenderLogicalPresentation(impl_->renderer.get(), options.width, options.height,
                                      SDL_LOGICAL_PRESENTATION_LETTERBOX);
-    SDL_SetRenderVSync(impl_->renderer, 0); // pacing comes from the emulated vblank
-    impl_->texture = SDL_CreateTexture(impl_->renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING,
-                                       options.width, options.height);
-    if (impl_->texture == nullptr) {
+    SDL_SetRenderVSync(impl_->renderer.get(), 0); // pacing comes from the emulated vblank
+    impl_->texture.reset(SDL_CreateTexture(impl_->renderer.get(), SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING,
+                                           options.width, options.height));
+    if (!impl_->texture) {
         std::fprintf(stderr, "[host] cannot create a texture: %s\n", SDL_GetError());
         return false;
     }
-    SDL_SetTextureScaleMode(impl_->texture, SDL_SCALEMODE_NEAREST);
+    SDL_SetTextureScaleMode(impl_->texture.get(), SDL_SCALEMODE_NEAREST);
     return true;
 }
 
@@ -80,7 +105,7 @@ bool SdlHost::open(const HostOptions &options) {
         std::fprintf(stderr, "[host] SDL_Init failed: %s\n", SDL_GetError());
         return false;
     }
-    impl_->initialized = true;
+    impl_->sdl.active = true;
     // Debugging: MHF_WINDOW_HIDDEN=1 keeps the window hidden (unattended runs that dump what it shows).
     const bool hidden = options.hidden || std::getenv("MHF_WINDOW_HIDDEN") != nullptr;
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | (hidden ? SDL_WINDOW_HIDDEN : 0);
@@ -96,8 +121,8 @@ bool SdlHost::open(const HostOptions &options) {
                 height = h;
             }
         }
-        impl_->window = SDL_CreateWindow(options.title, width, height, flags);
-        if (impl_->window == nullptr) {
+        impl_->window.reset(SDL_CreateWindow(options.title, width, height, flags));
+        if (!impl_->window) {
             std::fprintf(stderr, "[host] cannot create the window: %s\n", SDL_GetError());
             return false;
         }
@@ -108,18 +133,17 @@ bool SdlHost::open(const HostOptions &options) {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) std::fprintf(stderr, "[host] no audio: %s\n", SDL_GetError());
     SDL_AudioSpec spec{SDL_AUDIO_S16, 2, options.audio_rate};
     impl_->audio_rate = options.audio_rate;
-    impl_->audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
-    if (impl_->audio != nullptr) {
-        SDL_ResumeAudioStreamDevice(impl_->audio);
+    impl_->audio.reset(SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr));
+    if (impl_->audio) {
+        SDL_ResumeAudioStreamDevice(impl_->audio.get());
     } else {
         std::fprintf(stderr, "[host] no audio output: %s\n", SDL_GetError());
     }
     int count = 0;
-    if (SDL_JoystickID *ids = SDL_GetGamepads(&count)) {
+    if (SdlMemPtr<SDL_JoystickID> ids(SDL_GetGamepads(&count)); ids) {
         for (int i = 0; i < count; ++i) {
-            if (SDL_Gamepad *g = SDL_OpenGamepad(ids[i])) impl_->gamepads.push_back(g);
+            if (GamepadPtr g(SDL_OpenGamepad(ids.get()[i])); g) impl_->gamepads.push_back(std::move(g));
         }
-        SDL_free(ids);
     }
     return true;
 }
@@ -147,10 +171,8 @@ void SdlHost::set_padmap(const PadBindings &bindings) {
 }
 
 std::string SdlHost::clipboard_text() const {
-    char *text = SDL_GetClipboardText(); // never null; "" when there is no text
-    std::string out = text != nullptr ? text : "";
-    SDL_free(text);
-    return out;
+    SdlMemPtr<char> text(SDL_GetClipboardText()); // never null; "" when there is no text
+    return text ? std::string(text.get()) : std::string{};
 }
 
 void SdlHost::set_clipboard_text(const std::string &text) { SDL_SetClipboardText(text.c_str()); }
@@ -172,9 +194,9 @@ void SdlHost::show_cursor(bool show) {
 }
 
 void SdlHost::set_relative_mouse(bool on) {
-    if (impl_->relative_mouse == on || impl_->window == nullptr) return;
+    if (impl_->relative_mouse == on || !impl_->window) return;
     impl_->relative_mouse = on;
-    SDL_SetWindowRelativeMouseMode(impl_->window, on);
+    SDL_SetWindowRelativeMouseMode(impl_->window.get(), on);
 }
 
 void SdlHost::mouse_motion(double &x, double &y) const {
@@ -192,9 +214,9 @@ bool SdlHost::poll() {
     bool keep_running = true;
     const auto push_mouse = [this](MouseEvent::Kind kind, float x, float y, int wheel, float amount, SDL_MouseID which,
                                    Uint64 timestamp) {
-        if (!impl_->mouse_events || impl_->window == nullptr) return;
+        if (!impl_->mouse_events || !impl_->window) return;
         int w = 0, h = 0;
-        SDL_GetWindowSize(impl_->window, &w, &h);
+        SDL_GetWindowSize(impl_->window.get(), &w, &h);
         if (w <= 0 || h <= 0) return;
         if (impl_->mouse.size() > 256) impl_->mouse.erase(impl_->mouse.begin());
         impl_->mouse.push_back({kind, x / static_cast<float>(w), y / static_cast<float>(h), wheel, amount,
@@ -279,12 +301,11 @@ bool SdlHost::poll() {
             }
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
-            if (SDL_Gamepad *g = SDL_OpenGamepad(e.gdevice.which)) impl_->gamepads.push_back(g);
+            if (GamepadPtr g(SDL_OpenGamepad(e.gdevice.which)); g) impl_->gamepads.push_back(std::move(g));
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             for (auto it = impl_->gamepads.begin(); it != impl_->gamepads.end(); ++it) {
-                if (SDL_GetGamepadID(*it) == e.gdevice.which) {
-                    SDL_CloseGamepad(*it);
+                if (SDL_GetGamepadID(it->get()) == e.gdevice.which) {
                     impl_->gamepads.erase(it);
                     break;
                 }
@@ -297,13 +318,13 @@ bool SdlHost::poll() {
 }
 
 void SdlHost::present(const std::uint32_t *pixels, int width, int height, int stride) {
-    if (impl_->renderer == nullptr && (impl_->window == nullptr || !create_renderer(0))) return;
+    if (!impl_->renderer && (!impl_->window || !create_renderer(0))) return;
     SDL_Rect area{0, 0, std::min(width, impl_->options.width), std::min(height, impl_->options.height)};
-    SDL_UpdateTexture(impl_->texture, &area, pixels, stride * 4);
-    SDL_SetRenderDrawColor(impl_->renderer, 0, 0, 0, 255);
-    SDL_RenderClear(impl_->renderer);
-    SDL_RenderTexture(impl_->renderer, impl_->texture, nullptr, nullptr);
-    SDL_RenderPresent(impl_->renderer);
+    SDL_UpdateTexture(impl_->texture.get(), &area, pixels, stride * 4);
+    SDL_SetRenderDrawColor(impl_->renderer.get(), 0, 0, 0, 255);
+    SDL_RenderClear(impl_->renderer.get());
+    SDL_RenderTexture(impl_->renderer.get(), impl_->texture.get(), nullptr, nullptr);
+    SDL_RenderPresent(impl_->renderer.get());
 }
 
 std::vector<KeyEvent> SdlHost::take_key_events() {
@@ -313,41 +334,41 @@ std::vector<KeyEvent> SdlHost::take_key_events() {
 }
 
 void SdlHost::set_text_input(bool on) {
-    if (impl_->window == nullptr || on == impl_->text_input) return;
+    if (!impl_->window || on == impl_->text_input) return;
     impl_->text_input = on;
-    if (on) SDL_StartTextInput(impl_->window);
-    else SDL_StopTextInput(impl_->window);
+    if (on) SDL_StartTextInput(impl_->window.get());
+    else SDL_StopTextInput(impl_->window.get());
 }
 
-void *SdlHost::window_handle() const { return impl_->window; }
+void *SdlHost::window_handle() const { return impl_->window.get(); }
 
 void SdlHost::toggle_fullscreen() {
-    if (impl_->window == nullptr) return;
-    const bool full = (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (!impl_->window) return;
+    const bool full = (SDL_GetWindowFlags(impl_->window.get()) & SDL_WINDOW_FULLSCREEN) != 0;
     // Some Wayland compositors (Gamescope) keep the window's size in fullscreen: ask for the display's size.
     if (!full) {
-        if (const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(impl_->window)))
-            SDL_SetWindowSize(impl_->window, mode->w, mode->h);
+        if (const SDL_DisplayMode *mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(impl_->window.get())))
+            SDL_SetWindowSize(impl_->window.get(), mode->w, mode->h);
     }
-    SDL_SetWindowFullscreen(impl_->window, !full);
+    SDL_SetWindowFullscreen(impl_->window.get(), !full);
 }
 
 void SdlHost::raise() {
-    if (impl_->window != nullptr) SDL_RaiseWindow(impl_->window);
+    if (impl_->window) SDL_RaiseWindow(impl_->window.get());
 }
 
 SdlHost::WindowRect SdlHost::window_rect() const {
     WindowRect r;
-    if (impl_->window == nullptr) return r;
-    SDL_GetWindowPosition(impl_->window, &r.x, &r.y);
-    SDL_GetWindowSize(impl_->window, &r.width, &r.height);
-    r.fullscreen = (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (!impl_->window) return r;
+    SDL_GetWindowPosition(impl_->window.get(), &r.x, &r.y);
+    SDL_GetWindowSize(impl_->window.get(), &r.width, &r.height);
+    r.fullscreen = (SDL_GetWindowFlags(impl_->window.get()) & SDL_WINDOW_FULLSCREEN) != 0;
     return r;
 }
 
 void SdlHost::window_pixel_size(int &width, int &height) const {
     width = height = 0;
-    if (impl_->window != nullptr) SDL_GetWindowSizeInPixels(impl_->window, &width, &height);
+    if (impl_->window) SDL_GetWindowSizeInPixels(impl_->window.get(), &width, &height);
 }
 
 GamepadState SdlHost::input(bool keyboard) const {
@@ -357,7 +378,7 @@ GamepadState SdlHost::input(bool keyboard) const {
     const bool *down = impl_->text_input || !keyboard ? kNoKeys : SDL_GetKeyboardState(nullptr);
     const KeyScancodes &k = impl_->bindings; // the player's bindings (docs/07-launcher-ux.md section 5)
     // A mouse button bound to a pad button counts while the mouse is over the window (or held by it).
-    const SDL_MouseButtonFlags mouse = keyboard && !impl_->text_input && impl_->window != nullptr && SDL_GetMouseFocus() == impl_->window
+    const SDL_MouseButtonFlags mouse = keyboard && !impl_->text_input && impl_->window && SDL_GetMouseFocus() == impl_->window.get()
                                            ? SDL_GetMouseState(nullptr, nullptr)
                                            : 0;
     const auto held = [&](SDL_Scancode code) {
@@ -378,7 +399,8 @@ GamepadState SdlHost::input(bool keyboard) const {
     s.right = held(k.right);
     s.left_x = (held(k.stick_right) ? 1.0f : 0.0f) - (held(k.stick_left) ? 1.0f : 0.0f);
     s.left_y = (held(k.stick_down) ? 1.0f : 0.0f) - (held(k.stick_up) ? 1.0f : 0.0f);
-    for (auto *g : impl_->gamepads) {
+    for (const auto &gp : impl_->gamepads) {
+        SDL_Gamepad *g = gp.get();
         const PadMapping &p = impl_->pad; // the player's bindings, in the order of kPadActions
         s.south |= pad_pressed(g, p.buttons[0]);
         s.east |= pad_pressed(g, p.buttons[1]);
@@ -410,15 +432,15 @@ GamepadState SdlHost::input(bool keyboard) const {
 }
 
 void SdlHost::queue_audio(const std::int16_t *stereo, std::size_t frames) {
-    if (impl_->audio == nullptr) return;
+    if (!impl_->audio) return;
     // Keep at most ~200 ms queued; beyond that the emulation is ahead of the device and old audio would only add lag.
     if (queued_audio_frames() > static_cast<std::size_t>(impl_->audio_rate / 5)) return;
-    SDL_PutAudioStreamData(impl_->audio, stereo, static_cast<int>(frames * 4));
+    SDL_PutAudioStreamData(impl_->audio.get(), stereo, static_cast<int>(frames * 4));
 }
 
 std::size_t SdlHost::queued_audio_frames() const {
-    if (impl_->audio == nullptr) return 0;
-    const int bytes = SDL_GetAudioStreamQueued(impl_->audio);
+    if (!impl_->audio) return 0;
+    const int bytes = SDL_GetAudioStreamQueued(impl_->audio.get());
     return bytes > 0 ? static_cast<std::size_t>(bytes) / 4u : 0u;
 }
 

@@ -39,6 +39,10 @@ struct Swapchain {
 
     std::vector<VkPresentModeKHR> offered; // the present modes the surface offers
 
+    Swapchain() = default;
+    Swapchain(const Swapchain &) = delete;
+    Swapchain &operator=(const Swapchain &) = delete;
+
     bool create(const Context &ctx, int width, int height);
     void destroy(const Context &ctx);
     bool recreate(const Context &ctx, int width, int height);

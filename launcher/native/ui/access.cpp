@@ -112,14 +112,18 @@ struct Accessibility::Impl {
     static accesskit_tree_update *make_tree(void *self) { return static_cast<Impl *>(self)->tree(); }
 
     // On AccessKit's thread: hand the request to the window's.
-    static void act(accesskit_action_request *request, void *self_ptr) {
+    static void act(accesskit_action_request *raw_request, void *self_ptr) {
+        struct RequestDeleter {
+            void operator()(accesskit_action_request *r) const noexcept { accesskit_action_request_free(r); }
+        };
+        std::unique_ptr<accesskit_action_request, RequestDeleter> request(raw_request);
         auto *self = static_cast<Impl *>(self_ptr);
         const accesskit_action action = request->action;
         const accesskit_node_id target = request->target_node;
         std::string value;
         if (request->data.has_value && request->data.value.tag == ACCESSKIT_ACTION_DATA_VALUE && request->data.value.value)
             value = request->data.value.value;
-        accesskit_action_request_free(request);
+        request.reset();
         if (target < kFirst) return;
         const int id = static_cast<int>(target - kFirst);
         Ui &ui = self->ui;

@@ -141,6 +141,10 @@ struct Pipelines {
 
     std::unordered_map<std::uint64_t, VkPipeline> ge_pipes;
 
+    Pipelines() = default;
+    Pipelines(const Pipelines &) = delete;
+    Pipelines &operator=(const Pipelines &) = delete;
+
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, VkFormat swap_fmt);
     void shutdown(const Context &ctx);
     bool rebuild_swapchain_pipelines(const Context &ctx, VkFormat swap_fmt);

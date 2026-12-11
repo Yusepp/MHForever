@@ -11,6 +11,7 @@
 // Streaming (sceAtracAddStreamData) is not supported yet: the data must be entirely in memory.
 
 #include "hle.hpp"
+#include "media/ffmpeg_raii.hpp"
 
 #include <algorithm>
 #include <array>
@@ -55,12 +56,10 @@ std::int16_t to_pcm(float f) {
 
 class Track {
 public:
-    ~Track() {
-        if (frame_ != nullptr) av_frame_free(&frame_);
-        if (packet_ != nullptr) av_packet_free(&packet_);
-        if (at3p_ != nullptr) avcodec_free_context(&at3p_);
-        if (at3_ != nullptr) avcodec_free_context(&at3_);
-    }
+    Track() = default;
+    ~Track() = default;
+    Track(const Track &) = delete;
+    Track &operator=(const Track &) = delete;
 
     // Parses the RIFF header. Returns 0 or an sceAtrac error code.
     std::uint32_t open(psprecomp::GuestMemory &mem, std::uint32_t buffer, std::uint32_t size) {
@@ -138,16 +137,13 @@ public:
         if (plus_) {
             const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_ATRAC3P);
             if (codec != nullptr) {
-                at3p_ = avcodec_alloc_context3(codec);
-                if (at3p_ != nullptr) {
+                at3p_.reset(avcodec_alloc_context3(codec));
+                if (at3p_) {
                     at3p_->sample_fmt = AV_SAMPLE_FMT_FLTP;
                     at3p_->sample_rate = sample_rate_;
                     at3p_->block_align = block_align;
                     av_channel_layout_default(&at3p_->ch_layout, channels_);
-                    if (avcodec_open2(at3p_, codec, nullptr) < 0) {
-                        avcodec_free_context(&at3p_);
-                        at3p_ = nullptr;
-                    }
+                    if (avcodec_open2(at3p_.get(), codec, nullptr) < 0) at3p_.reset();
                 }
             }
         } else {
@@ -158,27 +154,25 @@ public:
             extra_data[6] = static_cast<std::uint8_t>(joint_stereo);
             extra_data[8] = static_cast<std::uint8_t>(joint_stereo);
             extra_data[10] = 1;
-            // libavcodec expects av_malloc'ed memory here: avcodec_open2 reads it and avcodec_free_context frees it.
-            at3_extra_data_ = av_malloc(extra_data.size());
+            // libavcodec expects av_malloc'ed memory with AV_INPUT_BUFFER_PADDING_SIZE zeroed trailing bytes;
+            // avcodec_free_context frees extradata once transferred to AVCodecContext.
             const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_ATRAC3);
-            if (at3_extra_data_ != nullptr && codec != nullptr) {
-                std::memcpy(at3_extra_data_, extra_data.data(), extra_data.size());
-                at3_ = avcodec_alloc_context3(codec);
-                if (at3_ != nullptr) {
+            media::AvMemPtr extra(av_mallocz(extra_data.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+            if (extra && codec != nullptr) {
+                std::memcpy(extra.get(), extra_data.data(), extra_data.size());
+                at3_.reset(avcodec_alloc_context3(codec));
+                if (at3_) {
                     at3_->sample_fmt = AV_SAMPLE_FMT_FLTP;
                     at3_->sample_rate = sample_rate_;
                     at3_->block_align = block_align;
-                    at3_->extradata = static_cast<std::uint8_t *>(at3_extra_data_);
+                    at3_->extradata = static_cast<std::uint8_t *>(extra.release());
                     at3_->extradata_size = static_cast<int>(extra_data.size());
                     av_channel_layout_default(&at3_->ch_layout, channels_);
-                    if (avcodec_open2(at3_, codec, nullptr) < 0) {
-                        avcodec_free_context(&at3_);
-                        at3_ = nullptr;
-                    }
+                    if (avcodec_open2(at3_.get(), codec, nullptr) < 0) at3_.reset();
                 }
             }
         }
-        if (at3p_ == nullptr && at3_ == nullptr) return kErrorUnknownFormat;
+        if (!at3p_ && !at3_) return kErrorUnknownFormat;
         return 0;
     }
 
@@ -255,21 +249,21 @@ private:
     }
 
     void flush() {
-        if (at3p_ != nullptr) avcodec_flush_buffers(at3p_);
-        if (at3_ != nullptr) avcodec_flush_buffers(at3_);
+        if (at3p_) avcodec_flush_buffers(at3p_.get());
+        if (at3_) avcodec_flush_buffers(at3_.get());
     }
 
     // Decodes one frame with FFmpeg's packet/frame pair; one frame in, one frame out, floating planar samples.
     // Returns false when the frame cannot be decoded.
     bool decode_codec_frame(const std::uint8_t *data, int size, std::int16_t *out) {
-        AVCodecContext *decoder = plus_ ? at3p_ : at3_;
+        AVCodecContext *decoder = plus_ ? at3p_.get() : at3_.get();
         if (decoder == nullptr) return false;
-        if (packet_ == nullptr) packet_ = av_packet_alloc();
-        if (frame_ == nullptr) frame_ = av_frame_alloc();
+        if (!packet_) packet_.reset(av_packet_alloc());
+        if (!frame_) frame_.reset(av_frame_alloc());
         bool ok = false;
-        if (packet_ != nullptr && frame_ != nullptr && av_new_packet(packet_, size) >= 0) {
+        if (packet_ && frame_ && av_new_packet(packet_.get(), size) >= 0) {
             std::memcpy(packet_->data, data, size);
-            if (avcodec_send_packet(decoder, packet_) >= 0 && avcodec_receive_frame(decoder, frame_) == 0 &&
+            if (avcodec_send_packet(decoder, packet_.get()) >= 0 && avcodec_receive_frame(decoder, frame_.get()) == 0 &&
                 frame_->format == AV_SAMPLE_FMT_FLTP) {
                 const int count = std::min<int>(frame_->nb_samples, samples_per_frame_);
                 if (count > 0 && frame_->extended_data[0] != nullptr) {
@@ -282,8 +276,8 @@ private:
                 }
                 ok = true;
             }
-            av_frame_unref(frame_);
-            av_packet_unref(packet_);
+            av_frame_unref(frame_.get());
+            av_packet_unref(packet_.get());
         }
         return ok;
     }
@@ -307,11 +301,10 @@ private:
     int position_{};
     bool finished_{};
     int sample_rate_{44100};
-    AVCodecContext *at3p_{};
-    AVCodecContext *at3_{};
-    AVPacket *packet_{};
-    AVFrame *frame_{};
-    void *at3_extra_data_{};
+    media::AvCodecContextPtr at3p_;
+    media::AvCodecContextPtr at3_;
+    media::AvPacketPtr packet_;
+    media::AvFramePtr frame_;
     std::vector<std::int16_t> pcm_;
     int pcm_start_{-1}, pcm_count_{}, next_frame_{0};
 };

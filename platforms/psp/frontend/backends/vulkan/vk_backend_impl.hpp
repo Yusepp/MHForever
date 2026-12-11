@@ -148,20 +148,30 @@ struct FrameSlice {
     bool pass_hdr = false;
     std::uint32_t target_addr = UINT32_MAX;
 
+    FrameSlice() = default;
+    FrameSlice(const FrameSlice &) = delete;
+    FrameSlice &operator=(const FrameSlice &) = delete;
+
     bool init(const vk::Context &ctx) {
+        auto fail = [&]() {
+            destroy(ctx);
+            return false;
+        };
         const VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                                VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.families.graphics};
-        if (vkCreateCommandPool(ctx.device, &pool_info, nullptr, &pool) != VK_SUCCESS) return false;
+        if (vkCreateCommandPool(ctx.device, &pool_info, nullptr, &pool) != VK_SUCCESS) return fail();
         const VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
                                                 pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (vkAllocateCommandBuffers(ctx.device, &alloc, &cmd) != VK_SUCCESS) return false;
+        if (vkAllocateCommandBuffers(ctx.device, &alloc, &cmd) != VK_SUCCESS) return fail();
         const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
-        if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return false;
+        if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return fail();
         for (auto &sem : fg_image_available)
-            if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &sem) != VK_SUCCESS) return false;
-        return vertices.create(ctx, "frame vertex ring", kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) &&
-               params.create(ctx, "frame params ring", kParamsRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
-               staging.create(ctx, "frame staging ring", kStagingRingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &sem) != VK_SUCCESS) return fail();
+        if (!vertices.create(ctx, "frame vertex ring", kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
+            !params.create(ctx, "frame params ring", kParamsRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+            !staging.create(ctx, "frame staging ring", kStagingRingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
+            return fail();
+        return true;
     }
 
     VkResult begin(const vk::Context &ctx) {

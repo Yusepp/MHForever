@@ -47,6 +47,10 @@ public:
     static constexpr float kFarXy = 0.25f;
     static constexpr float kFarZ = 0.4f;
 
+    SunShadowMap() = default;
+    SunShadowMap(const SunShadowMap &) = delete;
+    SunShadowMap &operator=(const SunShadowMap &) = delete;
+
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, BindlessDescriptors &desc);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 

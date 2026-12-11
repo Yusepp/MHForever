@@ -325,8 +325,8 @@ void VkUpscaler::destroy_mv_image(const Context &ctx) {
 
 bool VkUpscaler::ensure_mv_image(const Context &ctx, std::uint32_t w, std::uint32_t h) {
     if (!mv_image_.empty() && mv_image_.width == w && mv_image_.height == h) return true;
-    // mv_set_ is rewritten in place (resolution change only), so no submitted frame may still use it.
-    if (!mv_image_.empty()) ctx.wait_idle();
+    // mv_set_ is rewritten in place (resolution change only), so wait for submitted graphics work to finish.
+    if (!mv_image_.empty()) ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value);
     destroy_mv_image(ctx);
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (!mv_image_.create(ctx, nullptr, "upscaler motion vectors", w, h, VK_FORMAT_R16G16_SFLOAT, usage,

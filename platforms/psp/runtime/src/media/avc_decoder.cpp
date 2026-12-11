@@ -1,4 +1,5 @@
 #include "media/avc_decoder.hpp"
+#include "media/ffmpeg_raii.hpp"
 
 #include <cstring>
 #include <deque>
@@ -12,36 +13,35 @@ extern "C" {
 namespace mhf::psp::media {
 
 struct AvcDecoder::Impl {
-    AVCodecContext *context{};
-    AVPacket *packet{};
-    AVFrame *frame{};
+    AvCodecContextPtr context;
+    AvPacketPtr packet;
+    AvFramePtr frame;
     bool draining{};
     // Access units the decoder has not accepted yet. send_packet refuses a unit (EAGAIN) while it has a picture to hand
     // over, and a refused unit is not consumed: dropping it would break the reference frames and smear the rest of the
     // movie, so it waits here for the next call.
     std::deque<std::vector<std::uint8_t>> units;
 
-    ~Impl() { close(); }
-
     void close() {
-        avcodec_free_context(&context);
-        av_packet_free(&packet);
-        av_frame_free(&frame);
+        context.reset();
+        packet.reset();
+        frame.reset();
         units.clear();
         draining = false;
+    }
+
+    int send_unit(std::span<const std::uint8_t> unit) {
+        if (av_new_packet(packet.get(), static_cast<int>(unit.size())) < 0) return -1;
+        std::memcpy(packet->data, unit.data(), unit.size());
+        const int sent = avcodec_send_packet(context.get(), packet.get());
+        av_packet_unref(packet.get());
+        return sent;
     }
 
     // Hands the queued units to the decoder for as long as it takes them.
     void send_queued() {
         while (!units.empty()) {
-            const auto &unit = units.front();
-            if (av_new_packet(packet, static_cast<int>(unit.size())) < 0) {
-                units.pop_front();
-                continue;
-            }
-            std::memcpy(packet->data, unit.data(), unit.size());
-            const int sent = avcodec_send_packet(context, packet);
-            av_packet_unref(packet);
+            const int sent = send_unit(units.front());
             if (sent == AVERROR(EAGAIN)) return; // a picture is waiting: it goes out first
             units.pop_front();
             if (sent < 0) continue; // the unit itself is not decodable
@@ -50,10 +50,10 @@ struct AvcDecoder::Impl {
 
     // Copies the picture FFmpeg holds into `picture`, dropping the row padding of every plane.
     bool take(Picture &picture) {
-        if (avcodec_receive_frame(context, frame) < 0) return false;
+        if (avcodec_receive_frame(context.get(), frame.get()) < 0) return false;
         const auto format = static_cast<AVPixelFormat>(frame->format);
         if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) {
-            av_frame_unref(frame); // 4:2:2 or 4:4:4 would need a converter; the PSP's movies are 4:2:0
+            av_frame_unref(frame.get()); // 4:2:2 or 4:4:4 would need a converter; the PSP's movies are 4:2:0
             return false;
         }
         picture.width = static_cast<std::uint32_t>(frame->width);
@@ -69,7 +69,7 @@ struct AvcDecoder::Impl {
         copy_plane(0, picture.width, picture.height, picture.y);
         copy_plane(1, (picture.width + 1u) / 2u, (picture.height + 1u) / 2u, picture.cb);
         copy_plane(2, (picture.width + 1u) / 2u, (picture.height + 1u) / 2u, picture.cr);
-        av_frame_unref(frame);
+        av_frame_unref(frame.get());
         return true;
     }
 };
@@ -83,10 +83,10 @@ bool AvcDecoder::open() {
     impl.close();
     const AVCodec *decoder = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (decoder == nullptr) return false;
-    impl.context = avcodec_alloc_context3(decoder);
-    impl.packet = av_packet_alloc();
-    impl.frame = av_frame_alloc();
-    if (impl.context == nullptr || impl.packet == nullptr || impl.frame == nullptr) {
+    impl.context.reset(avcodec_alloc_context3(decoder));
+    impl.packet.reset(av_packet_alloc());
+    impl.frame.reset(av_frame_alloc());
+    if (!impl.context || !impl.packet || !impl.frame) {
         impl.close();
         return false;
     }
@@ -94,7 +94,7 @@ bool AvcDecoder::open() {
     // picture, and the PSP decoder has no threading model to imitate. The low delay flag must stay off: it makes the
     // decoder hand pictures over before their references are finished, which smears the rest of the movie.
     impl.context->thread_count = 1;
-    if (avcodec_open2(impl.context, decoder, nullptr) < 0) {
+    if (avcodec_open2(impl.context.get(), decoder, nullptr) < 0) {
         impl.close();
         return false;
     }
@@ -107,21 +107,26 @@ bool AvcDecoder::is_open() const noexcept { return impl_->context != nullptr; }
 
 bool AvcDecoder::decode(std::span<const std::uint8_t> unit, Picture &picture) {
     Impl &impl = *impl_;
-    if (impl.context == nullptr || unit.empty()) return false;
+    if (!impl.context || unit.empty()) return false;
     impl.draining = false;
-    impl.units.emplace_back(unit.begin(), unit.end());
-    impl.send_queued();
+    if (impl.units.empty()) {
+        // Fast path: send directly without copying into the backlog queue unless the decoder asks for EAGAIN.
+        if (impl.send_unit(unit) == AVERROR(EAGAIN)) impl.units.emplace_back(unit.begin(), unit.end());
+    } else {
+        impl.units.emplace_back(unit.begin(), unit.end());
+        impl.send_queued();
+    }
     // At most one picture per call: the guest reads one frame buffer per decode.
     return impl.take(picture);
 }
 
 bool AvcDecoder::drain(Picture &picture) {
     Impl &impl = *impl_;
-    if (impl.context == nullptr) return false;
+    if (!impl.context) return false;
     if (!impl.draining) {
         impl.draining = true;
         impl.units.clear();
-        avcodec_send_packet(impl.context, nullptr); // flush: the pictures the decoder still holds come out
+        avcodec_send_packet(impl.context.get(), nullptr); // flush: the pictures the decoder still holds come out
     }
     return impl.take(picture);
 }
