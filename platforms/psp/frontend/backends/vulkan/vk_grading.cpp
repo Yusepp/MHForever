@@ -250,7 +250,10 @@ std::vector<GradeLut> load_user_grade_luts(const std::filesystem::path &dir) {
         if (!std::filesystem::is_regular_file(path, ec)) continue;
         std::ifstream file(path, std::ios::binary);
         std::ostringstream text;
-        text << file.rdbuf();
+        if (!file || !(text << file.rdbuf())) {
+            std::fprintf(stderr, "[vk][grading] ignored %s: could not read it\n", path.string().c_str());
+            continue;
+        }
         if (auto lut = parse_cube_lut(text.str())) {
             out[row] = std::move(*lut);
             std::fprintf(stderr, "[vk][grading] using %s\n", path.string().c_str());
