@@ -1,9 +1,10 @@
-// Shared by the temporal resolves (temporal_resolve.comp for AO/contact, temporal_resolve_ssgi.comp for SSGI).
+// Shared by the temporal resolves (temporal_resolve.comp for AO/contact, temporal_resolve_ssgi.comp for SSGI,
+// temporal_resolve_gi.comp for the RT GI contact rays).
 // Requires GL_EXT_buffer_reference, GL_EXT_scalar_block_layout, GL_EXT_samplerless_texture_functions and
 // GL_EXT_nonuniform_qualifier, and u_textures[] at set 0 binding 0.
 
 // LightingComputeParams up to shadow_info. In a resolve's slot, shadow_from_view carries the reprojection and
-// shadow_info the history inputs (vk_lighting.cpp, kPassTemporalAo / kPassTemporalSsgi).
+// shadow_info the history inputs (vk_lighting.cpp, kPassTemporalAo / kPassTemporalSsgi / kPassTemporalGi).
 struct LightingParams {
     vec4 proj_info;     // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
     vec4 vz_and_size;   // x = vz_scale, y = vz_center, z = full_w, w = full_h

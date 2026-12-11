@@ -225,6 +225,13 @@ float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info, out float void
     return (h00 * w00 + h10 * w10 + h01 * w01 + h11 * w11) / wsum;
 }
 
+// The ray-traced GI factor the ambient is multiplied by (p.rt_gi): the contact rays' temporal resolve holds it as is,
+// rt_shadows.comp's probe-only output as factor / 2.5 with its weight.
+vec3 rt_gi_factor(LightingParams p, vec2 uv) {
+    vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
+    return p.rt_gi.y != 0u ? gi.rgb : mix(vec3(1.0), gi.rgb * 2.5, gi.a);
+}
+
 float linear_eye_z(LightingParams p, float d) {
     float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
     float denom = zn + p.proj_info.z;
@@ -521,15 +528,13 @@ void main() {
         vec3 tinted_sun_sh = mix(sun_floor, vec3(1.0), sun_shadow);
         col_lin *= tinted_ao * tinted_cs * tinted_sun_sh;
 
-        // Ray-traced probe GI (vkRtGi): rt_shadows.comp's factor (the probes' light here against the area's typical lit
-        // surface) scales the ambient share of the game's baked lighting (all of it in shade, about half in full sun):
-        // darker in corners and under roofs, brighter and tinted beside lit or coloured surfaces and lights. Water and
-        // non-surfaces (fire, lava, weather and haze cards) keep their look, as with AO.
+        // Ray-traced probe GI (vkRtGi): the factor (the light here, from the probes and the contact rays, against the
+        // area's typical lit surface) scales the ambient share of the game's baked lighting (all of it in shade, about
+        // half in full sun): darker in corners and under roofs, brighter and tinted beside lit or coloured surfaces and
+        // lights. Water and non-surfaces (fire, lava, weather and haze cards) keep their look, as with AO.
         if (p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
-            vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
             float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
-            vec3 factor = p.rt_gi.y != 0u ? gi.rgb : mix(vec3(1.0), gi.rgb * 2.5, gi.a);
-            col_lin *= mix(vec3(1.0), factor, 1.0 - 0.5 * sun_part);
+            col_lin *= mix(vec3(1.0), rt_gi_factor(p, uv), 1.0 - 0.5 * sun_part);
         }
 
         // 2. World-up Hemisphere Ambient Bounce (soft, never highlights individual flat polygons).
@@ -985,10 +990,7 @@ void main() {
     }
 
     // MHF_VK_DEBUG_RTGI=4: the GI factor the ambient is multiplied by, as read here (grey 0.4 = unchanged).
-    if (p.rt_gi.z != 0u && p.rt_gi.x != 0u) {
-        vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
-        col = (p.rt_gi.y != 0u ? gi.rgb : mix(vec3(1.0), gi.rgb * 2.5, gi.a)) * 0.4;
-    }
+    if (p.rt_gi.z != 0u && p.rt_gi.x != 0u) col = rt_gi_factor(p, uv) * 0.4;
 
     // MHF_VK_DEBUG_TEMPORAL=1: the AO history length, red = just reset, green = full.
     if ((p.ext_slots.w & 512u) != 0u && p.mist_motion.z > 0.5) {

@@ -105,13 +105,13 @@ float trace_ao_ray(vec3 origin, vec3 dir, float tmax) {
     return clamp(thit / tmax, 0.0, 1.0);
 }
 
-// One GI ray per pixel per frame (rotated every frame; the lighting pass's temporal resolve averages them): a
-// cosine-weighted direction up to kGiPixelRay of the probe spacing. A hit returns the light its surface sends back,
-// shaded like a probe ray's hit; a miss keeps `probe_irr`, the probes' light at the pixel, which stands for
-// everything further away. So near geometry the probes are too coarse to see (a wall beside the pixel, a ledge
-// above it, a monster) shades and colours it, and the probes still give the rest. A hit on a static surface lying
-// parallel to the pixel's within kGiLayer counts as a miss: PSP scenes stack thin cards on the ground (the patch under
-// a campfire, decals), and a ray starting under one would see its unlit underside.
+// A GI contact ray for one pixel (vkRtGiContact; rotated every frame, the lighting pass's temporal resolve averages
+// them): a cosine-weighted direction up to kGiPixelRay of the probe spacing. A hit returns the light its surface sends
+// back, shaded like a probe ray's hit; a miss keeps `probe_irr`, the probes' light at the pixel, which stands for
+// everything further away. So near geometry the probes are too coarse to see (a wall beside the pixel, a ledge above
+// it, a monster) shades and colours it, and the probes still give the rest. A hit on a static surface lying parallel
+// to the pixel's within kGiLayer counts as a miss: PSP scenes stack thin cards on the ground (the patch under a
+// campfire, decals), and a ray starting under one would see its unlit underside.
 const float kGiPixelRay = 0.8;
 const float kGiLayer = 25.0; // cm
 

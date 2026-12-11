@@ -42,8 +42,8 @@ struct alignas(16) RtShadowParams {
     VkDeviceAddress lights_bda = 0;
     std::uint32_t light_count = 0u;
     // bit0 = is_cave, bit1 = godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view, bit3 = albedo set,
-    // bit4..bit7 = probe GI (gi_bda set): bit4 = MHF_VK_DEBUG_RTGI=1 view, bit5 = write the GI factor,
-    // bit6 = MHF_VK_DEBUG_RTGI=2 view, bit7 = MHF_VK_DEBUG_RTGI=3 view
+    // bit4..bit8 = probe GI (gi_bda set): bit4 = MHF_VK_DEBUG_RTGI=1 view, bit5 = write the GI factor,
+    // bit6 = MHF_VK_DEBUG_RTGI=2 view, bit7 = MHF_VK_DEBUG_RTGI=3 view, bit8 = contact rays (vkRtGiContact)
     std::uint32_t flags = 0u;
     VkDeviceAddress albedo_bda = 0; // static BLAS triangle albedo (RGBA8 sRGB), indexed by primitive
     VkDeviceAddress gi_bda = 0;     // this frame's RtGiParams
