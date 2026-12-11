@@ -8,7 +8,10 @@ namespace mhf::psp::vk {
 // The world wind: one direction for fog, mist and weather (shaders/fog_medium.glsl kFogWindDir), x/z.
 inline constexpr float kWindDirXZ[2]{0.884f, 0.468f};
 
-// Smooth deterministic gusts: about -1..1, three periods between 4 and 11 s.
+// How hard the fog and ground mist gust (shaders/fog_medium.glsl kFogGust, mist_ambient.glsl).
+inline constexpr float kFogGustAmp = 0.35f;
+
+// Smooth deterministic gusts: about -1..1, three periods between 4 and 11 s (shaders/wind_gust.glsl mirrors it).
 [[nodiscard]] inline float wind_gust(double seconds) noexcept {
     return static_cast<float>(0.55 * std::sin(seconds * 1.5325 + 0.7) + 0.30 * std::sin(seconds * 0.9378 + 2.1) +
                               0.15 * std::sin(seconds * 0.5764 + 4.4));

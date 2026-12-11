@@ -2046,7 +2046,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index,
                 active_mist.enabled && active_mist.ground_mist_only,
                 in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
-                active_mist.wind_x, active_mist.wind_z,
+                // The fluid's breeze gusts with the fog layers and the weather particles.
+                active_mist.wind_x * (1.0f + kFogGustAmp * wind_gust(elapsed_sec)),
+                active_mist.wind_z * (1.0f + kFogGustAmp * wind_gust(elapsed_sec)),
                 in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
                 noise3d_tex_.bindless_slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
                 (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,

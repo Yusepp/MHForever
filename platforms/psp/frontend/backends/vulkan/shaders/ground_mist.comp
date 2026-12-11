@@ -237,7 +237,9 @@ void main() {
                 // Resting field, carried by the ground wind for the time since it was baked with the fluid step.
                 float ambient_d = 0.0;
                 if (in_sim < 0.999) {
-                    vec2 Qr = Q.xz - fog_wind_drift(clamp(p.mist_motion.x, 0.0, 0.1), kFogWindGround).xz;
+                    float since = clamp(p.mist_motion.x, 0.0, 0.1);
+                    vec2 Qr = Q.xz - (fog_wind_drift(p.env_time.x, kFogWindGround) -
+                                      fog_wind_drift(p.env_time.x - since, kFogWindGround)).xz;
                     ambient_d = texture(u_ground_ambient, ((Qr - orig_xz) * inv_wsize + 1.0) / 3.0).r;
                 }
                 float shell_w = fog_mist_shell(Q.xz, sim_vel, sim_d, ambient_d, sim_vort, in_sim, lf, surge,
