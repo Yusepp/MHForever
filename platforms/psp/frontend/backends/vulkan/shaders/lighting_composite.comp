@@ -65,7 +65,9 @@ struct LightingParams {
     vec4 mist_motion;      // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot (0 = none)
     uvec4 grade_info;      // x = grade LUT atlas slot (0 = none), y = row A | row B << 8 | rows << 16,
                            // z = B weight * 65535, w = overlay row | overlay weight * 65535 << 16
-    uvec4 rt_gi;           // x = half-res probe GI output slot (0 = off)
+    uvec4 rt_gi;           // x = half-res probe GI output slot (0 = off), y = 1: it is the temporal resolve's
+                           // (rgb = the factor, alpha packed), else rt_shadows.comp's (rgb = factor / 2.5, a = weight);
+                           // z = 1: MHF_VK_DEBUG_RTGI=4 shows the factor (grey 0.4 = unchanged)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -526,7 +528,8 @@ void main() {
         if (p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
             vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
             float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
-            col_lin *= mix(vec3(1.0), gi.rgb * 2.5, gi.a * (1.0 - 0.5 * sun_part));
+            vec3 factor = p.rt_gi.y != 0u ? gi.rgb : mix(vec3(1.0), gi.rgb * 2.5, gi.a);
+            col_lin *= mix(vec3(1.0), factor, 1.0 - 0.5 * sun_part);
         }
 
         // 2. World-up Hemisphere Ambient Bounce (soft, never highlights individual flat polygons).
@@ -979,6 +982,12 @@ void main() {
     // MHF_VK_DEBUG_RTALBEDO=1: the RT pass wrote its albedo view in place of its visibility terms; show it.
     if ((p.ext_slots.w & 4096u) != 0u && p.shadow_info.z != 0u) {
         col = texture(sampler2D(u_textures[p.shadow_info.z], u_samplers[p.aux_slots.y]), uv).rgb;
+    }
+
+    // MHF_VK_DEBUG_RTGI=4: the GI factor the ambient is multiplied by, as read here (grey 0.4 = unchanged).
+    if (p.rt_gi.z != 0u && p.rt_gi.x != 0u) {
+        vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
+        col = (p.rt_gi.y != 0u ? gi.rgb : mix(vec3(1.0), gi.rgb * 2.5, gi.a)) * 0.4;
     }
 
     // MHF_VK_DEBUG_TEMPORAL=1: the AO history length, red = just reset, green = full.

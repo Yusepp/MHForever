@@ -34,6 +34,7 @@ SHADERS = [
     ("kGtaoDenoiseCompSpv", "gtao_denoise.comp"),
     ("kTemporalResolveCompSpv", "temporal_resolve.comp"),
     ("kTemporalResolveSsgiCompSpv", "temporal_resolve_ssgi.comp"),
+    ("kTemporalResolveGiCompSpv", "temporal_resolve_gi.comp"),
     ("kFroxelInjectCompSpv", "froxel_inject.comp"),
     ("kFroxelIntegrateCompSpv", "froxel_integrate.comp"),
     ("kFluidAdvectCompSpv", "fluid_advect.comp"),
@@ -103,7 +104,7 @@ def main() -> int:
         words = compile_shader(glslc, HERE / filename)
         lines.append(f"inline constexpr std::array<std::uint32_t, {len(words)}> {symbol} = {{")
         for i in range(0, len(words), 8):
-            chunk = ", ".join(f"0x{w:08X}u" for w in words[i : i + 8])
+            chunk = ", ".join(f"0x{w:X}u" for w in words[i : i + 8])
             lines.append(f"    {chunk},")
         lines.append("};")
         lines.append("")

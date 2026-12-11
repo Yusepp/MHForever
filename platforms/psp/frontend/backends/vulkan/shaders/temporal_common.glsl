@@ -27,7 +27,8 @@ struct LightingParams {
     vec4 row1;
     vec4 row2;
     vec4 prev_proj;     // x = previous proj00, y = previous proj11
-    uvec4 history;      // x = previous history slot, y = 1 when the history is usable, z = object motion slot
+    uvec4 history;      // x = previous history slot, y = 1 when the history is usable, z = object motion slot,
+                        // w = the resolve's own (temporal_resolve_gi.comp: checkerboard phase)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -38,7 +39,11 @@ layout(push_constant) uniform LightingPush {
     LightingParamsBuf buf;
 } pc;
 
-const float kDepthReject = 0.06; // relative eye-depth difference that counts as another surface
+// Relative eye-depth difference that counts as another surface (a resolve may define a stricter one first).
+#ifndef TEMPORAL_DEPTH_REJECT
+#define TEMPORAL_DEPTH_REJECT 0.06
+#endif
+const float kDepthReject = TEMPORAL_DEPTH_REJECT;
 
 float linear_eye_z(LightingParams p, float d) {
     float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);

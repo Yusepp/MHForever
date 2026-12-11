@@ -27,15 +27,16 @@ enum VulkanEffectBits : std::uint32_t {
     kVkEffectSoftShadows    = 1u << 19, // sun shadow PCSS + far cascade (off: one map, fixed 4-tap filter)
     kVkEffectColorGrading   = 1u << 20, // per-biome colour grade LUTs (vk_grading.hpp)
     kVkEffectRtGi           = 1u << 21, // ray-traced probe GI (needs kVkEffectRayTracing; Ultra only)
+    kVkEffectRtGiContact    = 1u << 22, // per-pixel GI rays (needs kVkEffectRtGi and kVkEffectTemporalFilter; Ultra)
     kVkEffectComputeMask    = kVkEffectAo | kVkEffectContactShadows | kVkEffectVolumetricFog |
                               kVkEffectBloom | kVkEffectSsgi | kVkEffectSpecular |
                               kVkEffectFxaa | kVkEffectVignette | kVkEffectSunShadows |
                               kVkEffectDynamicLights | kVkEffectFroxelFog | kVkEffectRayTracing |
                               kVkEffectWaterReflections | kVkEffectWeather | kVkEffectCombatVfx |
                               kVkEffectTemporalFilter | kVkEffectSoftShadows | kVkEffectColorGrading |
-                              kVkEffectRtGi,
-    kVkEffectDefault        = 0x1FBFFFu, // all ON except the opt-in Ultra ray tracing (RT shadows, RT GI)
-    kVkEffectAll            = 0x3FFFFFu,
+                              kVkEffectRtGi | kVkEffectRtGiContact,
+    kVkEffectDefault        = 0x1FBFFFu, // all ON except the opt-in Ultra ray tracing (RT shadows, RT GI, its rays)
+    kVkEffectAll            = 0x7FFFFFu,
 };
 
 // These keys travel from launcher.json to --vulkan-effects-mask and back through the game's controls file.
@@ -67,6 +68,7 @@ inline constexpr VulkanEffectSetting kVulkanEffectSettings[] = {
     {"vkSoftShadows", kVkEffectSoftShadows},
     {"vkColorGrading", kVkEffectColorGrading},
     {"vkRtGi", kVkEffectRtGi},
+    {"vkRtGiContact", kVkEffectRtGiContact},
 };
 
 } // namespace mhf::psp

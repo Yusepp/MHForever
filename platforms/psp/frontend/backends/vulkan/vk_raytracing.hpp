@@ -85,6 +85,7 @@ struct RtGiLight {
     bool sun = true;       // false in caves
     float strength = 0.6f; // how far the composite moves the game's ambient toward the probes' (0..1)
     bool apply = true;     // false: update the probes only (a debug view shows them)
+    bool rays = false;     // also trace one GI ray per pixel (needs the lighting pass's temporal resolve)
     const ViewPointLight *lights = nullptr; // the frame's dynamic point lights (view space, +Y down)
     std::uint32_t light_count = 0u;
 };
@@ -140,10 +141,15 @@ public:
     bool update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, VkDescriptorSet bindless_set,
                    int frame_slot, std::uint32_t full_w, std::uint32_t full_h, const float view_mat[16],
                    const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda);
-    // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies, 3 probe states.
+    // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies, 3 probe states,
+    // 4 that factor as the composite reads it (after the temporal filter, with per-pixel GI rays).
     [[nodiscard]] static int gi_debug_view() noexcept;
     // The half-res probe GI output (lighting_composite's rt_gi) of the last trace(), 0 when it wrote none.
     [[nodiscard]] std::uint32_t gi_slot() const noexcept { return gi_written_ ? gi_out_.bindless_slot : 0u; }
+    // Whether that output holds per-pixel GI rays (one sample a frame, to accumulate), and its size.
+    [[nodiscard]] bool gi_rays() const noexcept { return gi_written_ && gi_rays_; }
+    [[nodiscard]] std::uint32_t gi_width() const noexcept { return gi_out_.width; }
+    [[nodiscard]] std::uint32_t gi_height() const noexcept { return gi_out_.height; }
     // Point lights the last update_gi gave the probes (trace logs).
     [[nodiscard]] std::uint32_t gi_light_count() const noexcept { return gi_lights_; }
 
@@ -240,6 +246,7 @@ private:
     VkPipeline gi_reduce_pipe_ = VK_NULL_HANDLE;
     bool gi_apply_ = false;   // this frame's update_gi asked the composite to use the probes
     bool gi_written_ = false; // the last trace() wrote gi_out_
+    bool gi_rays_ = false;    // this frame's update_gi asked for per-pixel GI rays
     std::uint32_t gi_lights_ = 0u;
     bool gi_cleared_ = false;
     std::int32_t gi_epoch_ = 1;
