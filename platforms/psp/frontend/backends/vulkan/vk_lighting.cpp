@@ -98,6 +98,7 @@ enum PassSlot : std::size_t {
     kPassSsgiSource = 22, // after the froxel, snow and effect slots (11-21)
     kPassTemporalAo = 23,
     kPassTemporalSsgi = 24,
+    kPassTemporalGi = 25,
 };
 
 } // namespace
@@ -126,7 +127,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &storage_layout_) != VK_SUCCESS) return false;
 
-    constexpr std::uint32_t kTotalSets = 19u + static_cast<std::uint32_t>(kSceneSetCount);
+    constexpr std::uint32_t kTotalSets = 21u + static_cast<std::uint32_t>(kSceneSetCount);
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kTotalSets, 1, &ps};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &storage_pool_) != VK_SUCCESS) return false;
@@ -153,8 +154,9 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     mist_set_ = sets[14];
     ao_hist_.sets = {sets[15], sets[16]};
     ssgi_hist_.sets = {sets[17], sets[18]};
+    gi_hist_.sets = {sets[19], sets[20]};
     for (std::size_t i = 0; i < kSceneSetCount; ++i) {
-        scene_sets_[i] = sets[19 + i];
+        scene_sets_[i] = sets[21 + i];
     }
     scene_set_cursor_ = 0;
 
@@ -219,6 +221,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     gtao_denoise_pipe_ = make_pipe(shaders::kGtaoDenoiseCompSpv);
     temporal_resolve_pipe_ = make_pipe(shaders::kTemporalResolveCompSpv);
     temporal_ssgi_pipe_ = make_pipe(shaders::kTemporalResolveSsgiCompSpv);
+    temporal_gi_pipe_ = make_pipe(shaders::kTemporalResolveGiCompSpv);
     bloom_pipe_ = make_pipe(shaders::kBloomExtractCompSpv);
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
     ssgi_source_pipe_ = make_pipe(shaders::kSsgiSourceCompSpv);
@@ -501,6 +504,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     lit_tmp_tex_.destroy_now(ctx, &desc);
     ao_hist_.destroy(ctx, desc);
     ssgi_hist_.destroy(ctx, desc);
+    gi_hist_.destroy(ctx, desc);
     exposure_tex_.destroy_now(ctx, &desc);
     noise3d_tex_.destroy_now(ctx, &desc);
     grade_lut_tex_.destroy_now(ctx, &desc);
@@ -525,6 +529,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(gtao_denoise_pipe_);
     kill_pipe(temporal_resolve_pipe_);
     kill_pipe(temporal_ssgi_pipe_);
+    kill_pipe(temporal_gi_pipe_);
     kill_pipe(bloom_pipe_);
     kill_pipe(ssgi_pipe_);
     kill_pipe(ssgi_source_pipe_);
@@ -1778,10 +1783,17 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool run_temporal_ssgi = want_temporal && run_ssgi && temporal_ssgi_pipe_ != VK_NULL_HANDLE &&
                                    ssgi_hist_.ensure(ctx, desc, "lighting ssgi history", std::max(scene_w / 4u, 1u),
                                                      std::max(scene_h / 4u, 1u), VK_FORMAT_R32G32B32A32_SFLOAT);
+    // The per-pixel GI rays (rt_shadows.comp, half res) average into gi_hist_, which the composite reads instead.
+    const bool run_temporal_gi = want_temporal && in.rt_gi_slot != 0u && in.rt_gi_rays &&
+                                 temporal_gi_pipe_ != VK_NULL_HANDLE &&
+                                 gi_hist_.ensure(ctx, desc, "lighting rt gi history", std::max(in.rt_gi_w, 1u),
+                                                 std::max(in.rt_gi_h, 1u), VK_FORMAT_R32G32B32A32_SFLOAT);
     if (!run_temporal_ao) ao_hist_.valid = false;
     if (!run_temporal_ssgi) ssgi_hist_.valid = false;
+    if (!run_temporal_gi) gi_hist_.valid = false;
     const bool ao_hist_usable = run_temporal_ao && ao_hist_.valid && history_reprojectable;
     const bool ssgi_hist_usable = run_temporal_ssgi && ssgi_hist_.valid && history_reprojectable;
+    const bool gi_hist_usable = run_temporal_gi && gi_hist_.valid && history_reprojectable;
     if (aa == AaPass::Smaa && !ensure_smaa_targets(cmd, ctx, desc, scene_w, scene_h)) return false;
     const std::uint32_t src_color_slot = use_hdr_src ? hdr_input_slot : scene_color_slot;
 
@@ -1831,7 +1843,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // The RT pass's debug views (MHF_VK_DEBUG_RTALBEDO, MHF_VK_DEBUG_RTGI) replace its output; show it.
     static const bool s_debug_rt_albedo = [] {
         const char *a = std::getenv("MHF_VK_DEBUG_RTALBEDO");
-        return (a != nullptr && a[0] == '1') || RayTracedShadows::gi_debug_view() != 0;
+        const int gi_view = RayTracedShadows::gi_debug_view();
+        return (a != nullptr && a[0] == '1') || (gi_view != 0 && gi_view != 4);
     }();
     static const bool s_debug_temporal = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");
@@ -1979,13 +1992,15 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.bindless_slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.width;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.height;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
     slots[kPassComposite].rt_gi[0] = in.rt_gi_slot;
+    slots[kPassComposite].rt_gi[2] = RayTracedShadows::gi_debug_view() == 4 ? 1u : 0u; // MHF_VK_DEBUG_RTGI=4
     // A resolve's own slot: raw input and size, shadow_from_view the reprojection, shadow_info the previous history.
-    const auto fill_resolve = [&](std::size_t idx, const TemporalHistory &h, bool usable, const Image &raw) {
+    const auto fill_resolve_slot = [&](std::size_t idx, const TemporalHistory &h, bool usable, std::uint32_t raw_slot,
+                                       std::uint32_t raw_w, std::uint32_t raw_h) {
         LightingComputeParams &t = slots[idx];
         t = base;
-        t.aux_slots[2] = raw.width;
-        t.aux_slots[3] = raw.height;
-        t.ext_slots[1] = raw.bindless_slot;
+        t.aux_slots[2] = raw_w;
+        t.aux_slots[3] = raw_h;
+        t.ext_slots[1] = raw_slot;
         if (usable) {
             std::memcpy(t.shadow_from_view, temporal_reproj_->rows, sizeof(temporal_reproj_->rows));
             t.shadow_from_view[12] = temporal_reproj_->prev_p00;
@@ -1995,6 +2010,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         t.shadow_info[1] = usable ? 1u : 0u;
         t.shadow_info[2] = usable ? temporal_reproj_->obj_motion_slot : 0u;
     };
+    const auto fill_resolve = [&](std::size_t idx, const TemporalHistory &h, bool usable, const Image &raw) {
+        fill_resolve_slot(idx, h, usable, raw.bindless_slot, raw.width, raw.height);
+    };
     if (run_temporal_ao) {
         fill_resolve(kPassTemporalAo, ao_hist_, ao_hist_usable, gtao_tex_);
         slots[kPassGtaoDenoise].ext_slots[0] = ao_hist_.out().bindless_slot;
@@ -2003,6 +2021,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (run_temporal_ssgi) {
         fill_resolve(kPassTemporalSsgi, ssgi_hist_, ssgi_hist_usable, ssgi_tex_);
         slots[kPassSsgiBlur].aux_slots[0] = ssgi_hist_.out().bindless_slot; // the blur reads the accumulated bounce
+    }
+    if (run_temporal_gi) {
+        fill_resolve_slot(kPassTemporalGi, gi_hist_, gi_hist_usable, in.rt_gi_slot, in.rt_gi_w, in.rt_gi_h);
+        slots[kPassComposite].rt_gi[0] = gi_hist_.out().bindless_slot;
+        slots[kPassComposite].rt_gi[1] = 1u; // rgb = the accumulated factor itself
+        // The checkerboard rt_shadows.comp traced this frame (its out_slots.w parity).
+        const std::uint64_t seq = in.render_seq != 0u ? in.render_seq : in.frame_index;
+        slots[kPassTemporalGi].shadow_info[3] = static_cast<std::uint32_t>(seq & 1u);
     }
     if (aa == AaPass::Fxaa) {
         slots[kPassAa] = base; slots[kPassAa].aux_slots[0] = lit_tmp_tex_.bindless_slot; slots[kPassAa].aux_slots[2] = scene_w; slots[kPassAa].aux_slots[3] = scene_h;
@@ -2052,6 +2078,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     if (run_temporal_ao) queue_to_general(ao_hist_.out().image);
     if (run_temporal_ssgi) queue_to_general(ssgi_hist_.out().image);
+    if (run_temporal_gi) queue_to_general(gi_hist_.out().image);
     if (need_bloom_src) queue_to_general(bloom_tex_.image);
     if (want_bloom)     queue_to_general(bloom_blur_tex_.image);
     if (run_ssgi) {
@@ -2206,9 +2233,11 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     };
     if (run_temporal_ao) run_resolve(temporal_resolve_pipe_, ao_hist_, kPassTemporalAo);
     if (run_temporal_ssgi) run_resolve(temporal_ssgi_pipe_, ssgi_hist_, kPassTemporalSsgi);
+    if (run_temporal_gi) run_resolve(temporal_gi_pipe_, gi_hist_, kPassTemporalGi);
     flush_barriers();
     if (run_temporal_ao) ao_hist_.advance();
     if (run_temporal_ssgi) ssgi_hist_.advance();
+    if (run_temporal_gi) gi_hist_.advance();
     if (need_gtao_pass) run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.width, gtao_blur_tex_.height, kPassGtaoDenoise);
     if (want_bloom)     run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.width, bloom_blur_tex_.height, kPassBloomBlur);
     if (run_ssgi) {

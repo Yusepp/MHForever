@@ -113,7 +113,7 @@ struct alignas(16) LightingComputeParams {
                                     // z = temporal debug history slot, w = sun penumbra scale (biome, storm)
     std::uint32_t grade_info[4]{};  // x = grade LUT atlas slot (0 = no grading), y = LUT row A | row B << 8 |
                                     // rows << 16, z = weight of B (0..65535), w = overlay row | weight << 16
-    std::uint32_t rt_gi[4]{};       // x = half-res probe GI output slot (0 = off), yzw unused
+    std::uint32_t rt_gi[4]{};       // x = half-res GI output slot (0 = off), y = 1: temporal resolve, z = debug view
 };
 static_assert(sizeof(LightingComputeParams) == 544);
 
@@ -226,6 +226,8 @@ struct LightingFrameInput {
     std::uint64_t frame_index = 0; // Authoritative 30 Hz sim_tick_id (fluid, snow, hit spawns, exposure)
     std::uint64_t render_seq = 0;  // Per-present monotonic render_seq_id (RT blue-noise seed, temporal passes)
     std::uint32_t rt_gi_slot = 0;  // RayTracedShadows::gi_slot() of this frame's trace (0 = no probe GI)
+    bool rt_gi_rays = false;       // it holds per-pixel GI rays, which the temporal filter accumulates
+    std::uint32_t rt_gi_w = 0, rt_gi_h = 0;
     FogActor fog_actors[FroxelFog::kMaxActors]{};
     std::uint32_t fog_actor_count = 0u;
     static constexpr std::size_t kMaxFireVolumes = 16;
@@ -338,7 +340,7 @@ public:
     // Number of LightingComputeParams structs needed per dispatch
     // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire
     // + 1 SSGI source).
-    static constexpr std::size_t kParamSlotsPerDispatch = 25;
+    static constexpr std::size_t kParamSlotsPerDispatch = 26;
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
@@ -400,6 +402,7 @@ private:
     VkPipeline gtao_denoise_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_resolve_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_ssgi_pipe_ = VK_NULL_HANDLE;
+    VkPipeline temporal_gi_pipe_ = VK_NULL_HANDLE;
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_source_pipe_ = VK_NULL_HANDLE;
@@ -457,6 +460,7 @@ private:
     // (bounce rgb, packed eye depth and length; temporal_resolve_ssgi.comp).
     TemporalHistory ao_hist_;
     TemporalHistory ssgi_hist_;
+    TemporalHistory gi_hist_; // the ray-traced GI factor (per-pixel GI rays)
     std::optional<TemporalReprojection> temporal_reproj_;
     std::uint32_t far_shadow_slot_ = 0u;
     std::uint64_t exposure_last_frame_ = UINT64_MAX;

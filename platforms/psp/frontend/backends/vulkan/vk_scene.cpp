@@ -361,6 +361,10 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                             active_lighting().gi_light(light.sun_rgb, light.sky_rgb);
                             light.strength = 0.8f;
                             light.apply = apply_gi;
+                            // Per-pixel GI rays (vkRtGiContact): one noisy sample a frame, so only with the
+                            // temporal filter.
+                            light.rays = apply_gi && want_vk_effect(LiveSettings::kVkEffectRtGiContact) &&
+                                         want_vk_effect(LiveSettings::kVkEffectTemporalFilter);
                             light.lights = view_lights;
                             light.light_count = view_lights != nullptr ? view_light_count : 0u;
                             lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtGi, false);
@@ -377,6 +381,9 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                           lights_bda, light_cnt, rtslice.ptr, rtslice.address)) {
                         rt_slot = rt_shadows.shadow_slot();
                         fin.rt_gi_slot = rt_shadows.gi_slot();
+                        fin.rt_gi_rays = rt_shadows.gi_rays();
+                        fin.rt_gi_w = rt_shadows.gi_width();
+                        fin.rt_gi_h = rt_shadows.gi_height();
                     }
                     lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtShadows, true);
                 }

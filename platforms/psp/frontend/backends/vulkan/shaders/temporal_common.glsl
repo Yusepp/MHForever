@@ -1,9 +1,10 @@
-// Shared by the temporal resolves (temporal_resolve.comp for AO/contact, temporal_resolve_ssgi.comp for SSGI).
+// Shared by the temporal resolves (temporal_resolve.comp for AO/contact, temporal_resolve_ssgi.comp for SSGI,
+// temporal_resolve_gi.comp for the RT GI contact rays).
 // Requires GL_EXT_buffer_reference, GL_EXT_scalar_block_layout, GL_EXT_samplerless_texture_functions and
 // GL_EXT_nonuniform_qualifier, and u_textures[] at set 0 binding 0.
 
 // LightingComputeParams up to shadow_info. In a resolve's slot, shadow_from_view carries the reprojection and
-// shadow_info the history inputs (vk_lighting.cpp, kPassTemporalAo / kPassTemporalSsgi).
+// shadow_info the history inputs (vk_lighting.cpp, kPassTemporalAo / kPassTemporalSsgi / kPassTemporalGi).
 struct LightingParams {
     vec4 proj_info;     // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
     vec4 vz_and_size;   // x = vz_scale, y = vz_center, z = full_w, w = full_h
@@ -27,7 +28,8 @@ struct LightingParams {
     vec4 row1;
     vec4 row2;
     vec4 prev_proj;     // x = previous proj00, y = previous proj11
-    uvec4 history;      // x = previous history slot, y = 1 when the history is usable, z = object motion slot
+    uvec4 history;      // x = previous history slot, y = 1 when the history is usable, z = object motion slot,
+                        // w = the resolve's own (temporal_resolve_gi.comp: checkerboard phase)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -38,7 +40,11 @@ layout(push_constant) uniform LightingPush {
     LightingParamsBuf buf;
 } pc;
 
-const float kDepthReject = 0.06; // relative eye-depth difference that counts as another surface
+// Relative eye-depth difference that counts as another surface (a resolve may define a stricter one first).
+#ifndef TEMPORAL_DEPTH_REJECT
+#define TEMPORAL_DEPTH_REJECT 0.06
+#endif
+const float kDepthReject = TEMPORAL_DEPTH_REJECT;
 
 float linear_eye_z(LightingParams p, float d) {
     float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);

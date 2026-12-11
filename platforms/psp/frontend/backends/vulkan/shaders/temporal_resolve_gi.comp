@@ -1,0 +1,100 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+// Half-resolution temporal accumulation of the ray-traced GI factor (vkRtGi with per-pixel GI rays, which needs the
+// "Temporal denoise" effect). rt_shadows.comp writes rgb = factor / 2.5, a = weight, with GI rays in half the 8x8
+// tiles (a checkerboard that swaps every frame; the rest hold the probes' factor alone, and keep their history here).
+// A traced texel takes the mean of the traced texels in its 3x3 neighbourhood on its own surface (by eye depth), then
+// averages it over frames like temporal_resolve_ssgi.comp:
+// reprojected, depth-tested (more strictly than the AO resolve: a character in front of the ground must not leave its
+// light behind) and clipped to that neighbourhood's mean +- one standard deviation. Output: rgb = factor (what the
+// composite multiplies the ambient by), a = 32 * floor(eye depth * 4) + history length.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_textures[];
+layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D u_hist_out;
+
+#define TEMPORAL_DEPTH_REJECT 0.02
+#include "temporal_common.glsl"
+
+const float kMaxLen = 24.0;
+
+float pack_depth_len(float z, float len) { return 32.0 * floor(z * 4.0) + len; } // exact in fp32 to 20000 cm
+
+bool history_texel(uint slot, ivec2 tp, out vec4 v, out float z) {
+    vec4 h = texelFetch(u_textures[slot], tp, 0);
+    z = floor(h.a / 32.0) * 0.25;
+    v = vec4(h.rgb, mod(h.a, 32.0));
+    return z > 0.0;
+}
+
+vec3 factor_at(ivec2 q) {
+    vec4 raw = texelFetch(u_textures[pc.buf.p.ext_slots.y], q, 0);
+    return mix(vec3(1.0), raw.rgb * 2.5, raw.a);
+}
+
+void main() {
+    LightingParams p = pc.buf.p;
+    ivec2 gsize = ivec2(p.aux_slots.zw);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= gsize.x || gid.y >= gsize.y) return;
+    ivec2 gmax = gsize - ivec2(1);
+    ivec2 full_max = ivec2(p.vz_and_size.zw) - ivec2(1);
+
+    // The depth rt_shadows.comp used for this texel.
+    ivec2 full_px = clamp(gid * 2, ivec2(0), full_max);
+    float d = texelFetch(u_textures[p.tex_slots.y], full_px, 0).r;
+    if (d >= 0.99992 || d <= 0.00001) {
+        imageStore(u_hist_out, gid, vec4(factor_at(gid), 1.0));
+        return;
+    }
+    float z = linear_eye_z(p, d);
+
+    uint phase = p.history.w & 1u;
+    float reactive;
+    vec4 hist = sample_history(p, gid, gsize, z, full_px, reactive);
+    // A tile without rays this frame keeps its reprojected history (or takes its probes' factor until it has one).
+    if ((uint(gid.x / 8 + gid.y / 8) & 1u) != phase) {
+        vec4 keep = hist.w > 0.0 ? vec4(hist.rgb, pack_depth_len(z, hist.w))
+                                 : vec4(factor_at(gid), pack_depth_len(z, 0.0));
+        imageStore(u_hist_out, gid, keep);
+        return;
+    }
+
+    // The traced texels around this one on its own surface.
+    vec3 m1 = vec3(0.0), m2 = vec3(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = clamp(gid + ivec2(x, y), ivec2(0), gmax);
+            if ((uint(q.x / 8 + q.y / 8) & 1u) != phase) continue;
+            float dq = texelFetch(u_textures[p.tex_slots.y], clamp(q * 2, ivec2(0), full_max), 0).r;
+            if (abs(linear_eye_z(p, dq) - z) > 0.03 * z) continue;
+            vec3 n = factor_at(q);
+            m1 += n;
+            m2 += n * n;
+            wsum += 1.0;
+        }
+    }
+    vec3 raw;
+    vec3 sigma;
+    if (wsum > 0.0) {
+        m1 /= wsum;
+        raw = m1;
+        sigma = sqrt(max(m2 / wsum - m1 * m1, vec3(0.0)));
+    } else {
+        raw = factor_at(gid); // a lone texel: its probes' factor
+        m1 = raw;
+        sigma = vec3(0.0);
+    }
+
+    vec3 hist_rgb = clamp(hist.rgb, m1 - sigma, m1 + sigma);
+    // Blended draws (fire) light their surroundings anew each frame: their history restarts.
+    float len = mix(min(hist.w + 1.0, kMaxLen), 1.0, clamp(reactive, 0.0, 1.0));
+    vec3 rgb = mix(hist_rgb, raw, 1.0 / len);
+    imageStore(u_hist_out, gid, vec4(rgb, pack_depth_len(z, len)));
+}

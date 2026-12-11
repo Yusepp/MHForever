@@ -1016,7 +1016,7 @@ enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
-    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi,
+    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact,
     kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
@@ -1747,6 +1747,12 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
                                "colour from sunlit surfaces. Needs hardware RT shadows."
                              : "Requires a GPU/driver with VK_KHR_ray_query support.",
                        (mask & LiveSettings::kVkEffectRtGi) != 0u);
+            add_toggle(kVkRtGiContact,
+                       rq_ok ? "RT GI contact detail (Ultra)" : "RT GI contact detail (N/A)",
+                       rq_ok ? "A bounce ray per pixel for the ray-traced GI: shade and colour from walls, ledges and "
+                               "monsters right beside a surface. Needs ray-traced GI and Temporal denoise."
+                             : "Requires a GPU/driver with VK_KHR_ray_query support.",
+                       (mask & LiveSettings::kVkEffectRtGiContact) != 0u);
             add_toggle(kVkContactShadows, "Contact shadows", "Short-range screen-space grounding under feet and props.", (mask & LiveSettings::kVkEffectContactShadows) != 0u);
             add_toggle(kVkDynamicLights, "Dynamic point lights", "World-space lights for fireballs, campfires, combat hits, and boss auras.", (mask & LiveSettings::kVkEffectDynamicLights) != 0u);
             add_toggle(kVkAo, "Ambient occlusion", "Multi-bounce horizon shading inside crevices and corners.", (mask & LiveSettings::kVkEffectAo) != 0u);
@@ -2476,7 +2482,8 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         case kVkTemporalFilter:
         case kVkSoftShadows:
         case kVkColorGrading:
-        case kVkRtGi: {
+        case kVkRtGi:
+        case kVkRtGiContact: {
             const std::uint32_t bit = 1u << static_cast<unsigned>(e.id - kVkAo);
             std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             if (e.value != 0) m |= bit;

@@ -23,6 +23,8 @@ layout(set = 1, binding = 1, rgba8) uniform writeonly image2D u_rt_shadow_out;
 // Probe GI (flags bit5): rgb = the probes' light against the area's typical / 2.5 (0.4 = unchanged), a = weight.
 layout(set = 1, binding = 2, rgba8) uniform writeonly image2D u_rt_gi_out;
 
+#include "rt_gi_trace.glsl"
+
 struct ViewPointLight {
     vec4 pos_radius;      // xyz = view-space pos (+Y down, -Z forward), w = radius
     vec4 color_intensity; // rgb = linear HDR color, w = intensity
@@ -46,9 +48,10 @@ struct RtShadowParams {
     uint light_count;
     uint flags;           // bit0 = is_cave, bit1 = want_rt_godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view,
                           // bit3 = albedo is set, bit4 = MHF_VK_DEBUG_RTGI=1 view (gi is set), bit5 = probe GI
-                          // on (gi is set), bit6 = MHF_VK_DEBUG_RTGI=2 view, bit7 = MHF_VK_DEBUG_RTGI=3 view
+                          // on (gi is set), bit6 = MHF_VK_DEBUG_RTGI=2 view, bit7 = MHF_VK_DEBUG_RTGI=3 view,
+                          // bit8 = per-pixel GI rays (with bit5; the lighting pass accumulates them)
     AlbedoBuf albedo;     // static BLAS triangle albedo
-    RtGiParamsBuf gi;     // this frame's probe grid (bits 4..7)
+    RtGiParamsBuf gi;     // this frame's probe grid (bits 4..8)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RtShadowParamsBuf {
@@ -100,6 +103,47 @@ float trace_ao_ray(vec3 origin, vec3 dir, float tmax) {
     }
     float thit = rayQueryGetIntersectionTEXT(rq, true);
     return clamp(thit / tmax, 0.0, 1.0);
+}
+
+// A GI contact ray for one pixel (vkRtGiContact; rotated every frame, the lighting pass's temporal resolve averages
+// them): a cosine-weighted direction up to kGiPixelRay of the probe spacing. A hit returns the light its surface sends
+// back, shaded like a probe ray's hit; a miss keeps `probe_irr`, the probes' light at the pixel, which stands for
+// everything further away. So near geometry the probes are too coarse to see (a wall beside the pixel, a ledge above
+// it, a monster) shades and colours it, and the probes still give the rest. A hit on a static surface lying parallel
+// to the pixel's within kGiLayer counts as a miss: PSP scenes stack thin cards on the ground (the patch under a
+// campfire, decals), and a ray starting under one would see its unlit underside.
+const float kGiPixelRay = 0.8;
+const float kGiLayer = 25.0; // cm
+
+vec3 gi_pixel_ray(RtShadowParams p, RtGiParams g, ivec2 gid, vec3 pos, vec3 n, vec3 probe_irr) {
+    uint frame = p.out_slots.w;
+    vec2 u = fract(vec2(ign(vec2(gid)), ign(vec2(gid.yx) + vec2(37.0, 11.0))) +
+                   vec2(0.6180340, 0.7548777) * float(frame & 1023u));
+    vec3 up_ref = abs(n.y) > 0.96 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    vec3 t = normalize(cross(up_ref, n));
+    vec3 b = cross(n, t);
+    float r = sqrt(u.x), phi = 6.2831853 * u.y;
+    vec3 dir = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(1.0 - u.x, 0.0)));
+
+    vec3 origin = pos + n * 6.0;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.0, dir, g.grid.x * kGiPixelRay);
+    while (rayQueryProceedEXT(rq)) {}
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return probe_irr;
+    float th = rayQueryGetIntersectionTEXT(rq, true);
+    bool is_static = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) == 0;
+    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    vec3 albedo = vec3(0.45); // characters, as the probes see them
+    bool glows = false;
+    if (is_static && (g.phase.z & 1u) != 0u) {
+        vec4 a = unpackUnorm4x8(g.albedo.rgba8[prim]);
+        albedo = srgb_to_linear(a.rgb);
+        glows = a.a < 0.5;
+    }
+    vec3 hn = gi_hit_normal(is_static ? g.static_vtx : g.dyn_vtx, prim, dir);
+    if (is_static && abs(dot(hn, n)) > 0.8 && dot(dir, n) * th < kGiLayer) return probe_irr;
+    uint seed = gi_hash(uint(gid.x) * 1973u + uint(gid.y) * 9277u + frame * 26699u);
+    return gi_shade_hit(p.gi, g, origin + dir * th, hn, albedo, glows, seed);
 }
 
 void main() {
@@ -209,6 +253,11 @@ void main() {
         RtGiParams g = p.gi.p;
         float conf;
         vec3 irr = gi_sample(g, P_world, N_world, normalize(p.inv_view[3].xyz - P_world), conf);
+        // Half the 8x8 tiles trace a GI ray per pixel each frame, in a checkerboard that swaps every frame (whole
+        // groups, so the other half costs nothing: a wave runs as long as its slowest lane); the lighting pass's
+        // resolve carries the others' history.
+        bool ray_px = ((gl_WorkGroupID.x + gl_WorkGroupID.y + p.out_slots.w) & 1u) == 0u;
+        if ((p.flags & 256u) != 0u && conf > 0.0 && ray_px) irr = gi_pixel_ray(p, g, gid, P_world, N_world, irr);
         vec3 ratio = irr / gi_reference(g, N_world);
         ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.0722))), ratio, 0.85);
         ratio = clamp(ratio, vec3(0.35), vec3(2.2));
