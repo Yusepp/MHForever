@@ -63,6 +63,8 @@ struct LightingParams {
     vec4 ground_hf_info;   // x = hf_origin_x, y = hf_origin_z, z = hf_cell_size, w = hf_grid_n (64.0 or 0.0)
     vec4 snow_grid_info;   // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
     vec4 mist_motion;      // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot (0 = none)
+    uvec4 grade_info;      // x = grade LUT atlas slot (0 = none), y = row A | row B << 8 | rows << 16,
+                           // z = B weight * 65535
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -237,6 +239,20 @@ vec3 sdr_rich_tonemap(vec3 x) {
     vec3 scaled = a * (compressed / peak);
     float hot = smoothstep(2.0, 4.8, peak) * 0.18;
     return mix(scaled, vec3(compressed), hot);
+}
+
+// One 32^3 colour grade LUT from the atlas (vk_grading.hpp): `row` is its 1024x32 strip, blue slices side by side.
+// Two bilinear fetches (the two nearest blue slices) mixed by blue, so trilinear without a 3D texture.
+vec3 grade_lut(vec3 c, uint slot, uint samp, uint row, uint rows) {
+    c = clamp(c, vec3(0.0), vec3(1.0));
+    float bz = c.b * 31.0;
+    float z0 = floor(bz);
+    float z1 = min(z0 + 1.0, 31.0);
+    float u = c.r * 31.0 + 0.5;
+    float v = (float(row) * 32.0 + c.g * 31.0 + 0.5) / (32.0 * float(rows));
+    vec3 a = texture(sampler2D(u_textures[slot], u_samplers[samp]), vec2((z0 * 32.0 + u) / 1024.0, v)).rgb;
+    vec3 b = texture(sampler2D(u_textures[slot], u_samplers[samp]), vec2((z1 * 32.0 + u) / 1024.0, v)).rgb;
+    return mix(a, b, bz - z0);
 }
 
 void main() {
@@ -888,6 +904,17 @@ void main() {
         col = mix(vec3(luma), col, 1.0 + vib);
         vec3 scurve = col * col * (3.0 - 2.0 * col);
         col = mix(col, scurve, is_cave ? 0.14 : (moonlit ? 0.30 : 0.07)); // moonlit: deeper darks, same highlights
+    }
+
+    // 9b. Biome colour grade (vkColorGrading): the area's LUT, blended with the previous area's on a change.
+    if (p.grade_info.x != 0u) {
+        uint rows = (p.grade_info.y >> 16u) & 0xFFu;
+        uint row_a = p.grade_info.y & 0xFFu;
+        uint row_b = (p.grade_info.y >> 8u) & 0xFFu;
+        float wb = float(p.grade_info.z) / 65535.0;
+        vec3 graded = grade_lut(col, p.grade_info.x, p.aux_slots.y, row_a, rows);
+        if (wb > 0.0) graded = mix(graded, grade_lut(col, p.grade_info.x, p.aux_slots.y, row_b, rows), wb);
+        col = graded;
     }
 
     // 10. Aspect-corrected, luminance-preserving cinematic vignette.

@@ -107,8 +107,10 @@ struct alignas(16) LightingComputeParams {
     float snow_grid_info[4]{};      // x = snow_origin_x, y = snow_origin_z, z = snow_world_size, w = snow_enabled
     float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot,
                                     // z = temporal debug history slot, w = sun penumbra scale (biome, storm)
+    std::uint32_t grade_info[4]{};  // x = grade LUT atlas slot (0 = no grading), y = LUT row A | row B << 8 |
+                                    // rows << 16, z = weight of B (0..65535), w = 0
 };
-static_assert(sizeof(LightingComputeParams) == 512);
+static_assert(sizeof(LightingComputeParams) == 528);
 
 struct alignas(16) SnowDeformParams {
     float grid_info[4]{};            // origin_x, origin_z, world_size, heal_rate
@@ -335,6 +337,7 @@ private:
     bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
+    bool ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_fire_half(const Context &ctx, BindlessDescriptors &desc, std::uint32_t w, std::uint32_t h);
     bool ensure_smaa_targets(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -428,6 +431,7 @@ private:
     Image lit_tmp_tex_;    // full-res RGBA8 (composite output -> FXAA/SMAA input; lazily allocated)
     Image exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
     Image noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
+    Image grade_lut_tex_;  // 1024 x (32 * biomes) RGBA8 colour grade LUT atlas (vk_grading.hpp, 2 MB)
     // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
     Image fire_noise_tex_;
     Image fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)

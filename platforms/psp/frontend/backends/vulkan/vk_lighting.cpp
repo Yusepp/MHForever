@@ -1,4 +1,5 @@
 #include "vk_lighting.hpp"
+#include "vk_grading.hpp"
 #include "vk_pipelines.hpp"
 #include "vk_shaders_spv.hpp"
 
@@ -501,6 +502,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     ssgi_hist_.destroy(ctx, desc);
     exposure_tex_.destroy_now(ctx, &desc);
     noise3d_tex_.destroy_now(ctx, &desc);
+    grade_lut_tex_.destroy_now(ctx, &desc);
     fire_noise_tex_.destroy_now(ctx, &desc);
     fire_half_tex_.destroy_now(ctx, &desc);
     exposure_initialized_ = false;
@@ -1594,6 +1596,14 @@ bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, B
     return upload_static_texture(cmd, ctx, desc, noise3d_tex_, "lighting vapor noise", VK_FORMAT_R8_UNORM, kAtlasW, kAtlasH, dst);
 }
 
+bool LightingPipeline::ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
+    if (grade_lut_tex_.image != VK_NULL_HANDLE && grade_lut_tex_.bindless_slot != 0u) return true;
+    const auto &table = grade_table();
+    return upload_static_texture(cmd, ctx, desc, grade_lut_tex_, "colour grade LUTs", VK_FORMAT_R8G8B8A8_UNORM,
+                                 kGradeAtlasWidth, kGradeLutSize * static_cast<std::uint32_t>(table.size()),
+                                 bake_grade_atlas(table));
+}
+
 bool LightingPipeline::ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
     if (fire_noise_tex_.image != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u) return true;
     // Lattice values for vol_fire.frag's smooth value noise: one bilinear fetch returns the
@@ -1671,6 +1681,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (!ready() || !params_cpu_ptr || params_bda == 0 || scene_depth_slot == 0 || scene_color_slot == 0) return false;
     if (!ensure_targets(ctx, desc, scene_w, scene_h)) return false;
     ensure_noise3d(cmd, ctx, desc);
+    ensure_grade_lut(cmd, ctx, desc);
     ensure_fire_noise(cmd, ctx, desc);
     ensure_fallback_mat(cmd);
     froxel_.ensure_fallback(cmd);
@@ -1782,6 +1793,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.tex_slots[1] = scene_depth_slot;
     base.tex_slots[2] = need_gtao_pass ? gtao_blur_tex_.bindless_slot : 0u;
     base.tex_slots[3] = moonlit_ ? 1u : 0u; // 1 = the moonlit grade (was the 2D fog's volume)
+    if ((mask & LiveSettings::kVkEffectColorGrading) != 0u && grade_lut_tex_.bindless_slot != 0u) {
+        const auto biome = static_cast<std::uint32_t>(active_biome_);
+        base.grade_info[0] = grade_lut_tex_.bindless_slot;
+        base.grade_info[1] = biome | (biome << 8u) | (static_cast<std::uint32_t>(grade_table().size()) << 16u);
+        base.grade_info[2] = 0u;
+    }
     base.aux_slots[0] = want_bloom ? bloom_blur_tex_.bindless_slot : 0u;
     base.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
     base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.bindless_slot : 0u;
