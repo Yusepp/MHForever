@@ -87,7 +87,7 @@ public:
         return inject_pipe_ != VK_NULL_HANDLE && integrate_pipe_ != VK_NULL_HANDLE &&
                advect_pipe_ != VK_NULL_HANDLE && vort_div_pipe_ != VK_NULL_HANDLE &&
                jacobi_pipe_ != VK_NULL_HANDLE && project_pipe_ != VK_NULL_HANDLE && ambient_pipe_ != VK_NULL_HANDLE &&
-               integ_vol_.view != VK_NULL_HANDLE && sampler3d_ != VK_NULL_HANDLE &&
+               fallback_vol_.view != VK_NULL_HANDLE && sampler3d_ != VK_NULL_HANDLE &&
                sampler2d_ != VK_NULL_HANDLE;
     }
     [[nodiscard]] VkDescriptorSetLayout sample_set_layout() const noexcept { return sample_set_layout_; }
