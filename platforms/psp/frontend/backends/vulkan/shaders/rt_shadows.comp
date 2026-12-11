@@ -13,6 +13,8 @@
 //   B = 2-spp short-range (140 cm) RT Ambient Occlusion (halo-free 3D grounding outdoors & in caves!)
 //   A = 4-slice RT sun visibility along the view ray (lights the ground mist)
 
+#include "rt_gi_common.glsl"
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
@@ -41,8 +43,9 @@ struct RtShadowParams {
     LightListBuf lights;
     uint light_count;
     uint flags;           // bit0 = is_cave, bit1 = want_rt_godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view,
-                          // bit3 = albedo is set
+                          // bit3 = albedo is set, bit4 = MHF_VK_DEBUG_RTGI view (gi is set)
     AlbedoBuf albedo;     // static BLAS triangle albedo
+    RtGiParamsBuf gi;     // this frame's probe grid (bit4)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RtShadowParamsBuf {
@@ -154,6 +157,10 @@ void main() {
     }
 
     if (is_sky) {
+        if ((p.flags & 16u) != 0u) {
+            imageStore(u_rt_shadow_out, gid, vec4(0.02, 0.03, 0.12, 1.0));
+            return;
+        }
         imageStore(u_rt_shadow_out, gid, vec4(1.0, 1.0, 1.0, vol_vis));
         return;
     }
@@ -174,6 +181,14 @@ void main() {
     N_psp = (nlen > 1e-4) ? (N_psp / nlen) : vec3(0.0, 0.0, 1.0);
     if (dot(N_psp, -P_psp) < 0.0) N_psp = -N_psp;
     vec3 N_world = normalize(mat3(p.inv_view) * N_psp);
+
+    // MHF_VK_DEBUG_RTGI=1: the probe irradiance this pixel would receive (Reinhard, gamma 2); magenta = no probe.
+    if ((p.flags & 16u) != 0u) {
+        vec4 gi = gi_sample(p.gi.p, P_world, N_world);
+        vec3 dbg = gi.w > 0.0 ? sqrt(gi.rgb / (1.0 + gi.rgb)) : vec3(0.9, 0.1, 0.8);
+        imageStore(u_rt_shadow_out, gid, vec4(dbg, 1.0));
+        return;
+    }
 
     vec3 base_origin = P_world + N_world * 6.0;
     float ang = ign(vec2(gid)) * 6.2831853;

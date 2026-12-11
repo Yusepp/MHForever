@@ -185,7 +185,7 @@ enum class AaPass : std::uint8_t { None, Fxaa, Smaa };
 struct LightingGpuTiming {
     enum Pass : std::uint32_t {
         Froxel, Gather, Exposure, Denoise, Composite, Weather, Fire, WeatherParticles, Aa,
-        Gtao, BloomExtract, Ssgi, Count
+        Gtao, BloomExtract, Ssgi, RtShadows, RtGi, Count
     };
     VkQueryPool pool = VK_NULL_HANDLE;
     std::uint32_t first_query = 0;
@@ -317,6 +317,8 @@ public:
                                  const float *view_mat, float vp_w, float vp_h, float elapsed_sec,
                                  std::uint32_t bg_color_slot, std::uint32_t bg_depth_slot) const noexcept;
     void resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept;
+    // The linear sun and sky radiance a probe GI ray's hit receives, from the current mood (last frame's blend).
+    void gi_light(float sun_rgb[3], float sky_rgb[3]) const noexcept;
     void resolve_active_weather(const LightingFrameInput &in, WeatherKind &out_kind,
                                 float &out_intensity, float &out_flash) const noexcept;
 

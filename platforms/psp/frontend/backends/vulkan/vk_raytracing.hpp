@@ -41,10 +41,39 @@ struct alignas(16) RtShadowParams {
     std::uint32_t out_slots[4]{}; // x = out_w, y = out_h, z = depth_slot, w = frame_idx
     VkDeviceAddress lights_bda = 0;
     std::uint32_t light_count = 0u;
-    std::uint32_t flags = 0u; // bit0 = is_cave, bit1 = godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view, bit3 = albedo set
+    // bit0 = is_cave, bit1 = godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view, bit3 = albedo set,
+    // bit4 = MHF_VK_DEBUG_RTGI view (gi_bda set)
+    std::uint32_t flags = 0u;
     VkDeviceAddress albedo_bda = 0; // static BLAS triangle albedo (RGBA8 sRGB), indexed by primitive
+    VkDeviceAddress gi_bda = 0;     // this frame's RtGiParams
 };
 static_assert(sizeof(RtShadowParams) == 160);
+
+// Probe GI parameters (rt_gi_common.glsl's RtGiParams).
+struct alignas(16) RtGiParams {
+    float ray_rot[12]{};              // 3 columns (xyz, pad): random rotation of the probe ray set
+    float sun_dir[4]{};               // xyz = direction to the sun (world), w = 1 when the sun lights hits
+    float sun_rgb[4]{};               // linear sun radiance
+    float sky_rgb[4]{};               // linear sky radiance
+    std::int32_t origin_cell[4]{};    // xyz = the grid's lowest world cell
+    std::uint32_t dims[4]{};          // xyz = probes per axis, w = update divisor
+    float grid[4]{};                  // x = spacing (cm), y = hysteresis, z = ray length (cm)
+    std::uint32_t phase[4]{};         // x = update phase, y = epoch, z = flags (bit0 = albedo set)
+    VkDeviceAddress irr_bda = 0;
+    VkDeviceAddress state_bda = 0;
+    VkDeviceAddress albedo_bda = 0;
+    VkDeviceAddress static_vtx_bda = 0;
+    VkDeviceAddress dyn_vtx_bda = 0;
+};
+static_assert(sizeof(RtGiParams) == 208);
+
+// The light a probe ray's hit receives (linear), from the lighting pipeline's mood.
+struct RtGiLight {
+    float sun_dir_world[3]{0.0f, 1.0f, 0.0f};
+    float sun_rgb[3]{};
+    float sky_rgb[3]{};
+    bool sun = true; // false in caves
+};
 
 class RayTracedShadows {
 public:
@@ -74,6 +103,7 @@ public:
         ++zone_static_gen_;
         empty_static_frames_ = 0u;
         has_last_cam_ = false;
+        ++gi_epoch_; // the probes' irradiance belongs to the old zone
     }
 
     // Updates Partitioned Static + Dynamic BLAS and 2-instance TLAS for `frame_slot` (0..2, guaranteed GPU-idle).
@@ -89,6 +119,14 @@ public:
                     const float view_mat[16],
                     const float static_to_trace[16],
                     bool check_static = true);
+
+    // Updates this frame's share of the probe GI grid around the camera of `view_mat` (the probe trace; needs this
+    // slot's TLAS from update_bvh). The next trace() in the frame can show the probes (MHF_VK_DEBUG_RTGI=1).
+    // `full_w` x `full_h` is the frame trace() will run at (its output must exist before the slot's set is used).
+    bool update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, VkDescriptorSet bindless_set,
+                   int frame_slot, std::uint32_t full_w, std::uint32_t full_h, const float view_mat[16],
+                   const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda);
+    [[nodiscard]] static bool gi_debug_view() noexcept;
 
     // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis).
     bool trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -119,6 +157,7 @@ private:
                     const std::vector<RtVertex> &verts, VkBuildAccelerationStructureFlagsKHR flags,
                     VkDeviceSize min_vtx_alloc, VkDeviceSize min_as_alloc);
     bool ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh);
+    void refresh_rt_set(const Context &ctx, int fs);
     // Counts a game frame on which the chunk of shape `shape` was drawn at `anchor` (trace space); true once it is
     // static enough to join the zone.
     bool seen_enough(std::uint64_t shape, const RtVertex &anchor);
@@ -132,6 +171,7 @@ private:
     VkDescriptorSet rt_sets_[kRingSlots]{};
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
+    VkPipeline gi_pipe_ = VK_NULL_HANDLE; // rt_gi_probes.comp, same layout as pipe_
 
     // Persistent per-zone static chunk cache (prevents PSP frustum culling from popping off-screen building/tree shadows).
     // Chunks are keyed by their shape (the vertices relative to the first) and placed by their first vertex, the
@@ -168,8 +208,18 @@ private:
     Buffer scratch_buf_[kRingSlots]{}; // shared by the BLAS and TLAS builds of one slot, with barriers between
     bool tlas_valid_[kRingSlots]{};
     VkDeviceAddress tlas_albedo_[kRingSlots]{}; // albedo of the static BLAS each TLAS holds (0 = none)
+    VkDeviceAddress tlas_static_vtx_[kRingSlots]{}; // vertices of the static BLAS each TLAS holds (0 = none)
+    VkDeviceAddress tlas_dyn_vtx_[kRingSlots]{};    // vertices of the dynamic BLAS each TLAS holds (0 = none)
     bool rt_desc_dirty_[kRingSlots]{true, true};
     int last_slot_ = 0;
+
+    // Probe GI grid (rt_gi_common.glsl). Device-local, shared by both slots: each update orders after the last.
+    Buffer gi_irr_;
+    Buffer gi_state_;
+    bool gi_cleared_ = false;
+    std::int32_t gi_epoch_ = 1;
+    std::uint32_t gi_frame_ = 0u;
+    VkDeviceAddress gi_params_for_trace_ = 0; // set by update_gi, read by this frame's trace()
 
     Retirer *retirer_ = nullptr;
     Image out_; // half-res RGBA8 result, shared by both slots; lighting samples its bindless slot

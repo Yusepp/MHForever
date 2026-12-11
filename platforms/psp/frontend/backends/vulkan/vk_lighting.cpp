@@ -1309,6 +1309,19 @@ const LightingPipeline::ZoneInfo::Sun *LightingPipeline::active_zone_sun(const L
     return (z.has_night_sun && is_night(in)) ? &z.night_sun : &z.sun;
 }
 
+void LightingPipeline::gi_light(float sun_rgb[3], float sky_rgb[3]) const noexcept {
+    // The mood's sky shadow tint is the sky's colour, its scatter colour the sun's; their strengths are first guesses
+    // until the composite uses the probes (tuned there against the game's own ambient).
+    const float sky[3]{mood_.valid ? mood_.shadow_tint[0] : 0.55f, mood_.valid ? mood_.shadow_tint[1] : 0.62f,
+                       mood_.valid ? mood_.shadow_tint[2] : 0.75f};
+    const float sun[3]{mood_.valid ? mood_.scatter_color[0] : 1.0f, mood_.valid ? mood_.scatter_color[1] : 0.95f,
+                       mood_.valid ? mood_.scatter_color[2] : 0.85f};
+    for (int c = 0; c < 3; ++c) {
+        sky_rgb[c] = std::pow(std::clamp(sky[c], 0.0f, 1.0f), 2.2f);
+        sun_rgb[c] = std::pow(std::clamp(sun[c], 0.0f, 1.0f), 2.2f) * 2.5f;
+    }
+}
+
 void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept {
     float wx = 0.34f, wy = 0.78f, wz = 0.52f;
     if (active_is_cave_) {
@@ -1814,9 +1827,11 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const char *v = std::getenv("MHF_VK_DEBUG_MAT");
         return v != nullptr && v[0] == '1';
     }();
+    // The RT pass's debug views (MHF_VK_DEBUG_RTALBEDO, MHF_VK_DEBUG_RTGI) replace its output; show it.
     static const bool s_debug_rt_albedo = [] {
-        const char *v = std::getenv("MHF_VK_DEBUG_RTALBEDO");
-        return v != nullptr && v[0] == '1';
+        const char *a = std::getenv("MHF_VK_DEBUG_RTALBEDO");
+        const char *g = std::getenv("MHF_VK_DEBUG_RTGI");
+        return (a != nullptr && a[0] == '1') || (g != nullptr && g[0] == '1');
     }();
     static const bool s_debug_temporal = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");

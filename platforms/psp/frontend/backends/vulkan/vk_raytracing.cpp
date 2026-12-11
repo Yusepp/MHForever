@@ -119,11 +119,40 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     cpci.layout = pipe_layout_;
     const VkResult res = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &pipe_);
     vkDestroyShaderModule(ctx.device, mod, nullptr);
-    return res == VK_SUCCESS;
+    if (res != VK_SUCCESS) return false;
+
+    // Probe GI is optional: without its pipeline the shadows still work.
+    if (VkShaderModule gi_mod = ctx.create_shader_module(shaders::kRtGiProbesCompSpv)) {
+        cpci.stage.module = gi_mod;
+        // Wave32 where the device lets us choose: AMD's advice for divergent ray-query kernels (the context enables
+        // subgroupSizeControl whenever the device has it).
+        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
+        VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
+        vkGetPhysicalDeviceFeatures2(ctx.physical_device, &feats);
+        VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, nullptr};
+        VkPhysicalDeviceProperties2 props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
+        vkGetPhysicalDeviceProperties2(ctx.physical_device, &props13);
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave32{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, 32u};
+        if (f13.subgroupSizeControl && p13.minSubgroupSize <= 32u && p13.maxSubgroupSize >= 32u &&
+            (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) {
+            cpci.stage.pNext = &wave32;
+        }
+        if (vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &gi_pipe_) != VK_SUCCESS) {
+            gi_pipe_ = VK_NULL_HANDLE;
+        }
+        vkDestroyShaderModule(ctx.device, gi_mod, nullptr);
+        cpci.stage.pNext = nullptr;
+    }
+    return true;
 }
 
 void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     if (pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
+    if (gi_pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, gi_pipe_, nullptr); gi_pipe_ = VK_NULL_HANDLE; }
+    gi_irr_.destroy_now(ctx);
+    gi_state_.destroy_now(ctx);
+    gi_cleared_ = false;
     if (pipe_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(ctx.device, pipe_layout_, nullptr); pipe_layout_ = VK_NULL_HANDLE; }
     if (rt_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, rt_pool_, nullptr); rt_pool_ = VK_NULL_HANDLE; }
     for (int i = 0; i < kRingSlots; ++i) {
@@ -221,7 +250,9 @@ bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasS
     if (tri_count == 0u) return false;
     const VkDeviceSize vbytes = static_cast<VkDeviceSize>(tri_count) * 3u * sizeof(RtVertex);
     if (!ensure_buf(ctx, slot.vtx_buf, "rt blas vertices", vbytes,
-                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true, min_vtx_alloc)) {
+                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, // probe GI reads hit normals from it
+                    true, min_vtx_alloc)) {
         return false;
     }
     std::memcpy(slot.vtx_buf.mapped, verts.data(), vbytes);
@@ -442,7 +473,9 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
     };
     if (have_static) push_inst(static_addr, 0u, kRtMaskStatic);
     tlas_albedo_[fs] = have_static ? static_blas_[active_static_slot_].albedo_buf.address : 0u;
+    tlas_static_vtx_[fs] = have_static ? static_blas_[active_static_slot_].vtx_buf.address : 0u;
     if (have_dyn) push_inst(dyn_blas_[fs].device_addr, 1u, kRtMaskDynamic);
+    tlas_dyn_vtx_[fs] = have_dyn ? dyn_blas_[fs].vtx_buf.address : 0u;
 
     if (!ensure_buf(ctx, inst_buf_[fs], "rt instances", sizeof(insts),
                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true)) {
@@ -519,6 +552,171 @@ bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &de
     return true;
 }
 
+// Writes slot `fs`'s TLAS and output image into its set when either changed (before any command uses the set).
+void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
+    if (!rt_desc_dirty_[fs]) return;
+    VkWriteDescriptorSetAccelerationStructureKHR asw{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_[fs]};
+    VkDescriptorImageInfo dii{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].pNext = &asw;
+    writes[0].dstSet = rt_sets_[fs];
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = rt_sets_[fs];
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &dii;
+    vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
+    rt_desc_dirty_[fs] = false;
+}
+
+namespace {
+
+// The probe grid (rt_gi_common.glsl): a camera-centred 24 x 8 x 24 clipmap, 2.5 m apart.
+constexpr std::uint32_t kGiDims[3]{24u, 8u, 24u};
+constexpr std::uint32_t kGiProbes = kGiDims[0] * kGiDims[1] * kGiDims[2];
+constexpr std::uint32_t kGiIrrTexels = 36u; // 6 x 6 octahedral
+constexpr float kGiSpacing = 250.0f;
+constexpr float kGiHysteresis = 0.9f; // per probe update
+constexpr float kGiRayLength = 6000.0f;
+
+// How many frames a full grid update takes (MHF_VK_GI_DIV, 1..16; default 6).
+std::uint32_t gi_update_divisor() {
+    static const std::uint32_t div = [] {
+        const char *v = std::getenv("MHF_VK_GI_DIV");
+        const long n = v != nullptr ? std::strtol(v, nullptr, 10) : 6;
+        return static_cast<std::uint32_t>(std::clamp(n, 1L, 16L));
+    }();
+    return div;
+}
+
+// A uniformly random rotation (Shoemake's quaternion) for frame `n`, as 3 columns of xyz + pad.
+void random_rotation(std::uint32_t n, float out[12]) {
+    std::uint32_t h = n * 747796405u + 2891336453u;
+    const auto next = [&h] {
+        h ^= h >> 16u;
+        h *= 0x7FEB352Du;
+        h ^= h >> 15u;
+        h *= 0x846CA68Bu;
+        h ^= h >> 16u;
+        return static_cast<float>(h >> 8u) * (1.0f / 16777216.0f);
+    };
+    const float u1 = next(), u2 = next() * 6.2831853f, u3 = next() * 6.2831853f;
+    const float a = std::sqrt(1.0f - u1), b = std::sqrt(u1);
+    const float x = a * std::sin(u2), y = a * std::cos(u2), z = b * std::sin(u3), w = b * std::cos(u3);
+    const float m[9]{1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y),
+                     2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x),
+                     2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)};
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) out[c * 4 + r] = m[c * 3 + r];
+        out[c * 4 + 3] = 0.0f;
+    }
+}
+
+} // namespace
+
+bool RayTracedShadows::gi_debug_view() noexcept {
+    static const bool on = [] {
+        const char *v = std::getenv("MHF_VK_DEBUG_RTGI");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
+                                 VkDescriptorSet bindless_set, int frame_slot, std::uint32_t full_w,
+                                 std::uint32_t full_h, const float view_mat[16], const RtGiLight &light,
+                                 void *params_cpu, VkDeviceAddress params_bda) {
+    gi_params_for_trace_ = 0u;
+    const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
+    if (gi_pipe_ == VK_NULL_HANDLE || !tlas_valid_[fs] || tlas_[fs] == VK_NULL_HANDLE || params_cpu == nullptr ||
+        params_bda == 0u) {
+        return false;
+    }
+    // trace() uses the same set later in this command buffer: settle its image now so it is not rewritten then.
+    if (!ensure_output(ctx, desc, std::max(full_w / 2u, 1u), std::max(full_h / 2u, 1u))) return false;
+    refresh_rt_set(ctx, fs);
+
+    const VkDeviceAddress irr_before = gi_irr_.address, state_before = gi_state_.address;
+    constexpr VkBufferUsageFlags kUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (!ensure_buf(ctx, gi_irr_, "rt gi irradiance", VkDeviceSize{kGiProbes} * kGiIrrTexels * 8u, kUsage, false) ||
+        !ensure_buf(ctx, gi_state_, "rt gi probe state", VkDeviceSize{kGiProbes} * 16u, kUsage, false)) {
+        return false;
+    }
+    if (gi_irr_.address != irr_before || gi_state_.address != state_before) gi_cleared_ = false;
+    if (!gi_cleared_) {
+        // A zero state holds epoch 0, which no grid uses: every probe starts "not valid yet".
+        vkCmdFillBuffer(cmd, gi_state_.buffer, 0, VK_WHOLE_SIZE, 0u);
+        VkMemoryBarrier2 fill{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                              VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &fill, 0, nullptr, 0, nullptr};
+        vkCmdPipelineBarrier2(cmd, &dep);
+        gi_cleared_ = true;
+    }
+
+    float inv_v[16];
+    invert_rigid_col(view_mat, inv_v);
+    const std::uint32_t div = gi_update_divisor();
+    RtGiParams gp{};
+    random_rotation(gi_frame_, gp.ray_rot);
+    gp.sun_dir[0] = light.sun_dir_world[0];
+    gp.sun_dir[1] = std::max(light.sun_dir_world[1], 0.38f); // as the sun shadows trace it
+    gp.sun_dir[2] = light.sun_dir_world[2];
+    const float len = std::sqrt(gp.sun_dir[0] * gp.sun_dir[0] + gp.sun_dir[1] * gp.sun_dir[1] +
+                                gp.sun_dir[2] * gp.sun_dir[2]);
+    for (int c = 0; c < 3; ++c) gp.sun_dir[c] /= len;
+    gp.sun_dir[3] = light.sun ? 1.0f : 0.0f;
+    std::copy_n(light.sun_rgb, 3, gp.sun_rgb);
+    std::copy_n(light.sky_rgb, 3, gp.sky_rgb);
+    for (int a = 0; a < 3; ++a) {
+        const int cam_cell = static_cast<int>(std::floor(inv_v[12 + a] / kGiSpacing));
+        gp.origin_cell[a] = cam_cell - static_cast<int>(kGiDims[a] / 2u);
+        gp.dims[a] = kGiDims[a];
+    }
+    gp.dims[3] = div;
+    gp.grid[0] = kGiSpacing;
+    gp.grid[1] = kGiHysteresis;
+    gp.grid[2] = kGiRayLength;
+    gp.phase[0] = gi_frame_ % div;
+    gp.phase[1] = static_cast<std::uint32_t>(gi_epoch_);
+    gp.phase[2] = tlas_albedo_[fs] != 0u ? 1u : 0u;
+    gp.irr_bda = gi_irr_.address;
+    gp.state_bda = gi_state_.address;
+    gp.albedo_bda = tlas_albedo_[fs];
+    gp.static_vtx_bda = tlas_static_vtx_[fs];
+    gp.dyn_vtx_bda = tlas_dyn_vtx_[fs];
+    std::memcpy(params_cpu, &gp, sizeof(gp));
+    ++gi_frame_;
+
+    // The grid is shared by both slots: order after the last update and the last frame's reads of it.
+    VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+    VkDependencyInfo dep_before{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &before, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dep_before);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gi_pipe_);
+    VkDescriptorSet sets[2] = {bindless_set, rt_sets_[fs]};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, sets, 0, nullptr);
+    vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params_bda), &params_bda);
+    vkCmdDispatch(cmd, (kGiProbes - gp.phase[0] + div - 1u) / div, 1u, 1u);
+
+    VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+    VkDependencyInfo dep_after{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &after, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dep_after);
+    gi_params_for_trace_ = params_bda;
+    return true;
+}
+
 bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                              VkDescriptorSet bindless_set, int frame_slot, std::uint32_t full_w, std::uint32_t full_h,
                              std::uint32_t depth_slot, const float view_mat[16], const LightingFrameInput &in,
@@ -533,26 +731,7 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     const std::uint32_t hh = std::max(full_h / 2u, 1u);
     if (!ensure_output(ctx, desc, hw, hh)) return false;
 
-    if (rt_desc_dirty_[fs]) {
-        VkWriteDescriptorSetAccelerationStructureKHR asw{
-            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_[fs]};
-        VkDescriptorImageInfo dii{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet writes[2]{};
-        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[0].pNext = &asw;
-        writes[0].dstSet = rt_sets_[fs];
-        writes[0].dstBinding = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[1].dstSet = rt_sets_[fs];
-        writes[1].dstBinding = 1;
-        writes[1].descriptorCount = 1;
-        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        writes[1].pImageInfo = &dii;
-        vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
-        rt_desc_dirty_[fs] = false;
-    }
+    refresh_rt_set(ctx, fs);
 
     const bool fresh = out_.layout == VK_IMAGE_LAYOUT_UNDEFINED;
     Context::cmd_transition_image(cmd, out_.image, VK_IMAGE_ASPECT_COLOR_BIT, out_.layout, VK_IMAGE_LAYOUT_GENERAL,
@@ -588,8 +767,10 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
         return v != nullptr && v[0] == '1';
     }();
     rp.flags = (is_cave ? 1u : 0u) | (want_godrays ? 2u : 0u) | (s_debug_albedo ? 4u : 0u) |
-               (tlas_albedo_[fs] != 0u ? 8u : 0u);
+               (tlas_albedo_[fs] != 0u ? 8u : 0u) | (gi_debug_view() && gi_params_for_trace_ != 0u ? 16u : 0u);
     rp.albedo_bda = tlas_albedo_[fs];
+    rp.gi_bda = gi_params_for_trace_;
+    gi_params_for_trace_ = 0u;
     std::memcpy(params_cpu, &rp, sizeof(rp));
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
