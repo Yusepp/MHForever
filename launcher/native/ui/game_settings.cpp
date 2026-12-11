@@ -7,6 +7,7 @@
 #include "rows.hpp"
 #include "theme.hpp"
 #include "widgets.hpp"
+#include "graphics_levels.hpp"
 #include "vulkan_effects.hpp"
 
 #include <algorithm>
@@ -31,32 +32,6 @@ template <class T> Choices numbers(std::initializer_list<T> values, std::string 
     return out;
 }
 
-// The settings the graphics presets set (vkPresetMasks): their order is the effects' below.
-constexpr std::array<const char *, 22> kEffects{
-    "vkSunShadows",    "vkRayTracing", "vkContactShadows", "vkDynamicLights", "vkAo",           "vkSsgi",
-    "vkSpecular",      "vkPbrMaterials", "vkWaterReflections", "vkVolumetricFog", "vkFroxelFog", "vkWeather",
-    "vkSoftParticles", "vkCombatVfx",  "vkBloom",          "vkKillcamDof",    "vkVignette",
-    "vkTemporalFilter", "vkSoftShadows", "vkColorGrading", "vkRtGi", "vkRtGiContact"};
-struct Preset {
-    const char *name;
-    bool lighting;
-    int aa;
-    std::array<bool, 22> effects;
-};
-constexpr Preset kPresets[] = {
-    {"Original", false, 0, {}},
-    {"Medium", true, 1, {true, false, false, true, true, false, true, false, true, false, false, true, true, true, true, false, false, false, false, true, false, false}},
-    {"High", true, 1, {true, false, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, false}},
-    {"Ultra", true, 2, {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true}},
-};
-constexpr const char *kPresetHelp[] = {
-    "Classic PSP presentation with modern resolution scaling and no post-processing.",
-    "Balanced Vulkan lighting, shadows, water, weather, and combat VFX with FXAA.",
-    "Full modern Vulkan renderer with SSGI, PBR, froxel volumetrics, and FXAA.",
-    "Everything enabled with SMAA and VK_KHR_ray_query hardware ray-traced shadows.",
-    "Custom mix of anti-aliasing and Vulkan rendering features.",
-};
-
 // 0 Off, 1 FXAA, 2 SMAA; older saved 2 (MSAA 4x) and 3 (TAA) select SMAA, as in the game.
 int aa_mode(const Json &s) {
     const int aa = static_cast<int>(s["aaMode"].as_number(1));
@@ -69,59 +44,25 @@ bool effect_default(std::string_view key) {
 }
 bool effect_on(const Json &s, const char *key) { return s[key].as_bool(effect_default(key)); }
 
-// The preset the settings match (0..3), or 4: custom.
-int preset_of(const Json &s) {
-    const int aa = aa_mode(s);
-    if (!s["enhancedLighting"].as_bool()) return aa == 0 ? 0 : 4;
-    for (int p = 1; p <= 3; ++p) {
-        if (aa != kPresets[p].aa) continue;
-        bool match = true;
-        for (std::size_t i = 0; i < kEffects.size() && match; ++i) match = effect_on(s, kEffects[i]) == kPresets[p].effects[i];
-        if (match) return p;
+// The Vulkan effect bits launcher.json's switches hold, and the switches that change to give `mask`.
+std::uint32_t effect_mask(const Json &s) {
+    std::uint32_t mask = 0u;
+    for (const auto &[key, bit] : psp::kVulkanEffectSettings) {
+        if (effect_on(s, key)) mask |= bit;
     }
-    return 4;
+    return mask;
+}
+Json effect_partial(const Json &s, std::uint32_t mask) {
+    Json partial;
+    for (const auto &[key, bit] : psp::kVulkanEffectSettings) {
+        if (effect_on(s, key) != ((mask & bit) != 0u)) partial[key] = (mask & bit) != 0u;
+    }
+    return partial;
 }
 
 struct Effect {
     const char *key, *label, *help;
 };
-constexpr Effect kLighting[] = {
-    {"vkSunShadows", "Projected sun shadows", "2048×2048 orthographic 3D shadows cast by monsters, hunter, and terrain."},
-    {"vkSoftShadows", "Soft & far sun shadows", "Sharp at contact, softer with distance (per biome); a second map reaches about 116 m."},
-    {"vkRayTracing", "Hardware RT shadows (Ultra)", "VK_KHR_ray_query ray-traced sun shadows via partitioned Static+Dynamic BVH."},
-    {"vkRtGi", "Ray-traced global illumination (Ultra)",
-     "Light bounced off the world around you: shade under trees, roofs and in caves, colour from sunlit surfaces. "
-     "Needs hardware RT shadows."},
-    {"vkRtGiContact", "RT GI contact detail (Ultra)",
-     "A bounce ray per pixel for the ray-traced GI: shade and colour from walls, ledges and monsters right beside a "
-     "surface. Needs ray-traced GI and Temporal denoise."},
-    {"vkContactShadows", "Contact shadows", "Short-range screen-space grounding under feet and props."},
-    {"vkDynamicLights", "Dynamic point lights", "World-space lights for fireballs, campfires, combat hits, and boss auras."},
-    {"vkAo", "Ambient occlusion", "Multi-bounce horizon shading inside crevices and corners."},
-    {"vkSsgi", "Indirect bounce (SSGI)", "Subtle colored bounce light from nearby illuminated surfaces."},
-    {"vkTemporalFilter", "Temporal denoise", "Reuses previous frames to steady AO, contact shadows and bounce light. Not TAA."},
-    {"vkSpecular", "Hemisphere bounce", "Sky and ground ambient hemisphere tinting per biome."},
-};
-constexpr Effect kMaterials[] = {
-    {"vkPbrMaterials", "PBR material packs", "Uses optional _n normal, _r roughness/metallic, and _e emissive pack maps."},
-    {"vkWaterReflections", "Water waves & reflections",
-     "Area-aware animated water ripples, Beer-Lambert depth tint, and screen-space reflections."},
-};
-constexpr Effect kAtmosphere[] = {
-    {"vkVolumetricFog", "Volumetric fog", "Biome height fog, Swamp ground mist and distant haze."},
-    {"vkFroxelFog", "High-quality fog (3D)", "3D fog volume with drifting fog banks, shadowed sun shafts and firelight glow. Off: lighter height fog."},
-    {"vkWeather", "3D weather & rain ripples",
-     "Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen."},
-    {"vkSoftParticles", "Soft 3D particles", "Depth-softened smoke, snow, fire, and monster breath."},
-    {"vkCombatVfx", "3D combat hit VFX", "120 Hz blood arcs, crit slash flares, and elemental hit bursts."},
-};
-constexpr Effect kPost[] = {
-    {"vkBloom", "Emissive bloom & shimmer", "Selective glow on fire, lava, and lightning with rising heat haze."},
-    {"vkKillcamDof", "Killcam depth of field", "Peripheral bokeh blur during the monster killcam."},
-    {"vkVignette", "Moody vignette", "Subtle edge framing in caves, swamps, volcanoes, and sieges."},
-    {"vkColorGrading", "Biome colour grading", "A subtle colour grade for each area, blended as you move between them."},
-};
-
 constexpr Effect kCombat[] = {
     {"guildQuestScaling", "Dynamic Guild quest scaling",
      "Scales large-monster HP and part stagger in Guild quests to the active hunter count (1–4 players)."},
@@ -390,25 +331,48 @@ void Shell::game_tabs(Ui &ui, Layout &l, int parent) {
 
 void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
     const Json &s = state_["settings"];
+    const int upscaler = s["upscaler"].as_number(0) == 0 ? 0 : 2; // a saved DLSS, FSR4 Full or FSR3 is FSR4 now
     {
-        const int sec = section(ui, l, parent, "Display & Performance");
+        const int sec = section(ui, l, parent, "Display");
         rise(l, sec, 0.03);
         const int scale = std::clamp(static_cast<int>(s["scale"].as_number(1)), 1, 10);
         Choices scales;
         for (int i = 1; i <= 10; ++i) scales.emplace_back(Json(static_cast<double>(i)), resolution_name(i));
         choice_row(ui, l, sec, "scale", "Internal resolution", resolution(scale) + (scale == 4 ? " (recommended)" : ""),
                    scales, Json(1.0));
-
+        toggle_row(ui, l, sec, "fullscreen", "Fullscreen",
+                   "Starts the game in fullscreen. Press F11 or Alt+Enter to switch while playing.");
+        if (enhanced) toggle_row(ui, l, sec, "widescreen", "Widescreen", "Fills wide windows and screens with a wider view.");
+        choice_row(ui, l, sec, "upscaler", "Upscaling",
+                   upscaler == 0 ? "Off — the 3D renders at the display resolution."
+                                 : "FSR4 — HelixSR's FSR 4.1.2 Lite network, for any Vulkan GPU.",
+                   {{Json(0.0), "Off"}, {Json(2.0), "FSR4"}}, Json(0.0));
+        helixsr_rows(ui, l, sec, upscaler);
+        if (upscaler != 0) {
+            choice_row(ui, l, sec, "fsrQuality", "Upscaling quality",
+                       "Controls internal 3D render scale before upscaling to display resolution (2D HUD always renders at "
+                       "native resolution).",
+                       {{Json(0.0), "Native AA"}, {Json(1.0), "Ultra Q"}, {Json(2.0), "Quality"}, {Json(3.0), "Balanced"},
+                        {Json(4.0), "Perf"}, {Json(5.0), "Ultra P"}},
+                       Json(2.0));
+        }
+        const int aa = aa_mode(s);
+        const char *aa_help = upscaler != 0 ? "The upscaler anti-aliases while it upscales — turn Upscaling off to choose a method."
+                              : aa == 0     ? "Off — sharpest native pixels with zero smoothing."
+                              : aa == 1     ? "FXAA — fast edge smoothing before the 2D HUD; slightly softens textures."
+                                            : "SMAA — reconstructs edge shapes before the 2D HUD; keeps textures sharp.";
+        const Row ar = setting_row(ui, l, sec, "Anti-aliasing", aa_help);
+        segmented(ui, l, ar.row, "gs.aaMode", {{"Off"}, {"FXAA"}, {"SMAA"}}, aa,
+                  [this, upscaler](int i) {
+                      if (upscaler == 0) set_setting("aaMode", static_cast<double>(i));
+                  },
+                  true, upscaler != 0, upscaler != 0);
+        end_section(l, sec);
+    }
+    {
+        const int sec = section(ui, l, parent, "Frame Rate");
+        rise(l, sec, 0.05);
         const int fg = static_cast<int>(s["frameGen"].as_number(0));
-        std::string fg_help;
-        if (fg == 0) fg_help = "Off shows only real frames, rendered up to the frame-rate limit.";
-        else if (fg == 1) fg_help = "Auto fills every screen refresh with an evenly timed frame, whatever the real frame rate. Needs the native render clock.";
-        else fg_help = "×" + std::to_string(fg) + " — shows " + std::to_string(fg - 1) + " generated frame" + (fg > 2 ? "s" : "") +
-                       " after each real frame, also beyond the refresh rate. Needs the native render clock.";
-        choice_row(ui, l, sec, "frameGen", "Frame generation", fg_help,
-                   numbers<int>({0, 1, 2, 3, 4}, [](int m) { return m == 0 ? std::string("Off") : m == 1 ? std::string("Auto") : "×" + std::to_string(m); }),
-                   Json(0.0));
-
         const int fps = static_cast<int>(s["fps"].as_number(1));
         std::string fps_help;
         if (fps == 1) fps_help = "Lowest latency for your display: on a G-SYNC/FreeSync (VRR) screen, a cap just under its refresh "
@@ -424,14 +388,19 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
                        return n == 1 ? std::string("Auto") : n == 0 ? std::string("Off") : std::to_string(n);
                    }),
                    Json(1.0));
-        toggle_row(ui, l, sec, "fullscreen", "Fullscreen",
-                   "Starts the game in fullscreen. Press F11 or Alt+Enter to switch while playing.");
-        if (enhanced) toggle_row(ui, l, sec, "widescreen", "Widescreen", "Fills wide windows and screens with a wider view.");
+        std::string fg_help;
+        if (fg == 0) fg_help = "Off shows only real frames, rendered up to the frame-rate limit.";
+        else if (fg == 1) fg_help = "Auto fills every screen refresh with an evenly timed frame, whatever the real frame rate. Needs the native render clock.";
+        else fg_help = "×" + std::to_string(fg) + " — shows " + std::to_string(fg - 1) + " generated frame" + (fg > 2 ? "s" : "") +
+                       " after each real frame, also beyond the refresh rate. Needs the native render clock.";
+        choice_row(ui, l, sec, "frameGen", "Frame generation", fg_help,
+                   numbers<int>({0, 1, 2, 3, 4}, [](int m) { return m == 0 ? std::string("Off") : m == 1 ? std::string("Auto") : "×" + std::to_string(m); }),
+                   Json(0.0));
         end_section(l, sec);
     }
     {
         const int sec = section(ui, l, parent, "Interface & Typography");
-        rise(l, sec, 0.06);
+        rise(l, sec, 0.07);
         if (enhanced) {
             const int hud = static_cast<int>(s["hudSize"].as_number(100));
             choice_row(ui, l, sec, "hudSize", "HUD scale",
@@ -464,72 +433,53 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
 void Shell::graphics_tab(Ui &ui, Layout &l, int parent) {
     const Json &s = state_["settings"];
     const bool lighting = s["enhancedLighting"].as_bool();
-    const int upscaler = s["upscaler"].as_number(0) == 0 ? 0 : 2; // a saved DLSS, FSR4 Full or FSR3 is FSR4 now
+    const std::uint32_t mask = effect_mask(s);
     {
-        const int sec = section(ui, l, parent, "Quality Preset, Upscaling & Anti-Aliasing");
+        const int sec = section(ui, l, parent, "Quality");
         rise(l, sec, 0.03);
-        const int preset = preset_of(s);
-        const Row pr = setting_row(ui, l, sec, "Graphics quality preset", kPresetHelp[preset]);
+        const int preset = psp::graphics_preset(lighting, mask);
+        const bool custom = preset == static_cast<int>(psp::kGraphicsPresets.size());
+        const Row pr = setting_row(ui, l, sec, "Graphics preset",
+                                   custom ? psp::kCustomPresetHelp : psp::kGraphicsPresets[preset].help);
         std::vector<Option> names;
-        for (const Preset &p : kPresets) names.push_back({p.name});
-        segmented(ui, l, pr.row, "gs.preset", names, preset == 4 ? 0 : preset, [this](int i) {
-            const Preset &p = kPresets[i];
-            Json partial;
-            partial["enhancedLighting"] = p.lighting;
-            partial["aaMode"] = static_cast<double>(p.aa);
-            if (i > 0) {
-                for (std::size_t e = 0; e < kEffects.size(); ++e) partial[kEffects[e]] = p.effects[e];
-            }
+        for (const psp::GraphicsPreset &p : psp::kGraphicsPresets) names.push_back({p.name});
+        segmented(ui, l, pr.row, "gs.preset", names, custom ? 0 : preset, [this](int i) {
+            const Json &now = state_["settings"];
+            Json partial = effect_partial(now, psp::with_preset(effect_mask(now), i));
+            partial["enhancedLighting"] = psp::kGraphicsPresets[static_cast<std::size_t>(i)].lighting;
             set_settings(partial);
-        }, true, preset == 4);
-
-        choice_row(ui, l, sec, "upscaler", "Upscaling",
-                   upscaler == 0 ? "Off — the 3D renders at the display resolution."
-                                 : "FSR4 — HelixSR's FSR 4.1.2 Lite network, for any Vulkan GPU.",
-                   {{Json(0.0), "Off"}, {Json(2.0), "FSR4"}}, Json(0.0));
-        helixsr_rows(ui, l, sec, upscaler);
-        if (upscaler != 0) {
-            choice_row(ui, l, sec, "fsrQuality", "Upscaling quality",
-                       "Controls internal 3D render scale before upscaling to display resolution (2D HUD always renders at "
-                       "native resolution).",
-                       {{Json(0.0), "Native AA"}, {Json(1.0), "Ultra Q"}, {Json(2.0), "Quality"}, {Json(3.0), "Balanced"},
-                        {Json(4.0), "Perf"}, {Json(5.0), "Ultra P"}},
-                       Json(2.0));
+        }, true, custom);
+        // Original's look has none of them: a preset turns them on.
+        for (const psp::GraphicsLadder *ladder : psp::kGraphicsLadders) {
+            const int level = lighting ? psp::ladder_level(*ladder, mask) : 0;
+            const std::string help = !lighting  ? std::string("Pick a preset to turn on the added lighting.")
+                                     : level < 0 ? std::string("A custom mix: pick a level.")
+                                                 : ladder->levels[static_cast<std::size_t>(level)].help;
+            const Row r = setting_row(ui, l, sec, ladder->label, help);
+            std::vector<Option> levels;
+            for (int i = 0; i < ladder->count; ++i) levels.push_back({ladder->levels[static_cast<std::size_t>(i)].name});
+            segmented(ui, l, r.row, std::string("gs.") + ladder->key, levels, std::max(level, 0), [this, ladder](int i) {
+                const Json &now = state_["settings"];
+                set_settings(effect_partial(now, psp::with_level(*ladder, effect_mask(now), i)));
+            }, true, level < 0, !lighting);
         }
-        const int aa = aa_mode(s);
-        const char *aa_help = upscaler != 0 ? "The upscaler anti-aliases while it upscales — turn Upscaling off to choose a method."
-                              : aa == 0     ? "Off — sharpest native pixels with zero smoothing."
-                              : aa == 1     ? "FXAA — fast edge smoothing before the 2D HUD; slightly softens textures."
-                                            : "SMAA — reconstructs edge shapes before the 2D HUD; keeps textures sharp.";
-        const Row ar = setting_row(ui, l, sec, "Anti-aliasing", aa_help);
-        segmented(ui, l, ar.row, "gs.aaMode", {{"Off"}, {"FXAA"}, {"SMAA"}}, aa,
-                  [this, upscaler](int i) {
-                      if (upscaler == 0) set_setting("aaMode", static_cast<double>(i));
-                  },
-                  true, upscaler != 0, upscaler != 0);
-        toggle_row(ui, l, sec, "enhancedLighting", "Enhanced Vulkan lighting",
-                   "Master switch for modern lighting, shadows, PBR, water, weather, and post-processing. Also adjustable "
-                   "live in-game from Esc → Graphics.");
         end_section(l, sec);
     }
-    const auto effects = [&](int sec, const auto &list) {
-        for (const Effect &e : list) toggle_row(ui, l, sec, e.key, e.label, e.help, effect_default(e.key));
-    };
     if (lighting) {
-        const auto group = [&](const char *title, double delay, const auto &list) {
-            const int sec = section(ui, l, parent, title);
-            rise(l, sec, delay);
-            effects(sec, list);
-            end_section(l, sec);
-        };
-        group("Lighting & Shadows", 0.05, kLighting);
-        group("Atmosphere & World VFX", 0.07, kAtmosphere);
-        group("Post-Processing", 0.09, kPost);
+        const int sec = section(ui, l, parent, "Effects");
+        rise(l, sec, 0.06);
+        for (const psp::GraphicsEffect &e : psp::kGraphicsEffects) {
+            toggle_row(ui, l, sec, e.key, e.label, e.help, effect_default(e.key));
+        }
+        end_section(l, sec);
     }
-    const int sec = section(ui, l, parent, "Materials, Water & Textures");
-    rise(l, sec, 0.11);
-    if (lighting) effects(sec, kMaterials);
+    const int sec = section(ui, l, parent, "Textures");
+    rise(l, sec, 0.09);
     toggle_row(ui, l, sec, "smoothTextures", "Smooth texture filtering", "Applies bilinear filtering to the game's textures.");
+    if (lighting) {
+        toggle_row(ui, l, sec, psp::kGraphicsPbr.key, psp::kGraphicsPbr.label, psp::kGraphicsPbr.help,
+                   effect_default(psp::kGraphicsPbr.key));
+    }
     sub_heading(ui, l, sec, "HD Texture Pack");
     texture_pack_rows(ui, l, sec);
     if (!s["texturePack"].as_string().empty() && s["texturePackEnabled"].as_bool()) {

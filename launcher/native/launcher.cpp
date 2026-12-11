@@ -11,6 +11,7 @@
 #include "net/room_code.hpp"
 #include "install/installer.hpp"
 #include "settings.hpp"
+#include "graphics_levels.hpp"
 #include "vulkan_effects.hpp"
 #include "iso9660.hpp"
 #include "param_sfo.hpp"
@@ -1398,6 +1399,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         for (const auto &[key, bit] : psp::kVulkanEffectSettings) {
             if (s[key].as_bool((psp::kVkEffectDefault & bit) != 0)) vk_mask |= bit;
         }
+        vk_mask = psp::settle_vk_mask(vk_mask); // the temporal filter and ray-traced GI's needs follow the rest
         if (vk_mask != psp::kVkEffectDefault) {
             plan.args.push_back("--vulkan-effects-mask");
             plan.args.push_back(std::to_string(vk_mask));

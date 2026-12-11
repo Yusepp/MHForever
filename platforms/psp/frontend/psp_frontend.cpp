@@ -5,6 +5,7 @@
 #include <SDL3/SDL_video.h>
 #include "backends/vulkan/vk_backend.hpp"
 #include "game_overlay_policy.hpp"
+#include "graphics_levels.hpp"
 #include "perf_monitor.hpp"
 #include "base/resolution.hpp"
 #include "host/keymap.hpp"
@@ -16,6 +17,7 @@
 #include "mhf/psp/host.hpp"
 
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -1017,7 +1019,8 @@ enum MenuId {
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact,
-    kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend
+    kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend,
+    kVkLevelBase // + an index into kGraphicsLadders: its level choice
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
 constexpr int kFriendBase = 4000; // the Online tab's friend rows: kFriendBase + an index into Impl::friends
@@ -1539,50 +1542,84 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
                  : impl.target_fps == 0
                      ? "Off: no limit, as fast as the GPU allows; each refresh shows the newest frame."
                      : "Caps the frames shown, generated ones included: x2 at 120 fps renders 60 real frames.";
-    overlay::MenuTab video{(impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) ? "Display" : "Video", {scale, fg, fps,
-                                      menu_item(Kind::Toggle, kFullscreen, "Fullscreen", impl.host.window_rect().fullscreen ? 1 : 0),
-                                      menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0)},
+    const bool vk_tab_shown = impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1;
+    overlay::MenuTab video{vk_tab_shown ? "Display" : "Video",
+                           {scale, menu_item(Kind::Toggle, kFullscreen, "Fullscreen",
+                                             impl.host.window_rect().fullscreen ? 1 : 0)},
                            "Changes apply immediately.", {}};
     if (impl.gpu_state == 1 && impl.widescreen_offered) { // the GPU renderer stretches the picture; the software one draws the PSP's screen as it is
         overlay::MenuItem wide = menu_item(Kind::Toggle, kWidescreen, "Widescreen", impl.live.widescreen ? 1 : 0);
         wide.detail = "Fills wide windows and screens with a wider view.";
         video.items.push_back(wide);
     }
+    if (vk_tab_shown) {
+        const bool fsr_loaded = impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed);
+        const std::uint32_t upscalers = impl.live.upscalers_available.load(std::memory_order_relaxed);
+        const int fsr_mode = LiveSettings::normalize_upscaler(impl.live.upscaler_mode.load(std::memory_order_relaxed));
+        const int shown_index = fsr_mode != 0 ? 1 : 0;
+        const int fsr_qual = std::clamp(impl.live.fsr_quality.load(std::memory_order_relaxed), 0, 5);
+        overlay::MenuItem fsr_item = menu_item(Kind::Choice, kVkFsrMode, "Upscaling", fsr_loaded ? shown_index : 0);
+        if (fsr_loaded) {
+            // (HelixSR's, which the launcher installs)
+            static constexpr const char *kUpscalers[] = {"Off", "FSR4"};
+            static constexpr const char *kUpscalerDetails[] = {
+                "Renders at display resolution; pick an upscaler to render the 3D at a lower one.",
+                "HelixSR's FSR 4: a light FSR 4 network, fast on integrated GPUs."};
+            for (int i = 0; i < 2; ++i) {
+                std::string name = kUpscalers[i];
+                if (!(upscalers & (1u << kUpscalerChoices[i]))) name += " (install in launcher)";
+                fsr_item.options.push_back(std::move(name));
+            }
+            fsr_item.detail = kUpscalerDetails[shown_index];
+        } else {
+            fsr_item.options = {"Off (no plugin)"};
+            fsr_item.detail = "Install FSR4 from the launcher (Settings > Display > Upscaling).";
+        }
+        video.items.push_back(std::move(fsr_item));
+        if (fsr_loaded && fsr_mode != 0) {
+            overlay::MenuItem fq_item = menu_item(Kind::Choice, kVkFsrQuality, "Upscaling quality", fsr_qual);
+            fq_item.options = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Perf"};
+            fq_item.detail = "Internal 3D render scale before upscaling to display resolution.";
+            video.items.push_back(std::move(fq_item));
+        }
+        static constexpr const char *kAaDetails[3] = {
+            "No anti-aliasing (sharpest native pixels).",
+            "FXAA: fast edge smoothing before the 2D HUD; slightly softens textures.",
+            "SMAA: reconstructs edge shapes before the 2D HUD; keeps textures sharp.",
+        };
+        const int aa_mode = LiveSettings::normalize_aa_mode(impl.live.aa_mode.load(std::memory_order_relaxed));
+        const bool fsr_resolves_aa = fsr_loaded && fsr_mode != 0;
+        overlay::MenuItem aa_item = menu_item(Kind::Choice, kVkAaMode, "Anti-aliasing", aa_mode);
+        aa_item.options = {"Off", "FXAA", "SMAA"};
+        aa_item.enabled = !fsr_resolves_aa;
+        aa_item.detail = fsr_resolves_aa ? "The upscaler anti-aliases; turn upscaling off to choose a method."
+                                         : kAaDetails[aa_mode];
+        video.items.push_back(std::move(aa_item));
+    }
+    video.items.push_back(fps);
+    video.items.push_back(fg);
+    // Texture filtering and the pack: in the Graphics tab when there is one.
+    std::vector<overlay::MenuItem> textures;
+    textures.push_back(menu_item(Kind::Toggle, kSmooth, "Smooth textures", impl.live.smooth_textures ? 1 : 0));
+    textures.back().detail = "Applies bilinear filtering to the game's textures.";
     if (!impl.live.texture_pack_folder.empty()) {
         overlay::MenuItem pack = menu_item(Kind::Toggle, kTexturePack, "Texture pack", impl.live.texture_pack ? 1 : 0);
         pack.detail = "Replaces the game's textures with the selected pack.";
-        video.items.push_back(pack);
+        textures.push_back(pack);
     }
     if (!impl.live.texture_pack_folder.empty() && impl.live.texture_pack) { // its filtering, shown only while it is on
         overlay::MenuItem mips = menu_item(Kind::Toggle, kPackMipmaps, "Texture pack mipmaps", impl.live.texture_pack_mipmaps ? 1 : 0);
         mips.detail = "Smooths distant textures and reduces shimmering.";
-        video.items.push_back(mips);
+        textures.push_back(mips);
         overlay::MenuItem aniso = menu_item(Kind::Choice, kAnisotropy, "Anisotropic filtering");
         for (std::size_t i = 0; i < std::size(kAnisotropyLevels); ++i) {
             aniso.options.push_back(kAnisotropyLevels[i] == 1 ? std::string("Off") : std::to_string(kAnisotropyLevels[i]) + "x");
             if (kAnisotropyLevels[i] <= impl.live.texture_pack_anisotropy) aniso.value = static_cast<int>(i);
         }
         aniso.detail = "Sharpens textures viewed at an angle.";
-        video.items.push_back(aniso);
+        textures.push_back(aniso);
     }
-    if (impl.shadows_offered) {
-        overlay::MenuItem shadow = menu_item(Kind::Toggle, kShadow, "Projected shadows", impl.live.shadow ? 1 : 0);
-        shadow.detail = "Characters and scenery cast shadows.";
-        video.items.push_back(shadow);
-    }
-    if (impl.shadows_offered && impl.live.shadow) { // its settings unfold under the switch while it is on
-        overlay::MenuItem whole = menu_item(Kind::Toggle, kShadowWholeMap, "Whole map shadows", impl.live.shadow_whole_map ? 1 : 0);
-        whole.detail = "Scenery casts shadows too.";
-        video.items.push_back(whole);
-        overlay::MenuItem quality = menu_item(Kind::Choice, kShadowQuality, "Shadow quality");
-        quality.options = {"Low", "Medium", "High"};
-        quality.value = impl.live.shadow_quality.load();
-        quality.detail = "Higher quality costs more performance.";
-        video.items.push_back(quality);
-        overlay::MenuItem dark = menu_item(Kind::Slider, kShadowStrength, "Shadow darkness", static_cast<int>(impl.live.shadow_strength * 100.0f + 0.5f));
-        dark.detail = "Adjusts how dark shadows are.";
-        video.items.push_back(dark);
-    }
+    if (!vk_tab_shown) video.items.insert(video.items.end(), textures.begin(), textures.end());
     overlay::MenuItem hud = menu_item(Kind::Choice, kHudSize, "HUD scale");
     for (std::size_t i = 0; i < std::size(kHudSizes); ++i) {
         hud.options.push_back(std::to_string(kHudSizes[i]) + "%");
@@ -1658,121 +1695,53 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     if (impl.backend == GraphicsBackend::Vulkan && impl.gpu_state == 1) {
         const bool lit_on = impl.live.enhanced_lighting.load(std::memory_order_relaxed);
         const std::uint32_t mask = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
-        const int aa_mode = LiveSettings::normalize_aa_mode(impl.live.aa_mode.load(std::memory_order_relaxed));
         const bool rq_ok = impl.live.ray_query_supported.load(std::memory_order_relaxed);
-        constexpr std::uint32_t kPresetCheckMask = LiveSettings::kVkEffectAll & ~LiveSettings::kVkEffectFxaa;
-        constexpr std::uint32_t kPresetMediumMask =
-            LiveSettings::kVkEffectSunShadows | LiveSettings::kVkEffectDynamicLights | LiveSettings::kVkEffectAo |
-            LiveSettings::kVkEffectSpecular | LiveSettings::kVkEffectBloom | LiveSettings::kVkEffectSoftParticles |
-            LiveSettings::kVkEffectWaterReflections | LiveSettings::kVkEffectWeather | LiveSettings::kVkEffectCombatVfx;
-        constexpr std::uint32_t kPresetHighMask = LiveSettings::kVkEffectDefault & kPresetCheckMask;
-        constexpr std::uint32_t kPresetUltraMask = LiveSettings::kVkEffectAll & kPresetCheckMask;
-        int preset_val = 4; // Custom
-        if (!lit_on && aa_mode == 0) preset_val = 0;
-        else if (lit_on && aa_mode == 1 && (mask & kPresetCheckMask) == kPresetMediumMask) preset_val = 1;
-        else if (lit_on && aa_mode == 1 && (mask & kPresetCheckMask) == kPresetHighMask) preset_val = 2;
-        else if (lit_on && aa_mode == LiveSettings::kAaSmaa && (mask & kPresetCheckMask) == kPresetUltraMask) preset_val = 3;
-        static constexpr const char *kPresetNames[5] = {"Original", "Medium", "High", "Ultra", "Custom"};
-        static constexpr const char *kPresetDetails[5] = {
-            "Classic PSP presentation with modern resolution scaling and no post-processing.",
-            "Balanced Vulkan lighting, shadows, water, weather, and combat VFX with FXAA.",
-            "Full modern Vulkan renderer with SSGI, PBR, froxel volumetrics, and FXAA.",
-            "Everything enabled with SMAA and VK_KHR_ray_query hardware ray-traced shadows.",
-            "Custom mix of anti-aliasing and Vulkan rendering features.",
-        };
-        static constexpr const char *kAaDetails[3] = {
-            "No anti-aliasing (sharpest native pixels).",
-            "FXAA: fast edge smoothing before the 2D HUD; slightly softens textures.",
-            "SMAA: reconstructs edge shapes before the 2D HUD; keeps textures sharp.",
-        };
-        overlay::MenuTab vk_tab{"Graphics", {}, "Changes apply immediately.", kPresetNames[preset_val]};
-        auto add_toggle = [&](int id, const char *label, const char *detail, bool on) {
-            overlay::MenuItem item = menu_item(Kind::Toggle, id, label, on ? 1 : 0);
-            item.detail = detail;
-            vk_tab.items.push_back(std::move(item));
-        };
+        const int preset_val = graphics_preset(lit_on, mask);
+        const bool custom = preset_val == static_cast<int>(kGraphicsPresets.size());
+        overlay::MenuTab vk_tab{"Graphics", {}, "Changes apply immediately.",
+                                custom ? "Custom" : kGraphicsPresets[static_cast<std::size_t>(preset_val)].name};
         overlay::MenuItem preset_item = menu_item(Kind::Choice, kVkPreset, "Quality preset", preset_val);
-        preset_item.options = {"Original", "Medium", "High", "Ultra"};
-        if (preset_val == 4) preset_item.options.push_back("Custom");
-        preset_item.detail = kPresetDetails[preset_val];
+        for (const GraphicsPreset &p : kGraphicsPresets) preset_item.options.push_back(p.name);
+        if (custom) preset_item.options.push_back("Custom");
+        preset_item.detail = custom ? kCustomPresetHelp : kGraphicsPresets[static_cast<std::size_t>(preset_val)].help;
         vk_tab.items.push_back(std::move(preset_item));
-        const bool fsr_loaded = impl.live.fsr_plugin_loaded.load(std::memory_order_relaxed);
-        const std::uint32_t upscalers = impl.live.upscalers_available.load(std::memory_order_relaxed);
-        const int fsr_mode = LiveSettings::normalize_upscaler(impl.live.upscaler_mode.load(std::memory_order_relaxed));
-        const int shown_index = fsr_mode != 0 ? 1 : 0;
-        const int fsr_qual = std::clamp(impl.live.fsr_quality.load(std::memory_order_relaxed), 0, 5);
-        overlay::MenuItem fsr_item = menu_item(Kind::Choice, kVkFsrMode, "Upscaling", fsr_loaded ? shown_index : 0);
-        if (fsr_loaded) {
-            // (HelixSR's, which the launcher installs)
-            static constexpr const char *kUpscalers[] = {"Off", "FSR4"};
-            static constexpr const char *kUpscalerDetails[] = {
-                "Renders at display resolution; pick an upscaler to render the 3D at a lower one.",
-                "HelixSR's FSR 4: a light FSR 4 network, fast on integrated GPUs."};
-            for (int i = 0; i < 2; ++i) {
-                std::string name = kUpscalers[i];
-                if (!(upscalers & (1u << kUpscalerChoices[i]))) name += " (install in launcher)";
-                fsr_item.options.push_back(std::move(name));
+        // Original's look has none of them: a preset turns them on.
+        for (std::size_t li = 0; li < kGraphicsLadders.size(); ++li) {
+            const GraphicsLadder &ladder = *kGraphicsLadders[li];
+            const int level = lit_on ? ladder_level(ladder, mask) : 0;
+            overlay::MenuItem item = menu_item(Kind::Choice, kVkLevelBase + static_cast<int>(li), ladder.label,
+                                               level < 0 ? ladder.count : level);
+            for (int i = 0; i < ladder.count; ++i) {
+                const GraphicsLevel &lv = ladder.levels[static_cast<std::size_t>(i)];
+                item.options.push_back(std::string(lv.name) + ((lv.bits & kVkEffectRayTracing) && !rq_ok ? " (N/A)" : ""));
             }
-            fsr_item.detail = kUpscalerDetails[shown_index];
-        } else {
-            fsr_item.options = {"Off (no plugin)"};
-            fsr_item.detail = "Install FSR4 from the launcher (Settings > Graphics > Upscaling).";
+            if (level < 0) item.options.push_back("Custom");
+            item.enabled = lit_on;
+            item.detail = !lit_on    ? "Pick a preset to turn on the added lighting."
+                          : level < 0 ? "A custom mix: pick a level."
+                                      : ladder.levels[static_cast<std::size_t>(level)].help;
+            if (lit_on && level >= 0 && (ladder.levels[static_cast<std::size_t>(level)].bits & kVkEffectRayTracing) &&
+                !rq_ok) {
+                item.detail = "Not available: needs a GPU/driver with VK_KHR_ray_query support.";
+            }
+            vk_tab.items.push_back(std::move(item));
         }
-        vk_tab.items.push_back(std::move(fsr_item));
-        if (fsr_loaded && fsr_mode != 0) {
-            overlay::MenuItem fq_item = menu_item(Kind::Choice, kVkFsrQuality, "Upscaling quality", fsr_qual);
-            fq_item.options = {"Native AA", "Ultra Quality", "Quality", "Balanced", "Performance", "Ultra Perf"};
-            fq_item.detail = "Internal 3D render scale before upscaling to display resolution.";
-            vk_tab.items.push_back(std::move(fq_item));
-        }
-        const bool fsr_resolves_aa = fsr_loaded && fsr_mode != 0;
-        overlay::MenuItem aa_item = menu_item(Kind::Choice, kVkAaMode, "Anti-aliasing", aa_mode);
-        aa_item.options = {"Off", "FXAA", "SMAA"};
-        aa_item.enabled = !fsr_resolves_aa;
-        aa_item.detail = fsr_resolves_aa ? "The upscaler anti-aliases; turn upscaling off to choose a method."
-                                         : kAaDetails[aa_mode];
-        vk_tab.items.push_back(std::move(aa_item));
-        add_toggle(kVkEnhancedLighting, "Enhanced Vulkan lighting", "Master switch for modern Vulkan lighting, shadows, and visual effects.", lit_on);
         if (lit_on) {
-            vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Lighting & shadows"));
-            add_toggle(kVkSunShadows, "Projected sun shadows", "2048x2048 orthographic 3D shadows cast by monsters, hunter, and terrain.", (mask & LiveSettings::kVkEffectSunShadows) != 0u);
-            add_toggle(kVkSoftShadows, "Soft & far sun shadows", "Sharp at contact, softer with distance (per biome); a second map reaches about 116 m.", (mask & LiveSettings::kVkEffectSoftShadows) != 0u);
-            add_toggle(kVkRayTracing, rq_ok ? "Hardware RT shadows (Ultra)" : "Hardware RT shadows (N/A)",
-                       rq_ok ? "VK_KHR_ray_query hardware ray-traced sun shadows via partitioned Static+Dynamic BVH."
-                             : "Requires a GPU/driver with VK_KHR_ray_query support.",
-                       (mask & LiveSettings::kVkEffectRayTracing) != 0u);
-            add_toggle(kVkRtGi,
-                       rq_ok ? "Ray-traced global illumination (Ultra)" : "Ray-traced global illumination (N/A)",
-                       rq_ok ? "Light bounced off the world around you: shade under trees, roofs and in caves, "
-                               "colour from sunlit surfaces. Needs hardware RT shadows."
-                             : "Requires a GPU/driver with VK_KHR_ray_query support.",
-                       (mask & LiveSettings::kVkEffectRtGi) != 0u);
-            add_toggle(kVkRtGiContact,
-                       rq_ok ? "RT GI contact detail (Ultra)" : "RT GI contact detail (N/A)",
-                       rq_ok ? "A bounce ray per pixel for the ray-traced GI: shade and colour from walls, ledges and "
-                               "monsters right beside a surface. Needs ray-traced GI and Temporal denoise."
-                             : "Requires a GPU/driver with VK_KHR_ray_query support.",
-                       (mask & LiveSettings::kVkEffectRtGiContact) != 0u);
-            add_toggle(kVkContactShadows, "Contact shadows", "Short-range screen-space grounding under feet and props.", (mask & LiveSettings::kVkEffectContactShadows) != 0u);
-            add_toggle(kVkDynamicLights, "Dynamic point lights", "World-space lights for fireballs, campfires, combat hits, and boss auras.", (mask & LiveSettings::kVkEffectDynamicLights) != 0u);
-            add_toggle(kVkAo, "Ambient occlusion", "Multi-bounce horizon shading inside crevices and corners.", (mask & LiveSettings::kVkEffectAo) != 0u);
-            add_toggle(kVkSsgi, "Indirect bounce (SSGI)", "Subtle colored bounce light from nearby illuminated surfaces.", (mask & LiveSettings::kVkEffectSsgi) != 0u);
-            add_toggle(kVkTemporalFilter, "Temporal denoise", "Reuses previous frames to steady AO, contact shadows and bounce light. Not TAA.", (mask & LiveSettings::kVkEffectTemporalFilter) != 0u);
-            add_toggle(kVkSpecular, "Hemisphere bounce", "Sky and ground ambient hemisphere tinting per biome.", (mask & LiveSettings::kVkEffectSpecular) != 0u);
-            vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Materials & water"));
-            add_toggle(kVkPbrMaterials, "PBR material packs", "Uses optional _n normal, _r roughness/metallic, and _e emissive pack maps.", (mask & LiveSettings::kVkEffectPbrMaterials) != 0u);
-            add_toggle(kVkWaterReflections, "Water waves & reflections", "Area-aware animated water ripples, Beer-Lambert depth tint, and screen-space reflections.", (mask & LiveSettings::kVkEffectWaterReflections) != 0u);
-            vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Atmosphere & world VFX"));
-            add_toggle(kVkVolumetricFog, "Volumetric fog", "Biome height fog, Swamp ground mist and distant haze.", (mask & LiveSettings::kVkEffectVolumetricFog) != 0u);
-            add_toggle(kVkFroxelFog, "High-quality fog (3D)", "3D fog volume with drifting fog banks, shadowed sun shafts and firelight glow. Off: lighter height fog.", (mask & LiveSettings::kVkEffectFroxelFog) != 0u);
-            add_toggle(kVkWeather, "3D weather & rain ripples", "Toroidal 3D rain, snow, sandstorm, embers, puddle rain ripples, and wet sheen.", (mask & LiveSettings::kVkEffectWeather) != 0u);
-            add_toggle(kVkSoftParticles, "Soft 3D particles", "Depth-softened smoke, snow, fire, and monster breath.", (mask & LiveSettings::kVkEffectSoftParticles) != 0u);
-            add_toggle(kVkCombatVfx, "3D combat hit VFX", "120 Hz blood arcs, crit slash flares, and elemental hit bursts.", (mask & LiveSettings::kVkEffectCombatVfx) != 0u);
-            vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Post-processing"));
-            add_toggle(kVkBloom, "Emissive bloom & shimmer", "Selective glow on fire, lava, and lightning with rising heat haze.", (mask & LiveSettings::kVkEffectBloom) != 0u);
-            add_toggle(kVkKillcamDof, "Killcam depth of field", "Peripheral bokeh blur during the monster killcam.", (mask & LiveSettings::kVkEffectKillcamDof) != 0u);
-            add_toggle(kVkVignette, "Moody vignette", "Subtle edge framing in caves, swamps, volcanoes, and sieges.", (mask & LiveSettings::kVkEffectVignette) != 0u);
-            add_toggle(kVkColorGrading, "Biome colour grading", "A subtle colour grade for each area, blended as you move between them.", (mask & LiveSettings::kVkEffectColorGrading) != 0u);
+            vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Effects"));
+            for (const GraphicsEffect &e : kGraphicsEffects) {
+                overlay::MenuItem item = menu_item(Kind::Toggle, kVkAo + std::countr_zero(static_cast<std::uint32_t>(e.bit)),
+                                                   e.label, (mask & e.bit) != 0u ? 1 : 0);
+                item.detail = e.help;
+                vk_tab.items.push_back(std::move(item));
+            }
+        }
+        vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Textures"));
+        vk_tab.items.insert(vk_tab.items.end(), textures.begin(), textures.end());
+        if (lit_on) {
+            overlay::MenuItem pbr = menu_item(Kind::Toggle, kVkPbrMaterials, kGraphicsPbr.label,
+                                              (mask & kGraphicsPbr.bit) != 0u ? 1 : 0);
+            pbr.detail = kGraphicsPbr.help;
+            vk_tab.items.push_back(std::move(pbr));
         }
         v.tabs.push_back(std::move(vk_tab));
     }
@@ -2406,30 +2375,27 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.shadows_known = true;
             save_controls(impl);
             break;
-        case kVkPreset: {
-            constexpr std::uint32_t kPresetMediumMask =
-                LiveSettings::kVkEffectSunShadows | LiveSettings::kVkEffectDynamicLights | LiveSettings::kVkEffectAo |
-                LiveSettings::kVkEffectSpecular | LiveSettings::kVkEffectBloom | LiveSettings::kVkEffectSoftParticles |
-                LiveSettings::kVkEffectFxaa | LiveSettings::kVkEffectWaterReflections |
-                LiveSettings::kVkEffectWeather | LiveSettings::kVkEffectCombatVfx;
-            if (e.value == 0) {
-                impl.live.enhanced_lighting.store(false, std::memory_order_relaxed);
-                impl.live.aa_mode.store(LiveSettings::kAaOff, std::memory_order_relaxed);
-            } else if (e.value == 1) {
-                impl.live.enhanced_lighting.store(true, std::memory_order_relaxed);
-                impl.live.aa_mode.store(LiveSettings::kAaFxaa, std::memory_order_relaxed);
-                impl.live.vulkan_effects_mask.store(kPresetMediumMask, std::memory_order_relaxed);
-            } else if (e.value == 2) {
-                impl.live.enhanced_lighting.store(true, std::memory_order_relaxed);
-                impl.live.aa_mode.store(LiveSettings::kAaFxaa, std::memory_order_relaxed);
-                impl.live.vulkan_effects_mask.store(LiveSettings::kVkEffectDefault, std::memory_order_relaxed);
-            } else if (e.value == 3) {
-                impl.live.enhanced_lighting.store(true, std::memory_order_relaxed);
-                impl.live.aa_mode.store(LiveSettings::kAaSmaa, std::memory_order_relaxed);
-                impl.live.vulkan_effects_mask.store(LiveSettings::kVkEffectAll, std::memory_order_relaxed);
+        case kVkPreset:
+            if (e.value >= 0 && e.value < static_cast<int>(kGraphicsPresets.size())) { // (not Custom)
+                const std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
+                impl.live.enhanced_lighting.store(kGraphicsPresets[static_cast<std::size_t>(e.value)].lighting,
+                                                  std::memory_order_relaxed);
+                impl.live.vulkan_effects_mask.store(with_preset(m, e.value), std::memory_order_relaxed);
+                impl.vulkan_lighting_known = true;
+                save_controls(impl);
             }
-            impl.vulkan_lighting_known = true;
-            save_controls(impl);
+            refresh_menu(impl);
+            break;
+        case kVkLevelBase:
+        case kVkLevelBase + 1:
+        case kVkLevelBase + 2: {
+            const GraphicsLadder &ladder = *kGraphicsLadders[static_cast<std::size_t>(e.id - kVkLevelBase)];
+            if (e.value >= 0 && e.value < ladder.count) { // (not Custom)
+                const std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
+                impl.live.vulkan_effects_mask.store(with_level(ladder, m, e.value), std::memory_order_relaxed);
+                impl.vulkan_lighting_known = true;
+                save_controls(impl);
+            }
             refresh_menu(impl);
             break;
         }
@@ -2488,7 +2454,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             if (e.value != 0) m |= bit;
             else m &= ~bit;
-            impl.live.vulkan_effects_mask.store(m & LiveSettings::kVkEffectAll, std::memory_order_relaxed);
+            impl.live.vulkan_effects_mask.store(settle_vk_mask(m), std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;
             save_controls(impl);
             refresh_menu(impl); // keeps the Quality preset indicator in sync

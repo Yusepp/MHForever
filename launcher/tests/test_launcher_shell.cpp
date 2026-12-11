@@ -467,11 +467,24 @@ void test_game_settings() {
     MHF_CHECK(shell.screen() == ui::Screen::Game && shell.game_tab() == ui::GameTab::Graphics);
     h.shot("game-graphics");
 
-    h.click(shell, "gs.preset.3"); // Ultra
-    MHF_CHECK(backend.settings_sent["vkRayTracing"].as_bool() && backend.settings_sent["aaMode"].as_number() == 2);
+    h.click(shell, "gs.preset.4"); // Ultra
+    MHF_CHECK(backend.settings_sent["vkRayTracing"].as_bool() && backend.settings_sent["vkRtGiContact"].as_bool() &&
+              backend.settings_sent["enhancedLighting"].as_bool());
     h.settle(shell, 0.5);
-    MHF_CHECK(h.shown("gs.vkBloom") && h.shown("gs.preset.3"));
+    MHF_CHECK(h.shown("gs.vkBloom") && h.shown("gs.preset.4") && h.shown("gs.gfxShadows.4"));
     h.shot("game-ultra");
+
+    // A level: Shadows Low leaves only the sun's map; ray-traced GI, which needs ray tracing, drops with it.
+    h.click(shell, "gs.gfxShadows.1");
+    MHF_CHECK(!backend.settings_sent["vkRayTracing"].as_bool() && !backend.settings_sent["vkSoftShadows"].as_bool() &&
+              !backend.settings_sent["vkRtGi"].as_bool());
+    h.settle(shell, 0.3);
+
+    h.click(shell, "gs.tab.Display");
+    h.settle(shell, 0.3);
+    h.click(shell, "gs.scale.3");
+    MHF_CHECK(backend.settings_sent["scale"].as_number() == 4);
+    h.shot("game-display");
 
     // FSR4 chosen but missing: the license first, then the install with its progress.
     backend.st["helixsr"] = parse(R"({"fsr4":false,"installable":true})");
@@ -486,12 +499,6 @@ void test_game_settings() {
     MHF_CHECK(h.shown("gs.helixsr.cancel"));
     shell.event(event(R"({"type":"helixsrDone"})"));
     MHF_CHECK(shell.toast() == "HelixSR installed");
-
-    h.click(shell, "gs.tab.Display");
-    h.settle(shell, 0.3);
-    h.click(shell, "gs.scale.3");
-    MHF_CHECK(backend.settings_sent["scale"].as_number() == 4);
-    h.shot("game-display");
 
     h.click(shell, "gs.tab.Perf. Monitor");
     h.click(shell, "gs.perfOverlay.1");

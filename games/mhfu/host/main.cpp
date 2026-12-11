@@ -27,6 +27,7 @@
 #include "gathering.hpp"
 #include "gathering_game_art.hpp"
 #include "texture_pack.hpp"
+#include "graphics_levels.hpp"
 #include "vulkan_effects.hpp"
 #include "mhf/psp/abi.hpp"
 #include "mhf/psp/frame_dump.hpp"
@@ -1950,7 +1951,7 @@ int main(int argc, char **argv) {
         else if (a == "--enhanced-lighting") enhanced_lighting = true;
         else if (a == "--no-enhanced-lighting") enhanced_lighting = false;
         else if (a == "--vulkan-effects-mask" && i + 1 < argc)
-            vulkan_effects_mask = static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)) & mhf::psp::kVkEffectAll;
+            vulkan_effects_mask = mhf::psp::settle_vk_mask(static_cast<std::uint32_t>(std::stoul(argv[++i], nullptr, 0)));
         else if (a == "--upscaler" && i + 1 < argc) // 0 off, 2 FSR4 (an older 1, 3 or 4: FSR4)
             upscaler = std::stoi(argv[++i]) != 0 ? 2 : 0;
         else if (a == "--fsr-mode" && i + 1 < argc) // (before --upscaler: 0 off, else FSR4)
