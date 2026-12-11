@@ -127,7 +127,17 @@ and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
   text from that font, sharp at any resolution, and takes the characters it lacks from Liberation Sans and Noto Sans JP;
   Kaneda's glyphs, made for Liberation Sans, are left out. `MHForever-cli --font <file> | default [--disc <id>]` does
   the same without the window.
-- **Projected shadows (2026-11-11)**: set in the in-game menu's Video tab (docs/05-runtime-hle.md) and kept per copy:
+- **Graphics settings (2026-12-11)**: Game settings > **Display** holds the resolution, fullscreen, widescreen,
+  upscaling and anti-aliasing, then the frame rate limit and frame generation, then the HUD and font. **Graphics**
+  holds the quality preset, three settings with levels (Shadows, Ambient & bounce light, Fog & atmosphere), the
+  effects that are a matter of taste as switches, and the textures. Levels and presets are views of the Vulkan effect
+  switches, which stay what `launcher.json`, the command line and the controls file carry
+  (`platforms/psp/frontend/graphics_levels.hpp`, shared with the in-game menu): a level is a set of switches within its
+  setting, a mix that matches none shows as Custom, and a preset sets the three levels and turns `enhancedLighting` on
+  (Original turns it off). The temporal filter follows the effects it steadies and ray-traced GI needs the ray-traced
+  shadows (`settle_vk_mask`); Ambient Ultra sets Shadows to Ultra. Presets no longer set anti-aliasing.
+- **Projected shadows (2026-11-11, menu rows removed 2026-12-11: no renderer has read them since Vulkan became the only
+  GPU backend)**: set in the in-game menu's Video tab (docs/05-runtime-hle.md) and kept per copy:
   `projectedShadows` (off by default, `--projected-shadows`), `wholeMapShadows` (on by default, `--no-whole-map-shadows`
   when off), `shadowQuality` (0 low by default, 1 medium, 2 high; `--shadow-quality N` when not 0) and `shadowDarkness`
   (0..100, 50 by default; `--shadow-darkness N` when not 50). The launcher reads them back from the controls file
