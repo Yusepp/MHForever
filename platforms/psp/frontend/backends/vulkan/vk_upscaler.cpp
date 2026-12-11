@@ -358,23 +358,34 @@ bool VkUpscaler::dispatch_motion_vectors(VkCommandBuffer cmd, const Context &ctx
 
     std::memcpy(params_cpu_ptr, &params, sizeof(params));
 
-    for (VkImage image : {mv_image_.image, reactive_image_.image}) {
-        Context::cmd_transition_image(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                      mv_layout_, VK_IMAGE_LAYOUT_GENERAL,
-                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    }
+    auto batch_transition = [&](VkImageLayout old_l, VkImageLayout new_l, VkAccessFlags2 src_a, VkAccessFlags2 dst_a) {
+        VkImageMemoryBarrier2 b[2]{};
+        const VkImage imgs[2] = {mv_image_.image, reactive_image_.image};
+        for (int i = 0; i < 2; ++i) {
+            b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            b[i].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            b[i].srcAccessMask = src_a;
+            b[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            b[i].dstAccessMask = dst_a;
+            b[i].oldLayout = old_l;
+            b[i].newLayout = new_l;
+            b[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b[i].image = imgs[i];
+            b[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        }
+        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 2, b};
+        vkCmdPipelineBarrier2(cmd, &dep);
+    };
+    batch_transition(mv_layout_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_pipe_);
     VkDescriptorSet sets[2] = {bindless_set, mv_set_};
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_pipe_layout_, 0, 2, sets, 0, nullptr);
     vkCmdPushConstants(cmd, mv_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress), &params_bda);
     vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
-    for (VkImage image : {mv_image_.image, reactive_image_.image}) {
-        Context::cmd_transition_image(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    }
+    batch_transition(VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     mv_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     return true;
 }

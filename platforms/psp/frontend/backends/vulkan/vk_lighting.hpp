@@ -293,7 +293,7 @@ public:
                   std::uint32_t rt_shadow_slot = 0, const float *view_mat = nullptr,
                   float elapsed_sec = 0.0f, VkImageView mat_id_view = VK_NULL_HANDLE,
                   std::uint32_t soft_depth_slot = 0, bool has_water_draws = false,
-                  LightingGpuTiming timing = {});
+                  LightingGpuTiming timing = {}, bool has_poison_water = false);
 
     // Standalone pre-HUD FXAA or SMAA pass (used when Enhanced Lighting is off for this frame).
     // Expects `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; leaves it in VK_IMAGE_LAYOUT_GENERAL.

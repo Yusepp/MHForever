@@ -77,6 +77,7 @@ void main() {
     FroxelParams p = pc.buf.p;
     float near_z = p.prev_proj_info.z;
     float far_z  = p.prev_proj_info.w;
+    float log2_ratio = log2(far_z / near_z);
 
     // Temporal low-discrepancy jitter inside the froxel breaks up 3D grid aliasing cleanly.
     float fidx = mod(p.world_env.w, 64.0);
@@ -84,8 +85,8 @@ void main() {
     float jx = fract(jz * 7.31) - 0.5;
     float jy = fract(jz * 13.17) - 0.5;
 
-    float z0 = slice_depth(float(gid.z), near_z, far_z);
-    float z1 = slice_depth(float(gid.z) + 1.0, near_z, far_z);
+    float z0 = near_z * exp2(log2_ratio * (float(gid.z) / kFroxelD));
+    float z1 = z0 * exp2(log2_ratio / kFroxelD);
     float z_jit = mix(z0, z1, jz);
     float z_ctr = 0.5 * (z0 + z1);
 
@@ -175,7 +176,7 @@ void main() {
         if (prev_z > near_z && prev_z < far_z) {
             vec2 prev_ndc = vec2(P_prev.x * p.prev_proj_info.x, -P_prev.y * p.prev_proj_info.y) / prev_z;
             vec2 prev_uv = prev_ndc * 0.5 + 0.5;
-            float prev_w = log(prev_z / near_z) / log(far_z / near_z);
+            float prev_w = log2(prev_z / near_z) / log2_ratio;
             if (prev_uv.x > 0.005 && prev_uv.x < 0.995 && prev_uv.y > 0.005 && prev_uv.y < 0.995 &&
                 prev_w > 0.005 && prev_w < 0.995) {
                 vec4 prev_val = texture(u_scatter_prev, vec3(prev_uv, prev_w));

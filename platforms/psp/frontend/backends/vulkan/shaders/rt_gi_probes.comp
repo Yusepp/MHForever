@@ -114,7 +114,11 @@ void main() {
         vec2 sum = vec2(0.0);
         float wsum = 0.0;
         for (uint r = 0u; r < kRays; ++r) {
-            float w = pow(max(dot(n, s_dir[r]), 0.0), 16.0);
+            float x = max(dot(n, s_dir[r]), 0.0);
+            float x2 = x * x;
+            float x4 = x2 * x2;
+            float x8 = x4 * x4;
+            float w = x8 * x8;
             float d = s_dist[r];
             sum += vec2(d, d * d) * w;
             wsum += w;

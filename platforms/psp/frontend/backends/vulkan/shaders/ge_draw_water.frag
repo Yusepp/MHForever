@@ -300,7 +300,8 @@ void main() {
             float dhd = cos(phase) * env * 0.14;
             slope += (dv / dist) * dhd;
             // Crisp, glassy expanding ring highlight that doesn't wash out the reflection underneath.
-            float crest = pow(max(sin(phase), 0.0), 2.2) * env;
+            float sp = max(sin(phase), 0.0);
+            float crest = (sp * sp) * env;
             ripple_crest += crest;
         }
         slope = clamp(slope, vec2(-0.24), vec2(0.24));
@@ -339,7 +340,7 @@ void main() {
     float fresnel = mix(0.55, max(max_fresnel * 1.65, 0.82), pow(1.0 - ndotv, 1.7));
     vec3 ssr_col = orig_lin;
     float ssr_conf = 0.0;
-    if (z_water < 18000.0) {
+    if (poison < 0.5 && z_water < 18000.0) {
         vec2 inv_proj = wf.proj_info.xy;
         vec3 ray = reflect(-V, normalize(mix(U, N_water, 0.12)));
         // 2-stage raymarch (32 steps total):
@@ -421,7 +422,7 @@ void main() {
     // and the sky set it, or the game's translucent marsh water turns into opaque slabs of mirrored sky.
     float trace_conf = ssr_conf;
     MirrorBuf mirror = MirrorBuf(wf.planar_mirror);
-    if (wf.planar.z != 0u && !cutout_puddle && mirror.depth.z > 0.5 &&
+    if (poison < 0.5 && wf.planar.z != 0u && !cutout_puddle && mirror.depth.z > 0.5 &&
         abs(dot(mirror.plane.xyz, P) - mirror.plane.w) < 60.0) {
         vec2 puv = clamp(uv + (N_water.xy - U.xy) * 0.05, vec2(0.001), vec2(0.999));
         float pd = textureLod(sampler2D(u_textures[wf.planar.y], u_samplers[wf.slots.w]), puv, 0.0).r;
@@ -445,7 +446,9 @@ void main() {
         sky_lin = mix(wf.sky_horizon.rgb, wf.sky_zenith.rgb, smoothstep(0.0, 0.7, elevation));
         // Physical (Schlick, water F0 = 0.02) strength: the sky shows on distant, grazing water and barely below
         // the camera, where the game's own water colour stays.
-        float sky_fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
+        float f1 = 1.0 - ndotv;
+        float f2 = f1 * f1;
+        float sky_fresnel = 0.02 + 0.98 * (f2 * f2 * f1);
         sky_strength = kSkyReflection * sky_fresnel * smoothstep(-0.05, 0.05, elevation);
         sky_conf = (1.0 - ssr_conf) * sky_strength;
     }

@@ -570,10 +570,13 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vort_div_pipe_layout_, 0, 1, &vort_div_sets_[fcur], 0, nullptr);
         vkCmdDispatch(cmd, gx, gy, 1u);
 
-        // Stage 3: Harris Jacobi Pressure Poisson Solve (12 ping-pong iterations: press[0] <-> press[1]).
-        // Batch both ping-pong image transitions into 1 vkCmdPipelineBarrier2 per iteration (12 vs 24 barriers).
+        // Stage 3: LDS-tiled 2-step Harris Jacobi Pressure Poisson Solve (6 dispatches x 2 steps = 12 Jacobi iters;
+        // even dispatch count leaves the final pressure in press[0] while halving dispatches & barriers).
+        constexpr int kJacobiDispatches = kJacobiIters / 2;
+        const std::uint32_t jgx = (kFluidSize + 15u) / 16u;
+        const std::uint32_t jgy = (kFluidSize + 15u) / 16u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jacobi_pipe_);
-        for (int it = 0; it < kJacobiIters; ++it) {
+        for (int it = 0; it < kJacobiDispatches; ++it) {
             const int src_p = it & 1;
             const int dst_p = 1 - src_p;
             VkImageMemoryBarrier2 jbar[2]{};
@@ -606,7 +609,7 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
             VkDependencyInfo jdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 2, jbar};
             vkCmdPipelineBarrier2(cmd, &jdep);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jacobi_pipe_layout_, 0, 1, &jacobi_sets_[src_p], 0, nullptr);
-            vkCmdDispatch(cmd, gx, gy, 1u);
+            vkCmdDispatch(cmd, jgx, jgy, 1u);
         }
 
         // Stage 4: Stam Helmholtz-Hodge Incompressible Projection (state[fprev] + press[0] -> state[fcur]).

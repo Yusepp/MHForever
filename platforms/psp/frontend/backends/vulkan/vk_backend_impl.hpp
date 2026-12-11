@@ -1121,6 +1121,7 @@ private:
     vk::Image copy_tex_;
     DisplayScratch guest_scratch_{"guest scratch"}, native_scratch_{"native scratch"};
     bool main_has_water_ = false;
+    bool main_has_poison_water_ = false;
     vk::Image overlay_tex_;
     bool main_depth_snapped_ = false;
     bool main_water_snapped_ = false;

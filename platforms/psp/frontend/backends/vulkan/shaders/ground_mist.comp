@@ -203,6 +203,10 @@ void main() {
             float g_trans = 1.0;
 
             if (dens_scale > 0.005) {
+            // Hoist loop-invariant wind drift (saves 40+ sin()-based calls across the 20 shells).
+            float since = clamp(p.mist_motion.x, 0.0, 0.1);
+            vec2 ambient_drift = (fog_wind_drift(p.env_time.x, kFogWindGround) -
+                                  fog_wind_drift(p.env_time.x - since, kFogWindGround)).xz;
             for (int pi = kPlanes - 1; pi >= 0; --pi) {
                 float lf = (float(pi) + 0.5) / float(kPlanes);
                 float plane_y = floor_y + 6.0 + (lf + (plane_shift * 0.9 + shell_dither) / float(kPlanes)) * max_h_cm;
@@ -233,7 +237,7 @@ void main() {
                     vec4 fl = texture(u_ground_fluid, fuv);
                     // The fluid steps once per game frame: between steps, carry the field along its own velocity
                     // (texels/s) so the mist moves smoothly at any frame rate.
-                    fl = texture(u_ground_fluid, fuv - fl.rg * (clamp(p.mist_motion.x, 0.0, 0.1) / 256.0));
+                    fl = texture(u_ground_fluid, fuv - fl.rg * (since / 256.0));
                     sim_vel  = fl.rg * in_sim;
                     sim_d    = fl.b;
                     sim_vort = clamp(fl.a * 0.16, 0.0, 0.85) * in_sim;
@@ -242,9 +246,7 @@ void main() {
                 // Resting field, carried by the ground wind for the time since it was baked with the fluid step.
                 float ambient_d = 0.0;
                 if (in_sim < 0.999) {
-                    float since = clamp(p.mist_motion.x, 0.0, 0.1);
-                    vec2 Qr = Q.xz - (fog_wind_drift(p.env_time.x, kFogWindGround) -
-                                      fog_wind_drift(p.env_time.x - since, kFogWindGround)).xz;
+                    vec2 Qr = Q.xz - ambient_drift;
                     ambient_d = texture(u_ground_ambient, ((Qr - orig_xz) * inv_wsize + 1.0) / 3.0).r;
                 }
                 float shell_w = fog_mist_shell(Q.xz, sim_vel, sim_d, ambient_d, sim_vort, in_sim, lf, surge,

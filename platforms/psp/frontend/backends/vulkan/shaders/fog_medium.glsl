@@ -39,7 +39,7 @@ float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
 float hg_phase(float cos_theta, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+    return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
 }
 
 vec3 srgb_to_linear_hdr(vec3 c) {

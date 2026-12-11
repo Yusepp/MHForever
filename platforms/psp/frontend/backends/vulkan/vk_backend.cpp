@@ -1248,6 +1248,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     if (write_mat && (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater ||
                       mat_cls == MaterialClass::CutoutPuddle)) {
         main_has_water_ = true;
+        if (setup.poison_water) main_has_poison_water_ = true;
     }
 
     pkey.mat_write = write_mat ? 1u : 0u;
