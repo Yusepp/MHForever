@@ -121,7 +121,8 @@ private:
         bool has_color{};
         bool has_normal{};
     };
-    [[nodiscard]] DecodedVertex decode_vertex(std::uint32_t address, const VertexLayout &layout) const;
+    [[nodiscard]] DecodedVertex decode_vertex(std::uint32_t address, const VertexLayout &layout,
+                                              const std::uint8_t *pre_resolved = nullptr) const;
     [[nodiscard]] Vertex transform(const DecodedVertex &in) const;
     void light(const float world_pos[3], const float world_normal[3], Vertex &out, const DecodedVertex &in) const;
     // Lighting's values that do not change within a draw (registers are only written between draws), worked out once

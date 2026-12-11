@@ -333,14 +333,15 @@ Layout layout_for(std::uint32_t vt) {
 }
 } // namespace
 
-Ge::DecodedVertex Ge::decode_vertex(std::uint32_t address, const VertexLayout &l) const {
+Ge::DecodedVertex Ge::decode_vertex(std::uint32_t address, const VertexLayout &l,
+                                    const std::uint8_t *pre_resolved) const {
     const std::uint32_t vt = regs_[kVertexType];
     const bool through = (vt & (1u << 23u)) != 0;
     const unsigned tc = vt & 3u, color = (vt >> 2u) & 7u, normal = (vt >> 5u) & 3u, pos = (vt >> 7u) & 3u;
     const unsigned weight = (vt >> 9u) & 3u, weights = ((vt >> 14u) & 7u) + 1u;
     const unsigned morphs = ((vt >> 18u) & 7u) + 1u;
-    // Resolve a single host pointer for the entire vertex (+ morph targets) to avoid 10-15 bounds checks per vertex.
-    const std::uint8_t *const base_ptr = host(address, l.size * morphs);
+    // Use the draw-hoisted pointer for non-indexed draws, else resolve once for the vertex (+ morph targets).
+    const std::uint8_t *const base_ptr = pre_resolved != nullptr ? pre_resolved : host(address, l.size * morphs);
     auto read_u8 = [&](std::uint32_t off) -> std::uint8_t {
         return base_ptr != nullptr ? base_ptr[off] : rd8(address + off);
     };
@@ -551,9 +552,10 @@ Vertex Ge::transform(const DecodedVertex &in) const {
         if (in.has_color) {
             out.r = in.color[0]; out.g = in.color[1]; out.b = in.color[2]; out.a = in.color[3];
         } else {
-            float m[4];
-            unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), m);
-            out.r = m[0]; out.g = m[1]; out.b = m[2]; out.a = m[3];
+            out.r = vp_setup_.mat_ambient[0];
+            out.g = vp_setup_.mat_ambient[1];
+            out.b = vp_setup_.mat_ambient[2];
+            out.a = vp_setup_.mat_ambient[3];
         }
         return out;
     }
@@ -697,9 +699,10 @@ void Ge::draw_primitive(std::uint32_t data) {
         backend_list_access_ = false;
         decode_start = std::chrono::steady_clock::now();
     }
-    if (!through && (regs_[kLightingEnable] & 1u) != 0) prepare_lighting(); // once per draw (see LightSetup)
+    if (count > 0 && !through && (regs_[kLightingEnable] & 1u) != 0) prepare_lighting(); // once per draw
     const std::uint32_t idx_stride = index_format == 1 ? 1u : index_format == 2 ? 2u : index_format == 3 ? 4u : 0u;
     const std::uint8_t *const idx_ptr = (idx_stride != 0u && count > 0u) ? host(iaddr, count * idx_stride) : nullptr;
+    const std::uint8_t *const vtx_base = (index_format == 0u && count > 0u) ? host(vaddr, count * vsize) : nullptr;
     std::vector<Vertex> &verts = verts_;
     verts.clear();
     verts.reserve(count);
@@ -723,7 +726,8 @@ void Ge::draw_primitive(std::uint32_t data) {
             }
         }
         const std::uint32_t src_addr = vaddr + index * vsize;
-        const auto decoded = decode_vertex(src_addr, layout);
+        const std::uint8_t *const vtx_ptr = vtx_base != nullptr ? vtx_base + i * vsize : nullptr;
+        const auto decoded = decode_vertex(src_addr, layout, vtx_ptr);
         verts.push_back(transform(decoded));
         verts.back().source = src_addr;
     }
