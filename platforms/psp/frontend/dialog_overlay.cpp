@@ -104,12 +104,15 @@ struct DialogOverlay::Impl : overlay::Painter {
             cy += 44.0f;
         }
         cy += 16.0f;
-        const float bw = 84.0f, gap = 8.0f;
-        const float total = static_cast<float>(v.buttons.size()) * bw + static_cast<float>(v.buttons.size() - 1) * gap;
-        float bx = x + w - pad - total;
-        for (std::size_t i = 0; i < v.buttons.size(); ++i) {
-            button(bx, cy, bw, 24.0f, v.buttons[i], static_cast<int>(i) == v.selected);
-            bx += bw + gap;
+        if (!v.buttons.empty()) {
+            const float bw = 84.0f, gap = 8.0f;
+            const float total =
+                static_cast<float>(v.buttons.size()) * bw + static_cast<float>(v.buttons.size() - 1) * gap;
+            float bx = x + w - pad - total;
+            for (std::size_t i = 0; i < v.buttons.size(); ++i) {
+                button(bx, cy, bw, 24.0f, v.buttons[i], static_cast<int>(i) == v.selected);
+                bx += bw + gap;
+            }
         }
         if (!v.hint.empty()) hint(240.0f, y + h + 14.0f, v.hint);
     }
@@ -137,6 +140,7 @@ struct DialogOverlay::Impl : overlay::Painter {
         // Key grid.
         for (std::size_t r = 0; r < v.grid.size(); ++r) {
             const std::string &row = v.grid[r];
+            if (row.empty()) continue;
             const float n = static_cast<float>(row.size());
             const float kw = (grid_w - (n - 1.0f) * gap) / n;
             for (std::size_t c = 0; c < row.size(); ++c) {

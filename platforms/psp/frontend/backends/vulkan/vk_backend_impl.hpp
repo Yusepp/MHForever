@@ -1038,6 +1038,7 @@ private:
     VkPipeline fg_pipe_ = VK_NULL_HANDLE;
     VkDescriptorPool fg_pool_ = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> fg_sets_{};
+    std::array<std::uint64_t, 2> fg_set_timeline_{};
     VkDescriptorSet fg_set_ = VK_NULL_HANDLE; // the one of fg_sets_ naming the current images
     std::uint32_t fg_set_index_ = 0;
     VkQueryPool fg_queries_ = VK_NULL_HANDLE; // begin/end of the generation (pace trace)

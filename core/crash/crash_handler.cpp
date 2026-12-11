@@ -3,6 +3,7 @@
 #include "base/version.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -98,7 +99,12 @@ void on_terminate() {
     try {
         if (const auto e = std::current_exception()) std::rethrow_exception(e);
     } catch (const std::exception &e) {
-        copy(g_reason, sizeof g_reason, std::string("uncaught exception: ") + e.what());
+        Text t;
+        t.put("uncaught exception: ");
+        t.put(e.what());
+        const std::size_t n = std::min(t.size, sizeof g_reason - 1u);
+        std::memcpy(g_reason, t.data, n);
+        g_reason[n] = '\0';
     } catch (...) {
         copy(g_reason, sizeof g_reason, "uncaught exception of an unknown type");
     }
@@ -412,7 +418,8 @@ void copy_maps(int fd) {
             line[length] = '\0';
             // "start-end perms offset dev inode path": the executable ones with a file
             const char *perms = std::strchr(line, ' ');
-            if (perms != nullptr && perms[3] == 'x' && std::strchr(line, '/')) {
+            if (perms != nullptr && perms[1] != '\0' && perms[2] != '\0' && perms[3] == 'x' &&
+                std::strchr(line, '/')) {
                 write_all(fd, "  ", 2);
                 write_all(fd, line, length);
                 write_all(fd, "\n", 1);
@@ -424,27 +431,26 @@ void copy_maps(int fd) {
 }
 
 void on_signal(int sig, siginfo_t *info, void *context) {
-    static volatile sig_atomic_t once = 0;
-    if (once == 0) {
-        once = 1;
+    static std::atomic_flag once = ATOMIC_FLAG_INIT;
+    if (!once.test_and_set()) {
         Text t;
         header(t);
         t.put("crash: ");
         t.put(signal_name(sig));
         t.put("\n");
-        if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) {
+        if (info != nullptr && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE)) {
             t.put("address: ");
             t.hex(reinterpret_cast<std::uintptr_t>(info->si_addr));
             t.put("\n");
         }
         std::uint64_t pc = 0;
+        if (context != nullptr) {
 #if defined(__x86_64__)
-        pc = static_cast<std::uint64_t>(static_cast<ucontext_t *>(context)->uc_mcontext.gregs[REG_RIP]);
+            pc = static_cast<std::uint64_t>(static_cast<ucontext_t *>(context)->uc_mcontext.gregs[REG_RIP]);
 #elif defined(__aarch64__)
-        pc = static_cast<ucontext_t *>(context)->uc_mcontext.pc;
-#else
-        (void)context;
+            pc = static_cast<ucontext_t *>(context)->uc_mcontext.pc;
 #endif
+        }
         if (pc != 0u) {
             t.put("at: ");
             t.hex(pc);

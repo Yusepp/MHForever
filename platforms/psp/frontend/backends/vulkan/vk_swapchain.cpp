@@ -35,10 +35,10 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
 
     // Low-latency tear-free pacing: FIFO_LATEST_READY -> MAILBOX -> IMMEDIATE -> FIFO; uncapped puts MAILBOX first.
     // FIFO is always supported.
-    present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    VkPresentModeKHR next_present_mode = VK_PRESENT_MODE_FIFO_KHR;
     std::vector<VkPresentModeKHR> preferred;
     if (prefer_mailbox) preferred.push_back(VK_PRESENT_MODE_MAILBOX_KHR);
-    offered = modes;
+    std::vector<VkPresentModeKHR> next_offered = modes;
     if (prefer_fifo) modes.clear();
 #ifdef VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
     if (ctx.caps.present_fifo_latest_ready) {
@@ -49,11 +49,10 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     preferred.push_back(VK_PRESENT_MODE_IMMEDIATE_KHR);
     for (VkPresentModeKHR want : preferred) {
         if (std::find(modes.begin(), modes.end(), want) != modes.end()) {
-            present_mode = want;
+            next_present_mode = want;
             break;
         }
     }
-    next_present_id = 1;
 
     VkExtent2D next_extent{};
     if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
@@ -70,7 +69,7 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     if (caps.maxImageCount > 0 && img_count > caps.maxImageCount) img_count = caps.maxImageCount;
 
     // Ask the surface whether it can report when images reach the display.
-    timing = {};
+    Timing next_timing{};
     if (ctx.caps.present_timing) {
         VkPresentTimingSurfaceCapabilitiesEXT tcaps{VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT, nullptr};
         VkSurfaceCapabilitiesPresentWait2KHR wait2caps{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR, &tcaps};
@@ -83,9 +82,9 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
             constexpr VkPresentStageFlagsEXT kWanted = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT |
                                                        VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT |
                                                        VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT;
-            timing.stages = tcaps.presentStageQueries & kWanted;
-            timing.enabled = timing.stages != 0;
-            timing.wait2 = timing.enabled && wait2caps.presentWait2Supported;
+            next_timing.stages = tcaps.presentStageQueries & kWanted;
+            next_timing.enabled = next_timing.stages != 0;
+            next_timing.wait2 = next_timing.enabled && wait2caps.presentWait2Supported;
         }
         std::fprintf(stderr, "[vk][present-timing] surface_timing=%d surface_stages=0x%x absolute=%d relative=%d\n",
                      tcaps.presentTimingSupported, tcaps.presentStageQueries, tcaps.presentAtAbsoluteTimeSupported,
@@ -105,24 +104,29 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    sci.presentMode = present_mode;
+    sci.presentMode = next_present_mode;
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = old;
-    if (timing.enabled) {
+    if (next_timing.enabled) {
         sci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
-        if (timing.wait2) sci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
-        timing.id2 = true;
+        if (next_timing.wait2) sci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+        next_timing.id2 = true;
     }
 
     VkSwapchainKHR next = VK_NULL_HANDLE;
     if (const VkResult r = vkCreateSwapchainKHR(ctx.device, &sci, nullptr, &next); r != VK_SUCCESS) {
         std::fprintf(stderr, "[vk] vkCreateSwapchainKHR failed (%d)\n", static_cast<int>(r));
+        if (old != VK_NULL_HANDLE) destroy(ctx);
         return false;
     }
 
     if (old != VK_NULL_HANDLE) {
         destroy(ctx);
     }
+    present_mode = next_present_mode;
+    offered = std::move(next_offered);
+    next_present_id = 1;
+    timing = next_timing;
     handle = next;
     format = chosen.format;
     extent = next_extent;
@@ -130,7 +134,12 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
         if (vkSetSwapchainPresentTimingQueueSizeEXT(ctx.device, handle, 64u) != VK_SUCCESS) timing.enabled = false;
     }
     if (timing.enabled) {
-        // Prefer CLOCK_MONOTONIC so display times compare with std::chrono::steady_clock.
+#ifdef _WIN32
+        constexpr VkTimeDomainKHR kSteadyDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+#else
+        constexpr VkTimeDomainKHR kSteadyDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+#endif
+        // Prefer the platform steady-clock domain so display times compare with std::chrono::steady_clock.
         VkSwapchainTimeDomainPropertiesEXT domains{VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT, nullptr};
         std::uint64_t counter = 0;
         vkGetSwapchainTimeDomainPropertiesEXT(ctx.device, handle, &domains, &counter);
@@ -142,20 +151,20 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
             vkGetSwapchainTimeDomainPropertiesEXT(ctx.device, handle, &domains, &counter) == VK_SUCCESS) {
             std::size_t pick = 0;
             for (std::size_t i = 0; i < kinds.size(); ++i)
-                if (kinds[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) pick = i;
+                if (kinds[i] == kSteadyDomain) pick = i;
             timing.domain = kinds[pick];
             timing.domain_id = ids[pick];
         } else {
             timing.enabled = false;
         }
-        // Map report times to CLOCK_MONOTONIC (= std::chrono::steady_clock on Linux).
-        if (timing.enabled && timing.domain != VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) {
+        // Map report times to the platform steady clock when the swapchain uses another domain.
+        if (timing.enabled && timing.domain != kSteadyDomain && vkGetCalibratedTimestampsKHR != nullptr) {
             const VkSwapchainCalibratedTimestampInfoEXT swapchain_domain{
                 VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr, handle,
                 timing.stages & -timing.stages, timing.domain_id};
             const std::array<VkCalibratedTimestampInfoKHR, 2> infos{{
                 {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, &swapchain_domain, timing.domain},
-                {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR}}};
+                {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr, kSteadyDomain}}};
             std::array<std::uint64_t, 2> stamps{};
             std::uint64_t deviation = 0;
             if (vkGetCalibratedTimestampsKHR(ctx.device, 2u, infos.data(), stamps.data(), &deviation) == VK_SUCCESS)
@@ -173,9 +182,15 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     }
 
     std::uint32_t actual = 0;
-    vkGetSwapchainImagesKHR(ctx.device, handle, &actual, nullptr);
+    if (vkGetSwapchainImagesKHR(ctx.device, handle, &actual, nullptr) != VK_SUCCESS || actual == 0u) {
+        destroy(ctx);
+        return false;
+    }
     images.resize(actual);
-    vkGetSwapchainImagesKHR(ctx.device, handle, &actual, images.data());
+    if (vkGetSwapchainImagesKHR(ctx.device, handle, &actual, images.data()) != VK_SUCCESS) {
+        destroy(ctx);
+        return false;
+    }
 
     views.resize(actual, VK_NULL_HANDLE);
     render_finished.resize(actual, VK_NULL_HANDLE);

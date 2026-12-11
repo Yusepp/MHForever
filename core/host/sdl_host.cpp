@@ -66,6 +66,10 @@ bool SdlHost::create_renderer(unsigned long long flags) {
     SDL_SetRenderVSync(impl_->renderer, 0); // pacing comes from the emulated vblank
     impl_->texture = SDL_CreateTexture(impl_->renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING,
                                        options.width, options.height);
+    if (impl_->texture == nullptr) {
+        std::fprintf(stderr, "[host] cannot create a texture: %s\n", SDL_GetError());
+        return false;
+    }
     SDL_SetTextureScaleMode(impl_->texture, SDL_SCALEMODE_NEAREST);
     return true;
 }

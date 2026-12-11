@@ -508,19 +508,23 @@ void Matcher::pair_nearest_instances(
         for (std::int32_t k = slot.first; k >= 0; k = next_[static_cast<std::size_t>(k)]) instance_newer_.push_back(k);
         // Every pair's distance in the newer frame's eye space, with the
         // older instance carried there by the camera's motion; the nearest
-        // pairs are taken first. Precompute predicted older positions once outside the O(A*B) loop.
+        // pairs are taken first. Precompute predicted older and actual newer positions once outside the O(A*B) loop.
         instance_predicted_.resize(instance_older_.size());
         for (std::size_t a = 0; a < instance_older_.size(); ++a) {
-            const auto &p = older[static_cast<std::size_t>(instance_older_[a])].eye_translation;
+            const auto p = eye_position(older[static_cast<std::size_t>(instance_older_[a])]);
             instance_predicted_[a] = {c[0] * p[0] + c[4] * p[1] + c[8] * p[2] + c[12],
                                       c[1] * p[0] + c[5] * p[1] + c[9] * p[2] + c[13],
                                       c[2] * p[0] + c[6] * p[1] + c[10] * p[2] + c[14]};
+        }
+        instance_newer_pos_.resize(instance_newer_.size());
+        for (std::size_t b = 0; b < instance_newer_.size(); ++b) {
+            instance_newer_pos_[b] = eye_position(newer[static_cast<std::size_t>(instance_newer_[b])]);
         }
         candidates_.clear();
         for (std::size_t a = 0; a < instance_older_.size(); ++a) {
             const auto &pred = instance_predicted_[a];
             for (std::size_t b = 0; b < instance_newer_.size(); ++b) {
-                const auto &q = newer[static_cast<std::size_t>(instance_newer_[b])].eye_translation;
+                const auto &q = instance_newer_pos_[b];
                 const float dx = pred[0] - q[0], dy = pred[1] - q[1], dz = pred[2] - q[2];
                 candidates_.push_back({dx * dx + dy * dy + dz * dz,
                     static_cast<std::int32_t>(a), static_cast<std::int32_t>(b)});

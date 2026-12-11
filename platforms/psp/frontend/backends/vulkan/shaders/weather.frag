@@ -70,9 +70,12 @@ void main() {
         // Upward V-shaped spray droplets rising from the impact point (q.y < 0.45).
         float h = clamp((0.45 - q.y) / 1.35, 0.0, 1.0);
         float spread = 0.16 + h * 0.52;
-        float jet_l = exp(-pow((q.x + spread) * 6.5, 2.0));
-        float jet_r = exp(-pow((q.x - spread) * 6.5, 2.0));
-        float jet_c = exp(-pow(q.x * 7.5, 2.0)) * smoothstep(0.75, 0.05, h);
+        float jl = (q.x + spread) * 6.5;
+        float jr = (q.x - spread) * 6.5;
+        float jc = q.x * 7.5;
+        float jet_l = exp(-(jl * jl));
+        float jet_r = exp(-(jr * jr));
+        float jet_c = exp(-(jc * jc)) * smoothstep(0.75, 0.05, h);
         float crown = (jet_l + jet_r + jet_c * 0.85) * smoothstep(0.0, 0.18, h) * smoothstep(1.0, 0.25, h);
         shape = clamp(base_ring * 0.90 + crown * 0.85, 0.0, 1.25);
         depth_feather = 24.0;

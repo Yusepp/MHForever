@@ -387,7 +387,10 @@ void VkBackend::ensure_recording(std::source_location from) {
     }
     collect_retired(ctx_.query_timeline(ctx_.graphics_timeline));
 
-    f.begin(ctx_);
+    if (const VkResult r = f.begin(ctx_); r != VK_SUCCESS) {
+        fail_graphics("vkBeginCommandBuffer", r);
+        return;
+    }
     f.recording = true;
     {
         // Native and guest frames no longer wait for each other on the CPU (only for their own slot), and native
@@ -513,15 +516,20 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
         rt.height = h;
         rt.format = format;
         rt.content_scene = 0;
-        rt.color.create(ctx_, &descriptors_, "render target color", pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_STORAGE_BIT |
-                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                        VK_IMAGE_ASPECT_COLOR_BIT);
-        rt.depth.create(ctx_, &descriptors_, "render target depth", pw, ph, VK_FORMAT_D32_SFLOAT,
-                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                        VK_IMAGE_ASPECT_DEPTH_BIT);
+        const bool color_ok = rt.color.create(
+            ctx_, &descriptors_, "render target color", pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT);
+        const bool depth_ok = color_ok && rt.depth.create(
+            ctx_, &descriptors_, "render target depth", pw, ph, VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (!depth_ok) {
+            rt.color.destroy_now(ctx_, &descriptors_);
+            rt.depth.destroy_now(ctx_, &descriptors_);
+        }
     } else {
         rt.stride = w;
         rt.format = format;
@@ -530,6 +538,7 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
 }
 
 void VkBackend::begin_target_pass(RenderTarget &rt, bool use_hdr) {
+    if (rt.color.empty() || rt.depth.empty()) return;
     auto &images = scratch();
     ensure_recording();
     if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height)) use_hdr = false;
@@ -2739,13 +2748,15 @@ void VkBackend::upload_perf_panel_if_needed() {
 
 void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv_max_y) {
     constexpr std::uint32_t kBw = 480u, kBh = 272u;
-    if (blur_a_.image == VK_NULL_HANDLE) {
+    if (blur_a_.empty()) {
         blur_a_.create(ctx_, &descriptors_, "menu blur", kBw, kBh, VK_FORMAT_R8G8B8A8_UNORM,
                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    if (blur_b_.empty()) {
         blur_b_.create(ctx_, &descriptors_, "menu blur", kBw, kBh, VK_FORMAT_R8G8B8A8_UNORM,
                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     }
-    if (blur_a_.image == VK_NULL_HANDLE || blur_b_.image == VK_NULL_HANDLE) return;
+    if (blur_a_.empty() || blur_b_.empty()) return;
 
     auto run_pass = [&](vk::Image &dst, std::uint32_t in_slot, float u_scale, float v_scale,
                         float dx, float dy, float dim) {
@@ -2878,7 +2889,7 @@ void VkBackend::maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std:
     transition_resource(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     submit_recorded_without_present();
-    ctx_.wait_idle();
+    ctx_.wait_timeline(ctx_.graphics_timeline, ctx_.graphics_timeline_value);
 
     vmaInvalidateAllocation(ctx_.allocator, stage_buf.alloc, 0, VK_WHOLE_SIZE);
     std::vector<std::uint32_t> rgba(static_cast<std::size_t>(w) * h);

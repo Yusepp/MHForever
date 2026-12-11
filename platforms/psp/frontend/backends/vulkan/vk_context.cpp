@@ -222,7 +222,7 @@ bool Context::init(SDL_Window *win) {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES, nullptr};
         VkPhysicalDeviceProperties2 p2_lim{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &di_props};
         vkGetPhysicalDeviceProperties2(pd, &p2_lim);
-        if (p2_lim.properties.limits.maxPerStageDescriptorSamplers < 64u ||
+        if (p2_lim.properties.limits.maxPerStageDescriptorSamplers < 65u ||
             di_props.maxPerStageDescriptorUpdateAfterBindSampledImages < 16384u) {
             continue;
         }
@@ -640,7 +640,9 @@ void Context::wait_idle() const {
 void Context::wait_timeline(VkSemaphore sem, std::uint64_t value) const {
     if (value == 0 || sem == VK_NULL_HANDLE) return;
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &sem, &value};
-    vkWaitSemaphores(device, &wi, UINT64_MAX);
+    if (const VkResult r = vkWaitSemaphores(device, &wi, UINT64_MAX); r != VK_SUCCESS) {
+        std::fprintf(stderr, "[vk] vkWaitSemaphores failed (%d)\n", static_cast<int>(r));
+    }
 }
 
 std::uint64_t Context::query_timeline(VkSemaphore sem) const {

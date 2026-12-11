@@ -97,7 +97,13 @@ bool Image::create(const Context &ctx, BindlessDescriptors *desc, const char *na
         destroy_now(ctx, nullptr);
         return false;
     }
-    if (desc && (info.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) bindless_slot = desc->allocate_texture(ctx, view);
+    if (desc && (info.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+        bindless_slot = desc->allocate_texture(ctx, view);
+        if (bindless_slot == 0u) {
+            destroy_now(ctx, nullptr);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -109,7 +115,12 @@ void Image::destroy_now(const Context &ctx, BindlessDescriptors *desc) noexcept 
     view = VK_NULL_HANDLE;
     image = VK_NULL_HANDLE;
     alloc = VK_NULL_HANDLE;
+    format = VK_FORMAT_UNDEFINED;
     layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    width = 0;
+    height = 0;
+    depth = 1;
+    mip_levels = 1;
 }
 
 Buffer &Buffer::operator=(Buffer &&other) noexcept {
@@ -175,7 +186,12 @@ void Retirer::retire(Image &image, BindlessDescriptors *desc, std::uint64_t safe
     image.view = VK_NULL_HANDLE;
     image.image = VK_NULL_HANDLE;
     image.alloc = VK_NULL_HANDLE;
+    image.format = VK_FORMAT_UNDEFINED;
     image.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image.width = 0;
+    image.height = 0;
+    image.depth = 1;
+    image.mip_levels = 1;
 }
 
 void Retirer::retire(Buffer &buffer, std::uint64_t safe_after) {

@@ -239,11 +239,10 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
         fn_configure_ = dlsym(h, "ffxConfigure");
         fn_query_ = dlsym(h, "ffxQuery");
         fn_dispatch_ = dlsym(h, "ffxDispatch");
-        // (a bridge without HelixSR's entry points: no upscaler)
-        if (!fn_create_ || !fn_destroy_ || !fn_query_ || !fn_dispatch_ || !fn_linux_load_upscaler_ ||
-            !fn_linux_use_upscaler_)
-            hlx_fsr4_dll_.clear();
-        if (!hlx_fsr4_dll_.empty()) {
+        // (a bridge without HelixSR's entry points: try the next candidate)
+        const bool has_exports = fn_create_ && fn_destroy_ && fn_query_ && fn_dispatch_ &&
+                                 fn_linux_load_upscaler_ && fn_linux_use_upscaler_;
+        if (has_exports && !hlx_fsr4_dll_.empty()) {
             lib_handle_ = h;
             lib_loaded_ = true;
             std::fprintf(stderr, "[vk][fsr] loaded %s; HelixSR FSR4 %s\n", so.c_str(), hlx_fsr4_dll_.c_str());

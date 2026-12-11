@@ -81,7 +81,7 @@ bool decode_ktx2(const std::vector<std::uint8_t> &data, Image &image, std::strin
     image.height = h;
     image.format = use_bc7 ? Image::Format::Bc7 : Image::Format::Rgba8;
     image.levels.clear();
-    for (std::uint32_t level = 0; level < levels; ++level) {
+    for (std::uint32_t level = 0; level < levels && level < 32u; ++level) {
         basist::ktx2_image_level_info info;
         if (!tr.get_image_level_info(info, level, 0, 0)) break;
         const std::uint32_t lw = info.m_orig_width, lh = info.m_orig_height;
@@ -123,16 +123,19 @@ bool decode_png(const std::vector<std::uint8_t> &data, Image &image, std::string
         error = "not a PNG image of a usable size";
         return false;
     }
-    stbi_uc *pixels = stbi_load_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels, 4);
-    if (pixels == nullptr) {
+    struct StbiDeleter {
+        void operator()(stbi_uc *p) const noexcept { stbi_image_free(p); }
+    };
+    std::unique_ptr<stbi_uc, StbiDeleter> pixels(
+        stbi_load_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels, 4));
+    if (!pixels) {
         error = std::string("PNG: ") + stbi_failure_reason();
         return false;
     }
     image.width = static_cast<std::uint32_t>(w);
     image.height = static_cast<std::uint32_t>(h);
     image.format = Image::Format::Rgba8;
-    image.levels.assign(1, std::vector<std::uint8_t>(pixels, pixels + std::size_t(w) * h * 4u));
-    stbi_image_free(pixels);
+    image.levels.assign(1, std::vector<std::uint8_t>(pixels.get(), pixels.get() + std::size_t(w) * h * 4u));
     return true;
 }
 
@@ -173,7 +176,7 @@ bool decode_levels(const std::vector<fs::path> &files, Image &image, std::string
         return false;
     }
     // Mip levels given as their own files (key_1, key_2...), kept while each halves the size.
-    for (std::size_t i = 1; i < files.size() && image.levels.size() == i; ++i) {
+    for (std::size_t i = 1; i < files.size() && i < 32u && image.levels.size() == i; ++i) {
         Image level;
         std::string ignored;
         if (!decode_image(files[i], level, ignored, prefer_bc7)) break;

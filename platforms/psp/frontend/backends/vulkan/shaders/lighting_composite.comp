@@ -810,9 +810,9 @@ void main() {
                       vnoise2_rain(P_hw.xz * 0.011 - vec2(t * 0.045, -t * 0.07)) * 0.4;
             float rise = exp(-height / (kHazeHeight * 0.45));
             float haze = 0.80 * rise * (0.55 + 0.65 * n) * (1.0 - smoothstep(4000.0, 6000.0, z_eye));
-            vec3 pool_lin = (pool_px == ip) ? col_lin
-                : srgb_to_linear_hdr(((kSpecInPlace != 0u) ? imageLoad(u_lit_out, pool_px)
-                                                           : texelFetch(u_textures[p.tex_slots.x], pool_px, 0)).rgb);
+            // In-place composite cannot safely read another workgroup's pixel from u_lit_out (concurrent overwrite).
+            vec3 pool_lin = (pool_px == ip || kSpecInPlace != 0u) ? col_lin
+                : srgb_to_linear_hdr(texelFetch(u_textures[p.tex_slots.x], pool_px, 0).rgb);
             float pl = dot(pool_lin, vec3(0.2126, 0.7152, 0.0722));
             vec3 vapour = mix(pool_lin, pl * vec3(1.05, 0.62, 1.35), 0.5) * 1.6 + pl * 0.25;
             col_lin = mix(col_lin, vapour, clamp(haze, 0.0, 0.8));

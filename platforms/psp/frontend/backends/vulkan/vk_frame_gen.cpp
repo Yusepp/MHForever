@@ -53,19 +53,23 @@ bool VkBackend::init_frame_gen() {
         std::fprintf(stderr, "[vk][frame-gen] unavailable: no 64-bit buffer atomics\n");
         return false;
     }
+    auto fail = [&]() {
+        destroy_frame_gen();
+        return false;
+    };
     // Set 1: pre[2], final[2], linz[2], mv[2], fill[3], out[3], lo[2] (storage images).
     VkDescriptorSetLayoutBinding b[kFgBindings]{};
     for (std::uint32_t i = 0; i < kFgBindings; ++i)
         b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, binding_count(i), VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     const VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
                                                 kFgBindings, b};
-    if (vkCreateDescriptorSetLayout(ctx_.device, &dslci, nullptr, &fg_set_layout_) != VK_SUCCESS) return false;
+    if (vkCreateDescriptorSetLayout(ctx_.device, &dslci, nullptr, &fg_set_layout_) != VK_SUCCESS) return fail();
     const VkDescriptorSetLayout sets[2] = {descriptors_.layout(), fg_set_layout_};
     const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FrameGenPush)};
     const VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, sets, 1, &pcr};
-    if (vkCreatePipelineLayout(ctx_.device, &plci, nullptr, &fg_pipe_layout_) != VK_SUCCESS) return false;
+    if (vkCreatePipelineLayout(ctx_.device, &plci, nullptr, &fg_pipe_layout_) != VK_SUCCESS) return fail();
     VkShaderModule mod = ctx_.create_shader_module(vk::shaders::kFrameGenCompSpv);
-    if (mod == VK_NULL_HANDLE) return false;
+    if (mod == VK_NULL_HANDLE) return fail();
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod,
@@ -73,24 +77,24 @@ bool VkBackend::init_frame_gen() {
     cpci.layout = fg_pipe_layout_;
     const VkResult pr = vkCreateComputePipelines(ctx_.device, ctx_.pipeline_cache, 1, &cpci, nullptr, &fg_pipe_);
     vkDestroyShaderModule(ctx_.device, mod, nullptr);
-    if (pr != VK_SUCCESS) return false;
+    if (pr != VK_SUCCESS) return fail();
     // Two sets used in turn: a resize rewrites the one the frames in flight no longer use.
     const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u * kFgImages};
     const VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 1, &ps};
-    if (vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &fg_pool_) != VK_SUCCESS) return false;
+    if (vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &fg_pool_) != VK_SUCCESS) return fail();
     const VkDescriptorSetLayout layouts[2] = {fg_set_layout_, fg_set_layout_};
     const VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fg_pool_, 2, layouts};
-    if (vkAllocateDescriptorSets(ctx_.device, &dsai, fg_sets_.data()) != VK_SUCCESS) return false;
+    if (vkAllocateDescriptorSets(ctx_.device, &dsai, fg_sets_.data()) != VK_SUCCESS) return fail();
     const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
                                      2u * kFramesInFlight, 0};
     if (vkCreateQueryPool(ctx_.device, &qpci, nullptr, &fg_queries_) != VK_SUCCESS) fg_queries_ = VK_NULL_HANDLE;
     for (auto &present : fg_present_cmds_) {
         const VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                            VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx_.families.graphics};
-        if (vkCreateCommandPool(ctx_.device, &cpci, nullptr, &present.pool) != VK_SUCCESS) return false;
+        if (vkCreateCommandPool(ctx_.device, &cpci, nullptr, &present.pool) != VK_SUCCESS) return fail();
         const VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, present.pool,
                                                VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (vkAllocateCommandBuffers(ctx_.device, &cbai, &present.cmd) != VK_SUCCESS) return false;
+        if (vkAllocateCommandBuffers(ctx_.device, &cbai, &present.cmd) != VK_SUCCESS) return fail();
     }
     return true;
 }
@@ -123,6 +127,7 @@ void VkBackend::destroy_frame_gen() {
     fg_pipe_layout_ = VK_NULL_HANDLE;
     fg_pool_ = VK_NULL_HANDLE;
     fg_sets_ = {};
+    fg_set_timeline_ = {};
     fg_set_ = VK_NULL_HANDLE;
     fg_set_layout_ = VK_NULL_HANDLE;
 }
@@ -177,6 +182,8 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     for (auto &out : fg_out_) info(out);
     for (auto &h : fg_hist_) info(h.lo);
     fg_set_index_ ^= 1u;
+    // Wait if a rapid resize is reusing a set that a recent submission still references.
+    ctx_.wait_timeline(ctx_.graphics_timeline, fg_set_timeline_[fg_set_index_]);
     fg_set_ = fg_sets_[fg_set_index_];
     VkWriteDescriptorSet w[kFgBindings]{};
     for (std::uint32_t i = 0, first = 0; i < kFgBindings; ++i) {
@@ -419,7 +426,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         if (submitted_image_ || !fg_queue_.empty() || pw <= 0 || ph <= 0) return false;
         submit_recorded_without_present();
         if (!swapchain_.recreate(ctx_, pw, ph)) return false;
-        pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format);
+        if (!pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format)) return false;
         swapchain_dirty_ = false;
         ensure_recording();
     }
@@ -494,23 +501,30 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
                             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     } else {
         generate(0u);
-        maybe_save_vk_snapshot(fg_out_[0], fg_disp_w_, fg_disp_h_); // a saved snapshot submits the recording
-        ensure_recording();
     }
     // The real frame and its generated ones go to the GPU in a batch of their own; only the blits into the swapchain
     // images wait for those images (under FIFO an acquired image can still be on screen), so real frames are never
     // held to the display's cadence.
     end_render_pass();
     end_guest_gpu_timing();
-    vkEndCommandBuffer(recording_cmd());
+    if (const VkResult r = vkEndCommandBuffer(recording_cmd()); r != VK_SUCCESS) {
+        fail_graphics("vkEndCommandBuffer", r);
+        return false;
+    }
     FrameSlice &slice = recording_frame();
     const VkCommandBuffer render_cmd = slice.cmd;
     auto &blits = fg_present_cmds_[fg_present_next_++ % fg_present_cmds_.size()];
     ctx_.wait_timeline(ctx_.graphics_timeline, blits.timeline); // four bundles back: long done
-    vkResetCommandPool(ctx_.device, blits.pool, 0);
+    if (const VkResult r = vkResetCommandPool(ctx_.device, blits.pool, 0); r != VK_SUCCESS) {
+        fail_graphics("vkResetCommandPool", r);
+        return false;
+    }
     const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                          VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    vkBeginCommandBuffer(blits.cmd, &begin);
+    if (const VkResult r = vkBeginCommandBuffer(blits.cmd, &begin); r != VK_SUCCESS) {
+        fail_graphics("vkBeginCommandBuffer", r);
+        return false;
+    }
     std::swap(slice.cmd, blits.cmd); // record_swapchain_blit records into recording_cmd()
     for (std::uint32_t k = 0; k < count; ++k) {
         if (k < generated && k > 0u && k % chunk == 0u) {
@@ -523,7 +537,11 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     if (time_gpu)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query + 1u);
     end_render_pass();
-    vkEndCommandBuffer(recording_cmd());
+    if (const VkResult r = vkEndCommandBuffer(recording_cmd()); r != VK_SUCCESS) {
+        std::swap(slice.cmd, blits.cmd);
+        fail_graphics("vkEndCommandBuffer", r);
+        return false;
+    }
     std::swap(slice.cmd, blits.cmd);
     slice.recording = false;
     // The render batch signals rendered (what the native slot waits for before reuse); the blits wait for it as well,
@@ -555,6 +573,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         if (!submit_graphics(si, sig, &render_si, rendered)) return false;
     }
     blits.timeline = sig;
+    fg_set_timeline_[fg_set_index_] = sig;
     advance_submission_slots();
 
     // The previous bundle normally still waits for the GPU (two real frames in flight), with the end of the one before
@@ -583,6 +602,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         fg_queue_.push_back(image);
     }
     hand_timed_presents(); // xN frames go to the present worker now, which times them
+    if (generated > 0u) maybe_save_vk_snapshot(fg_out_[0], fg_disp_w_, fg_disp_h_);
     return true;
 }
 

@@ -132,45 +132,54 @@ bool BindlessDescriptors::init(const Context &ctx) {
     // One-time clear to opaque white + transition UNDEFINED -> SHADER_READ_ONLY_OPTIMAL so slot 0 is always valid.
     VkCommandPool tmp_pool = VK_NULL_HANDLE;
     VkCommandBuffer tmp_cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool fallback_ready = false;
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                  VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.families.graphics};
     if (vkCreateCommandPool(ctx.device, &cpci, nullptr, &tmp_pool) == VK_SUCCESS) {
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
                                          tmp_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (vkAllocateCommandBuffers(ctx.device, &cbai, &tmp_cmd) == VK_SUCCESS) {
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        if (vkAllocateCommandBuffers(ctx.device, &cbai, &tmp_cmd) == VK_SUCCESS &&
+            vkCreateFence(ctx.device, &fci, nullptr, &fence) == VK_SUCCESS) {
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-            vkBeginCommandBuffer(tmp_cmd, &bi);
-            Context::cmd_transition_image(tmp_cmd, fallback_.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-                                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            VkClearColorValue white{{1.0f, 1.0f, 1.0f, 1.0f}};
-            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            vkCmdClearColorImage(tmp_cmd, fallback_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
-            Context::cmd_transition_image(tmp_cmd, fallback_.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            vkEndCommandBuffer(tmp_cmd);
-
-            VkFence fence = VK_NULL_HANDLE;
-            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-            if (vkCreateFence(ctx.device, &fci, nullptr, &fence) == VK_SUCCESS) {
-                VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, tmp_cmd, 0};
-                VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
-                {
-                    std::lock_guard lock(ctx.graphics_queue_mutex);
-                    vkQueueSubmit2(ctx.graphics_queue, 1, &si, fence);
+            if (vkBeginCommandBuffer(tmp_cmd, &bi) == VK_SUCCESS) {
+                Context::cmd_transition_image(tmp_cmd, fallback_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                VkClearColorValue white{{1.0f, 1.0f, 1.0f, 1.0f}};
+                VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(tmp_cmd, fallback_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
+                Context::cmd_transition_image(tmp_cmd, fallback_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                if (vkEndCommandBuffer(tmp_cmd) == VK_SUCCESS) {
+                    VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, tmp_cmd, 0};
+                    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
+                    VkResult sr = VK_ERROR_UNKNOWN;
+                    {
+                        std::lock_guard lock(ctx.graphics_queue_mutex);
+                        sr = vkQueueSubmit2(ctx.graphics_queue, 1, &si, fence);
+                    }
+                    if (sr == VK_SUCCESS) {
+                        fallback_ready = (vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+                    }
                 }
-                vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, UINT64_MAX);
-                vkDestroyFence(ctx.device, fence, nullptr);
             }
         }
+        if (fence != VK_NULL_HANDLE) vkDestroyFence(ctx.device, fence, nullptr);
         vkDestroyCommandPool(ctx.device, tmp_pool, nullptr);
     }
+    if (!fallback_ready) {
+        shutdown(ctx);
+        return false;
+    }
 
+    fallback_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     update_texture(ctx, 0u, fallback_.view);
     return true;
 }
@@ -190,6 +199,9 @@ void BindlessDescriptors::shutdown(const Context &ctx) {
         if (s != VK_NULL_HANDLE) vkDestroySampler(ctx.device, s, nullptr);
     }
     samplers_.clear();
+    free_slots_.clear();
+    pending_frees_.clear();
+    next_slot_ = 1u;
 }
 
 std::uint32_t BindlessDescriptors::allocate_texture(const Context &ctx, VkImageView view) {
@@ -232,10 +244,12 @@ void BindlessDescriptors::free_texture(std::uint32_t slot, std::uint64_t retire_
 }
 
 void BindlessDescriptors::collect_retired(std::uint64_t completed_timeline) {
-    while (!pending_frees_.empty() && pending_frees_.front().retire_value <= completed_timeline) {
-        free_slots_.push_back(pending_frees_.front().slot);
-        pending_frees_.pop_front();
-    }
+    // Entries arrive with different retirement horizons (+1 vs +7 for retained scenes), so scan rather than popping only front.
+    std::erase_if(pending_frees_, [&](const PendingFree &p) {
+        if (p.retire_value > completed_timeline) return false;
+        free_slots_.push_back(p.slot);
+        return true;
+    });
 }
 
 } // namespace mhf::psp::vk

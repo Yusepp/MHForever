@@ -154,6 +154,7 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     depth_.destroy_now(ctx, &desc);
     far_.destroy_now(ctx, &desc);
     valid_ = false;
+    far_valid_ = false;
 }
 
 void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
