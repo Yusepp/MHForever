@@ -194,13 +194,18 @@ void main() {
             // also rise and fall a little with the crest noise, so they don't read as flat parallel slabs.
             const int kPlanes = clamp(int(ceil(max_h_cm / 7.0)), 8, 20);
             float plane_alpha = 8.0 / float(kPlanes);
+            // Each pixel shifts its shells by a fixed fraction of the spacing (interleaved gradient noise), so the
+            // contour where one shell meets the ground or a wall breaks into fine grain that the composite's
+            // upsample blurs, instead of a line. ponytail: static per pixel, as the mist keeps no history to
+            // average a per-frame jitter.
+            float shell_dither = fract(52.9829189 * fract(dot(vec2(gid), vec2(0.06711056, 0.00583715)))) - 0.5;
             vec3 g_scatter = vec3(0.0);
             float g_trans = 1.0;
 
             if (dens_scale > 0.005) {
             for (int pi = kPlanes - 1; pi >= 0; --pi) {
                 float lf = (float(pi) + 0.5) / float(kPlanes);
-                float plane_y = floor_y + 6.0 + (lf + plane_shift * 0.9 / float(kPlanes)) * max_h_cm;
+                float plane_y = floor_y + 6.0 + (lf + (plane_shift * 0.9 + shell_dither) / float(kPlanes)) * max_h_cm;
                 float t_k = (plane_y - cam_w.y) * inv_ray_y;
 
                 // True 3D depth occlusion against walls, hills, rocks, trees, and the hunter's body!
