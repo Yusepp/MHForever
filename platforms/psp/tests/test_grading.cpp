@@ -53,6 +53,37 @@ int main() {
     apply_grade(vivid, rgb);
     MHF_CHECK(rgb[0] > 0.6f && rgb[2] < 0.3f);
 
-    MHF_CHECK(grade_table().size() == 16u);
+    MHF_CHECK(grade_table().size() == kGradeRows);
+
+    // The first frame takes the target as it is.
+    GradeBlend blend;
+    blend.step(3u, kGradeRowRain, 0.8f);
+    MHF_CHECK(blend.row_a == 3u && blend.weight_b == 0.0f && blend.overlay_row == kGradeRowRain &&
+              blend.overlay_weight == 0.8f);
+
+    // An area change fades the old one out at the mood's rate and settles.
+    blend.step(5u, kGradeRowRain, 0.8f);
+    MHF_CHECK(blend.row_a == 5u && blend.row_b == 3u && std::abs(blend.weight_b - 0.84f) < 1e-6f);
+    for (int i = 0; i < 60; ++i) blend.step(5u, kGradeRowRain, 0.8f);
+    MHF_CHECK(blend.weight_b == 0.0f);
+
+    // Turning back mid-fade continues from the same mix: the shown weight of area 3 does not jump.
+    blend.step(3u, kGradeRowRain, 0.8f);
+    blend.step(3u, kGradeRowRain, 0.8f);
+    const float shown3 = 1.0f - blend.weight_b; // row_a = 3
+    blend.step(5u, kGradeRowRain, 0.8f);
+    MHF_CHECK(blend.row_a == 5u && blend.row_b == 3u && std::abs(blend.weight_b - shown3 * 0.84f) < 1e-5f);
+
+    // A new overlay waits for the old one to fade out, then fades in.
+    blend.step(5u, kGradeRowFogSurge, 1.0f);
+    MHF_CHECK(blend.overlay_row == kGradeRowRain && blend.overlay_weight < 0.8f);
+    int frames = 0;
+    while (blend.overlay_row != kGradeRowFogSurge && frames < 200) {
+        blend.step(5u, kGradeRowFogSurge, 1.0f);
+        ++frames;
+    }
+    MHF_CHECK(frames < 200);
+    for (int i = 0; i < 80; ++i) blend.step(5u, kGradeRowFogSurge, 1.0f);
+    MHF_CHECK(blend.overlay_weight > 0.99f);
     return mhf::test::finish("grading");
 }

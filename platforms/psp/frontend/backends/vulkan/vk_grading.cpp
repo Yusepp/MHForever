@@ -28,9 +28,39 @@ void apply_grade(const GradeParams &g, float rgb[3]) noexcept {
 }
 
 const std::vector<GradeParams> &grade_table() {
-    // Step 1: every biome at identity, so grading on gives today's image. Tuned per biome with the user.
-    static const std::vector<GradeParams> kTable(16);
+    // Every row at identity for now, so grading on gives today's image. Tuned per biome with the user.
+    static const std::vector<GradeParams> kTable(kGradeRows);
     return kTable;
+}
+
+void GradeBlend::step(std::uint8_t biome_row, std::uint8_t overlay_target, float overlay_target_weight) noexcept {
+    constexpr float kDone = 1.0f / 1024.0f;
+    overlay_target_weight = std::clamp(overlay_target_weight, 0.0f, 1.0f);
+    if (!valid) {
+        *this = GradeBlend{true, biome_row, biome_row, 0.0f, overlay_target, overlay_target_weight};
+        return;
+    }
+    if (biome_row != row_a) {
+        if (biome_row == row_b) {
+            weight_b = 1.0f - weight_b; // back to the area being left: reverse the fade, no jump
+        } else {
+            weight_b = 1.0f; // a third area mid-fade drops the oldest one
+        }
+        row_b = row_a;
+        row_a = biome_row;
+    }
+    weight_b *= 1.0f - kAlpha;
+    if (weight_b < kDone) weight_b = 0.0f;
+
+    if (overlay_target != overlay_row && overlay_target_weight > 0.0f) {
+        if (overlay_weight < kDone) {
+            overlay_row = overlay_target;
+        } else {
+            overlay_target_weight = 0.0f; // fade the old overlay out first
+        }
+    }
+    overlay_weight += (overlay_target_weight - overlay_weight) * kAlpha;
+    if (overlay_weight < kDone && overlay_target_weight == 0.0f) overlay_weight = 0.0f;
 }
 
 namespace {

@@ -1604,6 +1604,42 @@ bool LightingPipeline::ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx,
                                  bake_grade_atlas(table));
 }
 
+void LightingPipeline::fill_grade(LightingComputeParams &p, std::uint32_t mask, std::uint64_t frame_index,
+                                  WeatherKind weather, float weather_intensity, float fog_surge) noexcept {
+    if ((mask & LiveSettings::kVkEffectColorGrading) == 0u || grade_lut_tex_.bindless_slot == 0u) {
+        grade_blend_.valid = false; // turning it back on starts from the current area, not a fade
+        return;
+    }
+    if (frame_index != grade_frame_) {
+        // The emulator-path pipeline renders only now and then: after a gap, take the target as it is instead of
+        // resuming a fade that the other pipeline has long finished.
+        if (grade_frame_ == UINT64_MAX || frame_index < grade_frame_ || frame_index - grade_frame_ > 2u) {
+            grade_blend_.valid = false;
+        }
+        std::uint8_t overlay = 0u;
+        float overlay_weight = 0.0f;
+        switch (weather) {
+        case WeatherKind::Rain: overlay = kGradeRowRain; break;
+        case WeatherKind::Blizzard: overlay = kGradeRowBlizzard; break;
+        case WeatherKind::Sandstorm: overlay = kGradeRowSandstorm; break;
+        default: break;
+        }
+        if (overlay != 0u) overlay_weight = weather_intensity;
+        if (fog_surge > overlay_weight) {
+            overlay = kGradeRowFogSurge;
+            overlay_weight = fog_surge;
+        }
+        grade_blend_.step(static_cast<std::uint8_t>(active_biome_), overlay, overlay_weight);
+        grade_frame_ = frame_index;
+    }
+    const auto weight16 = [](float w) { return static_cast<std::uint32_t>(std::lround(w * 65535.0f)); };
+    p.grade_info[0] = grade_lut_tex_.bindless_slot;
+    p.grade_info[1] = grade_blend_.row_a | (static_cast<std::uint32_t>(grade_blend_.row_b) << 8u) |
+                      (static_cast<std::uint32_t>(grade_table().size()) << 16u);
+    p.grade_info[2] = weight16(grade_blend_.weight_b);
+    p.grade_info[3] = grade_blend_.overlay_row | (weight16(grade_blend_.overlay_weight) << 16u);
+}
+
 bool LightingPipeline::ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
     if (fire_noise_tex_.image != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u) return true;
     // Lattice values for vol_fire.frag's smooth value noise: one bilinear fetch returns the
@@ -1793,12 +1829,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.tex_slots[1] = scene_depth_slot;
     base.tex_slots[2] = need_gtao_pass ? gtao_blur_tex_.bindless_slot : 0u;
     base.tex_slots[3] = moonlit_ ? 1u : 0u; // 1 = the moonlit grade (was the 2D fog's volume)
-    if ((mask & LiveSettings::kVkEffectColorGrading) != 0u && grade_lut_tex_.bindless_slot != 0u) {
-        const auto biome = static_cast<std::uint32_t>(active_biome_);
-        base.grade_info[0] = grade_lut_tex_.bindless_slot;
-        base.grade_info[1] = biome | (biome << 8u) | (static_cast<std::uint32_t>(grade_table().size()) << 16u);
-        base.grade_info[2] = 0u;
-    }
+    float grade_fog_surge = 0.0f; // Swamp's white fog rolling in (0..1), for the grade overlay
     base.aux_slots[0] = want_bloom ? bloom_blur_tex_.bindless_slot : 0u;
     base.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
     base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.bindless_slot : 0u;
@@ -1869,6 +1900,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             const float weather = std::max(white_surge * live_fog, in.translucent_fog_signal);
             const float response = std::clamp((weather - 0.15f) / 0.55f, 0.0f, 1.0f);
             vstr = std::max(vstr, 1.10f * response);
+            grade_fog_surge = response;
         }
         const float weather = in.fog_camera.ground_mist_weather;
         if (weather >= 0.0f) {
@@ -2343,6 +2375,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         ((static_cast<std::uint32_t>(std::lround(std::clamp(weather_flash, 0.0f, 1.0f) * 255.0f)) & 0xFFu) << 8u) |
         ((static_cast<std::uint32_t>(std::lround(storm_water_mood * 255.0f)) & 0xFFu) << 16u);
     slots[kPassComposite].ext_slots[1] = weather_pack;
+    fill_grade(slots[kPassComposite], mask, in.frame_index, active_weather, weather_intensity, grade_fog_surge);
     // Ground mist runs at half res in its own pass when the composite would draw it (the shader's own test).
     const LightingComputeParams &cp = slots[kPassComposite];
     const bool run_mist = (cp.ext_slots[3] & 2048u) != 0u && cp.env_time[3] > 0.5f && cp.ground_fog_info[3] > 1.0f &&

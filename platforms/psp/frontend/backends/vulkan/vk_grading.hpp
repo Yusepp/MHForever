@@ -29,8 +29,33 @@ struct GradeParams {
 // One grade applied to one sRGB colour (0..1 in, 0..1 out). Default parameters return the input unchanged.
 void apply_grade(const GradeParams &g, float rgb[3]) noexcept;
 
-// The grade table: one entry per BiomeKind, in its order.
+// Rows after the 16 BiomeKind rows: weather overlays, which the composite blends toward by their weight. Storms
+// are rain at a higher weight.
+inline constexpr std::uint8_t kGradeRowRain = 16u;
+inline constexpr std::uint8_t kGradeRowBlizzard = 17u;
+inline constexpr std::uint8_t kGradeRowSandstorm = 18u;
+inline constexpr std::uint8_t kGradeRowFogSurge = 19u; // Swamp's white fog rolling in
+inline constexpr std::size_t kGradeRows = 20u;
+
+// The grade table: one entry per BiomeKind in its order, then the overlay rows above.
 [[nodiscard]] const std::vector<GradeParams> &grade_table();
+
+// Which LUT rows the composite reads, smoothed per game frame at the biome mood's rate, so an area change
+// cross-fades instead of popping. Row `a` is the current biome and `b` the one fading out by `weight_b`; the
+// overlay fades out before it switches to another row.
+struct GradeBlend {
+    static constexpr float kAlpha = 0.16f; // per game frame, as the biome mood (vk_lighting.cpp)
+
+    bool valid = false;
+    std::uint8_t row_a = 0u;
+    std::uint8_t row_b = 0u;
+    float weight_b = 0.0f;
+    std::uint8_t overlay_row = 0u;
+    float overlay_weight = 0.0f;
+
+    // One game frame toward `biome_row` and the overlay `overlay_target` at `overlay_target_weight` (0 = none).
+    void step(std::uint8_t biome_row, std::uint8_t overlay_target, float overlay_target_weight) noexcept;
+};
 
 // Bakes `table` into the RGBA16F atlas described above, kGradeAtlasWidth x (kGradeLutSize * table.size()), as the
 // raw little-endian bytes of its half floats.

@@ -13,6 +13,7 @@
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
 #include "vk_froxel_fog.hpp"
+#include "vk_grading.hpp"
 #include "vk_resources.hpp"
 #include "../gpu_common.hpp"
 #include "texture_pack.hpp"
@@ -108,7 +109,7 @@ struct alignas(16) LightingComputeParams {
     float mist_motion[4]{};         // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot,
                                     // z = temporal debug history slot, w = sun penumbra scale (biome, storm)
     std::uint32_t grade_info[4]{};  // x = grade LUT atlas slot (0 = no grading), y = LUT row A | row B << 8 |
-                                    // rows << 16, z = weight of B (0..65535), w = 0
+                                    // rows << 16, z = weight of B (0..65535), w = overlay row | weight << 16
 };
 static_assert(sizeof(LightingComputeParams) == 528);
 
@@ -338,6 +339,9 @@ private:
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
+    // The composite's grade rows and weights for this frame (GradeBlend), or none when grading is off.
+    void fill_grade(LightingComputeParams &p, std::uint32_t mask, std::uint64_t frame_index, WeatherKind weather,
+                    float weather_intensity, float fog_surge) noexcept;
     bool ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_fire_half(const Context &ctx, BindlessDescriptors &desc, std::uint32_t w, std::uint32_t h);
     bool ensure_smaa_targets(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -562,6 +566,8 @@ private:
         float spec_contact[4]{};
         float ssgi_str = 0.0f;
     } mood_{};
+    GradeBlend grade_blend_{};
+    std::uint64_t grade_frame_ = UINT64_MAX;
 };
 
 } // namespace mhf::psp::vk
