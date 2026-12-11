@@ -119,6 +119,7 @@ struct DrawSetup {
     std::uint8_t material_id = 0;
     std::uint32_t tex_data_hash = 0;
     std::uint32_t tex_clut_hash = 0;
+    bool poison_water = false; // material_id is ShallowWater; the water shader shades it as poison
     bool is_skinned = false;
     bool is_additive_vfx = false;
     bool soft_billboard = false;
@@ -1075,6 +1076,7 @@ private:
         bool linear_override = false;
         bool is_killcam = false;
         std::uint8_t material_id = 0;
+        bool poison_water = false;
         std::uint32_t tex_data_hash = 0;
         std::uint32_t tex_clut_hash = 0;
         float uv_xform[4]{1.0f, 1.0f, 0.0f, 0.0f};

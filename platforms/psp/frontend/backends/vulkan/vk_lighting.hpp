@@ -489,6 +489,7 @@ private:
         std::uint32_t data_hash = 0u;
         std::uint32_t clut_hash = 0u;
         bool has_key = false;
+        std::int8_t poison = -1; // water only: its own colours are poison purple (-1 = not looked at yet)
     };
     std::unordered_map<std::uint64_t, CachedTexSem> content_hash_sem_;
     std::unordered_map<std::uint64_t, std::uint8_t> logged_mat_keys_;

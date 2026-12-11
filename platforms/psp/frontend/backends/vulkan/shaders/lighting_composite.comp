@@ -479,7 +479,7 @@ void main() {
         if (mat_id == 8u || mat_id == 9u || mat_id == 10u || mat_id == 11u) {
             ao_mat = 1.0;
             contact_mat = 1.0;
-        } else if (mat_id == 1u || mat_id == 2u) {
+        } else if (mat_id == 1u || mat_id == 2u || mat_id == 15u) {
             // Forward water pass already computes physical Fresnel, Beer-Lambert transmission, and contact foam;
             // keep SSAO / contact shadows off water so the surface never gets muddied.
             ao_mat = 1.0;
@@ -745,6 +745,45 @@ void main() {
         }
     }
 
+    // 4c. Poison haze: a low purple vapour hanging over poison water (MaterialClass 15), lit like the pool itself.
+    //     A pixel on the pool is fully in it; a pixel above one (a hunter's legs, reeds) gets less the higher it
+    //     stands, its height read from how far down the screen the pool lies at this depth. Fog toggle (2048).
+    if ((p.ext_slots.w & 2048u) != 0u && !is_sky && p.env_time.w > 0.5) {
+        const float kHazeHeight = 180.0; // cm
+        ivec2 mmax = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
+        float px_per_cm = (float(sz.y) * 0.5) / max(abs(p.proj_info.y) * z_eye, 1e-3);
+        float reach = min(kHazeHeight * px_per_cm, 220.0);
+        float height = -1.0;
+        ivec2 pool_px = ip;
+        for (int i = 0; i <= 6; ++i) {
+            int dy = int(reach * float(i) / 6.0 + 0.5);
+            ivec2 q = ivec2(ip.x, ip.y + dy);
+            if (q.y >= sz.y) break;
+            if ((texelFetch(u_mat_id, min(q, mmax), 0).r & 0xFu) != 15u) continue;
+            float dq = linear_eye_z(p, texelFetch(u_textures[dslot], q, 0).r);
+            if (dq > z_eye + 40.0 + 0.05 * z_eye) continue; // that pool lies behind this pixel, not under it
+            height = float(dy) / px_per_cm;
+            pool_px = q;
+            break;
+        }
+        if (height >= 0.0) {
+            vec2 ndc_h = uv * 2.0 - 1.0;
+            vec3 P_h = vec3(ndc_h.x * p.proj_info.x * z_eye, -ndc_h.y * p.proj_info.y * z_eye, -z_eye);
+            vec3 P_hw = (p.inv_view * vec4(P_h, 1.0)).xyz;
+            float t = p.env_time.x;
+            float n = vnoise2_rain(P_hw.xz * 0.0045 + vec2(t * 0.06, t * 0.035)) * 0.6 +
+                      vnoise2_rain(P_hw.xz * 0.011 - vec2(t * 0.045, -t * 0.07)) * 0.4;
+            float rise = exp(-height / (kHazeHeight * 0.45));
+            float haze = 0.80 * rise * (0.55 + 0.65 * n) * (1.0 - smoothstep(4000.0, 6000.0, z_eye));
+            vec3 pool_lin = (pool_px == ip) ? col_lin
+                : srgb_to_linear_hdr(((kSpecInPlace != 0u) ? imageLoad(u_lit_out, pool_px)
+                                                           : texelFetch(u_textures[p.tex_slots.x], pool_px, 0)).rgb);
+            float pl = dot(pool_lin, vec3(0.2126, 0.7152, 0.0722));
+            vec3 vapour = mix(pool_lin, pl * vec3(1.05, 0.62, 1.35), 0.5) * 1.6 + pl * 0.25;
+            col_lin = mix(col_lin, vapour, clamp(haze, 0.0, 0.8));
+        }
+    }
+
     // 5. The base air haze as an analytic height-fog integral, behind the mist and the froxel volume: beyond the
     //    froxel grid (60 m) with high-quality fog, so distant hills keep getting hazier; over the whole view with
     //    low-quality fog (ext_slots.w: 2048 = fog on, 32 = 3D froxel volume).
@@ -887,6 +926,7 @@ void main() {
         else if (dm == 9u)  dbg = vec3(1.00, 0.10, 0.10); // Lava (red)
         else if (dm == 10u) dbg = vec3(0.85, 0.20, 0.90); // WeatherSheet (magenta)
         else if (dm == 11u) dbg = vec3(0.60, 0.60, 0.80); // HazeIgnore (slate)
+        else if (dm == 15u) dbg = vec3(0.45, 0.05, 0.60); // PoisonWater (deep purple)
         col = mix(col, dbg, dm != 0u ? 0.65 : 0.15);
     }
 

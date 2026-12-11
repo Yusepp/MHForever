@@ -606,6 +606,87 @@ VkDescriptorSet LightingPipeline::get_or_bind_mat_set(const Context &ctx, VkImag
     return mat_sets_[idx];
 }
 
+namespace {
+
+// Poison purple: red and blue both above green (clear water is green, brown or blue: green leads, or blue alone).
+bool is_poison_purple(const float rgb[3]) noexcept {
+    return rgb[2] > rgb[1] + 0.03f && rgb[0] > rgb[1] + 0.01f;
+}
+
+// The average colour (0..1) of a texture as the game uploaded it: palette textures weigh each palette entry by how
+// many texels use it (so the swizzled layout does not matter), direct-colour ones average their texels.
+bool texture_mean_rgb(const textures::TextureFacts &f, const textures::MemoryReader &reader, float out[3]) {
+    const auto unpack = [](std::uint32_t fmt, const std::uint8_t *p, float rgb[3]) {
+        switch (fmt) {
+        case 0: { // 5650
+            const std::uint32_t v = p[0] | (p[1] << 8u);
+            rgb[0] = float(v & 31u) / 31.0f; rgb[1] = float((v >> 5u) & 63u) / 63.0f; rgb[2] = float(v >> 11u) / 31.0f;
+            break;
+        }
+        case 1: { // 5551
+            const std::uint32_t v = p[0] | (p[1] << 8u);
+            rgb[0] = float(v & 31u) / 31.0f; rgb[1] = float((v >> 5u) & 31u) / 31.0f;
+            rgb[2] = float((v >> 10u) & 31u) / 31.0f;
+            break;
+        }
+        case 2: { // 4444
+            const std::uint32_t v = p[0] | (p[1] << 8u);
+            rgb[0] = float(v & 15u) / 15.0f; rgb[1] = float((v >> 4u) & 15u) / 15.0f;
+            rgb[2] = float((v >> 8u) & 15u) / 15.0f;
+            break;
+        }
+        default: // 8888
+            rgb[0] = float(p[0]) / 255.0f; rgb[1] = float(p[1]) / 255.0f; rgb[2] = float(p[2]) / 255.0f;
+            break;
+        }
+    };
+    const std::uint32_t texels = std::max(f.buffer_width, f.width) * f.height;
+    if (texels == 0u || texels > 512u * 512u) return false;
+    double sum[3]{};
+    double weight = 0.0;
+    if (f.format == 4u || f.format == 5u) { // CLUT4 / CLUT8
+        if (f.clut == nullptr) return false;
+        const std::uint32_t cfmt = f.clut_format_word & 3u;
+        const std::uint32_t shift = (f.clut_format_word >> 2u) & 31u;
+        const std::uint32_t mask = (f.clut_format_word >> 8u) & 0xFFu;
+        const std::uint32_t start = ((f.clut_format_word >> 16u) & 31u) << 4u;
+        const std::uint32_t entry = cfmt == 3u ? 4u : 2u;
+        const std::uint32_t bytes = f.format == 4u ? texels / 2u : texels;
+        const std::uint8_t *data = reader(f.address, bytes);
+        if (data == nullptr) return false;
+        std::uint32_t hist[256]{};
+        for (std::uint32_t i = 0; i < bytes; ++i) {
+            if (f.format == 4u) { ++hist[data[i] & 15u]; ++hist[data[i] >> 4u]; }
+            else ++hist[data[i]];
+        }
+        const std::uint32_t pal_bytes = std::max(f.clut_last_bytes, f.clut_max_bytes);
+        for (std::uint32_t raw = 0; raw < 256u; ++raw) {
+            if (hist[raw] == 0u) continue;
+            const std::uint32_t idx = (((raw >> shift) & mask) | start) & 0xFFu;
+            if ((idx + 1u) * entry > pal_bytes) continue;
+            float rgb[3];
+            unpack(cfmt, f.clut + idx * entry, rgb);
+            for (int c = 0; c < 3; ++c) sum[c] += double(rgb[c]) * hist[raw];
+            weight += hist[raw];
+        }
+    } else if (f.format <= 3u) {
+        const std::uint32_t bpp = f.format == 3u ? 4u : 2u;
+        const std::uint8_t *data = reader(f.address, texels * bpp);
+        if (data == nullptr) return false;
+        for (std::uint32_t i = 0; i < texels; i += 4u) { // every 4th texel is plenty for an average
+            float rgb[3];
+            unpack(f.format, data + i * bpp, rgb);
+            for (int c = 0; c < 3; ++c) sum[c] += rgb[c];
+            weight += 1.0;
+        }
+    }
+    if (weight <= 0.0) return false;
+    for (int c = 0; c < 3; ++c) out[c] = static_cast<float>(sum[c] / weight);
+    return true;
+}
+
+} // namespace
+
 MaterialClass LightingPipeline::note_texture(std::uint64_t content_hash, const textures::TextureFacts &facts,
                                              const textures::MemoryReader &reader, bool is_blended,
                                              std::uint32_t *out_data_hash, std::uint32_t *out_clut_hash) {
@@ -661,6 +742,21 @@ MaterialClass LightingPipeline::note_texture(std::uint64_t content_hash, const t
         const char *v = std::getenv("MHF_VK_DUMP_MAT_KEYS");
         return v != nullptr && v[0] == '1';
     }();
+    // Poison water, anywhere in the game: water whose own texture is poison purple. Looked at once per texture.
+    if (sem.has_key && (mat == MaterialClass::Water || mat == MaterialClass::ShallowWater)) {
+        auto &cached = content_hash_sem_[content_hash];
+        if (cached.poison < 0) {
+            float rgb[3]{};
+            const bool ok = texture_mean_rgb(facts, reader, rgb);
+            cached.poison = (ok && is_poison_purple(rgb)) ? 1 : 0;
+            if (s_dump_mat)
+                std::fprintf(stderr,
+                             "[vk][water-colour] data=0x%08x clut=0x%08x fmt=%u ok=%d rgb=%.3f,%.3f,%.3f poison=%d\n",
+                             sem.data_hash, sem.clut_hash, facts.format, ok ? 1 : 0, rgb[0], rgb[1], rgb[2],
+                             int(cached.poison));
+        }
+        if (cached.poison > 0) mat = MaterialClass::PoisonWater;
+    }
     if (s_dump_mat && sem.has_key) {
         const std::uint64_t log_k = (static_cast<std::uint64_t>(sem.clut_hash) << 32u) | sem.data_hash;
         if (logged_mat_keys_.emplace(log_k, 1u).second) {

@@ -37,6 +37,8 @@ enum class MaterialClass : std::uint8_t {
     WaterSparkle = 12, // Secondary additive water caustic/glint flipbook
     SplashAtlas  = 13, // Shared effect atlas with an authored water-impact tile
     CutoutPuddle = 14, // Alpha-cutout floor whose discarded holes expose a planar reflection puddle
+    PoisonWater  = 15, // Toxic water (any water whose own texture is poison purple): drawn as ShallowWater,
+                       // shaded as a thick opaque liquid with no mirror and a purple haze over it
 };
 
 // Clean-room texture-identity -> MaterialClass registry entry supplied by the game host.
