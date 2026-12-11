@@ -10,13 +10,13 @@
 // Runs strictly after 3D draws and BEFORE 2D HUD draws (both on the game's 30 Hz frames and native frames),
 // so HUD/UI/menus stay crisp and the 4x HUD-free killcam captures the enhanced lighting too.
 
-#include "weather_wind.hpp"
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
 #include "vk_froxel_fog.hpp"
 #include "vk_resources.hpp"
 #include "../gpu_common.hpp"
 #include "texture_pack.hpp"
+#include "weather_wind.hpp"
 
 #include <array>
 #include <cstdint>
@@ -132,7 +132,6 @@ struct alignas(16) WeatherParams {
     float wind_offset[4]{};      // xyz = the wind's drift so far (cm, integrated on the CPU), w = 0
 };
 static_assert(sizeof(WeatherParams) == 208);
-
 
 struct alignas(16) CombatVfxParams {
     float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -432,8 +431,8 @@ private:
     // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
     Image fire_noise_tex_;
     Image fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)
+    WeatherWind weather_wind_{}; // the weather particles' gusting drift
     bool exposure_reset_ = true;
-    WeatherWind weather_wind_{};
     bool exposure_initialized_ = false;
     bool ssgi_alternate_ = false;
     bool ssgi_valid_ = false;  // ssgi_blur_tex_ holds a result for the current targets

@@ -2040,15 +2040,15 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const bool step_froxel = !froxel_has_valid_ || ((froxel_subframe_idx_ & 1u) == 0u);
         ++froxel_subframe_idx_;
         if (step_froxel) {
+            // The fluid's breeze gusts with the fog layers and the weather particles.
+            const float breeze_gust = 1.0f + kFogGustAmp * wind_gust(elapsed_sec);
             timing.mark(cmd, LightingGpuTiming::Froxel, false);
             froxel_dispatched = froxel_.dispatch(
                 cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
                 fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index,
                 active_mist.enabled && active_mist.ground_mist_only,
                 in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
-                // The fluid's breeze gusts with the fog layers and the weather particles.
-                active_mist.wind_x * (1.0f + kFogGustAmp * wind_gust(elapsed_sec)),
-                active_mist.wind_z * (1.0f + kFogGustAmp * wind_gust(elapsed_sec)),
+                active_mist.wind_x * breeze_gust, active_mist.wind_z * breeze_gust,
                 in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
                 noise3d_tex_.bindless_slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
                 (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
