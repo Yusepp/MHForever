@@ -81,7 +81,8 @@ std::string system_line() {
     SYSTEM_INFO si{};
     GetNativeSystemInfo(&si);
     return "Windows " + std::to_string(v.dwMajorVersion) + "." + std::to_string(v.dwMinorVersion) + "." +
-           std::to_string(v.dwBuildNumber) + (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? " arm64" : " x64");
+           std::to_string(v.dwBuildNumber) +
+           (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? " arm64" : " x64");
 #else
     utsname u{};
     if (uname(&u) != 0) return "Linux";
@@ -297,7 +298,9 @@ Report build(const Input &input) {
         if (at == std::string::npos) continue;
         const std::size_t end = text.find('\n', at + 8);
         r.what = line_at(text, at + 8);
-        if (const std::size_t why = text.find("\nreason: "); why != std::string::npos) r.what += ": " + line_at(text, why + 9);
+        if (const std::size_t why = text.find("\nreason: "); why != std::string::npos) {
+            r.what += ": " + line_at(text, why + 9);
+        }
     }
     if (r.what.empty() && input.exit_code) r.what = describe_exit(*input.exit_code);
     if (r.what.empty()) r.what = "an unknown crash";
@@ -305,7 +308,9 @@ Report build(const Input &input) {
     std::string summary = "MHForever " MHF_VERSION_STRING " crash report\n";
     summary += "created: " + utc_now("%Y-%m-%d %H:%M:%S UTC") + "\n";
     summary += "system: " + system_line() + "\n";
-    if (!input.game.empty()) summary += "game: " + input.game + (input.disc_id.empty() ? "" : " (" + input.disc_id + ")") + "\n";
+    if (!input.game.empty()) {
+        summary += "game: " + input.game + (input.disc_id.empty() ? "" : " (" + input.disc_id + ")") + "\n";
+    }
     if (!input.program.empty()) summary += "program: " + input.program + "\n";
     if (input.exit_code) summary += "ended with: " + describe_exit(*input.exit_code) + "\n";
     if (input.seconds >= 0) summary += "session: " + std::to_string(input.seconds) + " s\n";

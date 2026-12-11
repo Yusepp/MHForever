@@ -183,10 +183,13 @@ void read_cpp_exception(const EXCEPTION_RECORD &r) {
     const auto *object = reinterpret_cast<const char *>(r.ExceptionInformation[1]);
     const auto *info = reinterpret_cast<const ThrowInfo64 *>(r.ExceptionInformation[2]);
     __try {
-        const auto *types = reinterpret_cast<const CatchableTypes64 *>(base + static_cast<std::uintptr_t>(info->catchable_types));
+        const auto *types =
+            reinterpret_cast<const CatchableTypes64 *>(base + static_cast<std::uintptr_t>(info->catchable_types));
         for (int i = 0; i < types->count; ++i) {
-            const auto *type = reinterpret_cast<const CatchableType64 *>(base + static_cast<std::uintptr_t>(types->types[i]));
-            const auto *descriptor = reinterpret_cast<const TypeDescriptor64 *>(base + static_cast<std::uintptr_t>(type->type));
+            const auto *type =
+                reinterpret_cast<const CatchableType64 *>(base + static_cast<std::uintptr_t>(types->types[i]));
+            const auto *descriptor =
+                reinterpret_cast<const TypeDescriptor64 *>(base + static_cast<std::uintptr_t>(type->type));
             if (std::strcmp(descriptor->name, ".?AVexception@std@@") != 0) continue;
             const char *what = reinterpret_cast<const std::exception *>(object + type->member_offset)->what();
             static constexpr char kPrefix[] = "uncaught exception: ";
@@ -233,7 +236,9 @@ void write_report() {
         t.put(" ");
         put_module(t, at);
         if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2) {
-            t.put(r.ExceptionInformation[0] == 0 ? "\nreading " : r.ExceptionInformation[0] == 8 ? "\nexecuting " : "\nwriting ");
+            t.put(r.ExceptionInformation[0] == 0   ? "\nreading "
+                  : r.ExceptionInformation[0] == 8 ? "\nexecuting "
+                                                   : "\nwriting ");
             t.hex(r.ExceptionInformation[1]);
         }
         t.put("\n");
@@ -267,7 +272,8 @@ void write_report() {
             }
             void *handler_data = nullptr;
             DWORD64 frame_pointer = 0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, fn, &context, &handler_data, &frame_pointer, nullptr);
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, fn, &context, &handler_data, &frame_pointer,
+                             nullptr);
         }
     }
 #endif
@@ -405,7 +411,8 @@ void copy_maps(int fd) {
             }
             line[length] = '\0';
             // "start-end perms offset dev inode path": the executable ones with a file
-            if (const char *perms = std::strchr(line, ' '); perms != nullptr && perms[3] == 'x' && std::strchr(line, '/')) {
+            const char *perms = std::strchr(line, ' ');
+            if (perms != nullptr && perms[3] == 'x' && std::strchr(line, '/')) {
                 write_all(fd, "  ", 2);
                 write_all(fd, line, length);
                 write_all(fd, "\n", 1);

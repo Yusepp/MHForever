@@ -130,7 +130,8 @@ float fog_phase(float cos_sun) {
     return clamp(hg_phase(cos_sun, 0.72) * 1.15 + 0.22, 0.0, 3.0);
 }
 vec3 fog_air_radiance(vec3 fog_lin, vec3 scat_lin, float scatter_strength, float cos_sun) {
-    return fog_bank_albedo(fog_lin, 0.60) + scat_lin * (0.60 * fog_phase(clamp(cos_sun, -1.0, 1.0)) * scatter_strength * 2.2);
+    return fog_bank_albedo(fog_lin, 0.60) +
+           scat_lin * (0.60 * fog_phase(clamp(cos_sun, -1.0, 1.0)) * scatter_strength * 2.2);
 }
 
 // ---- Ground layer (Swamp mist) ----
@@ -160,8 +161,8 @@ void fog_mist_colours(vec3 fog_rgb, vec3 scatter_rgb, vec3 tint, float surge,
 // outside it, with piled-up vortex crests reaching the higher shells and parted wakes staying clear.
 // ambient_d is the resting field (mist_ambient.glsl) at Q, which the sim relaxes to: outside the sim box the mist is
 // that field, so the box edge blends like with like as it moves with the hunter.
-float fog_mist_shell(vec2 Q_xz, vec2 sim_vel, float sim_d, float ambient_d, float sim_vort, float in_sim, float lf, float surge,
-                     float seconds, uint nslot, uint lsamp) {
+float fog_mist_shell(vec2 Q_xz, vec2 sim_vel, float sim_d, float ambient_d, float sim_vort, float in_sim, float lf,
+                     float surge, float seconds, uint nslot, uint lsamp) {
     // Seamless fallback outside the 32m Navier-Stokes box + crisp fine smoke tendrils inside.
     float detail = 0.55;
     if (nslot != 0u) {

@@ -62,7 +62,8 @@ struct Report {
 [[nodiscard]] std::string scrub(std::string text, const std::vector<std::string> &private_words);
 [[nodiscard]] Json sanitized_settings(const Json &settings);
 // A stored (uncompressed) zip of `entries` (name, bytes).
-[[nodiscard]] std::string zip(const std::vector<std::pair<std::string, std::string>> &entries, std::uint32_t dos_time = 0);
+[[nodiscard]] std::string zip(const std::vector<std::pair<std::string, std::string>> &entries,
+                              std::uint32_t dos_time = 0);
 [[nodiscard]] std::uint32_t crc32(std::string_view data);
 
 } // namespace mhf::launcher::crash_report
