@@ -387,6 +387,7 @@ void VkBackend::ensure_recording(std::source_location from) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
     collect_retired(ctx_.query_timeline(ctx_.graphics_timeline));
+    if (!overlay_visible_ && !f.overlay_staging.empty()) f.overlay_staging.destroy_now(ctx_);
 
     if (const VkResult r = f.begin(ctx_); r != VK_SUCCESS) {
         fail_graphics("vkBeginCommandBuffer", r);
@@ -627,7 +628,30 @@ bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t
     end_render_pass();
 
     const std::size_t bytes = static_cast<std::size_t>(w) * h * 4u;
-    auto slice = recording_frame().staging.allocate(bytes, 16);
+    auto &frame = recording_frame();
+    VkBuffer source = frame.staging.buffer;
+    vk::MappedRingBuffer::Slice slice;
+    // A window-sized menu or HUD can exceed the whole ring (about 32 MiB at 4K), or just
+    // what remains after the performance panel and game textures. Reuse this slot's spill
+    // buffer only after ensure_recording has waited for the previous submission.
+    const std::size_t aligned = (frame.staging.offset + 15u) & ~std::size_t{15};
+    if (&dst == &overlay_tex_ && (aligned > frame.staging.capacity || bytes > frame.staging.capacity - aligned)) {
+        auto &spill = frame.overlay_staging;
+        if (frame.overlay_staging_used || spill.size < bytes) {
+            if (frame.overlay_staging_used) retirer_.retire(spill, vk::after_recording(ctx_));
+            else spill.destroy_now(ctx_);
+            frame.overlay_staging_used = false;
+            if (!spill.create(ctx_, "overlay staging", bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, vk::upload_memory())) {
+                std::fprintf(stderr, "[vk] overlay staging allocation failed (%ux%u, %zu bytes)\n", w, h, bytes);
+                return false;
+            }
+        }
+        source = spill.buffer;
+        slice.ptr = static_cast<std::uint8_t *>(spill.mapped);
+        frame.overlay_staging_used = true;
+    } else {
+        slice = frame.staging.allocate(bytes, 16);
+    }
     if (!slice.ptr) return false;
 
     if (dst.image == VK_NULL_HANDLE || dst.width != w || dst.height != h) {
@@ -654,7 +678,7 @@ bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t
     region.bufferOffset = slice.offset;
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
-    vkCmdCopyBufferToImage(recording_cmd(), recording_frame().staging.buffer, dst.image,
+    vkCmdCopyBufferToImage(recording_cmd(), source, dst.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
     transition_resource(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

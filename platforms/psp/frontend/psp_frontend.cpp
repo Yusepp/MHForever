@@ -391,13 +391,16 @@ struct Frontend::Impl {
                     // A menu or a dialog that came meanwhile keeps the screen, and taking the notice down leaves
                     // whatever replaced it.
                     const bool down = notice.title.empty();
-                    if (!menu_open && !dialog_visible && (!down || overlay_owner == OverlayOwner::notice)) {
+                    if (menu_open || dialog_visible) continue;
+                    if (down) {
+                        if (overlay_owner == OverlayOwner::notice) publish_quest_and_game_locked();
+                    } else {
                         overlay.pixels = std::move(pixels);
                         overlay.width = width;
                         overlay.aspect = 0.0f;
                         overlay.height = height;
-                        overlay.visible = !down;
-                        overlay_owner = down ? OverlayOwner::none : OverlayOwner::notice;
+                        overlay.visible = true;
+                        overlay_owner = OverlayOwner::notice;
                         ++overlay.generation;
                     }
                     continue;
@@ -406,8 +409,6 @@ struct Frontend::Impl {
                     const std::optional<SongsView> songs_view = std::move(*songs_pending);
                     songs_pending.reset();
                     lock.unlock();
-                    if (overlay_owner != OverlayOwner::none && overlay_owner != OverlayOwner::songs &&
-                        overlay_owner != OverlayOwner::game) continue; // not its turn
                     std::vector<std::uint32_t> pixels;
                     if (songs_view) {
                         if (!menu_renderer) menu_renderer = std::make_unique<overlay::MenuRenderer>(font_directory);
@@ -479,12 +480,18 @@ struct Frontend::Impl {
                 std::vector<std::uint32_t> pixels;
                 if (visible) dialogs->render(view, width, height, pixels);
                 std::lock_guard lock(overlay.mutex);
+                // The worker may finish after a menu opened or the dialog changed.
+                if (menu_open || visible != dialog_visible) continue;
+                if (!visible) {
+                    if (overlay_owner == OverlayOwner::dialog) publish_quest_and_game_locked();
+                    continue;
+                }
                 overlay.pixels = std::move(pixels);
                 overlay.width = width;
                 overlay.aspect = 0.0f;
                 overlay.height = height;
-                overlay.visible = visible;
-                overlay_owner = visible ? OverlayOwner::dialog : OverlayOwner::none;
+                overlay.visible = true;
+                overlay_owner = OverlayOwner::dialog;
                 ++overlay.generation;
             } else {
                 std::vector<std::uint32_t> pixels;
@@ -2620,11 +2627,8 @@ void close_menu(Frontend::Impl &impl) {
     {
         std::lock_guard lock(impl.overlay.mutex);
         impl.overlay.continuous = false;
-        impl.overlay.visible = false;
-        impl.overlay.pixels.clear();
-        impl.overlay.width = 0;
-        impl.overlay_owner = Frontend::Impl::OverlayOwner::none;
-        ++impl.overlay.generation;
+        // Game overlays such as the smithy tree and key marker only redraw on a state change.
+        if (impl.gpu_state == 1) impl.publish_quest_and_game_locked();
     }
     {
         std::lock_guard lock(impl.dialog_mutex);

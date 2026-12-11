@@ -147,6 +147,8 @@ struct FrameSlice {
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
     vk::MappedRingBuffer staging;
+    vk::Buffer overlay_staging;
+    bool overlay_staging_used = false;
     int placement_output = -1;
     bool recording = false;
     bool in_render_pass = false;
@@ -186,6 +188,7 @@ struct FrameSlice {
         vertices.reset();
         params.reset();
         staging.reset();
+        overlay_staging_used = false;
         placement_output = -1;
         in_render_pass = false;
         pass_hdr = false;
@@ -199,6 +202,7 @@ struct FrameSlice {
         vertices.destroy(ctx);
         params.destroy(ctx);
         staging.destroy(ctx);
+        overlay_staging.destroy_now(ctx);
         if (image_available) vkDestroySemaphore(ctx.device, image_available, nullptr);
         for (auto sem : fg_image_available)
             if (sem) vkDestroySemaphore(ctx.device, sem, nullptr);
