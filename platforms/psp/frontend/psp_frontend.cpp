@@ -1016,7 +1016,7 @@ enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
-    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows,
+    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading,
     kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
@@ -1760,6 +1760,7 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
             add_toggle(kVkBloom, "Emissive bloom & shimmer", "Selective glow on fire, lava, and lightning with rising heat haze.", (mask & LiveSettings::kVkEffectBloom) != 0u);
             add_toggle(kVkKillcamDof, "Killcam depth of field", "Peripheral bokeh blur during the monster killcam.", (mask & LiveSettings::kVkEffectKillcamDof) != 0u);
             add_toggle(kVkVignette, "Moody vignette", "Subtle edge framing in caves, swamps, volcanoes, and sieges.", (mask & LiveSettings::kVkEffectVignette) != 0u);
+            add_toggle(kVkColorGrading, "Biome colour grading", "A subtle colour grade for each area, blended as you move between them.", (mask & LiveSettings::kVkEffectColorGrading) != 0u);
         }
         v.tabs.push_back(std::move(vk_tab));
     }
@@ -2467,7 +2468,8 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         case kVkWeather:
         case kVkCombatVfx:
         case kVkTemporalFilter:
-        case kVkSoftShadows: {
+        case kVkSoftShadows:
+        case kVkColorGrading: {
             const std::uint32_t bit = 1u << static_cast<unsigned>(e.id - kVkAo);
             std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             if (e.value != 0) m |= bit;

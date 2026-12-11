@@ -56,6 +56,7 @@ if(MHF_WITH_SDL)
         frontend/backends/vulkan/vk_pipelines.cpp
         frontend/backends/vulkan/vk_transfer.cpp
         frontend/backends/vulkan/vk_lighting.cpp
+        frontend/backends/vulkan/vk_grading.cpp
         frontend/backends/vulkan/vk_froxel_fog.cpp
         frontend/backends/vulkan/vk_shadows.cpp
         frontend/backends/vulkan/vk_raytracing.cpp
@@ -161,4 +162,10 @@ if(MHF_BUILD_TESTS)
                                                          ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends/vulkan)
     mhf_target_warnings(test_weather_wind)
     add_test(NAME psp_weather_wind COMMAND test_weather_wind)
+
+    add_executable(test_grading tests/test_grading.cpp frontend/backends/vulkan/vk_grading.cpp)
+    target_include_directories(test_grading PRIVATE ${PROJECT_SOURCE_DIR}/tests/support
+                                                    ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends/vulkan)
+    mhf_target_warnings(test_grading)
+    add_test(NAME psp_grading COMMAND test_grading)
 endif()
