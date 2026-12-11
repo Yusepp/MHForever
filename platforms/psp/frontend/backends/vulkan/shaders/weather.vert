@@ -16,6 +16,7 @@ struct WeatherParams {
     vec4 vz_and_size;      // x = vz_scale, y = vz_center, z = full_w, w = full_h
     vec4 tint_and_floor;   // rgb = base weather tint (sRGB), w = ground floor_y (cm)
     uvec4 slots;           // x = depth_slot, y = noise3d_slot, z = linear_sampler, w = instance_count
+    vec4 wind_offset;      // xyz = the wind's drift so far (cm, integrated on the CPU), w = 0
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer WeatherParamsBuf {
@@ -78,6 +79,7 @@ void main() {
     // Volume extents (cm) & per-weather physical velocity + analytic divergence-free curl sway.
     vec3 box = vec3(2200.0, 1400.0, 2200.0);
     vec3 vel = p.wind_flash.xyz;
+    float wind_k = 1.0; // this particle's share of the wind (its drift is wind_offset * wind_k)
     float half_w = 2.0;
     float half_h = 2.0;
     bool streak = false;
@@ -96,6 +98,7 @@ void main() {
             is_ground_splash = true;
             box = vec3(2400.0, 140.0, 2400.0);
             vel = vec3(0.0);
+            wind_k = 0.0;
             float life = fract(t * (3.1 + rnd2.x * 1.7) + rnd.z);
             float pop = sin(life * 3.14159265);
             half_w = mix(5.5, 11.5, rnd2.y) * (0.45 + 0.75 * life);
@@ -139,7 +142,8 @@ void main() {
         if (is_veil) {
             v_kind = 4.8;
             box = vec3(2600.0, 950.0, 2600.0);
-            vel = vel * (0.48 + rnd2.x * 0.24) + vec3(0.0, -14.0 - rnd2.y * 16.0, 0.0);
+            wind_k = 0.48 + rnd2.x * 0.24;
+            vel = vel * wind_k + vec3(0.0, -14.0 - rnd2.y * 16.0, 0.0);
             half_w = mix(115.0, 250.0, rnd2.y);
             half_h = mix(54.0, 118.0, rnd2.x);
             streak = false;
@@ -149,7 +153,8 @@ void main() {
         } else {
             v_kind = 4.2;
             box = vec3(1900.0, 720.0, 1900.0);
-            vel = vel * (1.05 + rnd2.x * 0.35) + vec3(0.0, -38.0 - rnd2.y * 35.0, 0.0);
+            wind_k = 1.05 + rnd2.x * 0.35;
+            vel = vel * wind_k + vec3(0.0, -38.0 - rnd2.y * 35.0, 0.0);
             half_w = mix(0.65, 1.35, rnd2.y);
             half_h = mix(4.5, 11.5, rnd2.z);
             streak = true;
@@ -171,7 +176,8 @@ void main() {
     }
 
     // Toroidal wrap around the camera so particles never pop at volume edges.
-    vec3 raw_pos = rnd * box + vel * t;
+    // The wind part moves by its integrated drift (gusts change speed without a jump), the fall or rise by time.
+    vec3 raw_pos = rnd * box + p.wind_offset.xyz * wind_k + (vel - p.wind_flash.xyz * wind_k) * t;
     vec3 rel = mod(raw_pos - cam_w, box) - box * 0.5;
     vec3 pos_w = cam_w + rel;
     if (is_ground_splash) {

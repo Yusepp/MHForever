@@ -4,14 +4,18 @@
 #ifndef FOG_MEDIUM_GLSL
 #define FOG_MEDIUM_GLSL
 
+#include "wind_gust.glsl"
+
 // One wind for every fog layer: a world-space drift in cm/s along the Swamp fluid's default breeze
 // (semantic_scene.hpp wind_x/z = 0.85/0.45 texels/s, 12.5 cm a texel). Layers sample their noise at P - drift,
-// so features move with the wind. Banks aloft keep their old speed; the ground detail moves with the fluid.
+// so features move with the wind. Banks aloft keep their old speed; the ground detail moves with the fluid. Both
+// gust with the weather particles (weather_wind.hpp kFogGustAmp).
 const vec2 kFogWindDir = vec2(0.884, 0.468);
 const float kFogWindAloft = 36.0;  // cm/s: froxel vapour banks, 2D fallback fog
 const float kFogWindGround = 40.0; // cm/s: ground mist (fluid_advect.comp's resting field drifts the same)
+const float kFogGust = 0.35;       // gust strength, +-35% of the base speed
 vec3 fog_wind_drift(float seconds, float speed) {
-    vec2 d = kFogWindDir * (speed * seconds);
+    vec2 d = kFogWindDir * (speed * wind_gust_clock(seconds, kFogGust));
     return vec3(d.x, 0.0, d.y);
 }
 

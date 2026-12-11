@@ -2,6 +2,8 @@
 // mist outside the sim box), so the box edge doesn't show as you walk.
 #ifndef MIST_AMBIENT_GLSL
 #define MIST_AMBIENT_GLSL
+
+#include "wind_gust.glsl"
 // Smooth 2D value noise for Bridson divergence-free curl-noise potential psi(x, z, t).
 float hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -31,10 +33,10 @@ float fbm2(vec2 p) {
     return v;
 }
 
-// It drifts with fog_medium.glsl's ground wind (kFogWindDir at kFogWindGround = 40 cm/s) and its warp keeps
-// changing, so the resting mist moves on its own instead of only when something walks through it.
+// It drifts with fog_medium.glsl's ground wind (kFogWindDir at kFogWindGround = 40 cm/s, gusting by kFogGust = 0.35)
+// and its warp keeps changing, so the resting mist moves on its own instead of only when something walks through it.
 float ambient_mist_target(vec2 world_xz, float t) {
-    vec2 q = world_xz - vec2(0.884, 0.468) * (40.0 * t);
+    vec2 q = world_xz - vec2(0.884, 0.468) * (40.0 * wind_gust_clock(t, 0.35));
     vec2 p1 = q * 0.0020;
     vec2 p2 = q * 0.0052 + vec2(-t * 0.026, t * 0.020);
     // Domain warp for organic curling smoke filaments, evolving over time.

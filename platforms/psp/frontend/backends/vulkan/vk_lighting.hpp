@@ -16,6 +16,7 @@
 #include "vk_resources.hpp"
 #include "../gpu_common.hpp"
 #include "texture_pack.hpp"
+#include "weather_wind.hpp"
 
 #include <array>
 #include <cstdint>
@@ -128,8 +129,9 @@ struct alignas(16) WeatherParams {
     float vz_and_size[4]{};      // x = vz_scale, y = vz_center, z = full_w, w = full_h
     float tint_and_floor[4]{};   // rgb = base weather tint (sRGB), w = ground floor_y (cm)
     std::uint32_t slots[4]{};    // x = depth_slot, y = noise3d_slot, z = linear_sampler, w = instance_count
+    float wind_offset[4]{};      // xyz = the wind's drift so far (cm, integrated on the CPU), w = 0
 };
-static_assert(sizeof(WeatherParams) == 192);
+static_assert(sizeof(WeatherParams) == 208);
 
 struct alignas(16) CombatVfxParams {
     float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -429,6 +431,7 @@ private:
     // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
     Image fire_noise_tex_;
     Image fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)
+    WeatherWind weather_wind_{}; // the weather particles' gusting drift
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
     bool ssgi_alternate_ = false;

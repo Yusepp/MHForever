@@ -2040,13 +2040,15 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const bool step_froxel = !froxel_has_valid_ || ((froxel_subframe_idx_ & 1u) == 0u);
         ++froxel_subframe_idx_;
         if (step_froxel) {
+            // The fluid's breeze gusts with the fog layers and the weather particles.
+            const float breeze_gust = 1.0f + kFogGustAmp * wind_gust(elapsed_sec);
             timing.mark(cmd, LightingGpuTiming::Froxel, false);
             froxel_dispatched = froxel_.dispatch(
                 cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
                 fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index,
                 active_mist.enabled && active_mist.ground_mist_only,
                 in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
-                active_mist.wind_x, active_mist.wind_z,
+                active_mist.wind_x * breeze_gust, active_mist.wind_z * breeze_gust,
                 in.fog_camera.heightfield.valid ? &in.fog_camera.heightfield : nullptr,
                 noise3d_tex_.bindless_slot, base.aux_slots[1], base.shadow_info[0], base.shadow_info[1],
                 (base.shadow_info[0] != 0u ? shadow_from_view : nullptr), rt_shadow_slot,
@@ -2431,29 +2433,30 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             wp.cam_up_intensity[2] = base.inv_view[6];
             wp.cam_up_intensity[3] = weather_intensity;
             inst_count = 2048u;
+            float wind_speed = 0.0f, gust_amp = 0.0f; // per kind: the old fixed speeds, now gusting
             switch (active_weather) {
             case WeatherKind::Rain:
-                wp.wind_flash[0] = -320.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 180.0f;
+                wind_speed = 367.0f; gust_amp = 0.35f;
                 wp.tint_and_floor[0] = 0.80f; wp.tint_and_floor[1] = 0.88f; wp.tint_and_floor[2] = 0.98f;
                 inst_count = 2560u;
                 break;
             case WeatherKind::Snow:
-                wp.wind_flash[0] = -45.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 30.0f;
+                wind_speed = 54.0f; gust_amp = 0.25f;
                 wp.tint_and_floor[0] = 0.94f; wp.tint_and_floor[1] = 0.97f; wp.tint_and_floor[2] = 1.00f;
                 inst_count = 2048u;
                 break;
             case WeatherKind::Blizzard:
-                wp.wind_flash[0] = -340.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 190.0f;
+                wind_speed = 391.0f; gust_amp = 0.45f;
                 wp.tint_and_floor[0] = 0.92f; wp.tint_and_floor[1] = 0.96f; wp.tint_and_floor[2] = 1.00f;
                 inst_count = 3200u;
                 break;
             case WeatherKind::Sandstorm:
-                wp.wind_flash[0] = -520.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 260.0f;
+                wind_speed = 581.0f; gust_amp = 0.40f;
                 wp.tint_and_floor[0] = 0.86f; wp.tint_and_floor[1] = 0.72f; wp.tint_and_floor[2] = 0.48f;
                 inst_count = 2400u;
                 break;
             case WeatherKind::Embers:
-                wp.wind_flash[0] = -45.0f; wp.wind_flash[1] = 0.0f; wp.wind_flash[2] = 35.0f;
+                wind_speed = 57.0f; gust_amp = 0.20f;
                 wp.tint_and_floor[0] = 1.00f; wp.tint_and_floor[1] = 0.58f; wp.tint_and_floor[2] = 0.20f;
                 inst_count = 1024u;
                 break;
@@ -2461,7 +2464,13 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 inst_count = 0u;
                 break;
             }
+            // Every kind blows along the world wind; the particles move by its integrated drift.
+            const float gusted = weather_wind_.step(elapsed_sec, wind_speed, gust_amp);
+            wp.wind_flash[0] = kWindDirXZ[0] * gusted;
+            wp.wind_flash[2] = kWindDirXZ[1] * gusted;
             wp.wind_flash[3] = weather_flash;
+            wp.wind_offset[0] = static_cast<float>(weather_wind_.offset[0]);
+            wp.wind_offset[2] = static_cast<float>(weather_wind_.offset[1]);
             std::memcpy(wp.proj_info, base.proj_info, sizeof(wp.proj_info));
             std::memcpy(wp.vz_and_size, base.vz_and_size, sizeof(wp.vz_and_size));
             wp.tint_and_floor[3] = in.fog_camera.has_hunter_feet

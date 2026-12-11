@@ -815,16 +815,18 @@ void main() {
         ivec2 msize = textureSize(u_textures[mist_slot], 0);
         ivec2 mmax = msize - ivec2(1);
         ivec2 full_max = sz - ivec2(1);
+        // A 3x3 tent (radius 1.25 half-res texels) rather than a 2x2 bilinear: softens the half-res steps and the
+        // shell dither (ground_mist.comp) while the depth weight keeps the mist off foreground edges.
         vec2 mpos = vec2(ip) * 0.5 - 0.25;
-        ivec2 mbase = ivec2(floor(mpos));
-        vec2 mf = clamp(mpos - vec2(mbase), 0.0, 1.0);
+        ivec2 mbase = ivec2(floor(mpos + 0.5));
         vec4 m_sum = vec4(0.0);
         float mw_sum = 0.0;
-        for (int dy = 0; dy <= 1; ++dy) {
-            for (int dx = 0; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
                 ivec2 mc = clamp(mbase + ivec2(dx, dy), ivec2(0), mmax);
                 float ds = texelFetch(u_textures[dslot], clamp(mc * 2, ivec2(0), full_max), 0).r;
-                float bw = (dx == 1 ? mf.x : 1.0 - mf.x) * (dy == 1 ? mf.y : 1.0 - mf.y);
+                vec2 tent = max(vec2(0.0), 1.0 - abs(vec2(mbase + ivec2(dx, dy)) - mpos) / 1.25);
+                float bw = tent.x * tent.y;
                 float w = bw * exp(-abs(ds - d_here) * 3500.0) + 1e-4;
                 m_sum += texelFetch(u_textures[mist_slot], mc, 0) * w;
                 mw_sum += w;
