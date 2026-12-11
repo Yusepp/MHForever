@@ -111,7 +111,7 @@ public:
     // 3D froxel inject, and Frostbite Z-integration.
     // Writes `out_ground_info[4]` = {fluid_origin_x, ground_floor_y, fluid_origin_z, kFluidWorldSize}
     // and `out_hf_info[4]` = {hf_origin_x, hf_origin_z, hf_cell_size, hf_grid_n_or_0}.
-    bool dispatch(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
+    bool dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSet bindless_set,
                   const float view_mat[16], const float inv_view[16],
                   const float proj[16], const float sun_dir_view[4],
                   const float fog_color_lin[4], const float scatter_color_lin[4],
@@ -127,9 +127,10 @@ public:
                   void *inject_cpu, VkDeviceAddress inject_bda,
                   void *integ_cpu, VkDeviceAddress integ_bda,
                   void *fluid_cpu, VkDeviceAddress fluid_bda,
-                  float out_ground_info[4], float out_hf_info[4], bool volume = true);
+                  float out_ground_info[4], float out_hf_info[4], bool volume = true, bool run_fluid = true);
 
 private:
+    bool ensure_volume(const Context &ctx);
     VkSampler sampler3d_ = VK_NULL_HANDLE;
     VkSampler sampler2d_ = VK_NULL_HANDLE;
     VkSampler sampler_nearest_ = VK_NULL_HANDLE;

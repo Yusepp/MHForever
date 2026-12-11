@@ -35,8 +35,11 @@ struct FrameGenPush {
     std::uint32_t render_size[2];
     std::uint32_t disp_size[2];
     float phases[4];        // generation: output k is at t = phases[k] between A (0) and B (1)
+    std::uint32_t pre_slots[2];
+    std::uint32_t linear_sampler;
+    std::uint32_t pad0;
 };
-static_assert(sizeof(FrameGenPush) == 64);
+static_assert(sizeof(FrameGenPush) == 80);
 
 constexpr std::uint32_t kFgBindings = 7u;
 constexpr std::uint32_t kFgOuts = 3u;
@@ -101,7 +104,7 @@ bool VkBackend::init_frame_gen() {
 
 void VkBackend::fg_images(const std::function<void(vk::Image &, bool shown)> &fn) {
     for (auto &h : fg_hist_) {
-        fn(h.pre, false);
+        fn(h.pre, true);
         fn(h.final, true);
         fn(h.linz, false);
         fn(h.mv, false);
@@ -154,11 +157,11 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     bool ok = true;
     const auto field_w = (render_w + 1u) / 2u, field_h = (render_h + 1u) / 2u;
     for (auto &h : fg_hist_) {
-        ok = ok && h.pre.create(ctx_, nullptr, "frame gen pre", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, storage, color) &&
+        ok = ok && h.pre.create(ctx_, &descriptors_, "frame gen pre", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color) &&
              h.final.create(ctx_, &descriptors_, "frame gen final", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color) &&
-             h.linz.create(ctx_, nullptr, "frame gen depth", render_w, render_h, VK_FORMAT_R32_SFLOAT, storage, color) &&
+             h.linz.create(ctx_, nullptr, "frame gen depth", render_w, render_h, VK_FORMAT_R16_SFLOAT, storage, color) &&
              h.mv.create(ctx_, nullptr, "frame gen motion", render_w, render_h, VK_FORMAT_R16G16_SFLOAT, storage, color) &&
-             h.lo.create(ctx_, nullptr, "frame gen field", field_w, field_h, VK_FORMAT_R32G32B32A32_SFLOAT, storage, color);
+             h.lo.create(ctx_, nullptr, "frame gen field", field_w, field_h, VK_FORMAT_R32G32_UINT, storage, color);
     }
     for (auto &fill : fg_fill_)
         ok = ok && fill.create(ctx_, nullptr, "frame gen fill", field_w, field_h, VK_FORMAT_R16G16B16A16_SFLOAT, storage, color);
@@ -230,7 +233,10 @@ void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint3
                             fg_outs_,
                             {fg_render_w_, fg_render_h_},
                             {fg_disp_w_, fg_disp_h_},
-                            {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]}};
+                            {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]},
+                            {fg_hist_[0].pre.bindless_slot, fg_hist_[1].pre.bindless_slot},
+                            vk::BindlessDescriptors::sampler_index(true, false, true, true, 1),
+                            0u};
     VkCommandBuffer cmd = recording_cmd();
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg_pipe_);
     const VkDescriptorSet sets[2] = {descriptors_.set(), fg_set_};
@@ -318,6 +324,10 @@ void VkBackend::fg_generate(const float *phases, std::uint32_t outs) {
     fg_dispatch(kFgClear, outs, 0u, 0u);
     fg_dispatch(kFgSplat, 2u * outs, 0u, 0u);
     fg_dispatch(kFgFill, outs, 0u, 0u);
+    // Hardware bilinear sampling of h.pre[0..1] in kFgResolve requires SHADER_READ_ONLY_OPTIMAL.
+    for (auto &h : fg_hist_)
+        transition_resource(h.pre, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     fg_dispatch(kFgResolve, outs, 0u, 0u);
 }
 

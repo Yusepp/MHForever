@@ -1,5 +1,6 @@
 #version 460
 // SMAA 1x pass 1: luma edge detection (color -> edges).
+#define SMAA_OUT_FORMAT rg8
 #include "smaa_common.glsl"
 
 void main() {

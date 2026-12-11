@@ -960,10 +960,10 @@ bool LightingPipeline::ensure_smaa_targets(VkCommandBuffer cmd, const Context &c
     }
     // The SMAA storage sets are rewritten in place (resolution change only), so no submitted frame may still use them.
     if (smaa_edges_tex_.image != VK_NULL_HANDLE || smaa_weights_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
-    for (auto [t, set, name] : {std::tuple{&smaa_edges_tex_, smaa_edges_set_, "smaa edges"},
-                                std::tuple{&smaa_weights_tex_, smaa_weights_set_, "smaa weights"}}) {
+    for (auto [t, set, name, fmt] : {std::tuple{&smaa_edges_tex_, smaa_edges_set_, "smaa edges", VK_FORMAT_R8G8_UNORM},
+                                     std::tuple{&smaa_weights_tex_, smaa_weights_set_, "smaa weights", VK_FORMAT_R8G8B8A8_UNORM}}) {
         t->destroy_now(ctx, &desc);
-        if (!t->create(ctx, &desc, name, full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM,
+        if (!t->create(ctx, &desc, name, full_w, full_h, fmt,
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
@@ -2131,7 +2131,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             wake_buf[wake_count++] = FogActor{feet[0], feet[1], feet[2], 68.0f};
         }
         const bool use_host_actors = (wake_count > 0u);
-        // Step the 160x90x64 3D froxel volume on every other native frame and sample it on every one:
+        const bool active_3d_froxel = use_3d_froxel && (base.env_time[2] > 0.0001f || base.light_count > 0u);
+        // Step the 160x90x80 3D froxel volume on every other native frame and sample it on every one:
         // froxel_inject.comp already temporally reprojects across 7 frames -> 2x lower 3D compute cost, zero visual loss!
         const bool step_froxel = !froxel_has_valid_ || ((froxel_subframe_idx_ & 1u) == 0u);
         ++froxel_subframe_idx_;
@@ -2140,7 +2141,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             const float breeze_gust = 1.0f + kFogGustAmp * wind_gust(elapsed_sec);
             timing.mark(cmd, LightingGpuTiming::Froxel, false);
             froxel_dispatched = froxel_.dispatch(
-                cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
+                cmd, ctx, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
                 fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index,
                 active_mist.enabled && active_mist.ground_mist_only,
                 in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
@@ -2154,7 +2155,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
-                ground_info, hf_info, use_3d_froxel);
+                ground_info, hf_info, active_3d_froxel, active_mist.enabled);
             timing.mark(cmd, LightingGpuTiming::Froxel, true);
             if (froxel_dispatched) {
                 froxel_has_valid_ = true;
@@ -2168,6 +2169,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
         if (froxel_dispatched) {
             std::memcpy(slots[kPassComposite].ground_fog_info, ground_info, sizeof(ground_info));
+            if (!active_3d_froxel) slots[kPassComposite].ext_slots[3] &= ~32u;
             std::memcpy(slots[kPassComposite].ground_hf_info, hf_info, sizeof(hf_info));
             slots[kPassComposite].mist_motion[0] = std::clamp(elapsed_sec - froxel_.fluid_step_sec(), 0.0f, 0.1f);
         }
