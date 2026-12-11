@@ -120,6 +120,7 @@ struct DrawSetup {
     std::uint32_t tex_data_hash = 0;
     std::uint32_t tex_clut_hash = 0;
     bool poison_water = false; // material_id is ShallowWater; the water shader shades it as poison
+    std::uint32_t tex_mean = 0u; // the texture's average colour, RGBA8 with alpha 0 = unknown (RT hit albedo)
     bool is_skinned = false;
     bool is_additive_vfx = false;
     bool soft_billboard = false;
@@ -301,6 +302,9 @@ private:
     RenderTarget &ensure_target(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t min_h);
     void apply_state(const gpu::Ge &ge);
     void draw_batch();
+    void close_rt_static_batch();
+    [[nodiscard]] std::uint32_t rt_hit_albedo(const gpu::Vertex &a, const gpu::Vertex &b,
+                                              const gpu::Vertex &c) const noexcept;
     void reset_main_raster_state();
     void trace_stalled_target_use(const char *kind, std::uint32_t source, std::uint32_t destination);
     bool upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
@@ -565,6 +569,8 @@ private:
         std::vector<ShadowSource> shadow_sources; // which draw (and raw triangle) each run of shadow_verts came from
         std::vector<vk::RtVertex> rt_static_verts;
         std::vector<vk::RtStaticBatch> rt_static_batches;
+        std::vector<std::uint32_t> rt_static_albedo; // one RGBA8 per rt_static_verts triangle
+        interpolation::Matrix rt_static_view{interpolation::identity()}; // GE world -> eye of rt_static_verts
         std::vector<vk::RtVertex> rt_dyn_verts;
         interpolation::Matrix view_mat{interpolation::identity()};
         bool has_view_mat = false;
@@ -592,6 +598,7 @@ private:
             shadow_sources.clear();
             rt_static_verts.clear();
             rt_static_batches.clear();
+            rt_static_albedo.clear();
             rt_dyn_verts.clear();
             view_mat = interpolation::identity();
             has_view_mat = false;
@@ -919,6 +926,7 @@ private:
     std::vector<ShadowSource> cur_shadow_sources_;
     std::vector<vk::RtVertex> cur_rt_static_verts_;
     std::vector<vk::RtStaticBatch> cur_rt_static_batches_;
+    std::vector<std::uint32_t> cur_rt_static_albedo_; // one RGBA8 per cur_rt_static_verts_ triangle
     std::vector<vk::RtVertex> cur_rt_dyn_verts_;
     struct DynRtXform {
         std::uint32_t draw_idx = 0u;
@@ -932,6 +940,7 @@ private:
     std::uint32_t cur_rt_static_batch_start_ = 0u;
     bool setup_is_shadow_caster_ = false;
     bool setup_is_rt_caster_ = false;
+    bool setup_is_rt_static_ = false; // non-skinned depth-writing 3D: the static (GI) BVH
     bool setup_rt_world_identity_ = false;
 
     vk::Image blur_a_;
@@ -1077,6 +1086,7 @@ private:
         bool is_killcam = false;
         std::uint8_t material_id = 0;
         bool poison_water = false;
+        std::uint32_t tex_mean = 0u;
         std::uint32_t tex_data_hash = 0;
         std::uint32_t tex_clut_hash = 0;
         float uv_xform[4]{1.0f, 1.0f, 0.0f, 0.0f};
@@ -1093,6 +1103,7 @@ private:
     // share textures across hundreds of skinned draw calls) + persistent pack-lookup cache keyed by content hash.
     std::unordered_map<std::uint64_t, FrameTexBinding> frame_tex_cache_;
     std::unordered_map<std::uint64_t, PackCacheEntry> pack_cache_;
+    std::unordered_map<std::uint64_t, std::uint32_t> tex_mean_cache_; // content hash -> DrawSetup::tex_mean
     vk::Retirer retirer_; // retired images and buffers of the backend and its subsystems
 
     vk::Image cpu_display_tex_;

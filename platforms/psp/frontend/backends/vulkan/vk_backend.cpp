@@ -844,6 +844,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 setup_.is_killcam = fit->second.is_killcam;
                 setup_.material_id = fit->second.material_id;
                 setup_.poison_water = fit->second.poison_water;
+                setup_.tex_mean = fit->second.tex_mean;
                 setup_.tex_data_hash = fit->second.tex_data_hash;
                 setup_.tex_clut_hash = fit->second.tex_clut_hash;
                 std::copy_n(fit->second.uv_xform, 4, setup_.uv_xform);
@@ -876,6 +877,26 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                         setup_.material_id = static_cast<std::uint8_t>(MaterialClass::ShallowWater);
                         setup_.poison_water = true;
                     }
+                }
+
+                // The average colour of the game's own texture is the albedo a ray hitting this draw sees.
+                if (!setup_.through && rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
+                    auto mit = tex_mean_cache_.find(h);
+                    if (mit == tex_mean_cache_.end()) {
+                        float rgb[3]{};
+                        std::uint32_t packed = 0u;
+                        if (vk::texture_mean_rgb(build_facts(), [&ge](std::uint32_t addr, std::uint32_t sz) {
+                                return ge.guest_bytes(addr, sz);
+                            }, rgb)) {
+                            packed = 0xFF000000u;
+                            for (int c = 0; c < 3; ++c)
+                                packed |= static_cast<std::uint32_t>(std::lround(std::clamp(rgb[c], 0.0f, 1.0f) *
+                                                                                 255.0f)) << (8 * c);
+                        }
+                        if (tex_mean_cache_.size() > 16384u) tex_mean_cache_.clear();
+                        mit = tex_mean_cache_.emplace(h, packed).first;
+                    }
+                    setup_.tex_mean = mit->second;
                 }
 
                 // Phase 3: check texture pack (cached by content hash so XXHash never runs on repeated draws).
@@ -982,6 +1003,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 bind.is_killcam = setup_.is_killcam;
                 bind.material_id = setup_.material_id;
                 bind.poison_water = setup_.poison_water;
+                bind.tex_mean = setup_.tex_mean;
                 bind.tex_data_hash = setup_.tex_data_hash;
                 bind.tex_clut_hash = setup_.tex_clut_hash;
                 std::copy_n(setup_.uv_xform, 4, bind.uv_xform);
@@ -1005,7 +1027,12 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                            is_shown_target(setup_.target);
     const bool want_rt = rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
     setup_is_rt_caster_ = want_rt && opaque_3d;
-    setup_rt_world_identity_ = setup_is_rt_caster_ && setup_rt_world_identity_;
+    // MHFU draws its whole world (terrain, rocks, trees) with blending on but still writing depth: solid to a GI ray.
+    // It goes into the static BVH, which shadow rays leave out (instance mask), so RT shadows see what they always did.
+    setup_is_rt_static_ = want_rt && !setup_.through && !setup_.is_skinned && (RS(kClearMode) & 1u) == 0 &&
+                          (RS(kZTestEnable) & 1u) != 0 && (RS(kZWriteDisable) & 1u) == 0 &&
+                          is_shown_target(setup_.target);
+    setup_rt_world_identity_ = setup_is_rt_static_ && setup_rt_world_identity_;
     setup_is_shadow_caster_ = !want_rt && sun_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectSunShadows) &&
                               !active_lighting().active_is_cave() && opaque_3d;
 }
@@ -1368,7 +1395,8 @@ void VkBackend::draw_batch() {
                         ensure_recording();
                         end_render_pass();
                         rt_shadows_.update_bvh(recording_cmd(), ctx_, effect_slot_, cur_rt_static_verts_,
-                                               cur_rt_static_batches_, cur_rt_dyn_verts_, cur_view_mat_.data());
+                                               cur_rt_static_batches_, cur_rt_static_albedo_, cur_rt_dyn_verts_,
+                                               cur_view_mat_.data(), nullptr);
                         sun_shadows_.invalidate();
                     } else {
                         rt_shadows_.invalidate();
@@ -1621,38 +1649,6 @@ void VkBackend::draw_batch() {
         cur_shadow_batch_start_ = static_cast<std::uint32_t>(cur_shadow_verts_.size());
     }
 
-    if (cur_rt_static_verts_.size() > cur_rt_static_batch_start_) {
-        const std::uint32_t v_off = cur_rt_static_batch_start_;
-        const std::uint32_t v_cnt = static_cast<std::uint32_t>(cur_rt_static_verts_.size()) - v_off;
-        bool is_moving_prop = false;
-        if (!setup_rt_world_identity_ && v_cnt >= 3u) {
-            float minx = cur_rt_static_verts_[v_off].x, maxx = minx;
-            float miny = cur_rt_static_verts_[v_off].y, maxy = miny;
-            float minz = cur_rt_static_verts_[v_off].z, maxz = minz;
-            for (std::uint32_t i = v_off + 1u; i < v_off + v_cnt; ++i) {
-                const auto &p = cur_rt_static_verts_[i];
-                if (p.x < minx) minx = p.x; else if (p.x > maxx) maxx = p.x;
-                if (p.y < miny) miny = p.y; else if (p.y > maxy) maxy = p.y;
-                if (p.z < minz) minz = p.z; else if (p.z > maxz) maxz = p.z;
-            }
-            const float ext = std::max({maxx - minx, maxy - miny, maxz - minz});
-            if (ext < 220.0f) {
-                // Small non-identity rigid mesh (weapon, shield, prop): route to dynamic BLAS so it never ghosts in zone cache.
-                is_moving_prop = true;
-                if (cur_rt_dyn_verts_.size() + v_cnt <= 150000u) {
-                    cur_rt_dyn_verts_.insert(cur_rt_dyn_verts_.end(),
-                                             cur_rt_static_verts_.begin() + v_off,
-                                             cur_rt_static_verts_.end());
-                }
-                cur_rt_static_verts_.resize(v_off);
-            }
-        }
-        if (!is_moving_prop && v_cnt >= 3u) {
-            cur_rt_static_batches_.push_back({v_off, v_cnt});
-        }
-        cur_rt_static_batch_start_ = static_cast<std::uint32_t>(cur_rt_static_verts_.size());
-    }
-
     if (setup_.is_additive_vfx && batch_world_cnt_ >= 12u && is_shown_target(setup_.target) &&
         cur_vfx_lights_.size() < 32u) {
         const float inv_n = 1.0f / static_cast<float>(batch_world_cnt_);
@@ -1780,8 +1776,40 @@ void VkBackend::draw_batch() {
     batch_.clear();
 }
 
+// Ends the static RT chunk of the draw just emitted (called when the next draw starts and at the end of the frame,
+// never on a batch flush, whose place depends on what reached the screen): the zone cache keys chunks by their
+// vertices, so one draw's whole mesh, unclipped, must be the same chunk every frame it is drawn.
+void VkBackend::close_rt_static_batch() {
+    if (cur_rt_static_verts_.size() > cur_rt_static_batch_start_) {
+        const std::uint32_t v_off = cur_rt_static_batch_start_;
+        const std::uint32_t v_cnt = static_cast<std::uint32_t>(cur_rt_static_verts_.size()) - v_off;
+        if (setup_is_rt_caster_ && !setup_rt_world_identity_ && v_cnt >= 3u) {
+            float minx = cur_rt_static_verts_[v_off].x, maxx = minx;
+            float miny = cur_rt_static_verts_[v_off].y, maxy = miny;
+            float minz = cur_rt_static_verts_[v_off].z, maxz = minz;
+            for (std::uint32_t i = v_off + 1u; i < v_off + v_cnt; ++i) {
+                const auto &p = cur_rt_static_verts_[i];
+                if (p.x < minx) minx = p.x; else if (p.x > maxx) maxx = p.x;
+                if (p.y < miny) miny = p.y; else if (p.y > maxy) maxy = p.y;
+                if (p.z < minz) minz = p.z; else if (p.z > maxz) maxz = p.z;
+            }
+            const float ext = std::max({maxx - minx, maxy - miny, maxz - minz});
+            // A small non-identity rigid caster (weapon, shield, prop) also goes to the dynamic BLAS, so shadows
+            // follow it. It stays a static chunk as well: the ground is drawn as small placed tiles too, and the
+            // zone only takes a chunk that keeps still (a moving prop never does).
+            if (ext < 220.0f && cur_rt_dyn_verts_.size() + v_cnt <= 150000u) {
+                cur_rt_dyn_verts_.insert(cur_rt_dyn_verts_.end(), cur_rt_static_verts_.begin() + v_off,
+                                         cur_rt_static_verts_.end());
+            }
+        }
+        if (v_cnt >= 3u) cur_rt_static_batches_.push_back({v_off, v_cnt});
+        cur_rt_static_batch_start_ = static_cast<std::uint32_t>(cur_rt_static_verts_.size());
+    }
+}
+
 void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     if (graphics_failed_) return;
+    close_rt_static_batch();
     if (pace_trace_ && draw.actor_tag != 0u) ++pace_tagged_draws_;
     if (prof_.enabled) ++prof_.draws;
     ScopedTimer prof_scope(prof_.enabled, prof_.draw_start_ns);
@@ -1851,6 +1879,13 @@ void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
         cur_snap_.draw_rt_flags.back() |=
             static_cast<std::uint8_t>(1u | ((setup_.is_skinned || !setup_rt_world_identity_) ? 2u : 0u));
     }
+    // The static (GI) BVH takes the whole triangle before clipping and guard-band culling, which vary per frame.
+    if (setup_is_rt_static_ && a.has_world && b.has_world && c.has_world && cur_rt_static_verts_.size() < 150000u) {
+        cur_rt_static_verts_.push_back({a.world[0], a.world[1], a.world[2]});
+        cur_rt_static_verts_.push_back({b.world[0], b.world[1], b.world[2]});
+        cur_rt_static_verts_.push_back({c.world[0], c.world[1], c.world[2]});
+        cur_rt_static_albedo_.push_back(rt_hit_albedo(a, b, c));
+    }
     auto &sum = cur_snap_.summaries.back();
     auto push_raw = [&](const gpu::Vertex &v) {
         if (v.has_world) {
@@ -1887,6 +1922,26 @@ void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
     push_raw(b);
     push_raw(c);
     cur_snap_.draw_raw_count.back() += 3u;
+}
+
+// The colour a ray sees where it hits this triangle (RGBA8, sRGB): the texture's average colour times the hue of the
+// vertex colours. Their brightness is the PSP's baked lighting, so it is divided out, as RTX Remix does.
+std::uint32_t VkBackend::rt_hit_albedo(const gpu::Vertex &a, const gpu::Vertex &b,
+                                       const gpu::Vertex &c) const noexcept {
+    constexpr float kHueStrength = 0.6f; // RTX Remix's vertexColorStrength
+    constexpr float kUntextured = 0.5f;
+    const float vc[3]{a.r + b.r + c.r, a.g + b.g + c.g, a.b + b.b + c.b};
+    const float vmax = std::max({vc[0], vc[1], vc[2]});
+    std::uint32_t packed = 0xFF000000u;
+    for (int i = 0; i < 3; ++i) {
+        const float hue = vmax > 3.0f ? std::clamp(vc[i] / vmax, 0.0f, 1.0f) : 1.0f;
+        const float base = (setup_.tex_mean >> 24u) != 0u
+                               ? static_cast<float>((setup_.tex_mean >> (8 * i)) & 0xFFu) / 255.0f
+                               : kUntextured;
+        const float v = std::clamp(base * (1.0f - kHueStrength + kHueStrength * hue), 0.0f, 1.0f);
+        packed |= static_cast<std::uint32_t>(std::lround(v * 255.0f)) << (8 * i);
+    }
+    return packed;
 }
 
 void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
@@ -1964,9 +2019,8 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
         if (setup_is_shadow_caster_ && v.has_world && cur_shadow_verts_.size() < 180000u) {
             cur_shadow_verts_.push_back({v.world[0], v.world[1], v.world[2], v.u, v.v});
         }
-        if (setup_is_rt_caster_ && v.has_world) {
-            auto &dst = setup_.is_skinned ? cur_rt_dyn_verts_ : cur_rt_static_verts_;
-            if (dst.size() < 150000u) dst.push_back({v.world[0], v.world[1], v.world[2]});
+        if (setup_is_rt_caster_ && setup_.is_skinned && v.has_world && cur_rt_dyn_verts_.size() < 150000u) {
+            cur_rt_dyn_verts_.push_back({v.world[0], v.world[1], v.world[2]});
         }
         batch_.push_back(g);
     };
@@ -3046,8 +3100,11 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     std::swap(cur_snap_.shadow_verts, cur_shadow_verts_);
     std::swap(cur_snap_.shadow_batches, cur_shadow_batches_);
     std::swap(cur_snap_.shadow_sources, cur_shadow_sources_);
+    close_rt_static_batch();
     std::swap(cur_snap_.rt_static_verts, cur_rt_static_verts_);
     std::swap(cur_snap_.rt_static_batches, cur_rt_static_batches_);
+    std::swap(cur_snap_.rt_static_albedo, cur_rt_static_albedo_);
+    cur_snap_.rt_static_view = cur_view_mat_;
     std::swap(cur_snap_.rt_dyn_verts, cur_rt_dyn_verts_);
     cur_snap_.view_mat = cur_view_mat_;
     cur_snap_.has_view_mat = has_cur_view_mat_;
@@ -3059,6 +3116,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     cur_shadow_batches_.clear();
     cur_rt_static_verts_.clear();
     cur_rt_static_batches_.clear();
+    cur_rt_static_albedo_.clear();
     cur_rt_dyn_verts_.clear();
     cur_shadow_batch_start_ = 0u;
     cur_rt_static_batch_start_ = 0u;
@@ -3116,6 +3174,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     cur_shadow_sources_.clear();
     cur_rt_static_verts_.clear();
     cur_rt_static_batches_.clear();
+    cur_rt_static_albedo_.clear();
     cur_rt_dyn_verts_.clear();
     cur_shadow_batch_start_ = 0u;
     cur_rt_static_batch_start_ = 0u;

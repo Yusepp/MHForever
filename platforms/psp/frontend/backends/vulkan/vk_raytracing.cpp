@@ -3,21 +3,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace mhf::psp::vk {
 
 namespace {
 
-std::uint64_t hash_rt_batch(const RtVertex *verts, std::uint32_t count) noexcept {
+// Hashes a chunk's shape: its vertices relative to the first, sampled (up to 16) and quantized to 4 units, so the
+// float noise of the move into the trace's world (a few tenths of a unit) leaves the same chunk the same hash.
+std::uint64_t hash_rt_shape(const RtVertex *verts, std::uint32_t count) noexcept {
     std::uint64_t h = static_cast<std::uint64_t>(count) * 0x9E3779B97F4A7C15ull;
     if (count == 0u) return h;
-    // Sample up to 16 vertices quantized to ~1 cm so identical static map chunks always hash identically.
+    const RtVertex o = verts[0];
     const std::uint32_t step = std::max<std::uint32_t>(1u, count / 16u);
-    for (std::uint32_t i = 0u; i < count; i += step) {
-        const auto qx = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::lround(verts[i].x)));
-        const auto qy = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::lround(verts[i].y)));
-        const auto qz = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::lround(verts[i].z)));
+    const auto q = [](float d) {
+        return static_cast<std::uint32_t>(static_cast<std::int32_t>(std::lround(d * 0.25f)));
+    };
+    for (std::uint32_t i = 1u; i < count; i += step) {
+        const auto qx = q(verts[i].x - o.x);
+        const auto qy = q(verts[i].y - o.y);
+        const auto qz = q(verts[i].z - o.z);
         h ^= (static_cast<std::uint64_t>(qx) << 21u) ^
              (static_cast<std::uint64_t>(qy) << 42u) ^
              static_cast<std::uint64_t>(qz);
@@ -46,6 +52,7 @@ void RayTracedShadows::BlasSlot::destroy_now(const Context &ctx) noexcept {
     }
     as_buf.destroy_now(ctx);
     vtx_buf.destroy_now(ctx);
+    albedo_buf.destroy_now(ctx);
     device_addr = 0;
     cached_gen = 0;
     last_used_seq = 0;
@@ -152,6 +159,61 @@ bool RayTracedShadows::ensure_buf(const Context &ctx, Buffer &b, const char *nam
     return b.address != 0;
 }
 
+namespace {
+
+// How far apart two placements of a chunk may be (trace space) and still count as the same place.
+constexpr float kAnchorTolerance = 8.0f;
+
+bool near_anchor(const RtVertex &a, const RtVertex &b) noexcept {
+    return std::fabs(a.x - b.x) <= kAnchorTolerance && std::fabs(a.y - b.y) <= kAnchorTolerance &&
+           std::fabs(a.z - b.z) <= kAnchorTolerance;
+}
+
+} // namespace
+
+bool RayTracedShadows::in_zone(std::uint64_t shape, const RtVertex &anchor) const {
+    const auto it = zone_chunks_.find(shape);
+    if (it == zone_chunks_.end()) return false;
+    return std::any_of(it->second.begin(), it->second.end(),
+                       [&](const RtVertex &a) { return near_anchor(a, anchor); });
+}
+
+bool RayTracedShadows::seen_enough(std::uint64_t shape, const RtVertex &anchor) {
+    constexpr std::uint32_t kFramesToConfirm = 3u;
+    if (candidate_count_ > 65536u) {
+        zone_candidates_.clear();
+        candidate_count_ = 0;
+    }
+    std::vector<Sighting> &list = zone_candidates_[shape];
+    auto it = std::find_if(list.begin(), list.end(), [&](const Sighting &s) { return near_anchor(s.anchor, anchor); });
+    if (it == list.end()) {
+        list.push_back({anchor, static_frame_, 1u});
+        ++candidate_count_;
+        return false;
+    }
+    if (it->last_frame != static_frame_) {
+        it->last_frame = static_frame_;
+        ++it->frames;
+    }
+    if (it->frames < kFramesToConfirm) return false;
+    list.erase(it);
+    --candidate_count_;
+    return true;
+}
+
+bool RayTracedShadows::upload_albedo(const Context &ctx, BlasSlot &slot) {
+    const std::size_t tris = slot.cached_tris;
+    if (!ensure_buf(ctx, slot.albedo_buf, "rt blas albedo", tris * sizeof(std::uint32_t),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, 256u * 1024u)) {
+        return false;
+    }
+    auto *dst = static_cast<std::uint32_t *>(slot.albedo_buf.mapped);
+    const std::size_t n = std::min(tris, zone_static_albedo_.size());
+    std::memcpy(dst, zone_static_albedo_.data(), n * sizeof(std::uint32_t));
+    std::fill(dst + n, dst + tris, 0xFF808080u);
+    return true;
+}
+
 bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, Buffer &scratch,
                                   const std::vector<RtVertex> &verts, VkBuildAccelerationStructureFlagsKHR flags,
                                   VkDeviceSize min_vtx_alloc, VkDeviceSize min_as_alloc) {
@@ -230,8 +292,10 @@ bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasS
 bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int frame_slot,
                                   const std::vector<RtVertex> &static_verts,
                                   const std::vector<RtStaticBatch> &static_batches,
+                                  const std::vector<std::uint32_t> &static_albedo,
                                   const std::vector<RtVertex> &dyn_verts,
                                   const float view_mat[16],
+                                  const float static_to_trace[16],
                                   bool check_static) {
     if (!ready()) return false;
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
@@ -260,7 +324,22 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
     }
 
     if (check_static) {
-    if (static_verts.size() < 3u) {
+    ++static_frame_;
+    // The static vertices in the trace's world (the caller's transform, or as they are).
+    std::vector<RtVertex> &trace_verts = trace_scratch_;
+    if (static_to_trace != nullptr) {
+        const float *m = static_to_trace;
+        trace_verts.resize(static_verts.size());
+        for (std::size_t i = 0; i < static_verts.size(); ++i) {
+            const RtVertex &p = static_verts[i];
+            trace_verts[i] = {m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+                              m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+                              m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]};
+        }
+    } else {
+        trace_verts = static_verts;
+    }
+    if (trace_verts.size() < 3u) {
         if (++empty_static_frames_ >= 6u) {
             reset_zone_cache();
         }
@@ -268,31 +347,29 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
         empty_static_frames_ = 0u;
         constexpr std::size_t kMaxZoneStaticVerts = 300000u;
         bool added_any = false;
+        // Grey for any triangle the caller gave no colour (the two lists always match when it does).
+        const auto append_albedo = [&](std::uint32_t v_offset, std::uint32_t tri_verts) {
+            const std::size_t first = v_offset / 3u;
+            for (std::size_t t = first; t < first + tri_verts / 3u; ++t)
+                zone_static_albedo_.push_back(t < static_albedo.size() ? static_albedo[t] : 0xFF808080u);
+        };
+        const auto add_chunk = [&](std::uint32_t v_offset, std::uint32_t tri_verts) {
+            const RtVertex *src = trace_verts.data() + v_offset;
+            const std::uint64_t shape = hash_rt_shape(src, tri_verts);
+            if (in_zone(shape, src[0]) || !seen_enough(shape, src[0])) return;
+            if (zone_static_verts_.size() + tri_verts > kMaxZoneStaticVerts) return;
+            zone_chunks_[shape].push_back(src[0]);
+            zone_static_verts_.insert(zone_static_verts_.end(), src, src + tri_verts);
+            append_albedo(v_offset, tri_verts);
+            added_any = true;
+        };
         if (!static_batches.empty()) {
             for (const RtStaticBatch &b : static_batches) {
-                if (b.v_count < 3u || b.v_offset + b.v_count > static_verts.size()) continue;
-                const std::uint32_t tri_verts = (b.v_count / 3u) * 3u;
-                const std::uint64_t ch = hash_rt_batch(static_verts.data() + b.v_offset, tri_verts);
-                if (zone_chunks_.find(ch) == zone_chunks_.end()) {
-                    if (zone_static_verts_.size() + tri_verts <= kMaxZoneStaticVerts) {
-                        zone_chunks_.insert(ch);
-                        zone_static_verts_.insert(zone_static_verts_.end(),
-                                                  static_verts.begin() + b.v_offset,
-                                                  static_verts.begin() + b.v_offset + tri_verts);
-                        added_any = true;
-                    }
-                }
+                if (b.v_count < 3u || b.v_offset + b.v_count > trace_verts.size()) continue;
+                add_chunk(b.v_offset, (b.v_count / 3u) * 3u);
             }
         } else {
-            const std::uint32_t tri_verts = static_cast<std::uint32_t>((static_verts.size() / 3u) * 3u);
-            const std::uint64_t ch = hash_rt_batch(static_verts.data(), tri_verts);
-            if (zone_chunks_.find(ch) == zone_chunks_.end() &&
-                zone_static_verts_.size() + tri_verts <= kMaxZoneStaticVerts) {
-                zone_chunks_.insert(ch);
-                zone_static_verts_.insert(zone_static_verts_.end(), static_verts.begin(),
-                                          static_verts.begin() + tri_verts);
-                added_any = true;
-            }
+            add_chunk(0u, static_cast<std::uint32_t>((trace_verts.size() / 3u) * 3u));
         }
         if (added_any) ++zone_static_gen_;
     }
@@ -320,7 +397,8 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
             if (free_slot >= 0) {
                 if (build_blas(cmd, ctx, static_blas_[free_slot], scratch_buf_[fs], zone_static_verts_,
                                VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-                               4u * 1024u * 1024u, 8u * 1024u * 1024u)) {
+                               4u * 1024u * 1024u, 8u * 1024u * 1024u) &&
+                    upload_albedo(ctx, static_blas_[free_slot])) {
                     static_blas_[free_slot].cached_gen = zone_static_gen_;
                     static_blas_[free_slot].last_used_seq = use_seq_;
                     active_static_slot_ = free_slot;
@@ -352,18 +430,19 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
     // 3. Per-frame-in-flight 2-Instance TLAS (Static zone + Dynamic characters).
     VkAccelerationStructureInstanceKHR insts[2]{};
     std::uint32_t icount = 0u;
-    auto push_inst = [&](VkDeviceAddress blas_addr, std::uint32_t custom_idx) {
+    auto push_inst = [&](VkDeviceAddress blas_addr, std::uint32_t custom_idx, std::uint8_t mask) {
         VkAccelerationStructureInstanceKHR &in = insts[icount++];
         in.transform.matrix[0][0] = 1.0f;
         in.transform.matrix[1][1] = 1.0f;
         in.transform.matrix[2][2] = 1.0f;
         in.instanceCustomIndex = custom_idx;
-        in.mask = 0xFFu;
+        in.mask = mask;
         in.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         in.accelerationStructureReference = blas_addr;
     };
-    if (have_static) push_inst(static_addr, 0u);
-    if (have_dyn) push_inst(dyn_blas_[fs].device_addr, 1u);
+    if (have_static) push_inst(static_addr, 0u, kRtMaskStatic);
+    tlas_albedo_[fs] = have_static ? static_blas_[active_static_slot_].albedo_buf.address : 0u;
+    if (have_dyn) push_inst(dyn_blas_[fs].device_addr, 1u, kRtMaskDynamic);
 
     if (!ensure_buf(ctx, inst_buf_[fs], "rt instances", sizeof(insts),
                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true)) {
@@ -504,7 +583,13 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     rp.out_slots[3] = static_cast<std::uint32_t>(((in.render_seq != 0u) ? in.render_seq : in.frame_index) & 0xFFFFu);
     rp.lights_bda = lights_bda;
     rp.light_count = light_count;
-    rp.flags = (is_cave ? 1u : 0u) | (want_godrays ? 2u : 0u);
+    static const bool s_debug_albedo = [] {
+        const char *v = std::getenv("MHF_VK_DEBUG_RTALBEDO");
+        return v != nullptr && v[0] == '1';
+    }();
+    rp.flags = (is_cave ? 1u : 0u) | (want_godrays ? 2u : 0u) | (s_debug_albedo ? 4u : 0u) |
+               (tlas_albedo_[fs] != 0u ? 8u : 0u);
+    rp.albedo_bda = tlas_albedo_[fs];
     std::memcpy(params_cpu, &rp, sizeof(rp));
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);

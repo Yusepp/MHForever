@@ -1006,8 +1006,19 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const std::vector<vk::RtVertex> &dyn_ref =
             !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
         const bool check_static = isolated_rt ? native_shadows_.rt_scene != blend_older_.scene : phase <= 0.0f;
+        // The static vertices are in the game's world of their frame; the trace works in interp_view's world, which
+        // the game's eye reaches through the native camera's delta, as the dynamic vertices above do.
+        interpolation::Matrix static_to_trace{interpolation::identity()};
+        {
+            interpolation::Matrix inv_view{interpolation::identity()};
+            if (interpolation::affine_inverse(interp_view, inv_view)) {
+                static_to_trace = interpolation::multiply(
+                    inv_view, interpolation::multiply(cam_rt, blend_older_.rt_static_view));
+            }
+        }
         rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
-                              blend_older_.rt_static_batches, dyn_ref, interp_view.data(), check_static);
+                              blend_older_.rt_static_batches, blend_older_.rt_static_albedo, dyn_ref,
+                              interp_view.data(), static_to_trace.data(), check_static);
         if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
         sun_shadows.invalidate();
         if (isolated_sun) native_shadows_.sun_scene = 0u;

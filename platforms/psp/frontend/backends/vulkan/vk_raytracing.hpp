@@ -13,10 +13,15 @@
 #include "vk_resources.hpp"
 
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace mhf::psp::vk {
+
+// TLAS instance masks. Shadow, AO and god-ray rays trace only the dynamic instance (kRtMaskDynamic); GI rays both.
+inline constexpr std::uint8_t kRtMaskDynamic = 0x01u;
+inline constexpr std::uint8_t kRtMaskStatic = 0x02u;
 
 struct RtVertex {
     float x, y, z;
@@ -36,9 +41,10 @@ struct alignas(16) RtShadowParams {
     std::uint32_t out_slots[4]{}; // x = out_w, y = out_h, z = depth_slot, w = frame_idx
     VkDeviceAddress lights_bda = 0;
     std::uint32_t light_count = 0u;
-    std::uint32_t flags = 0u; // bit0 = is_cave, bit1 = want_rt_godrays
+    std::uint32_t flags = 0u; // bit0 = is_cave, bit1 = godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view, bit3 = albedo set
+    VkDeviceAddress albedo_bda = 0; // static BLAS triangle albedo (RGBA8 sRGB), indexed by primitive
 };
-static_assert(sizeof(RtShadowParams) == 144);
+static_assert(sizeof(RtShadowParams) == 160);
 
 class RayTracedShadows {
 public:
@@ -62,6 +68,9 @@ public:
     void reset_zone_cache() noexcept {
         zone_chunks_.clear();
         zone_static_verts_.clear();
+        zone_static_albedo_.clear();
+        zone_candidates_.clear();
+        candidate_count_ = 0;
         ++zone_static_gen_;
         empty_static_frames_ = 0u;
         has_last_cam_ = false;
@@ -69,11 +78,16 @@ public:
 
     // Updates Partitioned Static + Dynamic BLAS and 2-instance TLAS for `frame_slot` (0..2, guaranteed GPU-idle).
     // Static zone chunks are accumulated persistently per zone so PSP CPU frustum culling never pops off-screen shadows!
+    // `static_to_trace` (column-major, or nullptr when they already are) takes `static_verts` into the world the
+    // trace and `view_mat` use. `static_albedo` holds one RGBA8 colour per `static_verts` triangle; the zone cache
+    // keeps it in BLAS order.
     bool update_bvh(VkCommandBuffer cmd, const Context &ctx, int frame_slot,
                     const std::vector<RtVertex> &static_verts,
                     const std::vector<RtStaticBatch> &static_batches,
+                    const std::vector<std::uint32_t> &static_albedo,
                     const std::vector<RtVertex> &dyn_verts,
                     const float view_mat[16],
+                    const float static_to_trace[16],
                     bool check_static = true);
 
     // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis).
@@ -89,6 +103,7 @@ private:
         VkAccelerationStructureKHR as = VK_NULL_HANDLE;
         Buffer as_buf; // stores `as`
         Buffer vtx_buf;
+        Buffer albedo_buf; // static slots only: one RGBA8 per triangle
         VkDeviceAddress device_addr = 0;
         std::uint64_t cached_gen = 0;
         std::uint64_t last_used_seq = 0;
@@ -104,6 +119,13 @@ private:
                     const std::vector<RtVertex> &verts, VkBuildAccelerationStructureFlagsKHR flags,
                     VkDeviceSize min_vtx_alloc, VkDeviceSize min_as_alloc);
     bool ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh);
+    // Counts a game frame on which the chunk of shape `shape` was drawn at `anchor` (trace space); true once it is
+    // static enough to join the zone.
+    bool seen_enough(std::uint64_t shape, const RtVertex &anchor);
+    // True when the zone already holds a chunk of shape `shape` at `anchor` (trace space).
+    [[nodiscard]] bool in_zone(std::uint64_t shape, const RtVertex &anchor) const;
+    // Copies the zone albedo of the triangles `slot` was just built from into its host-visible albedo buffer.
+    bool upload_albedo(const Context &ctx, BlasSlot &slot);
 
     VkDescriptorSetLayout rt_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool rt_pool_ = VK_NULL_HANDLE;
@@ -112,8 +134,22 @@ private:
     VkPipeline pipe_ = VK_NULL_HANDLE;
 
     // Persistent per-zone static chunk cache (prevents PSP frustum culling from popping off-screen building/tree shadows).
-    std::unordered_set<std::uint64_t> zone_chunks_;
+    // Chunks are keyed by their shape (the vertices relative to the first) and placed by their first vertex, the
+    // anchor, so the float noise the trace-space transform leaves (a few tenths of a unit) never splits a chunk.
+    std::unordered_map<std::uint64_t, std::vector<RtVertex>> zone_chunks_; // shape -> anchors of the zone's chunks
+    std::vector<RtVertex> trace_scratch_; // this frame's static vertices in the trace's world
     std::vector<RtVertex> zone_static_verts_;
+    std::vector<std::uint32_t> zone_static_albedo_; // one per zone_static_verts_ triangle
+    // Chunks not yet in the zone: one joins after it is drawn unchanged on kFramesToConfirm game frames, so a moving
+    // prop the game draws without skinning (birds, drifting leaves) never fills the cache with its every position.
+    struct Sighting {
+        RtVertex anchor{};
+        std::uint64_t last_frame = 0;
+        std::uint32_t frames = 0;
+    };
+    std::unordered_map<std::uint64_t, std::vector<Sighting>> zone_candidates_; // shape -> sightings
+    std::size_t candidate_count_ = 0;
+    std::uint64_t static_frame_ = 0; // counts the update_bvh calls that check the static chunks
     std::uint64_t zone_static_gen_ = 1u;
     std::uint32_t empty_static_frames_ = 0u;
     float last_cam_world_[3]{};
@@ -131,6 +167,7 @@ private:
     VkDeviceSize scratch_alignment_ = 1;
     Buffer scratch_buf_[kRingSlots]{}; // shared by the BLAS and TLAS builds of one slot, with barriers between
     bool tlas_valid_[kRingSlots]{};
+    VkDeviceAddress tlas_albedo_[kRingSlots]{}; // albedo of the static BLAS each TLAS holds (0 = none)
     bool rt_desc_dirty_[kRingSlots]{true, true};
     int last_slot_ = 0;
 

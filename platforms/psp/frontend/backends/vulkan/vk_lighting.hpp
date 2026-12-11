@@ -29,6 +29,9 @@
 
 namespace mhf::psp::vk {
 
+// The average colour (0..1) of a texture as the game uploaded it; false if it cannot be read.
+bool texture_mean_rgb(const textures::TextureFacts &f, const textures::MemoryReader &reader, float out[3]);
+
 enum class BiomeKind : std::uint8_t {
     DefaultOutdoor = 0,
     PokkeVillage,

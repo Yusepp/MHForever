@@ -615,6 +615,8 @@ bool is_poison_purple(const float rgb[3]) noexcept {
     return rgb[2] > rgb[1] + 0.03f && rgb[0] > rgb[1] + 0.01f;
 }
 
+} // namespace
+
 // The average colour (0..1) of a texture as the game uploaded it: palette textures weigh each palette entry by how
 // many texels use it (so the swizzled layout does not matter), direct-colour ones average their texels.
 bool texture_mean_rgb(const textures::TextureFacts &f, const textures::MemoryReader &reader, float out[3]) {
@@ -686,8 +688,6 @@ bool texture_mean_rgb(const textures::TextureFacts &f, const textures::MemoryRea
     for (int c = 0; c < 3; ++c) out[c] = static_cast<float>(sum[c] / weight);
     return true;
 }
-
-} // namespace
 
 MaterialClass LightingPipeline::note_texture(std::uint64_t content_hash, const textures::TextureFacts &facts,
                                              const textures::MemoryReader &reader, bool is_blended,
@@ -1814,6 +1814,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const char *v = std::getenv("MHF_VK_DEBUG_MAT");
         return v != nullptr && v[0] == '1';
     }();
+    static const bool s_debug_rt_albedo = [] {
+        const char *v = std::getenv("MHF_VK_DEBUG_RTALBEDO");
+        return v != nullptr && v[0] == '1';
+    }();
     static const bool s_debug_temporal = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");
         return v != nullptr && v[0] == '1';
@@ -1821,7 +1825,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |
                         (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
                         (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u) |
-                        (s_debug_temporal ? 512u : 0u) |
+                        (s_debug_temporal ? 512u : 0u) | (s_debug_rt_albedo ? 4096u : 0u) |
                         ((mask & LiveSettings::kVkEffectSoftShadows) != 0u ? 1024u : 0u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);

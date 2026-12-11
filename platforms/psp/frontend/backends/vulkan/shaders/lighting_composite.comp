@@ -965,6 +965,11 @@ void main() {
         col = mix(col, dbg, dm != 0u ? 0.65 : 0.15);
     }
 
+    // MHF_VK_DEBUG_RTALBEDO=1: the RT pass wrote its albedo view in place of its visibility terms; show it.
+    if ((p.ext_slots.w & 4096u) != 0u && p.shadow_info.z != 0u) {
+        col = texture(sampler2D(u_textures[p.shadow_info.z], u_samplers[p.aux_slots.y]), uv).rgb;
+    }
+
     // MHF_VK_DEBUG_TEMPORAL=1: the AO history length, red = just reset, green = full.
     if ((p.ext_slots.w & 512u) != 0u && p.mist_motion.z > 0.5) {
         float len = texture(sampler2D(u_textures[uint(p.mist_motion.z)], u_samplers[p.aux_slots.y]), uv).b;

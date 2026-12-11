@@ -28,6 +28,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Li
     ViewPointLight items[];
 };
 
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer AlbedoBuf {
+    uint rgba8[]; // one sRGB colour per static BLAS triangle (primitive index)
+};
+
 struct RtShadowParams {
     mat4 inv_view;        // PSP view (+Y up) -> world space (cm)
     vec4 proj_info;       // x = 1/p00, y = 1/p11, z = p10, w = p14
@@ -36,7 +40,9 @@ struct RtShadowParams {
     uvec4 out_slots;      // x = out_w, y = out_h, z = depth_slot, w = frame_idx
     LightListBuf lights;
     uint light_count;
-    uint flags;           // bit0 = is_cave, bit1 = want_rt_godrays
+    uint flags;           // bit0 = is_cave, bit1 = want_rt_godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view,
+                          // bit3 = albedo is set
+    AlbedoBuf albedo;     // static BLAS triangle albedo
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RtShadowParamsBuf {
@@ -70,7 +76,7 @@ bool trace_shadow_ray(vec3 origin, vec3 dir, float tmax) {
     rayQueryInitializeEXT(
         rq, u_tlas,
         gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-        0xFF, origin, 0.0, dir, tmax);
+        0x01, origin, 0.0, dir, tmax); // dynamic instance only (kRtMaskDynamic)
     while (rayQueryProceedEXT(rq)) {}
     return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
@@ -81,7 +87,7 @@ float trace_ao_ray(vec3 origin, vec3 dir, float tmax) {
     rayQueryInitializeEXT(
         rq, u_tlas,
         gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-        0xFF, origin, 3.5, dir, tmax);
+        0x01, origin, 3.5, dir, tmax); // dynamic instance only (kRtMaskDynamic)
     while (rayQueryProceedEXT(rq)) {}
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         return 1.0;
@@ -105,6 +111,28 @@ void main() {
     vec2 uv = (vec2(ip) + 0.5) / p.vz_and_size.zw;
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 L = normalize(p.sun_dir_world.xyz);
+
+    // MHF_VK_DEBUG_RTALBEDO=1: what a camera ray hits in the BVH, coloured by the albedo a GI ray would see there.
+    // Static zone triangles show their stored colour, characters (dynamic BLAS) magenta, a miss dark blue.
+    if ((p.flags & 4u) != 0u) {
+        vec3 dir_psp = normalize(vec3(ndc.x * p.proj_info.x, -ndc.y * p.proj_info.y, -1.0));
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, p.inv_view[3].xyz, 1.0,
+                              normalize(mat3(p.inv_view) * dir_psp), 60000.0);
+        while (rayQueryProceedEXT(rq)) {}
+        vec3 dbg = vec3(0.02, 0.03, 0.12);
+        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            if (rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) != 0) {
+                dbg = vec3(0.9, 0.1, 0.8);
+            } else if ((p.flags & 8u) != 0u) {
+                dbg = unpackUnorm4x8(p.albedo.rgba8[rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)]).rgb;
+            } else {
+                dbg = vec3(1.0, 0.5, 0.0);
+            }
+        }
+        imageStore(u_rt_shadow_out, gid, vec4(dbg, 1.0));
+        return;
+    }
 
     // Compute 2-slice RT volumetric sun-shaft visibility (fast for locked 120 FPS, skips foreground!).
     float vol_vis = 1.0;
