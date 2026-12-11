@@ -7,6 +7,9 @@
 // floats (RGBA16F): 8-bit texels would move an identity grade by up to 1/255.
 
 #include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace mhf::psp::vk {
@@ -57,8 +60,22 @@ struct GradeBlend {
     void step(std::uint8_t biome_row, std::uint8_t overlay_target, float overlay_target_weight) noexcept;
 };
 
+// A 32^3 LUT as RGB floats, red fastest, then green, then blue (the .cube order).
+using GradeLut = std::vector<float>;
+
 // Bakes `table` into the RGBA16F atlas described above, kGradeAtlasWidth x (kGradeLutSize * table.size()), as the
-// raw little-endian bytes of its half floats.
-[[nodiscard]] std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table);
+// raw little-endian bytes of its half floats. A non-empty `overrides[row]` replaces that row's grade.
+[[nodiscard]] std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table,
+                                                         const std::vector<GradeLut> &overrides = {});
+
+// User LUTs: an Adobe .cube 3D LUT (any size 2-65, domain 0..1, applied to the tone-mapped sRGB image) at
+// <data>/grading/<row name>.cube replaces that row's grade, resampled to 32^3. Row names: the BiomeKind in
+// snake_case (jungle, snowy_peak, ...) and the overlays weather_rain, weather_blizzard, weather_sandstorm,
+// weather_fog_surge. <data> is the launcher's data folder (MHF_DATA_DIR, else the platform's).
+[[nodiscard]] std::string_view grade_row_name(std::size_t row) noexcept;
+[[nodiscard]] std::optional<GradeLut> parse_cube_lut(std::string_view text);
+// One entry per grade row: the user's LUT, or empty. Logs each file it loads or rejects.
+[[nodiscard]] std::vector<GradeLut> load_user_grade_luts(const std::filesystem::path &dir);
+[[nodiscard]] std::filesystem::path user_grade_dir();
 
 } // namespace mhf::psp::vk

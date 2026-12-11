@@ -3,8 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
 
 namespace mhf::psp::vk {
 
@@ -134,7 +140,8 @@ std::uint16_t to_half(float f) noexcept {
 
 } // namespace
 
-std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table) {
+std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table,
+                                           const std::vector<GradeLut> &overrides) {
     constexpr std::uint32_t n = kGradeLutSize;
     std::vector<std::uint16_t> texels(static_cast<std::size_t>(kGradeAtlasWidth) * n * table.size() * 4u);
     for (std::size_t row = 0; row < table.size(); ++row) {
@@ -142,7 +149,12 @@ std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table
             for (std::uint32_t gi = 0; gi < n; ++gi) {
                 for (std::uint32_t r = 0; r < n; ++r) {
                     float rgb[3]{float(r) / float(n - 1u), float(gi) / float(n - 1u), float(b) / float(n - 1u)};
-                    apply_grade(table[row], rgb);
+                    if (row < overrides.size() && !overrides[row].empty()) {
+                        const float *src = &overrides[row][((std::size_t(b) * n + gi) * n + r) * 3u];
+                        for (int c = 0; c < 3; ++c) rgb[c] = std::clamp(src[c], 0.0f, 1.0f);
+                    } else {
+                        apply_grade(table[row], rgb);
+                    }
                     const std::size_t x = static_cast<std::size_t>(b) * n + r;
                     const std::size_t y = row * n + gi;
                     std::uint16_t *px = &texels[(y * kGradeAtlasWidth + x) * 4u];
@@ -155,6 +167,115 @@ std::vector<std::uint8_t> bake_grade_atlas(const std::vector<GradeParams> &table
     std::vector<std::uint8_t> out(texels.size() * sizeof(std::uint16_t));
     std::memcpy(out.data(), texels.data(), out.size());
     return out;
+}
+
+std::string_view grade_row_name(std::size_t row) noexcept {
+    static constexpr std::string_view kNames[kGradeRows]{
+        "default_outdoor", "pokke_village", "snowy_peak", "ice_cave", "cozy_indoor", "dark_cave", "desert",
+        "desert_sandstorm", "forest_hills", "great_forest", "jungle", "swamp", "volcano", "tower", "fortress_siege",
+        "arena", "weather_rain", "weather_blizzard", "weather_sandstorm", "weather_fog_surge"};
+    return row < kGradeRows ? kNames[row] : std::string_view{};
+}
+
+std::optional<GradeLut> parse_cube_lut(std::string_view text) {
+    std::istringstream in{std::string(text)};
+    std::string line;
+    int size = 0;
+    std::vector<float> values;
+    while (std::getline(in, line)) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#') continue;
+        std::istringstream ls(line.substr(first));
+        if (std::isdigit(static_cast<unsigned char>(line[first])) || line[first] == '-' || line[first] == '.') {
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            if (!(ls >> r >> g >> b)) return std::nullopt;
+            values.insert(values.end(), {r, g, b});
+            continue;
+        }
+        std::string key;
+        ls >> key;
+        if (key == "LUT_3D_SIZE") {
+            ls >> size;
+        } else if (key == "DOMAIN_MIN" || key == "DOMAIN_MAX") {
+            float a = 0.0f, b = 0.0f, c = 0.0f;
+            ls >> a >> b >> c;
+            const float want = key == "DOMAIN_MIN" ? 0.0f : 1.0f;
+            if (a != want || b != want || c != want) return std::nullopt; // only the 0..1 domain
+        } else if (key == "LUT_1D_SIZE") {
+            return std::nullopt;
+        } // TITLE and unknown keywords are ignored
+    }
+    if (size < 2 || size > 65 || values.size() != std::size_t(size) * size * size * 3u) return std::nullopt;
+
+    // Resample to 32^3 by trilinear interpolation.
+    const auto at = [&](int r, int g, int b, int c) {
+        return values[((std::size_t(b) * size + g) * size + r) * 3u + c];
+    };
+    constexpr std::uint32_t n = kGradeLutSize;
+    GradeLut out(std::size_t(n) * n * n * 3u);
+    for (std::uint32_t b = 0; b < n; ++b) {
+        for (std::uint32_t g = 0; g < n; ++g) {
+            for (std::uint32_t r = 0; r < n; ++r) {
+                const float p[3]{float(r) * float(size - 1) / float(n - 1u), float(g) * float(size - 1) / float(n - 1u),
+                                 float(b) * float(size - 1) / float(n - 1u)};
+                int i0[3], i1[3];
+                float f[3];
+                for (int k = 0; k < 3; ++k) {
+                    i0[k] = std::min(static_cast<int>(p[k]), size - 1);
+                    i1[k] = std::min(i0[k] + 1, size - 1);
+                    f[k] = p[k] - float(i0[k]);
+                }
+                for (int c = 0; c < 3; ++c) {
+                    float v = 0.0f;
+                    for (int corner = 0; corner < 8; ++corner) {
+                        const int cr = corner & 1, cg = (corner >> 1) & 1, cb = (corner >> 2) & 1;
+                        const float w = (cr ? f[0] : 1.0f - f[0]) * (cg ? f[1] : 1.0f - f[1]) *
+                                        (cb ? f[2] : 1.0f - f[2]);
+                        if (w != 0.0f) v += w * at(cr ? i1[0] : i0[0], cg ? i1[1] : i0[1], cb ? i1[2] : i0[2], c);
+                    }
+                    out[((std::size_t(b) * n + g) * n + r) * 3u + c] = v;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<GradeLut> load_user_grade_luts(const std::filesystem::path &dir) {
+    std::vector<GradeLut> out(kGradeRows);
+    std::error_code ec;
+    if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return out;
+    for (std::size_t row = 0; row < kGradeRows; ++row) {
+        const auto path = dir / (std::string(grade_row_name(row)) + ".cube");
+        if (!std::filesystem::is_regular_file(path, ec)) continue;
+        std::ifstream file(path, std::ios::binary);
+        std::ostringstream text;
+        text << file.rdbuf();
+        if (auto lut = parse_cube_lut(text.str())) {
+            out[row] = std::move(*lut);
+            std::fprintf(stderr, "[vk][grading] using %s\n", path.string().c_str());
+        } else {
+            std::fprintf(stderr, "[vk][grading] ignored %s: not a 0..1 3D .cube LUT of size 2-65\n",
+                         path.string().c_str());
+        }
+    }
+    return out;
+}
+
+std::filesystem::path user_grade_dir() {
+    const auto env = [](const char *name) -> std::filesystem::path {
+        const char *v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' ? std::filesystem::path(v) : std::filesystem::path{};
+    };
+    // As the launcher's user_data_dir() (launcher/native/install/data_dir.cpp).
+    std::filesystem::path data = env("MHF_DATA_DIR");
+#if defined(_WIN32)
+    if (data.empty() && !env("APPDATA").empty()) data = env("APPDATA") / "MHForever";
+#else
+    if (data.empty() && !env("XDG_DATA_HOME").empty()) data = env("XDG_DATA_HOME") / "MHForever";
+    if (data.empty() && !env("HOME").empty()) data = env("HOME") / ".local" / "share" / "MHForever";
+#endif
+    return data.empty() ? data : data / "grading";
 }
 
 } // namespace mhf::psp::vk

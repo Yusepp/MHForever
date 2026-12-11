@@ -1601,7 +1601,7 @@ bool LightingPipeline::ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx,
     const auto &table = grade_table();
     return upload_static_texture(cmd, ctx, desc, grade_lut_tex_, "colour grade LUTs", VK_FORMAT_R16G16B16A16_SFLOAT,
                                  kGradeAtlasWidth, kGradeLutSize * static_cast<std::uint32_t>(table.size()),
-                                 bake_grade_atlas(table));
+                                 bake_grade_atlas(table, load_user_grade_luts(user_grade_dir())));
 }
 
 void LightingPipeline::fill_grade(LightingComputeParams &p, std::uint32_t mask, std::uint64_t frame_index,

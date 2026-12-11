@@ -55,6 +55,28 @@ int main() {
 
     MHF_CHECK(grade_table().size() == kGradeRows);
 
+    // A .cube LUT: size 2 identity with a red boost, resampled to 32^3 and baked into its row.
+    const char *cube = "TITLE \"test\"\n# comment\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n"
+                       "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    const auto lut = parse_cube_lut(cube);
+    MHF_CHECK(lut.has_value() && lut->size() == std::size_t(32) * 32 * 32 * 3);
+    if (lut) {
+        // Texel (r=10, g=20, b=30) holds its own coordinates.
+        const float *t = &(*lut)[((30u * 32u + 20u) * 32u + 10u) * 3u];
+        MHF_CHECK(std::abs(t[0] - 10.0f / 31.0f) < 1e-5f && std::abs(t[1] - 20.0f / 31.0f) < 1e-5f &&
+                  std::abs(t[2] - 30.0f / 31.0f) < 1e-5f);
+        std::vector<GradeLut> overrides(2);
+        overrides[1] = *lut;
+        overrides[1][((30u * 32u + 20u) * 32u + 10u) * 3u] = 0.5f; // mark one texel
+        const auto baked = bake_grade_atlas(std::vector<GradeParams>(2), overrides);
+        std::uint16_t h = 0;
+        std::memcpy(&h, &baked[((std::size_t(32 + 20) * kGradeAtlasWidth) + 30u * 32u + 10u) * 8u], 2);
+        MHF_CHECK(std::abs(from_half(h) - 0.5f) < 1e-3f);
+    }
+    MHF_CHECK(!parse_cube_lut("LUT_3D_SIZE 2\n0 0 0\n").has_value());          // too few entries
+    MHF_CHECK(!parse_cube_lut("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").has_value());  // 1D LUTs are not supported
+    MHF_CHECK(grade_row_name(10) == "jungle" && grade_row_name(kGradeRowFogSurge) == "weather_fog_surge");
+
     // The first frame takes the target as it is.
     GradeBlend blend;
     blend.step(3u, kGradeRowRain, 0.8f);
