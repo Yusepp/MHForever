@@ -231,6 +231,10 @@ void main() {
         o_mat_id = (ra4 << 4u);
         return;
     }
+    // Poison water (the Swamp's toxic marsh, MaterialClass::PoisonWater): a thick, opaque liquid, not clear water.
+    // Murky liquids hide what lies under them and move sluggishly; this one mirrors nothing and is opaque. The
+    // composite hangs a purple haze over it (lighting_composite.comp, 4c).
+    float poison = (p.pbr_slots.z & 4u) != 0u ? 1.0 : 0.0;
     float hole_mask = cutout_puddle ? (1.0 - smoothstep(0.08, 0.35, clamp(orig_c.a, 0.0, 1.0))) : 1.0;
     float shore_alpha = cutout_puddle ? 1.0 : clamp(orig_c.a, 0.0, 1.0);
     orig_c.rgb += v_spec;
@@ -261,7 +265,7 @@ void main() {
     }
     float t = wf.sky_zenith.w;
     float max_fresnel = wf.sky_horizon.w;
-    float wave_chop = wf.deep_col.w * (shallow ? 0.20 : 0.35);
+    float wave_chop = wf.deep_col.w * (shallow ? 0.20 : 0.35) * mix(1.0, 0.30, poison); // viscous: slow, low waves
 
     // 1. Area-space world position & smooth glassy analytic wave normal + analytic actor wake ripples.
     vec2 wxz = P.xz;
@@ -300,7 +304,7 @@ void main() {
             ripple_crest += crest;
         }
         slope = clamp(slope, vec2(-0.24), vec2(0.24));
-        ripple_crest = clamp(ripple_crest, 0.0, 1.0) * close_fade;
+        ripple_crest = clamp(ripple_crest, 0.0, 1.0) * close_fade * mix(1.0, 0.45, poison);
     }
 
     // Procedural raindrop impact rings on water & puddles when raining (world-locked, 120 Hz).
@@ -448,6 +452,8 @@ void main() {
     vec3 reflected = (ssr_col * fresnel * ssr_conf + sky_lin * sky_conf) / max(fresnel * ssr_conf + sky_conf, 1e-4);
     float reflection_weight = clamp(fresnel * ssr_conf + sky_conf, 0.0, 0.82);
     float coverage_weight = clamp(fresnel * trace_conf + (1.0 - trace_conf) * sky_strength, 0.0, 0.82);
+    reflection_weight *= 1.0 - poison; // a thick liquid mirrors nothing
+    coverage_weight *= 1.0 - poison;
 
     if (cutout_puddle) {
         // Inside an alpha-cutout puddle hole: blend dynamic SSR reflections (hunter, monsters, pillars) + 3D ripples
@@ -473,11 +479,27 @@ void main() {
 
     // Night / stormy rain mood: mute bright daytime tropical turquoise into stormy slate-grey / muddy coastal tones.
     vec3 base_water_lin = orig_lin;
+    if (poison > 0.0 && kSpecTextured != 0u && ((p.tex_func_bits & 0x40u) != 0u) && (p.tex_func_bits & 7u) == 0u) {
+        // The game paints a pale riverbed under its poison, as for clear water: a thick liquid shows none of it.
+        // Pull each texel toward the pool's local average colour (a wide 5-tap blur of the same texture) and let
+        // the body absorb a little more light.
+        vec2 du = vec2(0.09, 0.0), dv = vec2(0.0, 0.09);
+        uint ts = p.tex_idx, ss = p.sampler_idx;
+        vec3 avg = (texture(sampler2D(u_textures[ts], u_samplers[ss]), v_uv).rgb +
+                    texture(sampler2D(u_textures[ts], u_samplers[ss]), v_uv + du).rgb +
+                    texture(sampler2D(u_textures[ts], u_samplers[ss]), v_uv - du).rgb +
+                    texture(sampler2D(u_textures[ts], u_samplers[ss]), v_uv + dv).rgb +
+                    texture(sampler2D(u_textures[ts], u_samplers[ss]), v_uv - dv).rgb) * 0.2;
+        vec3 body = avg * v_color.rgb * (((p.tex_func_bits & 16u) != 0u) ? 2.0 : 1.0);
+        vec3 body_lin = srgb_to_linear(clamp(body + v_spec, vec3(0.0), vec3(1.0)));
+        base_water_lin = mix(base_water_lin, body_lin, 0.70) * 0.85;
+    }
     if (wf.storm_night_mood > 0.01) {
         float wluma = dot(base_water_lin, vec3(0.2126, 0.7152, 0.0722));
         vec3 stormy = vec3(wluma) * vec3(0.68, 0.72, 0.71);
-        base_water_lin = mix(base_water_lin, stormy, wf.storm_night_mood * 0.92);
-        base_water_lin *= mix(1.0, 0.76, wf.storm_night_mood);
+        float mood = wf.storm_night_mood * (1.0 - poison); // poison keeps its own colour
+        base_water_lin = mix(base_water_lin, stormy, mood * 0.92);
+        base_water_lin *= mix(1.0, 0.76, mood);
     }
     vec3 water_lin = mix(base_water_lin, reflected, reflection_weight);
     // Crisp, glassy expanding footstep & raindrop ripple ring highlight (SDR-safe, readable even in dark night rain).
@@ -485,7 +507,7 @@ void main() {
         vec3 ring_col = mix(vec3(0.42, 0.46, 0.50), wf.sky_horizon.rgb * 1.10, 0.35);
         water_lin += ring_col * (ripple_crest * 0.42);
     }
-    vec3 out_srgb = (reflection_weight > 0.0 || ripple_crest > 0.008 || wf.storm_night_mood > 0.01)
+    vec3 out_srgb = (reflection_weight > 0.0 || ripple_crest > 0.008 || wf.storm_night_mood > 0.01 || poison > 0.0)
                         ? linear_to_srgb(clamp(water_lin, vec3(0.0), vec3(1.0)))
                         : orig_c.rgb;
     if ((p.tex_func_bits & 0x80u) != 0u) {
@@ -503,11 +525,14 @@ void main() {
     // increase water turbidity smoothly across the water body so the murky stormy ocean covers the bright seabed!
     float water_presence = smoothstep(0.06, 0.30, shore_alpha);
     float out_alpha = mix(shore_alpha, 1.0, clamp(coverage_weight * 0.85 + ripple_crest * 0.65, 0.0, 1.0) * water_presence);
-    if (wf.storm_night_mood > 0.01) {
+    // Opaque: nothing shows through, but the game's soft shoreline fade is kept.
+    out_alpha = mix(out_alpha, smoothstep(0.02, 0.20, shore_alpha), poison);
+    if (wf.storm_night_mood > 0.01 && poison == 0.0) {
         out_alpha = mix(out_alpha, 0.94, wf.storm_night_mood * 0.85 * water_presence);
     }
     o_color = vec4(clamp(out_srgb, vec3(0.0), vec3(1.0)), out_alpha);
 
     uint a4 = uint(clamp(out_alpha, 0.0, 1.0) * 15.0 + 0.5);
-    o_mat_id = (mat_id & 0xFu) | (a4 << 4u);
+    // Poison marks itself as MaterialClass::PoisonWater (15) for the composite's haze over the pool.
+    o_mat_id = (poison > 0.0 ? 15u : (mat_id & 0xFu)) | (a4 << 4u);
 }

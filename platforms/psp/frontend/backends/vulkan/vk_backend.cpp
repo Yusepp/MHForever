@@ -843,6 +843,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 setup_.linear_override = fit->second.linear_override;
                 setup_.is_killcam = fit->second.is_killcam;
                 setup_.material_id = fit->second.material_id;
+                setup_.poison_water = fit->second.poison_water;
                 setup_.tex_data_hash = fit->second.tex_data_hash;
                 setup_.tex_clut_hash = fit->second.tex_clut_hash;
                 std::copy_n(fit->second.uv_xform, 4, setup_.uv_xform);
@@ -870,6 +871,11 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                         h, build_facts(),
                         [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
                         blended, &setup_.tex_data_hash, &setup_.tex_clut_hash));
+                    // Poison water is shallow water to everything but the water shader.
+                    if (setup_.material_id == static_cast<std::uint8_t>(MaterialClass::PoisonWater)) {
+                        setup_.material_id = static_cast<std::uint8_t>(MaterialClass::ShallowWater);
+                        setup_.poison_water = true;
+                    }
                 }
 
                 // Phase 3: check texture pack (cached by content hash so XXHash never runs on repeated draws).
@@ -975,6 +981,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 bind.linear_override = setup_.linear_override;
                 bind.is_killcam = setup_.is_killcam;
                 bind.material_id = setup_.material_id;
+                bind.poison_water = setup_.poison_water;
                 bind.tex_data_hash = setup_.tex_data_hash;
                 bind.tex_clut_hash = setup_.tex_clut_hash;
                 std::copy_n(setup_.uv_xform, 4, bind.uv_xform);
@@ -1111,7 +1118,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
         dp.pbr_slots[1] = static_cast<std::uint32_t>(water_params_addr >> 32u);
         const auto mcls = static_cast<MaterialClass>(setup.material_id);
         dp.pbr_slots[2] = ((mcls == MaterialClass::ShallowWater || mcls == MaterialClass::CutoutPuddle) ? 1u : 0u) |
-                          ((mcls == MaterialClass::CutoutPuddle) ? 2u : 0u);
+                          ((mcls == MaterialClass::CutoutPuddle) ? 2u : 0u) | (setup.poison_water ? 4u : 0u);
     } else if (textured && !clear && !setup.through && want_vk_effect(LiveSettings::kVkEffectPbrMaterials) &&
         (setup.pbr_slots.normal_slot != 0u || setup.pbr_slots.rough_metal_slot != 0u ||
          setup.pbr_slots.emissive_slot != 0u)) {
