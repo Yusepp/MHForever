@@ -262,6 +262,7 @@ bool Context::init(SDL_Window *win) {
             caps.api_version = props.apiVersion;
             caps.max_anisotropy = f2.features.samplerAnisotropy ? std::clamp(props.limits.maxSamplerAnisotropy, 1.0f, 16.0f) : 1.0f;
             caps.bc_compression = f2.features.textureCompressionBC == VK_TRUE;
+            caps.integrated_gpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
             caps.device_name = props.deviceName;
             caps.vendor_id = props.vendorID;
             caps.device_id = props.deviceID;

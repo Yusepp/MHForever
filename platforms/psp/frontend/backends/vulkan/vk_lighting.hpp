@@ -276,6 +276,10 @@ public:
     void set_temporal_reprojection(const std::optional<TemporalReprojection> &r) noexcept { temporal_reproj_ = r; }
     // Bindless slot of the far sun-shadow cascade (SunShadowMap::far_slot), 0 = cascade 0 only.
     void set_far_shadow_slot(std::uint32_t slot) noexcept { far_shadow_slot_ = slot; }
+    [[nodiscard]] std::uint32_t grade_lut_slot() const noexcept {
+        return shared_grade_lut_slot_ != 0u ? shared_grade_lut_slot_ : grade_lut_tex_.bindless_slot;
+    }
+    void set_shared_grade_lut(std::uint32_t slot) noexcept { shared_grade_lut_slot_ = slot; }
     void set_scene_environment(int zone, const LightingFrameInput &in) noexcept;
 
     // Runs enabled lighting/atmosphere compute passes on `scene_color` using `kParamSlotsPerDispatch`
@@ -344,6 +348,7 @@ public:
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
+    bool ensure_mist_target(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh);
     bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
@@ -446,6 +451,7 @@ private:
     Image exposure_tex_;   // 1x1 R16F persistent adaptive eye exposure
     Image noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
     Image grade_lut_tex_;  // 1024 x (32 * biomes) RGBA16F colour grade LUT atlas (vk_grading.hpp, 4 MB)
+    std::uint32_t shared_grade_lut_slot_ = 0; // borrow from guest lighting_ to avoid duplicate 5 MB LUT atlas
     // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
     Image fire_noise_tex_;
     Image fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)

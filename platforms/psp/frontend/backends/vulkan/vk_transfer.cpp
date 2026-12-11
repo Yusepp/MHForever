@@ -324,13 +324,19 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
         }
         if (device_budget > (256ull << 20)) budget = device_budget * 7u / 10u;
     }
+    if (!force_test) {
+        // Unified-memory iGPUs report multi-GB heap budgets; cap pack residency so stale zones evict cleanly.
+        const std::size_t soft_cap = ctx.caps.integrated_gpu ? (512ull << 20) : (1024ull << 20);
+        if (budget > soft_cap) budget = soft_cap;
+    }
     if (total_vram_bytes_ <= budget) return false;
     // Sort entries once by last_used (O(N log N)) instead of repeated O(N) full-map scans.
     std::vector<std::pair<std::uint64_t, std::string>> order;
     order.reserve(uploaded_.size());
     std::size_t protected_count = 0;
+    const std::uint64_t grace_frames = force_test ? 2u : 180u; // ~6 s at 30 Hz: keep active-area textures resident
     for (const auto &[id, img] : uploaded_) {
-        const bool recent = img.last_used + 2u >= current_frame;
+        const bool recent = img.last_used + grace_frames >= current_frame;
         if (recent && !force_test) continue;
         if (leased_slots[img.image.bindless_slot] ||
             std::ranges::any_of(img.pbr, [&](const auto &companion) {

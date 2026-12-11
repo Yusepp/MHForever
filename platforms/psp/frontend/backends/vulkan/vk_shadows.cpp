@@ -46,24 +46,9 @@ void invert_rigid_col(const float v[16], float out[16]) noexcept {
 } // namespace
 
 bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, BindlessDescriptors &desc) {
-    // 1. 2048x2048 D16_UNORM depth-only shadow map (8 MB VRAM, ultra-fast ROP/cache on iGPU).
-    if (!depth_.create(ctx, &desc, "sun shadow map", kMapSize, kMapSize, VK_FORMAT_D16_UNORM,
-                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                       VK_IMAGE_ASPECT_DEPTH_BIT)) {
-        return false;
-    }
-    if (!far_.create(ctx, &desc, "sun shadow map far", kMapSize, kMapSize, VK_FORMAT_D16_UNORM,
-                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                     VK_IMAGE_ASPECT_DEPTH_BIT)) {
-        shutdown(ctx, desc);
-        return false;
-    }
-    if (depth_.bindless_slot == 0u || far_.bindless_slot == 0u) {
-        shutdown(ctx, desc);
-        return false;
-    }
-
-    // 2. Depth-only graphics pipeline (push constant = 8-byte BDA to ShadowDrawParams, then the cascade index).
+    // 2048x2048 D16_UNORM shadow maps (depth_ and far_) are lazy-allocated on first render() so RT-shadow users
+    // pay 0 MB VRAM for unused shadow maps.
+    // Depth-only graphics pipeline (push constant = 8-byte BDA to ShadowDrawParams, then the cascade index).
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16u};
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -230,7 +215,7 @@ void SunShadowMap::render_cascade(VkCommandBuffer cmd, VkDescriptorSet bindless_
     img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
-bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
+bool SunShadowMap::render(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                           const float view_mat[16], const float sun_dir_world[3],
                           const std::vector<ShadowVertex> &verts, const std::vector<ShadowBatch> &batches,
                           VkBuffer vb_handle, VkDeviceSize vb_offset,
@@ -239,6 +224,20 @@ bool SunShadowMap::render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
         valid_ = false;
         return false;
     }
+    if (depth_.empty() &&
+        !depth_.create(ctx, &desc, "sun shadow map", kMapSize, kMapSize, VK_FORMAT_D16_UNORM,
+                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                       VK_IMAGE_ASPECT_DEPTH_BIT)) {
+        valid_ = false;
+        return false;
+    }
+    if (far && far_.empty() &&
+        !far_.create(ctx, &desc, "sun shadow map far", kMapSize, kMapSize, VK_FORMAT_D16_UNORM,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_DEPTH_BIT)) {
+        far = false;
+    }
+    const VkDescriptorSet bindless_set = desc.set();
 
     // 1. Normalize sun direction (world vector pointing TOWARD the sun, clamped above horizon >= 22 deg).
     float lx = sun_dir_world[0], ly = sun_dir_world[1], lz = sun_dir_world[2];

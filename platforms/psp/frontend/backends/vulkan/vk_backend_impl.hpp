@@ -49,9 +49,14 @@ inline long long render_trace_us(std::chrono::steady_clock::time_point when) {
 }
 
 constexpr int kFramesInFlight = 2;
-constexpr std::size_t kVertexRingBytes = 16u * 1024u * 1024u;
-constexpr std::size_t kParamsRingBytes = 4u * 1024u * 1024u;
-constexpr std::size_t kStagingRingBytes = 16u * 1024u * 1024u;
+// Guest vs. native ring sizes (measured peaks across Jungle/Swamp: vertices 3.6 MB, params 0.11 MB, staging 8.6 MB;
+// native frames draw 3D from device-local interpolated vertices and do not stage PSP textures).
+constexpr std::size_t kGuestVertexRingBytes = 8u * 1024u * 1024u;
+constexpr std::size_t kGuestParamsRingBytes = 1u * 1024u * 1024u;
+constexpr std::size_t kGuestStagingRingBytes = 12u * 1024u * 1024u;
+constexpr std::size_t kNativeVertexRingBytes = 4u * 1024u * 1024u;
+constexpr std::size_t kNativeParamsRingBytes = 1u * 1024u * 1024u;
+constexpr std::size_t kNativeStagingRingBytes = 2u * 1024u * 1024u;
 constexpr std::size_t kMaxCachedTextures = 8192u;
 constexpr std::size_t kMaxPackCacheEntries = 32768u;
 constexpr float kMaxDeformShared = 180.0f;
@@ -152,7 +157,8 @@ struct FrameSlice {
     FrameSlice(const FrameSlice &) = delete;
     FrameSlice &operator=(const FrameSlice &) = delete;
 
-    bool init(const vk::Context &ctx) {
+    bool init(const vk::Context &ctx, std::size_t vertex_bytes = kGuestVertexRingBytes,
+              std::size_t params_bytes = kGuestParamsRingBytes, std::size_t staging_bytes = kGuestStagingRingBytes) {
         auto fail = [&]() {
             destroy(ctx);
             return false;
@@ -167,9 +173,9 @@ struct FrameSlice {
         if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return fail();
         for (auto &sem : fg_image_available)
             if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &sem) != VK_SUCCESS) return fail();
-        if (!vertices.create(ctx, "frame vertex ring", kVertexRingBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
-            !params.create(ctx, "frame params ring", kParamsRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
-            !staging.create(ctx, "frame staging ring", kStagingRingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
+        if (!vertices.create(ctx, "frame vertex ring", vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
+            !params.create(ctx, "frame params ring", params_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+            !staging.create(ctx, "frame staging ring", staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
             return fail();
         return true;
     }

@@ -289,7 +289,7 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
     }
     float sun_dir[3]{};
     active_lighting().resolve_sun_dir_world(light_in, sun_dir);
-    sun_shadows.render(recording_cmd(), descriptors_.set(), view_mat.data(), sun_dir, verts, batches,
+    sun_shadows.render(recording_cmd(), ctx_, descriptors_, view_mat.data(), sun_dir, verts, batches,
                        f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb,
                        want_vk_effect(LiveSettings::kVkEffectSoftShadows));
     if (native && native_admission_trace_)
@@ -469,6 +469,9 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
         }
         active_lighting().set_temporal_reprojection(reproj);
         active_lighting().set_far_shadow_slot(shadow_slot != 0u ? sun_shadows.far_slot() : 0u);
+        if (recording_native_ && native_lighting_) {
+            native_lighting_->set_shared_grade_lut(lighting_.grade_lut_slot());
+        }
         if (active_lighting().dispatch(recording_cmd(), ctx_, descriptors_, rt.color.image, rt.color.view, rt.color.bindless_slot,
                                rt.depth.bindless_slot, w, h, fin, pslice.ptr, pslice.address, aa,
                                hdr_slot, 0u, lights_bda, light_cnt, shadow_slot,

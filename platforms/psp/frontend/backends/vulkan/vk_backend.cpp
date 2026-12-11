@@ -87,7 +87,8 @@ bool VkBackend::init() {
                          game_texture_cache_limit_);
         }
     }
-    if (!native_frames_[0].init(ctx_) || !native_frames_[1].init(ctx_)) {
+    if (!native_frames_[0].init(ctx_, kNativeVertexRingBytes, kNativeParamsRingBytes, kNativeStagingRingBytes) ||
+        !native_frames_[1].init(ctx_, kNativeVertexRingBytes, kNativeParamsRingBytes, kNativeStagingRingBytes)) {
         for (auto &frame : native_frames_) frame.destroy(ctx_);
         std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
     } else if (active_lighting().ready()) {
