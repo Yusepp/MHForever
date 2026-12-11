@@ -232,14 +232,14 @@ struct Frontend::Impl {
     std::vector<Frontend::GameAction> game_actions; // add_game_action: interactive rows in the QoL tab
     std::string qol_note;                           // transient feedback line shown in the QoL tab subtitle
     std::function<bool()> mouse_look;               // set_mouse_look
-    bool hud_size_changed{}; // the Video tab changed the HUD's size: the controls file keeps it
-    bool widescreen_known{}; // widescreen came from the launcher or the Video tab changed it: the controls file keeps it
-    bool pack_filter_changed{}; // the Video tab changed the texture pack's mipmaps or anisotropic filtering: kept too
-    bool shadows_known{}; // the shadows' settings came from the launcher or the Video tab changed them: the controls file keeps them
+    bool hud_size_changed{}; // the Display tab changed the HUD's size: the controls file keeps it
+    bool widescreen_known{}; // widescreen came from the launcher or the Display tab changed it: the controls file keeps it
+    bool pack_filter_changed{}; // the Graphics tab changed the texture pack's mipmaps or anisotropic filtering: kept too
+    bool shadows_known{}; // the old projected shadows' settings came from the launcher: the controls file keeps them
     bool vulkan_lighting_known{}; // enhanced Vulkan lighting or its per-effect toggles came from the launcher or Vulkan tab
-    // The game supports them (it called set_widescreen / set_shadows: camera hooks, zones): only then does the Video tab
-    // offer them. A game without them (Freedom) would get a stretched picture, or shadows that cost and show nothing.
-    bool widescreen_offered{}, shadows_offered{};
+    // The game supports it (it called set_widescreen: camera hooks): only then does the Display tab offer it. A game
+    // without them (Freedom) would get a stretched picture.
+    bool widescreen_offered{};
     bool game_hint_input_latched = false;
     std::optional<overlay::HudBar> hud_bar;
     bool hud_bar_published{}; // overlay.mutex; relevant only while the quest overlay owns the picture
@@ -588,7 +588,6 @@ void Frontend::set_shadows(bool on, bool whole_map, int quality, int darkness) {
     impl_->live.shadow_quality = std::clamp(quality, 0, 2);
     impl_->live.shadow_strength = static_cast<float>(std::clamp(darkness, 0, 100)) / 100.0f;
     impl_->shadows_known = true;
-    impl_->shadows_offered = true;
 }
 
 void Frontend::set_enhanced_lighting(bool on) {
@@ -1016,8 +1015,8 @@ void update_dialogs(Frontend::Impl &impl, Runtime &rt) {
 
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
-    kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kWidescreen,
-    kVkPreset, kVkFsrMode, kVkFsrQuality, kVkEnhancedLighting, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
+    kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kWidescreen,
+    kVkPreset, kVkFsrMode, kVkFsrQuality, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact,
     kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend,
     kVkLevelBase // + an index into kGraphicsLadders: its level choice
@@ -2354,27 +2353,6 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
                 save_controls(impl);
             }
             break;
-        case kShadow:
-            impl.live.shadow = e.value != 0;
-            impl.shadows_known = true;
-            save_controls(impl); // the launcher keeps them for the next time
-            refresh_menu(impl); // the settings under it appear or go
-            break;
-        case kShadowStrength:
-            impl.live.shadow_strength = static_cast<float>(std::clamp(e.value, 0, 100)) / 100.0f;
-            impl.shadows_known = true;
-            save_controls(impl);
-            break;
-        case kShadowWholeMap:
-            impl.live.shadow_whole_map = e.value != 0;
-            impl.shadows_known = true;
-            save_controls(impl);
-            break;
-        case kShadowQuality:
-            impl.live.shadow_quality = std::clamp(e.value, 0, 2);
-            impl.shadows_known = true;
-            save_controls(impl);
-            break;
         case kVkPreset:
             if (e.value >= 0 && e.value < static_cast<int>(kGraphicsPresets.size())) { // (not Custom)
                 const std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
@@ -2414,12 +2392,6 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.live.fsr_quality.store(std::clamp(e.value, 0, 5), std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;
             save_controls(impl);
-            break;
-        case kVkEnhancedLighting:
-            impl.live.enhanced_lighting.store(e.value != 0, std::memory_order_relaxed);
-            impl.vulkan_lighting_known = true;
-            save_controls(impl);
-            refresh_menu(impl); // per-effect rows unfold under the master switch
             break;
         case kVkAaMode:
             impl.live.aa_mode.store(LiveSettings::normalize_aa_mode(e.value), std::memory_order_relaxed);
