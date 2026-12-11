@@ -13,11 +13,15 @@
 //   B = 2-spp short-range (140 cm) RT Ambient Occlusion (halo-free 3D grounding outdoors & in caves!)
 //   A = 4-slice RT sun visibility along the view ray (lights the ground mist)
 
+#include "rt_gi_common.glsl"
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 1, binding = 0) uniform accelerationStructureEXT u_tlas;
 layout(set = 1, binding = 1, rgba8) uniform writeonly image2D u_rt_shadow_out;
+// Probe GI (flags bit5): rgb = the probes' light against the area's typical / 2.5 (0.4 = unchanged), a = weight.
+layout(set = 1, binding = 2, rgba8) uniform writeonly image2D u_rt_gi_out;
 
 struct ViewPointLight {
     vec4 pos_radius;      // xyz = view-space pos (+Y down, -Z forward), w = radius
@@ -28,6 +32,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Li
     ViewPointLight items[];
 };
 
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer AlbedoBuf {
+    uint rgba8[]; // one sRGB colour per static BLAS triangle (primitive index)
+};
+
 struct RtShadowParams {
     mat4 inv_view;        // PSP view (+Y up) -> world space (cm)
     vec4 proj_info;       // x = 1/p00, y = 1/p11, z = p10, w = p14
@@ -36,7 +44,11 @@ struct RtShadowParams {
     uvec4 out_slots;      // x = out_w, y = out_h, z = depth_slot, w = frame_idx
     LightListBuf lights;
     uint light_count;
-    uint flags;           // bit0 = is_cave, bit1 = want_rt_godrays
+    uint flags;           // bit0 = is_cave, bit1 = want_rt_godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view,
+                          // bit3 = albedo is set, bit4 = MHF_VK_DEBUG_RTGI=1 view (gi is set), bit5 = probe GI
+                          // on (gi is set), bit6 = MHF_VK_DEBUG_RTGI=2 view, bit7 = MHF_VK_DEBUG_RTGI=3 view
+    AlbedoBuf albedo;     // static BLAS triangle albedo
+    RtGiParamsBuf gi;     // this frame's probe grid (bits 4..7)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RtShadowParamsBuf {
@@ -70,7 +82,7 @@ bool trace_shadow_ray(vec3 origin, vec3 dir, float tmax) {
     rayQueryInitializeEXT(
         rq, u_tlas,
         gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-        0xFF, origin, 0.0, dir, tmax);
+        0x01, origin, 0.0, dir, tmax); // dynamic instance only (kRtMaskDynamic)
     while (rayQueryProceedEXT(rq)) {}
     return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
@@ -81,7 +93,7 @@ float trace_ao_ray(vec3 origin, vec3 dir, float tmax) {
     rayQueryInitializeEXT(
         rq, u_tlas,
         gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-        0xFF, origin, 3.5, dir, tmax);
+        0x01, origin, 3.5, dir, tmax); // dynamic instance only (kRtMaskDynamic)
     while (rayQueryProceedEXT(rq)) {}
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         return 1.0;
@@ -106,6 +118,28 @@ void main() {
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 L = normalize(p.sun_dir_world.xyz);
 
+    // MHF_VK_DEBUG_RTALBEDO=1: what a camera ray hits in the BVH, coloured by the albedo a GI ray would see there.
+    // Static zone triangles show their stored colour, characters (dynamic BLAS) magenta, a miss dark blue.
+    if ((p.flags & 4u) != 0u) {
+        vec3 dir_psp = normalize(vec3(ndc.x * p.proj_info.x, -ndc.y * p.proj_info.y, -1.0));
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, p.inv_view[3].xyz, 1.0,
+                              normalize(mat3(p.inv_view) * dir_psp), 60000.0);
+        while (rayQueryProceedEXT(rq)) {}
+        vec3 dbg = vec3(0.02, 0.03, 0.12);
+        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            if (rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) != 0) {
+                dbg = vec3(0.9, 0.1, 0.8);
+            } else if ((p.flags & 8u) != 0u) {
+                dbg = unpackUnorm4x8(p.albedo.rgba8[rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)]).rgb;
+            } else {
+                dbg = vec3(1.0, 0.5, 0.0);
+            }
+        }
+        imageStore(u_rt_shadow_out, gid, vec4(dbg, 1.0));
+        return;
+    }
+
     // Compute 2-slice RT volumetric sun-shaft visibility (fast for locked 120 FPS, skips foreground!).
     float vol_vis = 1.0;
     float z = is_sky ? 1300.0 : linear_eye_z(p, d0);
@@ -126,6 +160,11 @@ void main() {
     }
 
     if (is_sky) {
+        if ((p.flags & 32u) != 0u) imageStore(u_rt_gi_out, gid, vec4(0.4, 0.4, 0.4, 0.0));
+        if ((p.flags & 208u) != 0u) {
+            imageStore(u_rt_shadow_out, gid, vec4(0.02, 0.03, 0.12, 1.0));
+            return;
+        }
         imageStore(u_rt_shadow_out, gid, vec4(1.0, 1.0, 1.0, vol_vis));
         return;
     }
@@ -146,6 +185,43 @@ void main() {
     N_psp = (nlen > 1e-4) ? (N_psp / nlen) : vec3(0.0, 0.0, 1.0);
     if (dot(N_psp, -P_psp) < 0.0) N_psp = -N_psp;
     vec3 N_world = normalize(mat3(p.inv_view) * N_psp);
+
+    // Probe GI: the probes' irradiance here against the area's typical lit surface, as the composite's modulation of
+    // the game's ambient (stored / 2.5 so 0..2.5 fits UNORM). Colour bleed and range are capped so the game's
+    // painted lighting stays in charge: 0.35x in deep shade, up to 2.2x beside a light source.
+    // MHF_VK_DEBUG_RTGI=3: the nearest probe's state. Green = lights surfaces, blue = in open air, red = off (buried),
+    // yellow = just moved, magenta = not updated yet or outside the grid.
+    if ((p.flags & 128u) != 0u) {
+        RtGiParams g = p.gi.p;
+        ivec3 cell = ivec3(floor(P_world / g.grid.x));
+        GiProbeState st = g.state.probes[gi_slot_of_cell(cell, g.dims.xyz)];
+        vec3 c = vec3(0.9, 0.1, 0.8);
+        if (st.cell_epoch.xyz == cell && st.cell_epoch.w == int(g.phase.y)) {
+            c = (st.flags & kGiProbeOff) != 0u      ? vec3(0.9, 0.1, 0.1)
+                : (st.flags & kGiProbeStale) != 0u  ? vec3(0.9, 0.8, 0.1)
+                : (st.flags & kGiProbeSurface) != 0u ? vec3(0.2, 0.8, 0.2)
+                                                     : vec3(0.2, 0.3, 0.9);
+        }
+        imageStore(u_rt_shadow_out, gid, vec4(c, 1.0));
+        return;
+    }
+    if ((p.flags & 112u) != 0u) {
+        RtGiParams g = p.gi.p;
+        float conf;
+        vec3 irr = gi_sample(g, P_world, N_world, normalize(p.inv_view[3].xyz - P_world), conf);
+        vec3 ratio = irr / gi_reference(g, N_world);
+        ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.0722))), ratio, 0.85);
+        ratio = clamp(ratio, vec3(0.35), vec3(2.2));
+        float weight = conf * g.grid.w;
+        // MHF_VK_DEBUG_RTGI=1: the probe irradiance (Reinhard, gamma 2); =2: what the composite multiplies the
+        // ambient by (grey 0.5 = unchanged). Magenta = no probe covers the pixel.
+        if ((p.flags & 80u) != 0u) {
+            vec3 dbg = (p.flags & 16u) != 0u ? sqrt(irr / (1.0 + irr)) : mix(vec3(1.0), ratio, weight) * 0.4;
+            imageStore(u_rt_shadow_out, gid, vec4(conf > 0.0 ? dbg : vec3(0.9, 0.1, 0.8), 1.0));
+            return;
+        }
+        imageStore(u_rt_gi_out, gid, vec4(ratio * 0.4, weight));
+    }
 
     vec3 base_origin = P_world + N_world * 6.0;
     float ang = ign(vec2(gid)) * 6.2831853;

@@ -350,12 +350,35 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                 if (rtslice.ptr) {
                     float sun_dir[3]{};
                     active_lighting().resolve_sun_dir_world(fin, sun_dir);
+                    // Probe GI (vkRtGi, needs RT): its debug views also run the probes with the toggle off.
+                    const bool apply_gi = want_vk_effect(LiveSettings::kVkEffectRtGi);
+                    if (apply_gi || vk::RayTracedShadows::gi_debug_view() != 0) {
+                        auto gislice = f.params.allocate(sizeof(vk::RtGiParams), 16);
+                        if (gislice.ptr) {
+                            vk::RtGiLight light{};
+                            std::copy_n(sun_dir, 3, light.sun_dir_world);
+                            light.sun = !active_lighting().active_is_cave();
+                            active_lighting().gi_light(light.sun_rgb, light.sky_rgb);
+                            light.strength = 0.8f;
+                            light.apply = apply_gi;
+                            light.lights = view_lights;
+                            light.light_count = view_lights != nullptr ? view_light_count : 0u;
+                            lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtGi, false);
+                            rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(),
+                                                 active_rt_slot(), w, h, view_mat->data(), light, gislice.ptr,
+                                                 gislice.address);
+                            lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtGi, true);
+                        }
+                    }
+                    lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtShadows, false);
                     if (rt_shadows.trace(recording_cmd(), ctx_, descriptors_, descriptors_.set(), active_rt_slot(), w, h,
                                           rt.depth.bindless_slot, view_mat->data(), fin, sun_dir,
                                           active_lighting().active_is_cave(), want_vk_effect(LiveSettings::kVkEffectFroxelFog),
                                           lights_bda, light_cnt, rtslice.ptr, rtslice.address)) {
                         rt_slot = rt_shadows.shadow_slot();
+                        fin.rt_gi_slot = rt_shadows.gi_slot();
                     }
+                    lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtShadows, true);
                 }
             }
             if (rt_slot == 0u && !active_lighting().active_is_cave() && sun_shadows.valid()) {
@@ -1006,8 +1029,19 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const std::vector<vk::RtVertex> &dyn_ref =
             !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
         const bool check_static = isolated_rt ? native_shadows_.rt_scene != blend_older_.scene : phase <= 0.0f;
+        // The static vertices are in the game's world of their frame; the trace works in interp_view's world, which
+        // the game's eye reaches through the native camera's delta, as the dynamic vertices above do.
+        interpolation::Matrix static_to_trace{interpolation::identity()};
+        {
+            interpolation::Matrix inv_view{interpolation::identity()};
+            if (interpolation::affine_inverse(interp_view, inv_view)) {
+                static_to_trace = interpolation::multiply(
+                    inv_view, interpolation::multiply(cam_rt, blend_older_.rt_static_view));
+            }
+        }
         rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
-                              blend_older_.rt_static_batches, dyn_ref, interp_view.data(), check_static);
+                              blend_older_.rt_static_batches, blend_older_.rt_static_albedo, dyn_ref,
+                              interp_view.data(), static_to_trace.data(), check_static);
         if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
         sun_shadows.invalidate();
         if (isolated_sun) native_shadows_.sun_scene = 0u;

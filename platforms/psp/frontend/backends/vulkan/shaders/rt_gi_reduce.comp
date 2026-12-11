@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+// Ray-traced probe GI (item 10a): averages the irradiance of this frame's updated probes that light surfaces (on,
+// valid, something within reach) toward up, down and the horizon, and blends it into GiAvgBuf over frames (one
+// group: reading every probe each frame would serialise on one compute unit). The composite compares
+// each pixel's probe light with this, so GI only redistributes the area's light (darker in corners and under roofs,
+// brighter and tinted next to lit surfaces and lights) and never shifts a whole area's brightness.
+
+#include "rt_gi_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform GiPush {
+    RtGiParamsBuf buf;
+} pc;
+
+shared vec3 s_up[256];
+shared vec3 s_down[256];
+shared vec3 s_side[256];
+shared float s_n[256];
+
+void main() {
+    RtGiParams g = pc.buf.p;
+    uint count = g.dims.x * g.dims.y * g.dims.z;
+    uint i = gl_LocalInvocationID.x;
+    const vec3 kSide[4] = vec3[4](vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0));
+    vec3 up = vec3(0.0), down = vec3(0.0), side = vec3(0.0);
+    float n = 0.0;
+    uint div = max(g.dims.w, 1u);
+    for (uint slot = i * div + g.phase.x; slot < count; slot += 256u * div) {
+        GiProbeState st = g.state.probes[slot];
+        if (st.cell_epoch.w != int(g.phase.y)) continue;
+        if ((st.flags & (kGiProbeOff | kGiProbeStale | kGiProbeSurface)) != kGiProbeSurface) continue;
+        up += gi_probe_irradiance(g, slot, vec3(0.0, 1.0, 0.0));
+        down += gi_probe_irradiance(g, slot, vec3(0.0, -1.0, 0.0));
+        for (int k = 0; k < 4; ++k) side += gi_probe_irradiance(g, slot, kSide[k]) * 0.25;
+        n += 1.0;
+    }
+    s_up[i] = up;
+    s_down[i] = down;
+    s_side[i] = side;
+    s_n[i] = n;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (i < stride) {
+            s_up[i] += s_up[i + stride];
+            s_down[i] += s_down[i + stride];
+            s_side[i] += s_side[i + stride];
+            s_n[i] += s_n[i + stride];
+        }
+        barrier();
+    }
+    if (i != 0u || s_n[0] < 4.0) return;
+    float inv = 1.0 / s_n[0];
+    vec3 nu = s_up[0] * inv, nd = s_down[0] * inv, ns = s_side[0] * inv;
+    GiAvgBuf avg = g.avg;
+    // Follows the area's light over about a second (a different sixth of the probes each frame); a new zone starts
+    // over.
+    if (avg.info.x == int(g.phase.y)) {
+        const float kKeep = 0.97;
+        nu = mix(nu, avg.up.rgb, kKeep);
+        nd = mix(nd, avg.down.rgb, kKeep);
+        ns = mix(ns, avg.side.rgb, kKeep);
+    }
+    avg.up = vec4(nu, s_n[0]);
+    avg.down = vec4(nd, s_n[0]);
+    avg.side = vec4(ns, s_n[0]);
+    avg.info = ivec4(int(g.phase.y), 0, 0, 0);
+}

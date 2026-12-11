@@ -29,6 +29,9 @@
 
 namespace mhf::psp::vk {
 
+// The average colour (0..1) of a texture as the game uploaded it; false if it cannot be read.
+bool texture_mean_rgb(const textures::TextureFacts &f, const textures::MemoryReader &reader, float out[3]);
+
 enum class BiomeKind : std::uint8_t {
     DefaultOutdoor = 0,
     PokkeVillage,
@@ -110,8 +113,9 @@ struct alignas(16) LightingComputeParams {
                                     // z = temporal debug history slot, w = sun penumbra scale (biome, storm)
     std::uint32_t grade_info[4]{};  // x = grade LUT atlas slot (0 = no grading), y = LUT row A | row B << 8 |
                                     // rows << 16, z = weight of B (0..65535), w = overlay row | weight << 16
+    std::uint32_t rt_gi[4]{};       // x = half-res probe GI output slot (0 = off), yzw unused
 };
-static_assert(sizeof(LightingComputeParams) == 528);
+static_assert(sizeof(LightingComputeParams) == 544);
 
 struct alignas(16) SnowDeformParams {
     float grid_info[4]{};            // origin_x, origin_z, world_size, heal_rate
@@ -182,7 +186,7 @@ enum class AaPass : std::uint8_t { None, Fxaa, Smaa };
 struct LightingGpuTiming {
     enum Pass : std::uint32_t {
         Froxel, Gather, Exposure, Denoise, Composite, Weather, Fire, WeatherParticles, Aa,
-        Gtao, BloomExtract, Ssgi, Count
+        Gtao, BloomExtract, Ssgi, RtShadows, RtGi, Count
     };
     VkQueryPool pool = VK_NULL_HANDLE;
     std::uint32_t first_query = 0;
@@ -221,6 +225,7 @@ struct LightingFrameInput {
     float translucent_fog_signal = 0.0f;
     std::uint64_t frame_index = 0; // Authoritative 30 Hz sim_tick_id (fluid, snow, hit spawns, exposure)
     std::uint64_t render_seq = 0;  // Per-present monotonic render_seq_id (RT blue-noise seed, temporal passes)
+    std::uint32_t rt_gi_slot = 0;  // RayTracedShadows::gi_slot() of this frame's trace (0 = no probe GI)
     FogActor fog_actors[FroxelFog::kMaxActors]{};
     std::uint32_t fog_actor_count = 0u;
     static constexpr std::size_t kMaxFireVolumes = 16;
@@ -314,6 +319,8 @@ public:
                                  const float *view_mat, float vp_w, float vp_h, float elapsed_sec,
                                  std::uint32_t bg_color_slot, std::uint32_t bg_depth_slot) const noexcept;
     void resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept;
+    // The linear sun and sky radiance a probe GI ray's hit receives, from the current mood (last frame's blend).
+    void gi_light(float sun_rgb[3], float sky_rgb[3]) const noexcept;
     void resolve_active_weather(const LightingFrameInput &in, WeatherKind &out_kind,
                                 float &out_intensity, float &out_flash) const noexcept;
 

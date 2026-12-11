@@ -1,4 +1,5 @@
 #include "vk_lighting.hpp"
+#include "vk_raytracing.hpp"
 #include "vk_grading.hpp"
 #include "vk_pipelines.hpp"
 #include "vk_shaders_spv.hpp"
@@ -615,6 +616,8 @@ bool is_poison_purple(const float rgb[3]) noexcept {
     return rgb[2] > rgb[1] + 0.03f && rgb[0] > rgb[1] + 0.01f;
 }
 
+} // namespace
+
 // The average colour (0..1) of a texture as the game uploaded it: palette textures weigh each palette entry by how
 // many texels use it (so the swizzled layout does not matter), direct-colour ones average their texels.
 bool texture_mean_rgb(const textures::TextureFacts &f, const textures::MemoryReader &reader, float out[3]) {
@@ -686,8 +689,6 @@ bool texture_mean_rgb(const textures::TextureFacts &f, const textures::MemoryRea
     for (int c = 0; c < 3; ++c) out[c] = static_cast<float>(sum[c] / weight);
     return true;
 }
-
-} // namespace
 
 MaterialClass LightingPipeline::note_texture(std::uint64_t content_hash, const textures::TextureFacts &facts,
                                              const textures::MemoryReader &reader, bool is_blended,
@@ -1309,6 +1310,19 @@ const LightingPipeline::ZoneInfo::Sun *LightingPipeline::active_zone_sun(const L
     return (z.has_night_sun && is_night(in)) ? &z.night_sun : &z.sun;
 }
 
+void LightingPipeline::gi_light(float sun_rgb[3], float sky_rgb[3]) const noexcept {
+    // The mood's sky shadow tint is the sky's colour, its scatter colour the sun's; their strengths are first guesses
+    // until the composite uses the probes (tuned there against the game's own ambient).
+    const float sky[3]{mood_.valid ? mood_.shadow_tint[0] : 0.55f, mood_.valid ? mood_.shadow_tint[1] : 0.62f,
+                       mood_.valid ? mood_.shadow_tint[2] : 0.75f};
+    const float sun[3]{mood_.valid ? mood_.scatter_color[0] : 1.0f, mood_.valid ? mood_.scatter_color[1] : 0.95f,
+                       mood_.valid ? mood_.scatter_color[2] : 0.85f};
+    for (int c = 0; c < 3; ++c) {
+        sky_rgb[c] = std::pow(std::clamp(sky[c], 0.0f, 1.0f), 2.2f);
+        sun_rgb[c] = std::pow(std::clamp(sun[c], 0.0f, 1.0f), 2.2f) * 2.5f;
+    }
+}
+
 void LightingPipeline::resolve_sun_dir_world(const LightingFrameInput &in, float out[3]) const noexcept {
     float wx = 0.34f, wy = 0.78f, wz = 0.52f;
     if (active_is_cave_) {
@@ -1814,6 +1828,11 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const char *v = std::getenv("MHF_VK_DEBUG_MAT");
         return v != nullptr && v[0] == '1';
     }();
+    // The RT pass's debug views (MHF_VK_DEBUG_RTALBEDO, MHF_VK_DEBUG_RTGI) replace its output; show it.
+    static const bool s_debug_rt_albedo = [] {
+        const char *a = std::getenv("MHF_VK_DEBUG_RTALBEDO");
+        return (a != nullptr && a[0] == '1') || RayTracedShadows::gi_debug_view() != 0;
+    }();
     static const bool s_debug_temporal = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");
         return v != nullptr && v[0] == '1';
@@ -1821,7 +1840,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |
                         (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
                         (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u) |
-                        (s_debug_temporal ? 512u : 0u) |
+                        (s_debug_temporal ? 512u : 0u) | (s_debug_rt_albedo ? 4096u : 0u) |
                         ((mask & LiveSettings::kVkEffectSoftShadows) != 0u ? 1024u : 0u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);
@@ -1959,6 +1978,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassBloomBlur]   = base; slots[kPassBloomBlur].aux_slots[0]   = bloom_tex_.bindless_slot;   slots[kPassBloomBlur].aux_slots[2]   = bloom_blur_tex_.width; slots[kPassBloomBlur].aux_slots[3] = bloom_blur_tex_.height;
     slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.bindless_slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.width;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.height;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
+    slots[kPassComposite].rt_gi[0] = in.rt_gi_slot;
     // A resolve's own slot: raw input and size, shadow_from_view the reprojection, shadow_info the previous history.
     const auto fill_resolve = [&](std::size_t idx, const TemporalHistory &h, bool usable, const Image &raw) {
         LightingComputeParams &t = slots[idx];

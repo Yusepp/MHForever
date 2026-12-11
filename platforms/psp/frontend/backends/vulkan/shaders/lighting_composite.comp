@@ -65,6 +65,7 @@ struct LightingParams {
     vec4 mist_motion;      // x = seconds since the ground-mist fluid last stepped, y = half-res mist slot (0 = none)
     uvec4 grade_info;      // x = grade LUT atlas slot (0 = none), y = row A | row B << 8 | rows << 16,
                            // z = B weight * 65535, w = overlay row | overlay weight * 65535 << 16
+    uvec4 rt_gi;           // x = half-res probe GI output slot (0 = off)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer LightingParamsBuf {
@@ -518,6 +519,16 @@ void main() {
         vec3 tinted_sun_sh = mix(sun_floor, vec3(1.0), sun_shadow);
         col_lin *= tinted_ao * tinted_cs * tinted_sun_sh;
 
+        // Ray-traced probe GI (vkRtGi): rt_shadows.comp's factor (the probes' light here against the area's typical lit
+        // surface) scales the ambient share of the game's baked lighting (all of it in shade, about half in full sun):
+        // darker in corners and under roofs, brighter and tinted beside lit or coloured surfaces and lights. Water and
+        // non-surfaces (fire, lava, weather and haze cards) keep their look, as with AO.
+        if (p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
+            vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
+            float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
+            col_lin *= mix(vec3(1.0), gi.rgb * 2.5, gi.a * (1.0 - 0.5 * sun_part));
+        }
+
         // 2. World-up Hemisphere Ambient Bounce (soft, never highlights individual flat polygons).
         if (p.ground_bounce.a > 0.001) {
             float up_dot = clamp(dot(N, U), -1.0, 1.0);
@@ -963,6 +974,11 @@ void main() {
         else if (dm == 11u) dbg = vec3(0.60, 0.60, 0.80); // HazeIgnore (slate)
         else if (dm == 15u) dbg = vec3(0.45, 0.05, 0.60); // PoisonWater (deep purple)
         col = mix(col, dbg, dm != 0u ? 0.65 : 0.15);
+    }
+
+    // MHF_VK_DEBUG_RTALBEDO=1: the RT pass wrote its albedo view in place of its visibility terms; show it.
+    if ((p.ext_slots.w & 4096u) != 0u && p.shadow_info.z != 0u) {
+        col = texture(sampler2D(u_textures[p.shadow_info.z], u_samplers[p.aux_slots.y]), uv).rgb;
     }
 
     // MHF_VK_DEBUG_TEMPORAL=1: the AO history length, red = just reset, green = full.

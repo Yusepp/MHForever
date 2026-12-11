@@ -485,6 +485,9 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                                      "bloom_extract_us=%.2f ssgi_us=%.2f\n",
                              seq, pass_us(Timing::Gtao),
                              pass_us(Timing::BloomExtract), pass_us(Timing::Ssgi));
+                std::fprintf(stderr, "[vk][native-gpu-rt] seq=%llu rt_shadows_us=%.2f rt_gi_us=%.2f gi_lights=%u\n",
+                             seq, pass_us(Timing::RtShadows), pass_us(Timing::RtGi),
+                             active_rt_shadows().gi_light_count());
             }
         }
         native_gpu_sample_seq_[native_slot_] = 0;
