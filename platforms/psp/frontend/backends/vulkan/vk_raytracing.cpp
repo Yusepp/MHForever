@@ -581,7 +581,7 @@ bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &de
     return true;
 }
 
-// Writes slot `fs`'s TLAS and output image into its set when either changed (before any command uses the set).
+// Writes slot `fs`'s TLAS and output images into its set when any changed (before any command uses the set).
 void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
     if (!rt_desc_dirty_[fs]) return;
     VkWriteDescriptorSetAccelerationStructureKHR asw{
@@ -650,6 +650,37 @@ void random_rotation(std::uint32_t n, float out[12]) {
         for (int r = 0; r < 3; ++r) out[c * 4 + r] = m[c * 3 + r];
         out[c * 4 + 3] = 0.0f;
     }
+}
+
+// The strongest (up to RtGiParams::kMaxLights) of the frame's point lights, from view space (+Y down) to the trace
+// world through `inv_view` (PSP view +Y up -> world). Returns how many it wrote.
+std::uint32_t world_lights(const ViewPointLight *lights, std::uint32_t count, const float inv_view[16],
+                           RtGiParams::Light (&out)[RtGiParams::kMaxLights]) {
+    if (lights == nullptr) return 0u;
+    std::array<std::uint32_t, 64> order{};
+    const std::uint32_t total = std::min<std::uint32_t>(count, static_cast<std::uint32_t>(order.size()));
+    const std::uint32_t keep = std::min(total, RtGiParams::kMaxLights);
+    for (std::uint32_t l = 0u; l < total; ++l) order[l] = l;
+    const auto power = [&](std::uint32_t l) {
+        const ViewPointLight &vl = lights[l];
+        return vl.color_intensity[3] * vl.pos_radius[3] *
+               (vl.color_intensity[0] + vl.color_intensity[1] + vl.color_intensity[2]);
+    };
+    std::partial_sort(order.begin(), order.begin() + keep, order.begin() + total,
+                      [&](std::uint32_t a, std::uint32_t b) { return power(a) > power(b); });
+    std::uint32_t n = 0u;
+    for (std::uint32_t k = 0u; k < keep; ++k) {
+        const ViewPointLight &vl = lights[order[k]];
+        if (vl.pos_radius[3] <= 0.0f || vl.color_intensity[3] <= 0.0f) continue;
+        const float v[3]{vl.pos_radius[0], -vl.pos_radius[1], vl.pos_radius[2]};
+        RtGiParams::Light &dst = out[n++];
+        for (int a = 0; a < 3; ++a) {
+            dst.pos_radius[a] = inv_view[a] * v[0] + inv_view[4 + a] * v[1] + inv_view[8 + a] * v[2] + inv_view[12 + a];
+            dst.color[a] = vl.color_intensity[a] * vl.color_intensity[3];
+        }
+        dst.pos_radius[3] = vl.pos_radius[3];
+    }
+    return n;
 }
 
 } // namespace
@@ -735,32 +766,7 @@ bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, Bindle
     gp.static_vtx_bda = tlas_static_vtx_[fs];
     gp.dyn_vtx_bda = tlas_dyn_vtx_[fs];
     gp.avg_bda = gi_avg_.address;
-    // The strongest of the game's point lights, from view space (+Y down) to the trace world.
-    std::uint32_t n_lights = 0u;
-    if (light.lights != nullptr) {
-        std::array<std::uint32_t, 64> order{};
-        const std::uint32_t total =
-            std::min<std::uint32_t>(light.light_count, static_cast<std::uint32_t>(order.size()));
-        for (std::uint32_t l = 0u; l < total; ++l) order[l] = l;
-        const auto power = [&](std::uint32_t l) {
-            const ViewPointLight &vl = light.lights[l];
-            return vl.color_intensity[3] * vl.pos_radius[3] *
-                   (vl.color_intensity[0] + vl.color_intensity[1] + vl.color_intensity[2]);
-        };
-        std::partial_sort(order.begin(), order.begin() + std::min(total, RtGiParams::kMaxLights),
-                          order.begin() + total, [&](std::uint32_t a, std::uint32_t b) { return power(a) > power(b); });
-        for (std::uint32_t k = 0u; k < std::min(total, RtGiParams::kMaxLights); ++k) {
-            const ViewPointLight &vl = light.lights[order[k]];
-            if (vl.pos_radius[3] <= 0.0f || vl.color_intensity[3] <= 0.0f) continue;
-            const float v[3]{vl.pos_radius[0], -vl.pos_radius[1], vl.pos_radius[2]};
-            RtGiParams::Light &dst = gp.lights[n_lights++];
-            for (int a = 0; a < 3; ++a) {
-                dst.pos_radius[a] = inv_v[a] * v[0] + inv_v[4 + a] * v[1] + inv_v[8 + a] * v[2] + inv_v[12 + a];
-                dst.color[a] = vl.color_intensity[a] * vl.color_intensity[3];
-            }
-            dst.pos_radius[3] = vl.pos_radius[3];
-        }
-    }
+    const std::uint32_t n_lights = world_lights(light.lights, light.light_count, inv_v, gp.lights);
     gp.phase[3] = n_lights;
     gi_lights_ = n_lights;
     std::memcpy(params_cpu, &gp, sizeof(gp));

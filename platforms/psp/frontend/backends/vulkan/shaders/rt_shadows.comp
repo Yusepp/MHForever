@@ -48,7 +48,7 @@ struct RtShadowParams {
                           // bit3 = albedo is set, bit4 = MHF_VK_DEBUG_RTGI=1 view (gi is set), bit5 = probe GI
                           // on (gi is set), bit6 = MHF_VK_DEBUG_RTGI=2 view, bit7 = MHF_VK_DEBUG_RTGI=3 view
     AlbedoBuf albedo;     // static BLAS triangle albedo
-    RtGiParamsBuf gi;     // this frame's probe grid (bit4)
+    RtGiParamsBuf gi;     // this frame's probe grid (bits 4..7)
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RtShadowParamsBuf {

@@ -519,9 +519,10 @@ void main() {
         vec3 tinted_sun_sh = mix(sun_floor, vec3(1.0), sun_shadow);
         col_lin *= tinted_ao * tinted_cs * tinted_sun_sh;
 
-        // Ray-traced probe GI (vkRtGi): the probes' light against an open spot's moves the ambient share of the game's
-        // baked lighting (all of it in shade, about half in full sun) toward it: darker where geometry hides the sky,
-        // tinted where coloured surfaces bounce light. Water, foliage and emissives keep their look, as with AO.
+        // Ray-traced probe GI (vkRtGi): rt_shadows.comp's factor (the probes' light here against the area's typical lit
+        // surface) scales the ambient share of the game's baked lighting (all of it in shade, about half in full sun):
+        // darker in corners and under roofs, brighter and tinted beside lit or coloured surfaces and lights. Water and
+        // non-surfaces (fire, lava, weather and haze cards) keep their look, as with AO.
         if (p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
             vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
             float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);

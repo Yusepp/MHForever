@@ -1,5 +1,5 @@
-// Ray-traced probe GI (item 10a): the probe grid layout and its parameters, shared by rt_gi_probes.comp (which
-// updates the probes) and rt_shadows.comp (whose MHF_VK_DEBUG_RTGI view samples them).
+// Ray-traced probe GI (vkRtGi): the probe grid layout and its parameters, shared by rt_gi_probes.comp (which updates
+// the probes), rt_gi_reduce.comp (their area average) and rt_shadows.comp (which samples them per pixel).
 //
 // The grid is a camera-centred clipmap of dims.xyz probes, `spacing` cm apart, in the trace's world (+Y up). Cell c
 // (integer world cell) lives in storage slot c mod dims, so a probe keeps its slot while the grid scrolls; the slot's
@@ -182,7 +182,7 @@ vec3 gi_sample(RtGiParams g, vec3 pos, vec3 n, vec3 v, out float conf) {
         covered += w_tri; // a buried probe still counts as covered: its neighbours stand in for it
         if ((st.flags & (kGiProbeOff | kGiProbeStale)) != 0u) continue;
         vec3 probe = gi_probe_pos(cell, spacing) + st.offset;
-        vec3 to_probe = normalize(probe - pos);
+        vec3 to_probe = (probe - pos) * inversesqrt(max(dot(probe - pos, probe - pos), 1e-4));
         float facing = (dot(to_probe, n) + 1.0) * 0.5;
         float w = facing * facing + 0.2;
         // Chebyshev: the chance the probe sees the biased point, from its ray distances toward it.
