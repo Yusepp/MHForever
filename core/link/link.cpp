@@ -16,7 +16,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -47,11 +47,13 @@ void close_socket(Socket s) { ::close(s); }
 
 // Waits until `s` can be read (data, a connection, or the end of the stream). False on timeout or error.
 bool wait_readable(Socket s, int timeout_ms) {
-    fd_set set;
-    FD_ZERO(&set);
-    FD_SET(s, &set); // NOLINT: the descriptor is below FD_SETSIZE on POSIX (a handful are open)
-    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    return select(static_cast<int>(s) + 1, &set, nullptr, nullptr, &tv) > 0;
+#if defined(_WIN32)
+    WSAPOLLFD pfd{s, POLLRDNORM, 0};
+    return WSAPoll(&pfd, 1, timeout_ms) > 0;
+#else
+    pollfd pfd{s, POLLIN, 0};
+    return ::poll(&pfd, 1, timeout_ms) > 0;
+#endif
 }
 
 bool send_all(Socket s, const char *data, std::size_t size) {

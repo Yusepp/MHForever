@@ -24,6 +24,10 @@ public:
     // white border) for hardware PCF on the sun shadow map. sun_shadow_common.glsl mirrors this index.
     static constexpr std::uint32_t kShadowCompareSampler = 64u;
 
+    BindlessDescriptors() = default;
+    BindlessDescriptors(const BindlessDescriptors &) = delete;
+    BindlessDescriptors &operator=(const BindlessDescriptors &) = delete;
+
     bool init(const Context &ctx);
     void shutdown(const Context &ctx);
 

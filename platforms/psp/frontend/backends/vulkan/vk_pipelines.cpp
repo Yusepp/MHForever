@@ -89,7 +89,10 @@ bool Pipelines::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, 
     present_layout = make_layout(sizeof(PresentPush), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
     blur_layout = make_layout(sizeof(BlurPush), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
     ge_layout = make_layout(sizeof(DrawPush), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
-    if (!present_layout || !blur_layout || !ge_layout) return false;
+    if (!present_layout || !blur_layout || !ge_layout) {
+        shutdown(ctx);
+        return false;
+    }
 
     ge_vert = ctx.create_shader_module(shaders::kGeDrawVertSpv);
     ge_frag = ctx.create_shader_module(shaders::kGeDrawFragSpv);
@@ -99,14 +102,17 @@ bool Pipelines::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, 
     if (!ge_vert || !ge_frag || !ge_water_frag || !blur_vs || !blur_fs) {
         if (blur_vs) vkDestroyShaderModule(ctx.device, blur_vs, nullptr);
         if (blur_fs) vkDestroyShaderModule(ctx.device, blur_fs, nullptr);
+        shutdown(ctx);
         return false;
     }
     blur_pipe = create_fullscreen_pipe(ctx, blur_layout, blur_vs, blur_fs, color_format, false);
     vkDestroyShaderModule(ctx.device, blur_vs, nullptr);
     vkDestroyShaderModule(ctx.device, blur_fs, nullptr);
-    if (!blur_pipe) return false;
-
-    return rebuild_swapchain_pipelines(ctx, swap_fmt);
+    if (!blur_pipe || !rebuild_swapchain_pipelines(ctx, swap_fmt)) {
+        shutdown(ctx);
+        return false;
+    }
+    return true;
 }
 
 bool Pipelines::rebuild_swapchain_pipelines(const Context &ctx, VkFormat swap_fmt) {

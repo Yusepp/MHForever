@@ -878,8 +878,20 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
            make_target(ssgi_blur_tex_, "lighting ssgi blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_blur_set_) &&
            make_target(ssgi_source_tex_, "lighting ssgi source", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT,
                        ssgi_source_set_) &&
-           make_target(mist_tex_, "lighting ground mist", hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, mist_set_) &&
            make_target(exposure_tex_, "lighting exposure", 1u, 1u, VK_FORMAT_R16_SFLOAT, exposure_set_);
+}
+
+bool LightingPipeline::ensure_mist_target(const Context &ctx, BindlessDescriptors &desc,
+                                          std::uint32_t hw, std::uint32_t hh) {
+    if (!mist_tex_.empty() && mist_tex_.width == hw && mist_tex_.height == hh) return true;
+    if (!mist_tex_.empty()) ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value);
+    mist_tex_.destroy_now(ctx, &desc);
+    if (!mist_tex_.create(ctx, &desc, "lighting ground mist", hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT,
+                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
+        return false;
+    }
+    write_storage_image(ctx, mist_set_, mist_tex_.view);
+    return mist_tex_.bindless_slot != 0u;
 }
 
 bool LightingPipeline::ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc,
@@ -960,10 +972,10 @@ bool LightingPipeline::ensure_smaa_targets(VkCommandBuffer cmd, const Context &c
     }
     // The SMAA storage sets are rewritten in place (resolution change only), so no submitted frame may still use them.
     if (smaa_edges_tex_.image != VK_NULL_HANDLE || smaa_weights_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
-    for (auto [t, set, name] : {std::tuple{&smaa_edges_tex_, smaa_edges_set_, "smaa edges"},
-                                std::tuple{&smaa_weights_tex_, smaa_weights_set_, "smaa weights"}}) {
+    for (auto [t, set, name, fmt] : {std::tuple{&smaa_edges_tex_, smaa_edges_set_, "smaa edges", VK_FORMAT_R8G8_UNORM},
+                                     std::tuple{&smaa_weights_tex_, smaa_weights_set_, "smaa weights", VK_FORMAT_R8G8B8A8_UNORM}}) {
         t->destroy_now(ctx, &desc);
-        if (!t->create(ctx, &desc, name, full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM,
+        if (!t->create(ctx, &desc, name, full_w, full_h, fmt,
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
             return false;
         }
@@ -1616,6 +1628,7 @@ bool LightingPipeline::ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, B
 }
 
 bool LightingPipeline::ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
+    if (shared_grade_lut_slot_ != 0u) return true;
     if (grade_lut_tex_.image != VK_NULL_HANDLE && grade_lut_tex_.bindless_slot != 0u) return true;
     const auto &table = grade_table();
     return upload_static_texture(cmd, ctx, desc, grade_lut_tex_, "colour grade LUTs", VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -1625,7 +1638,8 @@ bool LightingPipeline::ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx,
 
 void LightingPipeline::fill_grade(LightingComputeParams &p, std::uint32_t mask, std::uint64_t frame_index,
                                   WeatherKind weather, float weather_intensity, float fog_surge) noexcept {
-    if ((mask & LiveSettings::kVkEffectColorGrading) == 0u || grade_lut_tex_.bindless_slot == 0u) {
+    const std::uint32_t lut_slot = grade_lut_slot();
+    if ((mask & LiveSettings::kVkEffectColorGrading) == 0u || lut_slot == 0u) {
         grade_blend_.valid = false; // turning it back on starts from the current area, not a fade
         return;
     }
@@ -1652,7 +1666,7 @@ void LightingPipeline::fill_grade(LightingComputeParams &p, std::uint32_t mask, 
         grade_frame_ = frame_index;
     }
     const auto weight16 = [](float w) { return static_cast<std::uint32_t>(std::lround(w * 65535.0f)); };
-    p.grade_info[0] = grade_lut_tex_.bindless_slot;
+    p.grade_info[0] = lut_slot;
     p.grade_info[1] = grade_blend_.row_a | (static_cast<std::uint32_t>(grade_blend_.row_b) << 8u) |
                       (static_cast<std::uint32_t>(grade_table().size()) << 16u);
     p.grade_info[2] = weight16(grade_blend_.weight_b);
@@ -1732,7 +1746,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                                 std::uint32_t shadow_map_slot, const float *shadow_from_view,
                                 std::uint32_t rt_shadow_slot, const float *view_mat, float elapsed_sec,
                                 VkImageView mat_id_view, std::uint32_t soft_depth_slot, bool has_water_draws,
-                                LightingGpuTiming timing) {
+                                LightingGpuTiming timing, bool has_poison_water) {
     if (!ready() || !params_cpu_ptr || params_bda == 0 || scene_depth_slot == 0 || scene_color_slot == 0) return false;
     if (!ensure_targets(ctx, desc, scene_w, scene_h)) return false;
     ensure_noise3d(cmd, ctx, desc);
@@ -1774,17 +1788,19 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     (void)has_water_draws;
     (void)soft_depth_slot;
     if (want_aa && !ensure_lit_tmp(ctx, desc, scene_w, scene_h)) return false;
-    // Temporal filter on AO/contact and SSGI. Without a usable history a resolve still runs, as a pass-through.
-    const bool history_reprojectable = temporal_reproj_.has_value() && !exposure_reset_;
-    const bool run_temporal_ao = want_temporal && need_gtao_pass && (want_ao || want_contact) &&
+    // Temporal filter on AO/contact and SSGI. Only allocate/run on native frames that carry reprojection (guest
+    // frames never reproject, so allocating history on guest lighting_ wastes ~31 MB VRAM).
+    const bool has_reproj = temporal_reproj_.has_value();
+    const bool history_reprojectable = has_reproj && !exposure_reset_;
+    const bool run_temporal_ao = has_reproj && want_temporal && need_gtao_pass && (want_ao || want_contact) &&
                                  temporal_resolve_pipe_ != VK_NULL_HANDLE &&
                                  ao_hist_.ensure(ctx, desc, "lighting ao history", std::max(scene_w / 2u, 1u),
                                                  std::max(scene_h / 2u, 1u), VK_FORMAT_R16G16B16A16_SFLOAT);
-    const bool run_temporal_ssgi = want_temporal && run_ssgi && temporal_ssgi_pipe_ != VK_NULL_HANDLE &&
+    const bool run_temporal_ssgi = has_reproj && want_temporal && run_ssgi && temporal_ssgi_pipe_ != VK_NULL_HANDLE &&
                                    ssgi_hist_.ensure(ctx, desc, "lighting ssgi history", std::max(scene_w / 4u, 1u),
                                                      std::max(scene_h / 4u, 1u), VK_FORMAT_R32G32B32A32_SFLOAT);
     // The per-pixel GI rays (rt_shadows.comp, half res) average into gi_hist_, which the composite reads instead.
-    const bool run_temporal_gi = want_temporal && in.rt_gi_slot != 0u && in.rt_gi_rays &&
+    const bool run_temporal_gi = has_reproj && want_temporal && in.rt_gi_slot != 0u && in.rt_gi_rays &&
                                  temporal_gi_pipe_ != VK_NULL_HANDLE &&
                                  gi_hist_.ensure(ctx, desc, "lighting rt gi history", std::max(in.rt_gi_w, 1u),
                                                  std::max(in.rt_gi_h, 1u), VK_FORMAT_R32G32B32A32_SFLOAT);
@@ -1854,7 +1870,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                         (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
                         (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u) |
                         (s_debug_temporal ? 512u : 0u) | (s_debug_rt_albedo ? 4096u : 0u) |
-                        ((mask & LiveSettings::kVkEffectSoftShadows) != 0u ? 1024u : 0u);
+                        ((mask & LiveSettings::kVkEffectSoftShadows) != 0u ? 1024u : 0u) |
+                        (has_poison_water ? 8192u : 0u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);
     base.tex_slots[0] = src_color_slot;
@@ -2131,7 +2148,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             wake_buf[wake_count++] = FogActor{feet[0], feet[1], feet[2], 68.0f};
         }
         const bool use_host_actors = (wake_count > 0u);
-        // Step the 160x90x64 3D froxel volume on every other native frame and sample it on every one:
+        const bool active_3d_froxel = use_3d_froxel && (base.env_time[2] > 0.0001f || base.light_count > 0u);
+        // Step the 160x90x80 3D froxel volume on every other native frame and sample it on every one:
         // froxel_inject.comp already temporally reprojects across 7 frames -> 2x lower 3D compute cost, zero visual loss!
         const bool step_froxel = !froxel_has_valid_ || ((froxel_subframe_idx_ & 1u) == 0u);
         ++froxel_subframe_idx_;
@@ -2140,7 +2158,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             const float breeze_gust = 1.0f + kFogGustAmp * wind_gust(elapsed_sec);
             timing.mark(cmd, LightingGpuTiming::Froxel, false);
             froxel_dispatched = froxel_.dispatch(
-                cmd, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
+                cmd, ctx, bindless_set, fog_view, base.inv_view, in.proj, base.sun_dir_view,
                 fog_lin, scat_lin, elapsed_sec, base.env_time[2], in.frame_index,
                 active_mist.enabled && active_mist.ground_mist_only,
                 in.fog_camera.valid ? in.fog_camera.ground_area : 0u,
@@ -2154,7 +2172,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
-                ground_info, hf_info, use_3d_froxel);
+                ground_info, hf_info, active_3d_froxel, active_mist.enabled);
             timing.mark(cmd, LightingGpuTiming::Froxel, true);
             if (froxel_dispatched) {
                 froxel_has_valid_ = true;
@@ -2168,6 +2186,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
         if (froxel_dispatched) {
             std::memcpy(slots[kPassComposite].ground_fog_info, ground_info, sizeof(ground_info));
+            if (!active_3d_froxel) slots[kPassComposite].ext_slots[3] &= ~32u;
             std::memcpy(slots[kPassComposite].ground_hf_info, hf_info, sizeof(hf_info));
             slots[kPassComposite].mist_motion[0] = std::clamp(elapsed_sec - froxel_.fluid_step_sec(), 0.0f, 0.1f);
         }
@@ -2428,7 +2447,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // Ground mist runs at half res in its own pass when the composite would draw it (the shader's own test).
     const LightingComputeParams &cp = slots[kPassComposite];
     const bool run_mist = (cp.ext_slots[3] & 2048u) != 0u && cp.env_time[3] > 0.5f && cp.ground_fog_info[3] > 1.0f &&
-                          cp.mist_tint[3] > 0.5f;
+                          cp.mist_tint[3] > 0.5f &&
+                          ensure_mist_target(ctx, desc, std::max(scene_w / 2u, 1u), std::max(scene_h / 2u, 1u));
     slots[kPassComposite].mist_motion[1] = run_mist ? static_cast<float>(mist_tex_.bindless_slot) : 0.0f;
 
     const bool run_weather_pass = (active_weather != WeatherKind::None) && (weather_intensity > 0.01f) &&
@@ -2748,10 +2768,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         run_comp(comp_pipe_, scene_set);
         if (run_overlay_vfx) {
             run_weather(scene_color, scene_color_view, VK_IMAGE_LAYOUT_GENERAL,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
-                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
         }
     } else {
         // AA off, LDR input: composite in place directly on scene_color!
@@ -2762,10 +2780,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         run_comp(comp_inplace_pipe_, scene_set);
         if (run_overlay_vfx) {
             run_weather(scene_color, scene_color_view, VK_IMAGE_LAYOUT_GENERAL,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
-                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
         }
     }
     return true;

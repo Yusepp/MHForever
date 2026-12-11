@@ -95,7 +95,7 @@ float voronoi_crack_dist(vec2 x, float t) {
         for (int i = -1; i <= 1; ++i) {
             vec2 g = vec2(float(i), float(j));
             vec2 o = hash22_mat(n + g);
-            o = 0.5 + 0.42 * sin(t * 0.45 + 6.2831853 * o);
+            if (t != 0.0) o = 0.5 + 0.42 * sin(t * 0.45 + 6.2831853 * o);
             vec2 r = g + o - f;
             float d = dot(r, r);
             if (d < d1) {
@@ -218,7 +218,9 @@ void main() {
                 float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
                 float D = a2 / (3.14159265 * denom * denom + 1e-5);
                 vec3 F0 = mix(vec3(0.04), clamp(c.rgb, vec3(0.02), vec3(1.0)), metal);
-                vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - vdoth, 5.0);
+                float vf1 = 1.0 - vdoth;
+                float vf2 = vf1 * vf1;
+                vec3 F = F0 + (vec3(1.0) - F0) * (vf2 * vf2 * vf1);
                 float k = (rough + 1.0) * (rough + 1.0) * 0.125;
                 float G = (ndotl / (ndotl * (1.0 - k) + k)) * (ndotv / (ndotv * (1.0 - k) + k));
                 vec3 spec_brdf = (D * G * F) / max(4.0 * ndotl * ndotv, 0.08);
@@ -303,7 +305,9 @@ void main() {
             // sharp clearcoat glint on bare polished black ice + broad soft frosted sheen on textured ridges.
             vec3 N_fres = normalize(mix(N, N_micro, 0.55));
             float ndotv_m = clamp(dot(N_fres, V), 0.05, 1.0);
-            float fres = 0.018 + (1.0 - 0.018) * pow(1.0 - ndotv_m, 4.0);
+            float nf1 = 1.0 - ndotv_m;
+            float nf2 = nf1 * nf1;
+            float fres = 0.018 + (1.0 - 0.018) * (nf2 * nf2);
             vec3 L_cave1 = normalize(vec3(0.22, 0.86, 0.46));
             vec3 L_cave2 = normalize(vec3(-0.34, 0.70, 0.62));
             vec3 H1 = normalize(L_cave1 + V);

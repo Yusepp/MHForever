@@ -112,12 +112,25 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, set_layouts, 1, &pcr};
     if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) return false;
 
+    // Wave32 where the device lets us choose: AMD's advice for divergent ray-query kernels (both rt_shadows.comp and
+    // rt_gi_probes.comp; context enables subgroupSizeControl whenever the device supports it).
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
+    VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
+    vkGetPhysicalDeviceFeatures2(ctx.physical_device, &feats);
+    VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, nullptr};
+    VkPhysicalDeviceProperties2 props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
+    vkGetPhysicalDeviceProperties2(ctx.physical_device, &props13);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave32{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, 32u};
+    const bool use_wave32 = f13.subgroupSizeControl && p13.minSubgroupSize <= 32u && p13.maxSubgroupSize >= 32u &&
+                            (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
+
     VkShaderModule mod = ctx.create_shader_module(shaders::kRtShadowsCompSpv);
     if (!mod) return false;
 
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, use_wave32 ? &wave32 : nullptr, 0,
                   VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     cpci.layout = pipe_layout_;
     const VkResult res = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &pipe_);
@@ -127,20 +140,6 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     // Probe GI is optional: without its pipeline the shadows still work.
     if (VkShaderModule gi_mod = ctx.create_shader_module(shaders::kRtGiProbesCompSpv)) {
         cpci.stage.module = gi_mod;
-        // Wave32 where the device lets us choose: AMD's advice for divergent ray-query kernels (the context enables
-        // subgroupSizeControl whenever the device has it).
-        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-        VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
-        vkGetPhysicalDeviceFeatures2(ctx.physical_device, &feats);
-        VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, nullptr};
-        VkPhysicalDeviceProperties2 props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
-        vkGetPhysicalDeviceProperties2(ctx.physical_device, &props13);
-        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave32{
-            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, 32u};
-        if (f13.subgroupSizeControl && p13.minSubgroupSize <= 32u && p13.maxSubgroupSize >= 32u &&
-            (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) {
-            cpci.stage.pNext = &wave32;
-        }
         if (vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &gi_pipe_) != VK_SUCCESS) {
             gi_pipe_ = VK_NULL_HANDLE;
         }

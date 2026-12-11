@@ -19,17 +19,18 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
+layout(set = 0, binding = 1) uniform sampler u_samplers[];
 
 layout(set = 1, binding = 0, rgba8) uniform image2D u_pre[2];
 layout(set = 1, binding = 1, rgba8) uniform image2D u_final[2];
-layout(set = 1, binding = 2, r32f) uniform image2D u_linz[2];
+layout(set = 1, binding = 2, r16f) uniform image2D u_linz[2];
 layout(set = 1, binding = 3, rg16f) uniform image2D u_mv[2];
 // The motion field (keys, fill) is half the render size in each direction, one per generated frame k; all generated
 // frames of a real frame are built in the same dispatches, k = the z layer (splat: z / 2).
 layout(set = 1, binding = 4, rgba16f) uniform image2D u_fill[3]; // xy = B->A displacement, z = depth, w = 1 landed,
                                                                  // 0.5 gap filled, 0 nothing near
 layout(set = 1, binding = 5, rgba8) uniform image2D u_out[3];
-layout(set = 1, binding = 6, rgba32f) uniform image2D u_lo[2];   // half size: nearest of 2x2 pixels, xy = mv, z = linz
+layout(set = 1, binding = 6, rg32ui) uniform uimage2D u_lo[2];   // half size: packed (half2 mv, floatBitsToUint(linz))
 
 struct MotionParams {
     vec4 proj_info;     // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
@@ -70,9 +71,12 @@ layout(push_constant) uniform FrameGenPush {
     uvec2 render_size;
     uvec2 disp_size;
     vec4 phases;    // generated frame k is at t = phases[k] (0 = A, 1 = B)
+    uvec2 pre_slots;     // bindless slots for h.pre[0..1] (hardware bilinear in resolve)
+    uint linear_sampler; // bindless linear clamp sampler
+    uint pad0;
 } pc;
 
-const float kSky = 1.0e6;
+const float kSky = 60000.0;
 
 uvec2 field_size() { return (pc.render_size + 1u) / 2u; }
 
@@ -106,8 +110,7 @@ vec3 pixel_motion(MotionParams p, ivec2 ip) {
         vec3 dir_curr = vec3(ndc_gl.x * p.proj_info.x, ndc_gl.y * p.proj_info.y, -1.0);
         view_prev = vec3(dot(p.row0.xyz, dir_curr), dot(p.row1.xyz, dir_curr), dot(p.row2.xyz, dir_curr));
     } else {
-        float z = linear_eye_z(p, d);
-        vec4 view_curr = vec4(ndc_gl.x * p.proj_info.x * z, ndc_gl.y * p.proj_info.y * z, -z, 1.0);
+        vec4 view_curr = vec4(ndc_gl.x * p.proj_info.x * linz, ndc_gl.y * p.proj_info.y * linz, -linz, 1.0);
         view_curr.xyz += obj.xyz;
         view_prev = vec3(dot(p.row0, view_curr), dot(p.row1, view_curr), dot(p.row2, view_curr));
     }
@@ -124,7 +127,7 @@ shared vec3 s_motion[8][8];
 // three, so the motion is not read back. Every invocation reaches the barrier.
 void capture(ivec2 ip) {
     uvec2 l = gl_LocalInvocationID.xy;
-    vec3 m = vec3(0.0, 0.0, 3.0e38); // past the render size: never the nearest
+    vec3 m = vec3(0.0, 0.0, kSky + 1000.0); // past the render size: never the nearest
     if (all(lessThan(ip, ivec2(pc.render_size)))) {
         m = pixel_motion(pc.params.p, ip);
         imageStore(u_linz[pc.cur], ip, vec4(m.z));
@@ -141,29 +144,23 @@ void capture(ivec2 ip) {
         vec3 c = s_motion[l.y + uint(k >> 1)][l.x + uint(k & 1)];
         if (c.z < lo.z) lo = c;
     }
-    imageStore(u_lo[pc.cur], fp, vec4(lo, 0.0));
+    imageStore(u_lo[pc.cur], fp, uvec4(packHalf2x16(lo.xy), floatBitsToUint(lo.z), 0u, 0u));
 }
 
 // Where the nearest of a 2x2 block of B (frame 0) or A (frame 1) pixels is at time t, as a field position, and its
 // B->A displacement. A's own motion points back to the frame before it; continuing at the same speed, B is the same
 // step forward.
-vec2 splat_target(ivec2 fp, uint frame, out vec2 v, out float z) {
-    uint slot = frame == 0u ? pc.cur : 1u - pc.cur;
-    vec4 lo = imageLoad(u_lo[slot], fp);
-    v = lo.xy;
-    z = lo.z;
-    vec2 uv = (vec2(fp) + 0.5) / vec2(field_size());
-    vec2 uv_t = frame == 0u ? uv + (1.0 - g_t) * v : uv - g_t * v;
-    return uv_t * vec2(field_size()) - 0.5;
-}
-
 void splat(ivec2 ip, uint frame) {
-    vec2 v;
-    float z;
-    vec2 pos = splat_target(ip, frame, v, z);
+    uint slot = frame == 0u ? pc.cur : 1u - pc.cur;
+    uvec2 lo = imageLoad(u_lo[slot], ip).xy;
+    float z = uintBitsToFloat(lo.y);
     if (z >= kSky) return; // the sky is drawn from the fill and resolve, not splatted over nearer surfaces
+    vec2 v = unpackHalf2x16(lo.x);
+    vec2 uv = (vec2(ip) + 0.5) / vec2(field_size());
+    vec2 uv_t = frame == 0u ? uv + (1.0 - g_t) * v : uv - g_t * v;
+    vec2 pos = uv_t * vec2(field_size()) - 0.5;
     // Positive floats order like their bits, so the smallest key is the nearest surface, carrying its motion.
-    uint64_t key = (uint64_t(floatBitsToUint(z)) << 32) | uint64_t(packHalf2x16(v));
+    uint64_t key = (uint64_t(lo.y) << 32) | uint64_t(lo.x);
     ivec2 base = ivec2(floor(pos));
     // The 2x2 footprint around the landing point, so stretched surfaces leave no cracks.
     for (int k = 0; k < 4; ++k) {
@@ -201,15 +198,7 @@ void fill(ivec2 ip) {
 }
 
 vec4 load_bilinear_pre(uint slot, vec2 uv) {
-    vec2 pos = uv * vec2(pc.disp_size) - 0.5;
-    ivec2 b = ivec2(floor(pos));
-    vec2 w = pos - vec2(b);
-    ivec2 hi = ivec2(pc.disp_size) - 1;
-    vec4 c00 = imageLoad(u_pre[slot], clamp(b, ivec2(0), hi));
-    vec4 c10 = imageLoad(u_pre[slot], clamp(b + ivec2(1, 0), ivec2(0), hi));
-    vec4 c01 = imageLoad(u_pre[slot], clamp(b + ivec2(0, 1), ivec2(0), hi));
-    vec4 c11 = imageLoad(u_pre[slot], clamp(b + ivec2(1, 1), ivec2(0), hi));
-    return mix(mix(c00, c10, w.x), mix(c01, c11, w.x), w.y);
+    return textureLod(sampler2D(u_textures[pc.pre_slots[slot]], u_samplers[pc.linear_sampler]), uv, 0.0);
 }
 
 float load_linz(uint slot, vec2 uv) {
@@ -222,13 +211,13 @@ bool inside(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessTh
 void resolve(ivec2 ip) {
     uint b = pc.cur, a = 1u - pc.cur;
     vec4 final_b = imageLoad(u_final[b], ip);
-    vec4 pre_b = imageLoad(u_pre[b], ip);
+    vec4 pre_b = texelFetch(u_textures[pc.pre_slots[b]], ip, 0);
     bool hud = any(greaterThan(abs(final_b.rgb - pre_b.rgb), vec3(1.5 / 255.0)));
     // How much of the scene a HUD pixel lets through: a HUD that stayed in place from A to B passes that share of the
     // scene's change, final_b - final_a = (pre_b - pre_a) * see. Unknown (the scene stayed) counts as opaque.
     float see = 0.0;
     if (hud) {
-        vec3 dp = pre_b.rgb - imageLoad(u_pre[a], ip).rgb;
+        vec3 dp = pre_b.rgb - texelFetch(u_textures[pc.pre_slots[a]], ip, 0).rgb;
         vec3 df = final_b.rgb - imageLoad(u_final[a], ip).rgb;
         float dd = dot(dp, dp);
         if (dd > 3.0 * (8.0 / 255.0) * (8.0 / 255.0)) see = clamp(dot(df, dp) / dd, 0.0, 1.0);
@@ -243,6 +232,7 @@ void resolve(ivec2 ip) {
     // only some of them: of the four texels around this pixel, take the nearest surface that A or B sees where that
     // motion leads, else the one that comes closest.
     vec4 f = vec4(0.0);
+    float best_zb = kSky, best_za = kSky;
     {
         ivec2 f0 = ivec2(floor(uv * vec2(field_size()) - 0.5));
         float best_err = 3.0e38, best_z = 3.0e38;
@@ -251,8 +241,10 @@ void resolve(ivec2 ip) {
             if (c.w == 0.0) continue;
             vec2 cb_uv = uv - (1.0 - g_t) * c.xy, ca_uv = uv + g_t * c.xy;
             float tol = 0.04 * c.z + 4.0;
-            float eb = inside(cb_uv) ? abs(load_linz(b, cb_uv) - c.z) : 3.0e38;
-            float ea = inside(ca_uv) ? abs(load_linz(a, ca_uv) - c.z) : 3.0e38;
+            float zb = inside(cb_uv) ? load_linz(b, cb_uv) : kSky;
+            float za = inside(ca_uv) ? load_linz(a, ca_uv) : kSky;
+            float eb = inside(cb_uv) ? abs(zb - c.z) : 3.0e38;
+            float ea = inside(ca_uv) ? abs(za - c.z) : 3.0e38;
             float err = min(eb, ea) / tol;
             bool seen = err <= 1.0;
             bool better = seen ? (best_err > 1.0 || c.z < best_z) : (best_err > 1.0 && err < best_err);
@@ -260,6 +252,8 @@ void resolve(ivec2 ip) {
                 f = c;
                 best_err = seen ? min(err, 1.0) : err;
                 best_z = c.z;
+                best_zb = zb;
+                best_za = za;
             }
         }
     }
@@ -277,15 +271,14 @@ void resolve(ivec2 ip) {
     if (f.w == 0.0) {
         color = inside(uv_a) && inside(uv_b) ? mix(ca.rgb, cb.rgb, g_t) : (inside(uv_b) ? cb.rgb : ca.rgb);
     } else {
-        // Each frame counts where it sees the surface this pixel shows at time t.
+        // Each frame counts where it sees the surface this pixel shows at time t (reuse depths from the 4-tap search).
         float z = f.z, tol = 0.04 * z + 4.0;
-        float zb = load_linz(b, uv_b), za = load_linz(a, uv_a);
-        bool ok_b = inside(uv_b) && abs(zb - z) <= tol;
-        bool ok_a = inside(uv_a) && abs(za - z) <= tol;
+        bool ok_b = inside(uv_b) && abs(best_zb - z) <= tol;
+        bool ok_a = inside(uv_a) && abs(best_za - z) <= tol;
         if (ok_a && ok_b) color = mix(ca.rgb, cb.rgb, g_t);
         else if (ok_b) color = cb.rgb;
         else if (ok_a) color = ca.rgb;
-        else color = abs(zb - z) <= abs(za - z) ? cb.rgb : ca.rgb;
+        else color = abs(best_zb - z) <= abs(best_za - z) ? cb.rgb : ca.rgb;
     }
     if (hud) color = clamp(final_b.rgb + (color - pre_b.rgb) * see, 0.0, 1.0);
     imageStore(u_out[g_k], ip, vec4(color, 1.0));

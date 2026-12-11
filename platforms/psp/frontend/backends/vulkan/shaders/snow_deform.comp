@@ -74,7 +74,8 @@ void main() {
             float lx = dot(d, fwd);
             float ly = dot(d, right);
             float half_len = max(dk.z * 0.5, rad);
-            float arch = 1.0 - 0.14 * exp(-pow((lx / half_len) * 2.5, 2.0));
+            float arch_x = (lx / half_len) * 2.5;
+            float arch = 1.0 - 0.14 * exp(-(arch_x * arch_x));
             vec2 q = vec2(lx / half_len, ly / (rad * arch));
             dist_norm = length(q);
         } else {

@@ -126,12 +126,11 @@ bool capture(Ui &ui, const SDL_Event &e, bool &swallow_up) {
 
 App::App(std::vector<std::filesystem::path> font_dirs) : canvas_(std::move(font_dirs)), ui_(canvas_) {
     ui_.clipboard_get = [] {
-        std::string text;
-        if (char *c = SDL_GetClipboardText(); c != nullptr) {
-            text = c;
-            SDL_free(c);
-        }
-        return text;
+        struct SdlMemDeleter {
+            void operator()(char *p) const noexcept { SDL_free(p); }
+        };
+        std::unique_ptr<char, SdlMemDeleter> c(SDL_GetClipboardText());
+        return c ? std::string(c.get()) : std::string{};
     };
     ui_.clipboard_set = [](const std::string &text) { SDL_SetClipboardText(text.c_str()); };
 }

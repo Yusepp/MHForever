@@ -6,6 +6,7 @@
 //
 // Console-independent: what the lines mean is up to the two programs.
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -36,7 +37,7 @@ public:
 
 private:
     std::unique_ptr<Impl> impl_;
-    bool open_ = true;
+    std::atomic<bool> open_{true};
 };
 
 // The launcher's end: listens on 127.0.0.1 on a port the system picks.

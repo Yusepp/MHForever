@@ -184,6 +184,7 @@ const Painter::Glyph &Painter::glyph(std::uint32_t cp, float pixel_size, float s
 }
 
 float Painter::advance(std::uint32_t cp, float pixel_size, bool bold) const {
+    if (!font_ok_) return 0.0f;
     const auto [font, gi, scale] = source(cp, pixel_size, bold);
     int adv, lsb;
     stbtt_GetGlyphHMetrics(font, gi, &adv, &lsb);
@@ -191,6 +192,7 @@ float Painter::advance(std::uint32_t cp, float pixel_size, bool bold) const {
 }
 
 float Painter::measure(const std::string &text, float size, bool bold, float tracking) const {
+    if (!font_ok_) return 0.0f;
     float w = 0.0f;
     int glyphs = 0;
     for (std::size_t i = 0; i < text.size(); ++glyphs) w += advance(next_codepoint(text, i), size * scale_, bold);
@@ -316,7 +318,7 @@ float Painter::text(float x, float baseline, const std::string &str, float size,
 }
 
 std::string Painter::fit(const std::string &str, float size, float max_width) const {
-    if (measure(str, size) <= max_width) return str;
+    if (!font_ok_ || measure(str, size) <= max_width) return str;
     const float pixel_size = size * scale_;
     const float ellipsis = advance(0x2026, pixel_size, false);
     float width = 0.0f;
@@ -330,6 +332,7 @@ std::string Painter::fit(const std::string &str, float size, float max_width) co
 }
 
 std::vector<std::string> Painter::wrap(const std::string &str, float size, float max_width) const {
+    if (!font_ok_) return str.empty() ? std::vector<std::string>{} : std::vector<std::string>{str};
     std::vector<std::string> lines;
     std::size_t start = 0;
     while (start <= str.size()) {

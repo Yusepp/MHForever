@@ -6,7 +6,8 @@
 const float kGiLavaGlow = 5.0;
 
 vec3 srgb_to_linear(vec3 c) {
-    return pow(c, vec3(2.2));
+    vec3 a = max(c, vec3(0.0));
+    return a * (a * (a * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
 vec3 gi_hit_normal(GiVertexBuf vb, uint prim, vec3 dir) {

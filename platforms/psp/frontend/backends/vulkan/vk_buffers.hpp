@@ -3,6 +3,7 @@
 // Persistently mapped per-frame linear ring buffers (vertex streaming, BDA DrawParams, and texture staging).
 
 #include "vk_context.hpp"
+#include "vk_resources.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,8 +11,8 @@
 namespace mhf::psp::vk {
 
 struct MappedRingBuffer {
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VmaAllocation allocation = VK_NULL_HANDLE;
+    Buffer storage;
+    VkBuffer buffer = VK_NULL_HANDLE; // borrow of storage.buffer
     VkDeviceAddress device_address = 0;
     std::uint8_t *mapped = nullptr;
     std::size_t capacity = 0;

@@ -199,7 +199,7 @@ struct Frontend::Impl {
     std::mutex soft_mutex;
     std::vector<std::uint32_t> soft_overlay; // software path, 480x272
     std::uint64_t dialog_version{~0ull};
-    bool dialog_visible{};
+    std::atomic<bool> dialog_visible{false};
     std::thread dialog_thread;
     std::mutex dialog_mutex;
     std::condition_variable dialog_cv;
@@ -249,7 +249,8 @@ struct Frontend::Impl {
     std::optional<overlay::SongPanel> songs_seen; // the last songs the host gave, for moving them from the menu
     // Moving the songs (the Game tab's "Move them anywhere"): where the card's top left corner is now, and the mouse's
     // grip on it while a button is held.
-    bool song_placing{}, song_placing_requested{};
+    std::atomic<bool> song_placing{false};
+    bool song_placing_requested{};
     float song_x{}, song_y{}, song_grip_x{}, song_grip_y{};
     bool song_dragging{};
     MenuPad song_pad;
@@ -724,13 +725,13 @@ void Frontend::set_game_overlay(std::shared_ptr<const std::vector<std::uint32_t>
         image.reset();
     }
     Impl &impl = *impl_;
+    std::lock_guard lock(impl.overlay.mutex);
     if (impl.gpu_state != 1) {
         impl.game_image = std::move(image);
         impl.game_image_w = width;
         impl.game_image_h = height;
         return;
     }
-    std::lock_guard lock(impl.overlay.mutex);
     const bool unchanged = (image == impl.game_image_shown && width == impl.game_image_w && height == impl.game_image_h);
     impl.game_image = std::move(image);
     impl.game_image_w = width;

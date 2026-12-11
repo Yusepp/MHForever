@@ -47,12 +47,14 @@ public:
     static constexpr float kFarXy = 0.25f;
     static constexpr float kFarZ = 0.4f;
 
+    SunShadowMap() = default;
+    SunShadowMap(const SunShadowMap &) = delete;
+    SunShadowMap &operator=(const SunShadowMap &) = delete;
+
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, BindlessDescriptors &desc);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
-    [[nodiscard]] bool ready() const noexcept {
-        return pipe_ != VK_NULL_HANDLE && depth_.image != VK_NULL_HANDLE && depth_.bindless_slot != 0u;
-    }
+    [[nodiscard]] bool ready() const noexcept { return pipe_ != VK_NULL_HANDLE; }
     [[nodiscard]] std::uint32_t map_slot() const noexcept { return valid_ ? depth_.bindless_slot : 0u; }
     [[nodiscard]] std::uint32_t far_slot() const noexcept { return valid_ && far_valid_ ? far_.bindless_slot : 0u; }
     [[nodiscard]] bool valid() const noexcept { return valid_; }
@@ -63,7 +65,7 @@ public:
     // Renders the depth-only sun shadow map for the current 30 Hz frame.
     // Must be called OUTSIDE an active VkRendering pass.
     // Leaves the shadow depth image in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.
-    bool render(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
+    bool render(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                 const float view_mat[16], const float sun_dir_world[3],
                 const std::vector<ShadowVertex> &verts, const std::vector<ShadowBatch> &batches,
                 VkBuffer vb_handle, VkDeviceSize vb_offset,

@@ -8,9 +8,8 @@
 // strips: what is handed to decode() is the raw ATRAC3+ frame, and what comes out is 2048 samples per channel.
 
 #include <cstdint>
+#include <memory>
 #include <span>
-
-struct AVCodecContext;
 
 namespace mhf::psp::media {
 
@@ -18,7 +17,7 @@ inline constexpr unsigned kAtracSamplesPerFrame = 2048;
 
 class AtracDecoder {
 public:
-    AtracDecoder() = default;
+    AtracDecoder();
     ~AtracDecoder();
     AtracDecoder(const AtracDecoder &) = delete;
     AtracDecoder &operator=(const AtracDecoder &) = delete;
@@ -27,7 +26,7 @@ public:
     // Fails when there is no ATRAC decoder (builds without FFmpeg): the movie then runs in silence.
     bool open(unsigned channels, unsigned bytes_per_frame);
     void close();
-    [[nodiscard]] bool is_open() const noexcept { return context_ != nullptr; }
+    [[nodiscard]] bool is_open() const noexcept;
     [[nodiscard]] unsigned channels() const noexcept { return channels_; }
 
     // Decodes one frame into `out` as interleaved 16-bit samples (kAtracSamplesPerFrame * channels). Returns false, and
@@ -35,7 +34,8 @@ public:
     bool decode(std::span<const std::uint8_t> frame, std::int16_t *out) noexcept;
 
 private:
-    AVCodecContext *context_{};
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
     unsigned channels_{2};
 };
 
