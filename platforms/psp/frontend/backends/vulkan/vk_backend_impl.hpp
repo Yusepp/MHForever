@@ -52,10 +52,10 @@ constexpr int kFramesInFlight = 2;
 // Guest vs. native ring sizes (measured peaks across Jungle/Swamp: vertices 3.6 MB, params 0.11 MB, staging 8.6 MB;
 // native frames draw 3D from device-local interpolated vertices and do not stage PSP textures).
 constexpr std::size_t kGuestVertexRingBytes = 8u * 1024u * 1024u;
-constexpr std::size_t kGuestParamsRingBytes = 1u * 1024u * 1024u;
+constexpr std::size_t kGuestParamsRingBytes = 2u * 1024u * 1024u;
 constexpr std::size_t kGuestStagingRingBytes = 12u * 1024u * 1024u;
 constexpr std::size_t kNativeVertexRingBytes = 4u * 1024u * 1024u;
-constexpr std::size_t kNativeParamsRingBytes = 1u * 1024u * 1024u;
+constexpr std::size_t kNativeParamsRingBytes = 4u * 1024u * 1024u;
 constexpr std::size_t kNativeStagingRingBytes = 8u * 1024u * 1024u;
 constexpr std::size_t kMaxCachedTextures = 8192u;
 constexpr std::size_t kMaxPackCacheEntries = 32768u;
