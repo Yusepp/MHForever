@@ -14,24 +14,67 @@
 
 namespace mhf::psp::vk {
 
+namespace {
+
+float grade_luma(const float rgb[3]) {
+    return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+}
+
+float smooth_ramp(float x) {
+    x = std::clamp(x, 0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+// Roll off the two ends of the RGB range together. A common affine transform
+// preserves hue without washing out saturated colours close to the gamut boundary.
+void fit_grade_gamut(float rgb[3]) {
+    const float lo = std::min({rgb[0], rgb[1], rgb[2]});
+    const float hi = std::max({rgb[0], rgb[1], rgb[2]});
+    if (hi <= 0.0f) return;
+    const float toe = 0.03f * hi;
+    if (lo < toe) {
+        const float floor = toe * toe / (2.0f * toe - lo);
+        const float scale = (hi - floor) / (hi - lo);
+        for (int c = 0; c < 3; ++c) rgb[c] = floor + (rgb[c] - lo) * scale;
+    }
+    const float shoulder = std::min(0.03f, (hi - lo) * 0.15f);
+    if (hi > 1.0f - shoulder) {
+        const float peak = 1.0f - shoulder * shoulder / (hi - 1.0f + 2.0f * shoulder);
+        for (int c = 0; c < 3; ++c) rgb[c] *= peak / hi;
+    }
+}
+
+} // namespace
+
 void apply_grade(const GradeParams &g, float rgb[3]) noexcept {
     for (int c = 0; c < 3; ++c) {
         float v = rgb[c] * g.gain[c] + g.lift[c] * (1.0f - rgb[c]);
         v = std::max(v, 0.0f);
         if (g.gamma[c] != 1.0f) v = std::pow(v, 1.0f / g.gamma[c]);
-        if (g.contrast != 1.0f) v = (v - 0.46f) * g.contrast + 0.46f;
+        // Low-contrast fog and cave grades deliberately raise the black point.
+        if (g.contrast < 1.0f) v = (v - 0.46f) * g.contrast + 0.46f;
         rgb[c] = v;
     }
-    const float luma = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+    float luma = grade_luma(rgb);
+    if (g.contrast > 1.0f && luma > 0.0f) {
+        // Fade contrast out toward black and white. Scale the channels together
+        // so dark saturated surfaces keep their colour as well as their detail.
+        const float window = smooth_ramp(luma / 0.36f) * smooth_ramp((1.0f - luma) / 0.32f);
+        const float target = luma + (luma - 0.46f) * (g.contrast - 1.0f) * window;
+        for (int c = 0; c < 3; ++c) rgb[c] *= target / luma;
+        luma = target;
+    }
     const float l = std::clamp(luma, 0.0f, 1.0f);
     const float shadow_w = g.shadow_amount * (1.0f - l) * (1.0f - l);
-    const float highlight_w = g.highlight_amount * l * l;
+    const float highlight_w = g.highlight_amount * l * l * smooth_ramp((1.0f - l) / 0.12f);
     for (int c = 0; c < 3; ++c) {
         float v = luma + (rgb[c] - luma) * g.saturation;
         v *= 1.0f + (g.shadow_tint[c] - 1.0f) * shadow_w;
         v *= 1.0f + (g.highlight_tint[c] - 1.0f) * highlight_w;
-        rgb[c] = std::clamp(v, 0.0f, 1.0f);
+        rgb[c] = v;
     }
+    if (g.saturation > 1.0f || g.highlight_amount > 0.0f) fit_grade_gamut(rgb);
+    for (int c = 0; c < 3; ++c) rgb[c] = std::clamp(rgb[c], 0.0f, 1.0f);
 }
 
 namespace {
@@ -72,7 +115,7 @@ const std::vector<GradeParams> &grade_table() {
         t[3] = grade(0.95f, 1.00f, {0.94f, 1.00f, 1.06f}, 0.45f, kNeutral, 0.0f);           // IceCave
         t[4] = grade(1.03f, 1.00f, kNeutral, 0.0f, kWarm, 0.45f);                            // CozyIndoor
         t[5] = grade(0.95f, 0.98f, kCool, 0.35f, kNeutral, 0.0f);                            // DarkCave
-        t[6] = grade(1.05f, 1.04f, {0.97f, 0.98f, 1.03f}, 0.35f, {1.06f, 1.00f, 0.90f}, 0.50f); // Desert
+        t[6] = grade(1.05f, 1.02f, {0.97f, 0.98f, 1.03f}, 0.35f, {1.06f, 1.00f, 0.90f}, 0.50f); // Desert
         t[7] = grade(1.02f, 1.02f, kNeutral, 0.0f, {1.05f, 1.00f, 0.90f}, 0.45f,
                      {0.004f, 0.003f, 0.001f});                                              // DesertSandstorm
         t[8] = grade(1.04f, 1.00f, {0.97f, 1.00f, 1.03f}, 0.30f, {1.03f, 1.01f, 0.95f}, 0.35f); // ForestHills

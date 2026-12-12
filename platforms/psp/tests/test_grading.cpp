@@ -55,6 +55,46 @@ int main() {
 
     MHF_CHECK(grade_table().size() == kGradeRows);
 
+    // Sample the baked atlas along the grey axis, including interpolation between
+    // all eight corners. Contrast must not flatten near-black detail or reverse highlights.
+    const auto graded = bake_grade_atlas(grade_table());
+    for (std::size_t row = 0; row < kGradeRows; ++row) {
+        const auto texel = [&](int r, int g, int b, int c) {
+            const std::size_t pixel = (row * kGradeLutSize + g) * kGradeAtlasWidth + b * kGradeLutSize + r;
+            std::uint16_t h;
+            std::memcpy(&h, &graded[(pixel * 4 + c) * sizeof(h)], sizeof(h));
+            return from_half(h);
+        };
+        for (float strength : {0.07f, 0.14f, 0.30f}) {
+            float previous = -1.0f;
+            for (int code = 0; code <= 255; ++code) {
+                const float v = float(code) / 255.0f;
+                const float u = std::lerp(v, v * v * (3.0f - 2.0f * v), strength) * 31.0f;
+                const int base = std::min(int(u), 30);
+                const float f = u - float(base);
+                float y = 0.0f;
+                for (int i = 0; i < 8; ++i) {
+                    const int r = base + (i & 1), g = base + ((i >> 1) & 1), b = base + (i >> 2);
+                    const float w = (i & 1 ? f : 1 - f) * (i & 2 ? f : 1 - f) * (i & 4 ? f : 1 - f);
+                    y += w * (0.2126f * texel(r, g, b, 0) + 0.7152f * texel(r, g, b, 1) +
+                              0.0722f * texel(r, g, b, 2));
+                }
+                MHF_CHECK(y > previous);
+                if (code == 0 && grade_table()[row].contrast >= 1.0f && grade_table()[row].lift[0] == 0.0f)
+                    MHF_CHECK(y == 0.0f);
+                if (code == 16) MHF_CHECK(y > 10.0f / 255.0f);
+                previous = y;
+            }
+        }
+        // Vivid colours just inside the gamut must keep their channel detail.
+        for (int r : {1, 30}) for (int g : {1, 30}) for (int b : {1, 30}) {
+            for (int c = 0; c < 3; ++c) {
+                const float channel = texel(r, g, b, c);
+                MHF_CHECK(channel > 0.0f && channel < 1.0f);
+            }
+        }
+    }
+
     // Sandstorm haze should preserve dark silhouettes in the desert.
     float black[3]{};
     apply_grade(grade_table()[kGradeRowSandstorm], black);
