@@ -36,6 +36,7 @@ layout(location = 3) in vec3 v_color;
 layout(location = 4) in float v_shape;
 
 layout(location = 0) out vec4 o_color;
+layout(location = 1) out vec4 o_reactive;
 
 float linear_eye_z(CombatVfxParams p, float d) {
     float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
@@ -108,4 +109,5 @@ void main() {
 
     float a = clamp(v_alpha * mask * occ, 0.0, 0.95);
     o_color = vec4(clamp(col, vec3(0.0), vec3(1.0)), a);
+    o_reactive = vec4(0.0, 0.0, 0.0, clamp(o_color.a, 0.0, 1.0));
 }

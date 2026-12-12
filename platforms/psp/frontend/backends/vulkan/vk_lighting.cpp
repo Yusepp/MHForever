@@ -47,7 +47,7 @@ constexpr BiomePreset kBiomePresets[] = {
     // CozyIndoor (Pokke Hall, House, Kitchen)
     {{0.76f, 0.70f, 0.66f}, 0.68f, {0.32f, 0.26f, 0.22f}, 0.00022f, {1.00f, 0.84f, 0.62f}, 0.00f,
      0.75f, 0.30f, 0.09f, 0.08f, {0.56f, 0.38f, 0.22f}, 0.09f, 0.13f, 32.0f, 0.34f, 0.36f, 0.05f},
-    // DarkCave (Swamp, Desert Area 10, Old Jungle, Great Forest 7/8)
+    // DarkCave (Swamp, Desert Areas 7 and 10, Old Jungle, Great Forest 7/8)
     {{0.68f, 0.72f, 0.78f}, 0.72f, {0.24f, 0.28f, 0.34f}, 0.00032f, {0.90f, 0.84f, 0.72f}, 0.00f,
      0.74f, 0.32f, 0.09f, 0.08f, {0.34f, 0.34f, 0.38f}, 0.07f, 0.16f, 38.0f, 0.36f, 0.38f, 0.05f},
     // Desert (Desert & Old Desert)
@@ -99,6 +99,7 @@ enum PassSlot : std::size_t {
     kPassTemporalAo = 23,
     kPassTemporalSsgi = 24,
     kPassTemporalGi = 25,
+    kPassTemporalShadow = 26,
 };
 
 } // namespace
@@ -127,7 +128,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &storage_layout_) != VK_SUCCESS) return false;
 
-    constexpr std::uint32_t kTotalSets = 21u + static_cast<std::uint32_t>(kSceneSetCount);
+    constexpr std::uint32_t kTotalSets = 23u + static_cast<std::uint32_t>(kSceneSetCount);
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kTotalSets, 1, &ps};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &storage_pool_) != VK_SUCCESS) return false;
@@ -154,9 +155,10 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     mist_set_ = sets[14];
     ao_hist_.sets = {sets[15], sets[16]};
     ssgi_hist_.sets = {sets[17], sets[18]};
+    shadow_hist_.sets = {sets[21], sets[22]};
     gi_hist_.sets = {sets[19], sets[20]};
     for (std::size_t i = 0; i < kSceneSetCount; ++i) {
-        scene_sets_[i] = sets[21 + i];
+        scene_sets_[i] = sets[23 + i];
     }
     scene_set_cursor_ = 0;
 
@@ -221,6 +223,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     gtao_denoise_pipe_ = make_pipe(shaders::kGtaoDenoiseCompSpv);
     temporal_resolve_pipe_ = make_pipe(shaders::kTemporalResolveCompSpv);
     temporal_ssgi_pipe_ = make_pipe(shaders::kTemporalResolveSsgiCompSpv);
+    temporal_shadow_pipe_ = make_pipe(shaders::kTemporalResolveShadowCompSpv);
     temporal_gi_pipe_ = make_pipe(shaders::kTemporalResolveGiCompSpv);
     bloom_pipe_ = make_pipe(shaders::kBloomExtractCompSpv);
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
@@ -238,6 +241,32 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     smaa_weights_pipe_ = make_pipe(shaders::kSmaaWeightsCompSpv);
     smaa_blend_pipe_ = make_pipe(shaders::kSmaaBlendCompSpv);
     snow_deform_pipe_ = make_pipe(shaders::kSnowDeformCompSpv);
+
+    // With object motion available, merge particle coverage into its reactive channel without touching XYZ.
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(ctx.physical_device, &features);
+    const char *single_target = std::getenv("MHF_VK_SINGLE_TARGET_PARTICLES");
+    const bool single_target_particles = ctx.caps.vendor_id == 0x10deu || (single_target && single_target[0] == '1');
+    const auto make_reactive = [&](VkGraphicsPipelineCreateInfo info, VkPipeline &pipe) {
+        // RTX device loss at the composite/particle boundary. Keep motion read-only
+        // on NVIDIA and use the single-target particle pipelines as a workaround.
+        if (!features.independentBlend || single_target_particles) return;
+        auto rendering = *static_cast<const VkPipelineRenderingCreateInfo *>(info.pNext);
+        const VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
+        rendering.colorAttachmentCount = 2;
+        rendering.pColorAttachmentFormats = formats;
+        info.pNext = &rendering;
+        auto blend = *info.pColorBlendState;
+        VkPipelineColorBlendAttachmentState attachments[] = {blend.pAttachments[0], blend.pAttachments[0]};
+        attachments[1].colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+        attachments[1].alphaBlendOp = VK_BLEND_OP_MAX;
+        attachments[1].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        attachments[1].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.attachmentCount = 2;
+        blend.pAttachments = attachments;
+        info.pColorBlendState = &blend;
+        vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &info, nullptr, &pipe);
+    };
 
     // Stateless Toroidal 3D Weather Volume graphics pipeline (pre-HUD, alpha-blended onto RGBA8).
     {
@@ -296,6 +325,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 gpci.pDynamicState = &dyn;
                 gpci.layout = weather_layout_;
                 vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &weather_pipe_);
+                make_reactive(gpci, weather_reactive_pipe_);
             }
             if (vs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, vs, nullptr);
             if (fs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, fs, nullptr);
@@ -353,6 +383,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 gpci.pDynamicState = &dyn;
                 gpci.layout = weather_layout_;
                 vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &combat_vfx_pipe_);
+                make_reactive(gpci, combat_vfx_reactive_pipe_);
             }
             if (cvs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cvs, nullptr);
             if (cfs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cfs, nullptr);
@@ -426,6 +457,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                     const VkFormat target_fmt = VK_FORMAT_R8G8B8A8_UNORM;
                     rci.pColorAttachmentFormats = &target_fmt;
                     vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &vol_fire_composite_pipe_);
+                    make_reactive(gpci, vol_fire_composite_reactive_pipe_);
                 }
                 if (cvs_full != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cvs_full, nullptr);
                 if (cfs_full != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cfs_full, nullptr);
@@ -504,6 +536,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     lit_tmp_tex_.destroy_now(ctx, &desc);
     ao_hist_.destroy(ctx, desc);
     ssgi_hist_.destroy(ctx, desc);
+    shadow_hist_.destroy(ctx, desc);
     gi_hist_.destroy(ctx, desc);
     exposure_tex_.destroy_now(ctx, &desc);
     noise3d_tex_.destroy_now(ctx, &desc);
@@ -529,6 +562,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(gtao_denoise_pipe_);
     kill_pipe(temporal_resolve_pipe_);
     kill_pipe(temporal_ssgi_pipe_);
+    kill_pipe(temporal_shadow_pipe_);
     kill_pipe(temporal_gi_pipe_);
     kill_pipe(bloom_pipe_);
     kill_pipe(ssgi_pipe_);
@@ -543,9 +577,12 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(smaa_weights_pipe_);
     kill_pipe(smaa_blend_pipe_);
     kill_pipe(snow_deform_pipe_);
+    kill_pipe(weather_reactive_pipe_);
     kill_pipe(weather_pipe_);
+    kill_pipe(combat_vfx_reactive_pipe_);
     kill_pipe(combat_vfx_pipe_);
     kill_pipe(vol_fire_pipe_);
+    kill_pipe(vol_fire_composite_reactive_pipe_);
     kill_pipe(vol_fire_composite_pipe_);
     scene_set_views_.fill(VK_NULL_HANDLE);
     if (weather_layout_ != VK_NULL_HANDLE) {
@@ -924,6 +961,8 @@ bool TemporalHistory::ensure(const Context &ctx, BindlessDescriptors &desc, cons
         if (!img.create(ctx, &desc, name, w, h, format, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                         VK_IMAGE_ASPECT_COLOR_BIT) ||
             img.bindless_slot == 0) {
+            // A partial pair must not pass the size check on the next frame.
+            destroy(ctx, desc);
             return false;
         }
         write_storage_image(ctx, sets[i], img.view);
@@ -1303,10 +1342,6 @@ void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, Weat
     case BiomeKind::PokkeVillage:
         out_kind = WeatherKind::Snow;
         out_intensity = 0.42f;
-        break;
-    case BiomeKind::Desert:
-        out_kind = WeatherKind::Sandstorm;
-        out_intensity = 0.36f;
         break;
     case BiomeKind::DesertSandstorm:
         out_kind = WeatherKind::Sandstorm;
@@ -1862,6 +1897,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const int gi_view = RayTracedShadows::gi_debug_view();
         return (a != nullptr && a[0] == '1') || (gi_view != 0 && gi_view != 4);
     }();
+    // The RT shadow and GI images always share the trace dimensions, even with GI disabled.
+    const bool run_temporal_shadow = has_reproj && want_temporal && in.temporal_shadows && rt_shadow_slot != 0u &&
+                                     !s_debug_rt_albedo && temporal_shadow_pipe_ != VK_NULL_HANDLE &&
+                                     shadow_hist_.ensure(ctx, desc, "lighting rt shadow history", in.rt_gi_w,
+                                                         in.rt_gi_h, VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!run_temporal_shadow) shadow_hist_.valid = false;
     static const bool s_debug_temporal = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");
         return v != nullptr && v[0] == '1';
@@ -2039,6 +2080,11 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         fill_resolve(kPassTemporalSsgi, ssgi_hist_, ssgi_hist_usable, ssgi_tex_);
         slots[kPassSsgiBlur].aux_slots[0] = ssgi_hist_.out().bindless_slot; // the blur reads the accumulated bounce
     }
+    if (run_temporal_shadow) {
+        fill_resolve_slot(kPassTemporalShadow, shadow_hist_, shadow_hist_.valid && history_reprojectable,
+                          rt_shadow_slot, in.rt_gi_w, in.rt_gi_h);
+        slots[kPassComposite].shadow_info[2] = shadow_hist_.out().bindless_slot;
+    }
     if (run_temporal_gi) {
         fill_resolve_slot(kPassTemporalGi, gi_hist_, gi_hist_usable, in.rt_gi_slot, in.rt_gi_w, in.rt_gi_h);
         slots[kPassComposite].rt_gi[0] = gi_hist_.out().bindless_slot;
@@ -2095,6 +2141,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     if (run_temporal_ao) queue_to_general(ao_hist_.out().image);
     if (run_temporal_ssgi) queue_to_general(ssgi_hist_.out().image);
+    if (run_temporal_shadow) queue_to_general(shadow_hist_.out().image);
     if (run_temporal_gi) queue_to_general(gi_hist_.out().image);
     if (need_bloom_src) queue_to_general(bloom_tex_.image);
     if (want_bloom)     queue_to_general(bloom_blur_tex_.image);
@@ -2244,7 +2291,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (run_ssgi)       queue_to_read(ssgi_tex_.image);
     if (run_exposure)   queue_to_read(exposure_tex_.image);
     flush_barriers();
-    const bool run_denoise = need_gtao_pass || want_bloom || run_ssgi;
+    const bool run_denoise = need_gtao_pass || want_bloom || run_ssgi || run_temporal_shadow || run_temporal_gi;
+    if (run_denoise) ctx.checkpoint(cmd, Context::Pass::Denoise);
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, false);
     const auto run_resolve = [&](VkPipeline pipe, TemporalHistory &h, std::size_t idx) {
         run_pass(pipe, h.out_set(), h.out().width, h.out().height, idx);
@@ -2252,10 +2300,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     };
     if (run_temporal_ao) run_resolve(temporal_resolve_pipe_, ao_hist_, kPassTemporalAo);
     if (run_temporal_ssgi) run_resolve(temporal_ssgi_pipe_, ssgi_hist_, kPassTemporalSsgi);
+    if (run_temporal_shadow) run_resolve(temporal_shadow_pipe_, shadow_hist_, kPassTemporalShadow);
     if (run_temporal_gi) run_resolve(temporal_gi_pipe_, gi_hist_, kPassTemporalGi);
     flush_barriers();
     if (run_temporal_ao) ao_hist_.advance();
     if (run_temporal_ssgi) ssgi_hist_.advance();
+    if (run_temporal_shadow) shadow_hist_.advance();
     if (run_temporal_gi) gi_hist_.advance();
     if (need_gtao_pass) run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.width, gtao_blur_tex_.height, kPassGtaoDenoise);
     if (want_bloom)     run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.width, bloom_blur_tex_.height, kPassBloomBlur);
@@ -2619,6 +2669,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         timing.mark(cmd, LightingGpuTiming::Weather, false, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
         const VkDeviceAddress fire_addr = params_bda + kSlotVolFire * sizeof(LightingComputeParams);
         if (run_vol_fire_pass) {
+            ctx.checkpoint(cmd, Context::Pass::Fire);
             // Ray-march the fire at half resolution; the overlay pass below composites it.
             timing.mark(cmd, LightingGpuTiming::Fire, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
             Context::cmd_transition_image(cmd, fire_half_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2666,8 +2717,21 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {scene_w, scene_h}};
         ri.layerCount = 1;
-        ri.colorAttachmentCount = 1;
-        ri.pColorAttachments = &color_att;
+        const bool reactive = temporal_reproj_ && temporal_reproj_->motion_view &&
+                              (!run_weather_pass || weather_reactive_pipe_) &&
+                              (!run_vol_fire_pass || vol_fire_composite_reactive_pipe_) &&
+                              (!run_combat_pass || combat_vfx_reactive_pipe_);
+        VkRenderingAttachmentInfo attachments[] = {color_att, color_att};
+        if (reactive) {
+            attachments[1].imageView = temporal_reproj_->motion_view;
+            Context::cmd_transition_image(cmd, temporal_reproj_->motion_image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        }
+        ri.colorAttachmentCount = reactive ? 2u : 1u;
+        ri.pColorAttachments = attachments;
         vkCmdBeginRendering(cmd, &ri);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, weather_layout_, 0, 1, &bindless_set, 0, nullptr);
         VkViewport vp{0.0f, 0.0f, static_cast<float>(scene_w), static_cast<float>(scene_h), 0.0f, 1.0f};
@@ -2675,15 +2739,17 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
         if (run_vol_fire_pass) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vol_fire_composite_pipe_);
+            ctx.checkpoint(cmd, Context::Pass::FireBlend);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, reactive ? vol_fire_composite_reactive_pipe_ : vol_fire_composite_pipe_);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(fire_addr), &fire_addr);
             vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
             timing.mark(cmd, LightingGpuTiming::Fire, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
         }
         if (run_weather_pass && inst_count > 0u) {
+            ctx.checkpoint(cmd, Context::Pass::Weather);
             timing.mark(cmd, LightingGpuTiming::WeatherParticles, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, weather_pipe_);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, reactive ? weather_reactive_pipe_ : weather_pipe_);
             const VkDeviceAddress waddr = params_bda + kSlotWeather * sizeof(LightingComputeParams);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(waddr), &waddr);
@@ -2691,18 +2757,26 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             timing.mark(cmd, LightingGpuTiming::WeatherParticles, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
         }
         if (run_combat_pass) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, combat_vfx_pipe_);
+            ctx.checkpoint(cmd, Context::Pass::Combat);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, reactive ? combat_vfx_reactive_pipe_ : combat_vfx_pipe_);
             const VkDeviceAddress caddr = params_bda + kSlotCombatVfx * sizeof(LightingComputeParams);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(caddr), &caddr);
             vkCmdDraw(cmd, 6u, active_hit_count * 48u, 0u, 0u);
         }
         vkCmdEndRendering(cmd);
+        if (reactive) {
+            Context::cmd_transition_image(cmd, temporal_reproj_->motion_image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
 
         Context::cmd_transition_image(cmd, target_img, VK_IMAGE_ASPECT_COLOR_BIT,
                                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, post_layout,
                                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                                       post_stage, post_access);
+        ctx.checkpoint(cmd, Context::Pass::OverlayEnd);
         timing.mark(cmd, LightingGpuTiming::Weather, true, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     };
 
@@ -2712,6 +2786,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         std::array<VkDescriptorSet, 4> sets = {bindless_set, mist_set_, froxel_set, mat_set};
         const VkDeviceAddress addr = params_bda + kPassComposite * sizeof(LightingComputeParams);
         if (run_mist) {
+            ctx.checkpoint(cmd, Context::Pass::Mist);
             // Half-res ground mist first, same layout and params; the composite upsamples it.
             queue_to_general(mist_tex_.image);
             flush_barriers();
@@ -2722,6 +2797,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             queue_to_read(mist_tex_.image);
             flush_barriers();
         }
+        ctx.checkpoint(cmd, Context::Pass::Composite);
         sets[1] = out_set;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 4, sets.data(), 0, nullptr);

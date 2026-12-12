@@ -130,9 +130,9 @@ void main() {
         mat_id = p.pbr_slots.w & 0xFFu;
         uint bits = p.tex_func_bits;
         if (kSpecTextured != 0u && ((bits & 0x400u) != 0u)) {
-            // Quest-clear 4x killcam subtle peripheral cinematic bokeh (center subject stays razor-sharp, 0ms in combat!).
+            // Keep a wider sharp region for off-centre monsters.
             vec2 dc = v_uv - vec2(0.5, 0.48);
-            float coc = smoothstep(0.24, 0.62, length(dc)) * 0.0042;
+            float coc = smoothstep(0.36, 0.68, length(dc)) * 0.0024;
             vec4 t = texture(sampler2D(u_textures[p.tex_idx],
                                        u_samplers[p.sampler_idx]), v_uv);
             if (coc > 0.0003) {

@@ -73,8 +73,8 @@ const std::vector<GradeParams> &grade_table() {
         t[4] = grade(1.03f, 1.00f, kNeutral, 0.0f, kWarm, 0.45f);                            // CozyIndoor
         t[5] = grade(0.95f, 0.98f, kCool, 0.35f, kNeutral, 0.0f);                            // DarkCave
         t[6] = grade(1.05f, 1.04f, {0.97f, 0.98f, 1.03f}, 0.35f, {1.06f, 1.00f, 0.90f}, 0.50f); // Desert
-        t[7] = grade(0.90f, 0.95f, kNeutral, 0.0f, {1.05f, 1.00f, 0.90f}, 0.45f,
-                     {0.020f, 0.014f, 0.004f});                                              // DesertSandstorm
+        t[7] = grade(1.02f, 1.02f, kNeutral, 0.0f, {1.05f, 1.00f, 0.90f}, 0.45f,
+                     {0.004f, 0.003f, 0.001f});                                              // DesertSandstorm
         t[8] = grade(1.04f, 1.00f, {0.97f, 1.00f, 1.03f}, 0.30f, {1.03f, 1.01f, 0.95f}, 0.35f); // ForestHills
         t[9] = grade(1.03f, 1.00f, {0.95f, 1.02f, 1.00f}, 0.40f, {1.03f, 1.02f, 0.94f}, 0.35f); // GreatForest
         t[10] = grade(1.06f, 1.03f, {0.95f, 1.00f, 1.03f}, 0.35f, {1.04f, 1.01f, 0.93f}, 0.40f); // Jungle
@@ -87,8 +87,8 @@ const std::vector<GradeParams> &grade_table() {
         // Overlays: overcast and hazy, so less saturation and contrast; the haze lifts the darks toward its colour.
         t[kGradeRowRain] = grade(0.96f, 0.95f, {0.97f, 0.99f, 1.03f}, 0.35f, kNeutral, 0.0f, {0.01f, 0.01f, 0.012f});
         t[kGradeRowBlizzard] = grade(0.85f, 0.92f, kNeutral, 0.0f, kNeutral, 0.0f, {0.020f, 0.025f, 0.030f});
-        t[kGradeRowSandstorm] = grade(0.85f, 0.92f, kNeutral, 0.0f, {1.05f, 1.00f, 0.90f}, 0.40f,
-                                      {0.030f, 0.020f, 0.005f});
+        t[kGradeRowSandstorm] = grade(0.98f, 1.00f, kNeutral, 0.0f, {1.05f, 1.00f, 0.90f}, 0.40f,
+                                      {0.006f, 0.004f, 0.001f});
         t[kGradeRowFogSurge] = grade(0.88f, 0.92f, kNeutral, 0.0f, kNeutral, 0.0f, {0.025f, 0.025f, 0.025f});
         return t;
     }();

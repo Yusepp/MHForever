@@ -38,6 +38,7 @@ layout(location = 3) in vec3 v_color;
 layout(location = 4) in float v_kind;
 
 layout(location = 0) out vec4 o_color;
+layout(location = 1) out vec4 o_reactive;
 
 float linear_eye_z(WeatherParams p, float d) {
     float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
@@ -87,7 +88,7 @@ void main() {
     } else if (v_kind < 4.5) {
         // Desert saltation grain: tiny sharp wind-whipped sand speck.
         float across = exp(-q.x * q.x * 6.5);
-        float along = smoothstep(1.0, 0.10, abs(q.y));
+        float along = (1.0 - smoothstep(0.10, 1.0, abs(q.y)));
         shape = across * along;
     } else if (v_kind < 5.0) {
         // Desert volumetric billowing dust veil: soft Gaussian cloud modulated by scrolling Perlin-Worley noise!
@@ -104,7 +105,7 @@ void main() {
             turb = smoothstep(0.16, 0.88, n1 * 0.65 + n2 * 0.35);
         }
         // Subtle sunlit golden top rim, warmer dusty shadow underside.
-        out_col *= mix(0.86, 1.10, smoothstep(0.85, 0.15, v_uv.y));
+        out_col *= mix(0.86, 1.10, 1.0 - smoothstep(0.15, 0.85, v_uv.y));
         shape = env * turb;
         depth_feather = 160.0;
     } else {
@@ -132,4 +133,5 @@ void main() {
 
     float a = clamp(v_alpha * shape * occ, 0.0, 0.92);
     o_color = vec4(clamp(out_col, vec3(0.0), vec3(1.0)), a);
+    o_reactive = vec4(0.0, 0.0, 0.0, clamp(o_color.a, 0.0, 1.0));
 }

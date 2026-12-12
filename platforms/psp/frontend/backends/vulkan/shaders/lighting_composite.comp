@@ -79,6 +79,7 @@ layout(push_constant) uniform LightingPush {
 } pc;
 
 shared uint s_tile_lights[2];
+shared ViewPointLight s_lights[64];
 shared vec3 s_rt[8][8];
 shared float s_rtd[8][8];
 
@@ -282,7 +283,10 @@ void main() {
         if (lid < 2u) s_tile_lights[lid] = 0u;
         barrier();
         if (lid < p.light_count) {
+            // Only the lane owning this light reads the device address. Pixels
+            // consume the bounded shared copy after the tile barrier.
             ViewPointLight pl = p.lights.items[lid];
+            s_lights[lid] = pl;
             float r = pl.pos_radius.w;
             float neg_z = -pl.pos_radius.z;
             if (neg_z + r > 0.1) {
@@ -316,7 +320,8 @@ void main() {
         ivec2 lxy = ivec2(gl_LocalInvocationID.xy);
         ivec2 rc = clamp(ivec2(gl_WorkGroupID.xy) * 4 - ivec2(2) + lxy, ivec2(0), rtmax);
         s_rt[lxy.y][lxy.x] = texelFetch(u_textures[p.shadow_info.z], rc, 0).rgb;
-        s_rtd[lxy.y][lxy.x] = texelFetch(u_textures[dslot], clamp(rc * 2, ivec2(0), full_max_rt), 0).r;
+        float rd = texelFetch(u_textures[dslot], clamp(rc * 2, ivec2(0), full_max_rt), 0).r;
+        s_rtd[lxy.y][lxy.x] = rd > 0.00001 && rd < 0.99992 ? linear_eye_z(p, rd) : 0.0;
         barrier();
     }
 
@@ -381,19 +386,21 @@ void main() {
             ivec2 lbase = (ivec2(gl_LocalInvocationID.xy) >> 1) + ivec2(2);
             vec3 rt_sum = vec3(0.0);
             float rt_w = 0.0;
+            float inv_range = 1.0 / max(2.0, 0.04 * z_eye);
             for (int dy = -2; dy <= 2; ++dy) {
                 float wy = kGauss[dy + 2];
                 int ly = lbase.y + dy;
                 for (int dx = -2; dx <= 2; ++dx) {
                     int lx = lbase.x + dx;
                     float ds = s_rtd[ly][lx];
-                    float dw = exp(-abs(ds - d_here) * 3200.0);
-                    float w = dw * (wy * kGauss[dx + 2]) + 1e-4;
+                    float dw = ds > 0.0 ? max(0.0, 1.0 - abs(ds - z_eye) * inv_range) : 0.0;
+                    float w = dw * dw * (wy * kGauss[dx + 2]);
                     rt_sum += s_rt[ly][lx] * w;
                     rt_w += w;
                 }
             }
-            vec3 rt_val = clamp(rt_sum / rt_w, vec3(0.0), vec3(1.0));
+            // Thin surfaces can have no matching half-res sample. Avoid importing the background shadow.
+            vec3 rt_val = rt_w > 1e-5 ? rt_sum / rt_w : vec3(1.0);
             sun_shadow = is_cave ? 1.0 : rt_val.r;
             pt_shadow = mix(0.22, 1.0, rt_val.g);
             // Blend smooth distance-weighted 3D RTAO with GTAO for rock-solid, shimmer-free grounding everywhere!
@@ -563,12 +570,18 @@ void main() {
         if (p.light_count > 0u) {
             uvec2 light_mask = uvec2(s_tile_lights[0], s_tile_lights[1]);
             vec3 dyn_accum = vec3(0.0);
+            vec3 dominant_diffuse = vec3(0.0), dominant_spec = vec3(0.0);
+            float best_score = 0.03;
             float ndotv_pl = max(dot(N, V), 0.02);
-            while ((light_mask.x | light_mask.y) != 0u) {
+            for (uint remaining = min(p.light_count, 64u); remaining > 0u; --remaining) {
+                if ((light_mask.x | light_mask.y) == 0u) break;
                 uint word = light_mask.x != 0u ? 0u : 1u;
-                uint light = uint(findLSB(light_mask[word]));
-                light_mask[word] &= light_mask[word] - 1u;
-                ViewPointLight pl = p.lights.items[word * 32u + light];
+                uint bits = word == 0u ? light_mask.x : light_mask.y;
+                uint index = word * 32u + uint(findLSB(bits));
+                if (index >= p.light_count || index >= 64u) break;
+                if (word == 0u) light_mask.x &= bits - 1u;
+                else light_mask.y &= bits - 1u;
+                ViewPointLight pl = s_lights[index];
                 vec3 to_l = pl.pos_radius.xyz - P;
                 float dist2 = dot(to_l, to_l);
                 float rad = pl.pos_radius.w;
@@ -581,7 +594,9 @@ void main() {
                 // Smooth omnidirectional wrap diffuse (avoids exposing flat low-poly cave triangles!).
                 float wrap_ndotl = clamp((dot(N, ldir) + 0.45) / 1.45, 0.0, 1.0);
                 vec3 light_rad = pl.color_intensity.rgb * (pl.color_intensity.w * att * (0.45 + 0.55 * ao));
-                dyn_accum += light_rad * albedo_est * wrap_ndotl;
+                vec3 diffuse = light_rad * albedo_est * wrap_ndotl;
+                vec3 spec = vec3(0.0);
+                dyn_accum += diffuse;
                 if (want_pbr_mat && (mat_id == 4u || mat_id == 5u)) {
                     float pl_ndotl = clamp(dot(N, ldir), 0.0, 1.0);
                     if (pl_ndotl > 0.001) {
@@ -591,17 +606,25 @@ void main() {
                         float pl_D = ggx_d(pl_ndoth, pl_rough);
                         float pl_G = smith_g(pl_ndotl, ndotv_pl, pl_rough);
                         float pl_spec = min((pl_D * pl_G) / max(4.0 * pl_ndotl * ndotv_pl, 0.08), 3.5);
-                        dyn_spec_accum += light_rad * (pl_spec * pl_ndotl * 0.35);
+                        spec = light_rad * (pl_spec * pl_ndotl * 0.35);
+                        dyn_spec_accum += spec;
+                    }
+                }
+                // Match the dominant-light selection in rt_shadows.comp without another light loop.
+                if (pt_shadow < 1.0 && word == 0u && dist2 >= 25.0) {
+                    float score = pl.color_intensity.w * (t * t) / (1.0 + dn * dn * 2.4);
+                    if (score > best_score) {
+                        best_score = score;
+                        dominant_diffuse = diffuse;
+                        dominant_spec = spec;
                     }
                 }
             }
-            // Apply RT point-light shadow (real shadows from campfires, torches, fireballs & cave walls!)
-            // and soft-compress stacked point lights so point-blank impacts never flood SDR.
-            dyn_accum *= pt_shadow;
+            dyn_accum -= dominant_diffuse * (1.0 - pt_shadow);
             dyn_accum = dyn_accum / (vec3(1.0) + dyn_accum * 0.85);
             vec3 headroom = clamp(vec3(1.0) - col_lin * 0.72, vec3(0.16), vec3(1.0));
             col_lin += dyn_accum * headroom;
-            dyn_spec_accum *= pt_shadow;
+            dyn_spec_accum -= dominant_spec * (1.0 - pt_shadow);
         }
 
         // 3c. Step 4: Deterministic Physical Material Shading (Snow, Ice, Metal, Wood, Foliage)

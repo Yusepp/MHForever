@@ -401,6 +401,7 @@ private:
     void fail_graphics(const char *operation, VkResult result);
     void present_ordinary(std::uint32_t slot, float uv_x, float uv_y, bool linear, PresentSource source);
     void apply_live_scale();
+    void reset_resolution_history() noexcept;
     void apply_live_fps();
     struct InterpSnapshot;
     struct PreparedDraw;
@@ -538,7 +539,8 @@ private:
                                           std::uint32_t rt_h, bool is_soft_particle, bool hdr_3d,
                                           float jitter_ndc_x, float jitter_ndc_y, float mip_lod_bias,
                                           VkDeviceAddress &out_params_addr, PassStateCache &cache,
-                                          VkDeviceAddress water_params_addr = 0, bool reflection_replay = false);
+                                          VkDeviceAddress water_params_addr = 0, bool reflection_replay = false,
+                                          VkExtent2D fsr_extent = {});
     void reset_interp_state() noexcept {
         pending_present_.reset();
         pacer_.reset();
@@ -551,6 +553,7 @@ private:
     }
     void read_back();
     void capture_clean_3d_snapshot(RenderTarget &rt);
+    bool capture_killcam_image(vk::Image &source, std::uint32_t sw, std::uint32_t sh, std::uint32_t target);
     void copy_shown_to_vram(RenderTarget *shown);
     void copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::uint32_t sx, std::uint32_t sy,
                             std::uint32_t dst, std::uint32_t dst_stride, std::uint32_t dx, std::uint32_t dy,
@@ -1203,10 +1206,10 @@ private:
     [[nodiscard]] bool killcam_wanted() const noexcept {
         return killcam_quest_frame_ != 0u && frame_number_ - killcam_quest_frame_ <= kKillcamQuestGraceFrames;
     }
-    // Captured at half the internal scale (at least the PSP's own): a quarter of the memory for a picture the game
-    // shows small, at the cost of some sharpness.
+    // Keep an extra scale step through 4x without growing the rolling images beyond 4x at 8x rendering.
     [[nodiscard]] std::uint32_t killcam_scale() const noexcept {
-        return std::max(1u, static_cast<std::uint32_t>(scale_) / 2u);
+        const auto scale = static_cast<std::uint32_t>(scale_);
+        return std::max(scale / 2u, std::min(4u, (scale * 3u + 2u) / 4u));
     }
     void release_killcam();
     bool frame_had_3d_ = false;

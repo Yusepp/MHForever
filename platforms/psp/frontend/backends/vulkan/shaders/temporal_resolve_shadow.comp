@@ -1,0 +1,41 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D u_textures[];
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D u_hist_out;
+
+#define TEMPORAL_DEPTH_REJECT 0.015
+#include "temporal_common.glsl"
+
+// RGB stores sun visibility, local visibility and AO. Alpha holds eye depth, zero on sky.
+bool history_texel(uint slot, ivec2 tp, out vec4 v, out float z) {
+    vec4 h = texelFetch(u_textures[slot], tp, 0);
+    z = h.a;
+    v = vec4(h.rgb, 1.0);
+    return z > 0.0;
+}
+
+void main() {
+    LightingParams p = pc.buf.p;
+    ivec2 size = ivec2(p.aux_slots.zw);
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, size))) return;
+    vec3 raw = texelFetch(u_textures[p.ext_slots.y], q, 0).rgb;
+    float d = texelFetch(u_textures[p.tex_slots.y], q * 2, 0).r;
+    if (d >= 0.99992 || d <= 0.00001) {
+        imageStore(u_hist_out, q, vec4(raw, 0.0));
+        return;
+    }
+    float z = linear_eye_z(p, d);
+    float reactive;
+    vec4 prev = sample_history(p, q, size, z, q * 2, reactive);
+    // Keep local lights responsive. Reject large changes independently for each channel.
+    vec3 delta = abs(prev.rgb - raw);
+    vec3 keep = vec3(0.75, 0.55, 0.70) * (1.0 - smoothstep(vec3(0.35), vec3(0.95), delta));
+    keep *= prev.w * (1.0 - clamp(reactive, 0.0, 1.0));
+    imageStore(u_hist_out, q, vec4(mix(raw, prev.rgb, keep), z));
+}

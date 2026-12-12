@@ -1074,7 +1074,8 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
 bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h,
                                    bool is_soft_particle, bool hdr_3d, float jitter_ndc_x,
                                    float jitter_ndc_y, float mip_lod_bias, VkDeviceAddress &out_params_addr,
-                                   PassStateCache &cache, VkDeviceAddress water_params_addr, bool reflection_replay) {
+                                   PassStateCache &cache, VkDeviceAddress water_params_addr, bool reflection_replay,
+                                   VkExtent2D fsr_extent) {
     FrameSlice &f = recording_frame();
     auto pslice = f.params.allocate(sizeof(vk::DrawParams), 16);
     if (!pslice.ptr) return false;
@@ -1307,7 +1308,19 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     const std::uint32_t sy2 = std::min((R(kScissor2) >> 10u) & 0x3FFu, rt_h - 1u);
     VkRect2D scissor{{0, 0}, {0, 0}};
     if (sx1 <= sx2 && sy1 <= sy2) {
-        if (reflection_replay) {
+        if (fsr_extent.width && fsr_extent.height) {
+            // FSR maps the visible PSP rectangle to the input image, then the HUD to the
+            // output image. Reflections instead map the entire target to a half-size viewport.
+            const auto edge = [](std::uint32_t x, std::uint32_t pixels, std::uint32_t logical) {
+                return (std::min(x, logical) * pixels + logical / 2u) / logical;
+            };
+            const auto w = reflection_replay ? rt_w : 480u;
+            const auto h = reflection_replay ? rt_h : 272u;
+            const auto x = edge(sx1, fsr_extent.width, w);
+            const auto y = edge(sy1, fsr_extent.height, h);
+            scissor.offset = {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)};
+            scissor.extent = {edge(sx2 + 1u, fsr_extent.width, w) - x, edge(sy2 + 1u, fsr_extent.height, h) - y};
+        } else if (reflection_replay) {
             scissor.offset = {static_cast<std::int32_t>(sx1) * scale_ / 2, static_cast<std::int32_t>(sy1) * scale_ / 2};
             scissor.extent = {std::max(1u, (sx2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_) / 2u),
                               std::max(1u, (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(scale_) / 2u)};
@@ -2187,10 +2200,16 @@ void VkBackend::trace_stalled_target_use(const char *kind, std::uint32_t source,
 }
 
 void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
-    if (!killcam_wanted() || rt.color.image == VK_NULL_HANDLE || rt.width < 480u || rt.height < 272u) return;
-    const std::uint32_t sw = 480u * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t sh = 272u * static_cast<std::uint32_t>(scale_);
-    if (sw > rt.color.width || sh > rt.color.height) return;
+    if (rt.width < 480u || rt.height < 272u) return;
+    capture_killcam_image(rt.color, 480u * scale_, 272u * scale_, rt.address);
+}
+
+bool VkBackend::capture_killcam_image(vk::Image &source, std::uint32_t sw, std::uint32_t sh, std::uint32_t target) {
+    if (!killcam_wanted()) return false;
+    killcam_clean_valid_ = false;
+    killcam_clean_native_ = false;
+    captured_clean_3d_ = false;
+    if (!source.image || !sw || !sh || sw > source.width || sh > source.height) return false;
     const std::uint32_t cw = 480u * killcam_scale();
     const std::uint32_t ch = 272u * killcam_scale();
 
@@ -2199,15 +2218,14 @@ void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
 
     if (killcam_clean_.image == VK_NULL_HANDLE || killcam_clean_.width != cw || killcam_clean_.height != ch) {
         retire_image(killcam_clean_);
-        killcam_clean_valid_ = false;
         killcam_clean_target_ = UINT32_MAX;
         killcam_clean_.create(ctx_, &descriptors_, "killcam", cw, ch, VK_FORMAT_R8G8B8A8_UNORM,
                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                               VK_IMAGE_ASPECT_COLOR_BIT);
     }
-    if (killcam_clean_.image == VK_NULL_HANDLE) return;
+    if (killcam_clean_.image == VK_NULL_HANDLE) return false;
 
-    transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    transition_resource(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     transition_resource(killcam_clean_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -2217,12 +2235,12 @@ void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
     blit.srcOffsets[1] = {static_cast<std::int32_t>(sw), static_cast<std::int32_t>(sh), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.dstOffsets[1] = {static_cast<std::int32_t>(cw), static_cast<std::int32_t>(ch), 1};
-    vkCmdBlitImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, killcam_clean_.image,
+    vkCmdBlitImage(recording_cmd(), source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, killcam_clean_.image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-    killcam_clean_target_ = rt.address;
+    killcam_clean_target_ = target;
     killcam_clean_valid_ = true;
-    killcam_clean_native_ = false;
     captured_clean_3d_ = true;
+    return true;
 }
 
 void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
@@ -2822,6 +2840,14 @@ void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv
 void VkBackend::fail_graphics(const char *operation, VkResult result) {
     if (graphics_failed_) return;
     std::fprintf(stderr, "[vk] %s failed (%d); stopping renderer\n", operation, static_cast<int>(result));
+    if (result == VK_ERROR_DEVICE_LOST) {
+        std::fprintf(stderr, "[vk][device-lost] area=%u render=%ux%u display=%ux%u effects=0x%x\n",
+                     static_cast<unsigned>(native_lighting_area_), interp_rt_.color.width, interp_rt_.color.height,
+                     swapchain_.extent.width, swapchain_.extent.height,
+                     live_->vulkan_effects_mask.load(std::memory_order_relaxed));
+        ctx_.report_checkpoints();
+        std::fflush(stderr);
+    }
     graphics_failed_ = true;
     pending_present_.reset();
     live_->gpu_failed.store(true, std::memory_order_release);
@@ -2944,11 +2970,24 @@ void VkBackend::reset_main_raster_state() {
     main_3d_finished_ = false;
 }
 
+void VkBackend::reset_resolution_history() noexcept {
+    native_history_valid_ = false;
+    native_prev_from_curr_.reset();
+    native_motion_scene_ = 0;
+    native_motion_phase_ = 1.0f;
+    obj_motion_slot_ = 0;
+    fsr_jitter_idx_ = 0;
+    fsr_need_reset_ = true;
+    native_fsr_last_ = {};
+    reset_frame_gen();
+    if (native_lighting_) native_lighting_->reset_display_history();
+}
+
 void VkBackend::apply_live_scale() {
     const int req = live_->scale.exchange(0, std::memory_order_relaxed);
     if (req >= 1 && req <= 10 && req != scale_) {
         submit_recorded_without_present();
-        if (pace_trace_) std::fprintf(stderr, "[vk][render-scale] previous=%d current=%d\n", scale_, req);
+        std::fprintf(stderr, "[vk][render-scale] previous=%d current=%d\n", scale_, req);
         scale_ = req;
         reset_interp_state();
         for (auto &[addr, rt] : targets_) {
@@ -2962,8 +3001,8 @@ void VkBackend::apply_live_scale() {
         for (auto *image : guest_scratch_.images()) retire_image(*image);
         for (auto *image : native_scratch_.images()) retire_image(*image);
         release_killcam();
-        lighting_.reset_exposure();
-        if (native_lighting_) native_lighting_->reset_display_history();
+        lighting_.reset_display_history();
+        reset_resolution_history();
     }
 }
 
@@ -2972,6 +3011,8 @@ void VkBackend::release_killcam() {
     retire_image(killcam_staging_);
     retire_image(killcam_pinned_.image);
     killcam_pinned_.valid = false;
+    killcam_native_scene_ = 0;
+    killcam_clean_native_ = false;
     killcam_pinned_.thumb.clear();
     for (auto &ks : killcam_slots_) {
         retire_image(ks.image);

@@ -30,6 +30,7 @@ struct Capabilities {
     float max_anisotropy = 1.0f;
     bool extended_dynamic_state3 = false;
     bool memory_budget = false;
+    bool checkpoints = false;
     bool bc_compression = false;
     bool present_fifo_latest_ready = false;
     bool present_id = false;
@@ -71,6 +72,9 @@ struct Context {
     bool init(SDL_Window *win);
     void shutdown();
 
+    enum class Pass { Geometry, Probes, Rays, Denoise, Mist, Composite, Fire, FireBlend, Weather, Combat, OverlayEnd, Upscale, Hud, Present };
+    void checkpoint(VkCommandBuffer cmd, Pass pass) const;
+    void report_checkpoints() const;
     void wait_idle() const;
     void wait_timeline(VkSemaphore sem, std::uint64_t value) const;
     [[nodiscard]] std::uint64_t query_timeline(VkSemaphore sem) const;

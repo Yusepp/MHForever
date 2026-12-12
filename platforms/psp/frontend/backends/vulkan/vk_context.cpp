@@ -282,6 +282,10 @@ bool Context::init(SDL_Window *win) {
     vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &dext_count, dexts.data());
 
     std::vector<const char *> dev_exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    if (has_extension(dexts, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) {
+        dev_exts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        caps.checkpoints = true;
+    }
     if (has_extension(dexts, "VK_KHR_portability_subset")) dev_exts.push_back("VK_KHR_portability_subset");
     if (has_extension(dexts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
         dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -555,6 +559,7 @@ bool Context::init(SDL_Window *win) {
         return false;
     }
     volkLoadDevice(device);
+    caps.checkpoints = caps.checkpoints && vkCmdSetCheckpointNV && vkGetQueueCheckpointDataNV;
 
     vkGetDeviceQueue(device, families.graphics, 0, &graphics_queue);
 
@@ -631,6 +636,34 @@ void Context::save_pipeline_cache() const {
     std::filesystem::create_directories(pipeline_cache_path.parent_path(), ec);
     std::ofstream out(pipeline_cache_path, std::ios::binary | std::ios::trunc);
     if (out) out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(size));
+}
+
+namespace {
+constexpr const char *kPassNames[] = {"geometry", "GI probes", "RT shadows", "denoise", "mist", "composite",
+                                     "fire volume", "fire blend", "weather", "combat", "overlay end",
+                                     "FSR", "HUD", "present"};
+}
+
+void Context::checkpoint(VkCommandBuffer cmd, Pass pass) const {
+    if (caps.checkpoints) vkCmdSetCheckpointNV(cmd, &kPassNames[static_cast<std::size_t>(pass)]);
+}
+
+void Context::report_checkpoints() const {
+    if (!caps.checkpoints) return;
+    std::uint32_t count = 0;
+    vkGetQueueCheckpointDataNV(graphics_queue, &count, nullptr);
+    if (!count) return;
+    std::vector<VkCheckpointDataNV> data(count);
+    for (auto &entry : data) entry.sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV;
+    vkGetQueueCheckpointDataNV(graphics_queue, &count, data.data());
+    for (std::uint32_t i = 0; i < count; ++i) {
+        // A plugin can supply its own opaque marker. Only interpret our own addresses.
+        const char *pass = "external";
+        for (const auto &name : kPassNames)
+            if (data[i].pCheckpointMarker == &name) pass = name;
+        std::fprintf(stderr, "[vk][device-lost] stage=0x%x last checkpoint=%s\n",
+                     static_cast<unsigned>(data[i].stage), pass);
+    }
 }
 
 void Context::wait_idle() const {

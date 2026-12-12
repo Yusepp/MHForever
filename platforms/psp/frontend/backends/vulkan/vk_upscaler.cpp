@@ -468,8 +468,10 @@ bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std:
     if (!active()) return false;
     if (render_w < 64u || render_h < 64u || display_w < 64u || display_h < 64u) return false;
 
+    // External motion, depth and reactive images are exact-size allocations. Recreate
+    // the provider on a downshift too, before it sees the replacement images.
     if (ready() && ctx_mode_ == mode_ &&
-        render_w <= ctx_max_render_w_ && render_h <= ctx_max_render_h_ &&
+        render_w == ctx_max_render_w_ && render_h == ctx_max_render_h_ &&
         display_w == ctx_max_display_w_ && display_h == ctx_max_display_h_) {
         return true;
     }

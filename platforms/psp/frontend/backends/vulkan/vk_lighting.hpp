@@ -61,6 +61,8 @@ static_assert(sizeof(ViewPointLight) == 32);
 struct TemporalReprojection {
     float rows[3][4]{};
     float prev_p00 = 1.35f, prev_p11 = 2.40f;
+    VkImage motion_image = VK_NULL_HANDLE;
+    VkImageView motion_view = VK_NULL_HANDLE;
     std::uint32_t obj_motion_slot = 0; // render-res eye-space object motion to the previous frame (0 = camera only)
 };
 
@@ -226,6 +228,7 @@ struct LightingFrameInput {
     std::uint64_t frame_index = 0; // Authoritative 30 Hz sim_tick_id (fluid, snow, hit spawns, exposure)
     std::uint64_t render_seq = 0;  // Per-present monotonic render_seq_id (RT blue-noise seed, temporal passes)
     std::uint32_t rt_gi_slot = 0;  // RayTracedShadows::gi_slot() of this frame's trace (0 = no probe GI)
+    bool temporal_shadows = false;
     bool rt_gi_rays = false;       // it holds per-pixel GI rays, which the temporal filter accumulates
     std::uint32_t rt_gi_w = 0, rt_gi_h = 0;
     FogActor fog_actors[FroxelFog::kMaxActors]{};
@@ -310,6 +313,8 @@ public:
     void reset_exposure() noexcept { exposure_reset_ = true; }
     void reset_froxel_history() noexcept { froxel_.reset_history(); froxel_has_valid_ = false; }
     void reset_display_history() noexcept {
+        ao_hist_.valid = ssgi_hist_.valid = gi_hist_.valid = shadow_hist_.valid = false;
+        ssgi_valid_ = false;
         reset_exposure();
         reset_froxel_history();
     }
@@ -343,8 +348,8 @@ public:
 
     // Number of LightingComputeParams structs needed per dispatch
     // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire
-    // + 1 SSGI source).
-    static constexpr std::size_t kParamSlotsPerDispatch = 26;
+    // + 1 SSGI source + 4 temporal resolves).
+    static constexpr std::size_t kParamSlotsPerDispatch = 27;
 
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
@@ -407,6 +412,7 @@ private:
     VkPipeline gtao_denoise_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_resolve_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_ssgi_pipe_ = VK_NULL_HANDLE;
+    VkPipeline temporal_shadow_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_gi_pipe_ = VK_NULL_HANDLE;
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
@@ -421,9 +427,12 @@ private:
     VkPipeline smaa_weights_pipe_ = VK_NULL_HANDLE;
     VkPipeline smaa_blend_pipe_ = VK_NULL_HANDLE;
     VkPipeline snow_deform_pipe_ = VK_NULL_HANDLE;
+    VkPipeline weather_reactive_pipe_ = VK_NULL_HANDLE;
     VkPipeline weather_pipe_ = VK_NULL_HANDLE;
+    VkPipeline combat_vfx_reactive_pipe_ = VK_NULL_HANDLE;
     VkPipeline combat_vfx_pipe_ = VK_NULL_HANDLE;
     VkPipeline vol_fire_pipe_ = VK_NULL_HANDLE;
+    VkPipeline vol_fire_composite_reactive_pipe_ = VK_NULL_HANDLE;
     VkPipeline vol_fire_composite_pipe_ = VK_NULL_HANDLE;
 
     static constexpr std::uint32_t kSnowGridSize = 512u;
@@ -466,6 +475,7 @@ private:
     // (bounce rgb, packed eye depth and length; temporal_resolve_ssgi.comp).
     TemporalHistory ao_hist_;
     TemporalHistory ssgi_hist_;
+    TemporalHistory shadow_hist_;
     TemporalHistory gi_hist_; // the ray-traced GI factor (per-pixel GI rays)
     std::optional<TemporalReprojection> temporal_reproj_;
     std::uint32_t far_shadow_slot_ = 0u;

@@ -25,7 +25,7 @@ inline constexpr std::uint64_t kShadowHazeTextures[] = {
 
 // The zones that are caves.
 inline constexpr const char *kShadowCaveZones[] = {
-    "areas/hunting/desert/area10",
+    "areas/hunting/desert/area7", "areas/hunting/desert/area10",
     "areas/hunting/snowy_mountains/area3", "areas/hunting/snowy_mountains/area4", "areas/hunting/snowy_mountains/area5",
     "areas/hunting/swamp/area3",          "areas/hunting/swamp/area9",
     "areas/hunting/volcano/area5",        "areas/hunting/great_forest/area7",   "areas/hunting/great_forest/area8",
@@ -298,7 +298,7 @@ inline std::vector<std::pair<std::uint8_t, bool>> shadow_zone_biomes() {
             name.find("castle_schrade") == std::string_view::npos && name.find("tower") == std::string_view::npos) {
             return kDarkCave;
         }
-        if (name.find("desert/area2") != std::string_view::npos) return kDesertSandstorm;
+        if (name == "areas/hunting/desert/area2") return kDesertSandstorm;
         if (name.find("desert") != std::string_view::npos) return kDesert;
         if (name.find("great_forest") != std::string_view::npos) return kGreatForest;
         if (name.find("forestandhills") != std::string_view::npos) return kForestHills;

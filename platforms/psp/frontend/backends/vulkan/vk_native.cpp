@@ -402,6 +402,9 @@ bool VkBackend::activate_native_scene() {
         native_pairs_.clear();
     }
     if (native_shadows_.area != retained.current.area) {
+        // A new area can have a similar camera transform but has no matching prior surfaces.
+        native_history_valid_ = false;
+        fsr_need_reset_ = true;
         native_shadows_.area = retained.current.area;
         native_shadows_.rt.reset_zone_cache();
         native_shadows_.rt.invalidate();

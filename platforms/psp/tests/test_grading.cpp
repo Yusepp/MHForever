@@ -55,6 +55,11 @@ int main() {
 
     MHF_CHECK(grade_table().size() == kGradeRows);
 
+    // Sandstorm haze should preserve dark silhouettes in the desert.
+    float black[3]{};
+    apply_grade(grade_table()[kGradeRowSandstorm], black);
+    for (float channel : black) MHF_CHECK(channel >= 0.0f && channel < 0.02f);
+
     // A .cube LUT: size 2 identity with a red boost, resampled to 32^3 and baked into its row.
     const char *cube = "TITLE \"test\"\n# comment\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n"
                        "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
