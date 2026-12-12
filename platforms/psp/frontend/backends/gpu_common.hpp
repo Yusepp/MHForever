@@ -85,6 +85,7 @@ struct LiveSettings {
     std::atomic<int> shadow_quality{0};
     // Where the game is: the zones of its maps ("areas/hunting/desert/area6"), the game's textures that only a zone uses (a hash
     // of the game's own texture, as packs key them, and an index into the names), and the zones that are caves.
+    std::atomic<std::uint32_t> lighting_location{0}; // stage in high half, zone + 1 in low half (zero = unknown)
     std::vector<std::string> shadow_zone_names, shadow_cave_zones;
     std::vector<std::pair<std::string, std::array<float, 3>>> shadow_zone_suns; // some zones' sun: height in degrees, darkness (< 0: 0.4), turn in degrees
     std::vector<std::pair<std::uint32_t, int>> shadow_zone_textures;

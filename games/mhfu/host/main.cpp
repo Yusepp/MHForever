@@ -2365,6 +2365,15 @@ int main(int argc, char **argv) {
                     // whole pad while the loadout panel is.
                     const auto raw = frontend.game_input_blocked() ? mhf::psp::ControllerState{} : frontend.raw_controller();
                     const bool in_quest_ovl = quest_overlay_at(*rt, region::mh_horn_songs.value_or(0));
+                    // The local player also exists in Pokke and during quest setup.
+                    // Stage 255 is Great Forest 8 in quests, but a sentinel during boot.
+                    const auto player = local_player(rt->memory());
+                    std::uint16_t stage = 0;
+                    if (player && rt->memory().contains(player + kRenderPlayerAreaOffset, 2u)) {
+                        stage = rt->memory().load16(player + kRenderPlayerAreaOffset);
+                        if (!in_quest_ovl && !is_pokke_stage(stage)) stage = 0;
+                    }
+                    frontend.set_lighting_location(stage, stage_lighting_zone(stage));
                     if (in_quest_ovl) {
                         g_quest_timer_skip.poll(rt->memory(), pad.buttons, now,
                                                 g_skip_quest_clear_timer.load(std::memory_order_relaxed));

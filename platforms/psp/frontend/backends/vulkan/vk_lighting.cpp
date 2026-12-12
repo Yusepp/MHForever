@@ -829,25 +829,14 @@ void LightingPipeline::end_frame_zone_vote() noexcept {
         }
         zone_votes_[i] = 0u;
     }
-    if (best_zone >= 0 && best_votes >= 2u) {
-        if (active_zone_ < 0 || best_zone == active_zone_) {
-            active_zone_ = best_zone;
-            active_biome_ = zones_[static_cast<std::size_t>(best_zone)].biome;
-            active_is_cave_ = zones_[static_cast<std::size_t>(best_zone)].is_cave;
-            pending_zone_ = -1;
-            pending_zone_streak_ = 0;
-        } else if (best_zone == pending_zone_) {
-            if (++pending_zone_streak_ >= 3u) {
-                active_zone_ = best_zone;
-                active_biome_ = zones_[static_cast<std::size_t>(best_zone)].biome;
-                active_is_cave_ = zones_[static_cast<std::size_t>(best_zone)].is_cave;
-                pending_zone_ = -1;
-                pending_zone_streak_ = 0;
-            }
-        } else {
-            pending_zone_ = best_zone;
-            pending_zone_streak_ = 1u;
-        }
+    const auto location = live_->lighting_location.load(std::memory_order_relaxed);
+    const int stage = static_cast<int>(location >> 16);
+    const int mapped = static_cast<int>(location & 0xffffu) - 1;
+    const int zone = zone_selector_.select(stage, mapped, best_votes >= 2u ? best_zone : -1, active_zone_);
+    if (zone >= 0 && static_cast<std::size_t>(zone) < zones_.size()) {
+        active_zone_ = zone;
+        active_biome_ = zones_[zone].biome;
+        active_is_cave_ = zones_[zone].is_cave;
     }
 }
 

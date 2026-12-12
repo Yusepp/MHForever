@@ -569,6 +569,11 @@ void Frontend::set_shadow_zones(std::vector<std::string> names, std::vector<std:
     impl_->live.shadow_zone_textures = std::move(textures);
 }
 
+void Frontend::set_lighting_location(std::uint16_t stage, int zone) {
+    const auto location = (std::uint32_t{stage} << 16) | static_cast<std::uint16_t>(zone + 1);
+    impl_->live.lighting_location.store(location, std::memory_order_relaxed);
+}
+
 void Frontend::set_shadow_zone_biomes(std::vector<std::pair<std::uint8_t, bool>> biomes) {
     impl_->live.shadow_zone_biomes = std::move(biomes);
 }

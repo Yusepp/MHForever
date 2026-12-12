@@ -18,6 +18,7 @@
 #include "../gpu_common.hpp"
 #include "texture_pack.hpp"
 #include "weather_wind.hpp"
+#include "lighting_zone.hpp"
 
 #include <array>
 #include <cstdint>
@@ -566,8 +567,7 @@ private:
     mutable bool has_held_sun_ = false;
     mutable int held_sun_zone_ = -1;
     mutable bool held_sun_night_ = false;
-    int pending_zone_ = -1;
-    std::uint32_t pending_zone_streak_ = 0;
+    LightingZoneSelector zone_selector_;
     BiomeKind active_biome_ = BiomeKind::DefaultOutdoor;
     bool active_is_cave_ = false;
     bool active_weather_is_rain_ = false;

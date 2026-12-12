@@ -163,6 +163,12 @@ if(MHF_BUILD_TESTS)
     mhf_target_warnings(test_weather_wind)
     add_test(NAME psp_weather_wind COMMAND test_weather_wind)
 
+    add_executable(test_lighting_zone tests/test_lighting_zone.cpp)
+    target_include_directories(test_lighting_zone PRIVATE ${PROJECT_SOURCE_DIR}/tests/support
+                                                         ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends/vulkan)
+    mhf_target_warnings(test_lighting_zone)
+    add_test(NAME psp_lighting_zone COMMAND test_lighting_zone)
+
     add_executable(test_grading tests/test_grading.cpp frontend/backends/vulkan/vk_grading.cpp)
     target_include_directories(test_grading PRIVATE ${PROJECT_SOURCE_DIR}/tests/support
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends/vulkan)

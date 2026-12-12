@@ -3,11 +3,12 @@
 // What the projected shadows should know about this game's textures (identification hashes, as the backend's texture cache
 // computes them). Each entry beats the guesses by shape.
 
-#include "shadow_zones.inc"
+#include "stage_zones.hpp"
 
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
