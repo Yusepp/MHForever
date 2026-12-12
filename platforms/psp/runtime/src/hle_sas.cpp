@@ -388,17 +388,17 @@ void SasCoreMix(Runtime &rt, Context &ctx) {
         Voice &v = c.voice[i];
         if (v.playing) mix_voice(mem, v, c.mix, c.grain);
     }
-    const int volume = std::clamp(rt.options().sfx_volume, 0, 100); // player preference (100 = unchanged)
+    const double volume = std::clamp(rt.options().sfx_volume, 0.0, 100.0); // player preference (100 = unchanged)
     const std::uint32_t total_samples = c.grain * 2u;
     if (std::uint8_t *dst = mem.raw_pointer(out, total_samples * 2u)) {
         for (std::uint32_t i = 0; i < total_samples; ++i) {
-            const int sample = volume == 100 ? c.mix[i] : c.mix[i] * volume / 100;
+            const int sample = volume == 100 ? c.mix[i] : static_cast<int>(c.mix[i] * volume / 100);
             const auto clamped = static_cast<std::int16_t>(std::clamp(sample, -32768, 32767));
             std::memcpy(dst + i * 2u, &clamped, 2);
         }
     } else {
         for (std::uint32_t i = 0; i < total_samples; ++i) {
-            const int sample = volume == 100 ? c.mix[i] : c.mix[i] * volume / 100;
+            const int sample = volume == 100 ? c.mix[i] : static_cast<int>(c.mix[i] * volume / 100);
             mem.store16(out + i * 2u, static_cast<std::uint16_t>(static_cast<std::int16_t>(std::clamp(sample, -32768, 32767))));
         }
     }

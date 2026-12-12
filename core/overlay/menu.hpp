@@ -39,6 +39,7 @@ struct MenuItem {
     std::string placeholder;
     int value = 0;
     int min = 0, max = 100, step = 5;
+    bool percent_tenths = false;
     std::vector<std::string> options;
     std::vector<std::string> option_details; // Choice: a line under each option, which turns them into cards
     std::vector<std::string> actions;        // Banner, Text: small buttons on the right

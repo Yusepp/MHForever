@@ -605,7 +605,7 @@ struct MenuRenderer::Impl : Painter {
                 switch (item.kind) {
                 case MenuItem::Kind::Slider: {
                     const float bx = c.x + c.w * 0.42f;
-                    bar = {bx, y + h * 0.5f - 3.0f, c.x + c.w - 30.0f - bx, 6.0f};
+                    bar = {bx, y + h * 0.5f - 3.0f, c.x + c.w - (item.percent_tenths ? 39.0f : 30.0f) - bx, 6.0f};
                     break;
                 }
                 case MenuItem::Kind::Choice:
@@ -795,7 +795,9 @@ struct MenuRenderer::Impl : Painter {
         switch (item.kind) {
         case MenuItem::Kind::Slider: {
             const auto &bar = p.layout.bars[i];
-            const std::string number = std::to_string(item.value) + (item.max == 100 ? "%" : "");
+            const std::string number = item.percent_tenths
+                ? std::to_string(item.value / 10) + "." + std::to_string(item.value % 10) + "%"
+                : std::to_string(item.value) + (item.max == 100 ? "%" : "");
             text(right - measure(number, 5.4f), y + h * 0.5f + 1.9f, number, 5.4f, kSoft, alpha);
             const float t = std::clamp(static_cast<float>(item.value - item.min) / static_cast<float>(std::max(item.max - item.min, 1)), 0.0f, 1.0f);
             const float by = bar.y + 2.2f;

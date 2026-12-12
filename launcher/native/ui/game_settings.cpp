@@ -853,7 +853,10 @@ void Shell::audio_tab(Ui &ui, Layout &l, int parent) {
         const Row r = setting_row(ui, l, sec, label, "", 160);
         const auto value = static_cast<float>(state_["settings"][key].as_number(100));
         slider(ui, l, r.row, std::string("gs.") + key, value, 0, 100, 1,
-               [](float v) { return std::to_string(static_cast<int>(std::lround(v))); },
+               [](float v) {
+                   const int tenths = static_cast<int>(std::lround(v * 10));
+                   return std::to_string(tenths / 10) + (tenths % 10 ? "." + std::to_string(tenths % 10) : "");
+               },
                [this, k = std::string(key)](float v) { set_setting(k, static_cast<double>(std::lround(v))); });
     }
     end_section(l, sec);

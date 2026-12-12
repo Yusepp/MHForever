@@ -19,6 +19,7 @@
 #include "texture_pack.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -893,9 +894,10 @@ void Launcher::import_game_controls() {
             } else if (name == "server") { // and the server
                 server = text;
             } else if (name == "music-volume" || name == "sfx-volume") { // the sliders of the game's Audio tab
-                int value = 0;
+                double value = 0;
                 const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-                if (error == std::errc{} && end == text.data() + text.size()) (name == "music-volume" ? music : sfx) = value;
+                if (error == std::errc{} && end == text.data() + text.size() && std::isfinite(value))
+                    (name == "music-volume" ? music : sfx) = value;
             } else if (name == "horn-songs" || name == "hud-size" || name.starts_with("option.")) {
                 // What the game's in-game menu changes while playing: switches ("true", "false") and percentages, under
                 // the launcher's own names. Only these settings; apply_settings checks each value.
@@ -1249,7 +1251,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
     import_legacy_saves(entry->disc_id);
     plan.args = {"--iso", platform::to_utf8(iso), "--exe", platform::to_utf8(exe), "--memstick",
                  platform::to_utf8(stick), "--window", "--scale", num("scale"), "--name",
-                 data_["pseudonym"].as_string(), "--music-volume", num("musicVolume"), "--sfx-volume", num("sfxVolume")};
+                 data_["pseudonym"].as_string(), "--music-volume", s["musicVolume"].dump(), "--sfx-volume", s["sfxVolume"].dump()};
     if (s["fullscreen"].as_bool()) plan.args.push_back("--fullscreen");
     if (s["smoothTextures"].as_bool()) plan.args.push_back("--smooth-textures");
     const std::string language = s["language"].as_string();

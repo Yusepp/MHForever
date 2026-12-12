@@ -1996,8 +1996,8 @@ int main(int argc, char **argv) {
         else if (a == "--horn-songs") horn_songs = true; // enhancement
         else if (a == "--horn-songs-place" && i + 1 < argc) horn_songs_place = argv[++i];
         else if (a == "--guild-quest-scaling") guild_quest_scaling = true; // enhancement, off by default
-        else if (a == "--music-volume" && i + 1 < argc) options.music_volume = std::clamp(std::stoi(argv[++i]), 0, 100);
-        else if (a == "--sfx-volume" && i + 1 < argc) options.sfx_volume = std::clamp(std::stoi(argv[++i]), 0, 100);
+        else if (a == "--music-volume" && i + 1 < argc) options.music_volume = std::max(0.0, std::min(100.0, std::stod(argv[++i])));
+        else if (a == "--sfx-volume" && i + 1 < argc) options.sfx_volume = std::max(0.0, std::min(100.0, std::stod(argv[++i])));
         else if (a == "--language" && i + 1 < argc) {
             // The PSP's system language, which the game reads with sceUtilityGetSystemParamInt(8). English by default.
             const std::string_view code = argv[++i];

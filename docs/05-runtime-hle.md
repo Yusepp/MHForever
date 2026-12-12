@@ -215,7 +215,7 @@ both with PES timestamps. Inside the game's disc they are regions of `DATA.BIN`,
   low-delay flag makes H.264 produce pictures before their references are finished and smears the rest of the movie, so
   it is never set. `MHF_FFMPEG` is mandatory: bundled (static on macOS/Linux, the default) or system (pkg-config);
   there is no build without it, because the movies and the music both need it.
-- Sound is decoded by the same libavcodec build (its ATRAC3+ decoder), exactly like `sceAtrac3plus`.
+- The movie has a single ATRAC3+ soundtrack. After decoding it with libavcodec, `sceMpegAtracDecode` applies the current Music volume to the whole track, including dialogue and effects.
 - The ring buffer is the game's own memory: `sceMpegRingbufferPut` calls the game's read callback from inside the HLE
   (on the calling thread, with a copy of its registers), so the file is read by the game's own code exactly as on the
   PSP. Packs leave the ring as they are demultiplexed.

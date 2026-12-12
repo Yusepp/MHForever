@@ -522,6 +522,11 @@ void MpegAtracDecode(Runtime &rt, Context &ctx) {
         state->audio_unit.reset();
     }
     if (arg(ctx, 2) != 0u) {
+        // The movie's single ATRAC soundtrack bypasses the regular music decoder.
+        const double volume = std::clamp(rt.options().music_volume, 0.0, 100.0);
+        if (volume < 100) {
+            for (auto &sample : samples) sample = static_cast<std::int16_t>(sample * volume / 100);
+        }
         const auto bytes = std::span(reinterpret_cast<const std::uint8_t *>(samples.data()), samples.size() * 2u);
         mem.copy_in(arg(ctx, 2), bytes);
     }

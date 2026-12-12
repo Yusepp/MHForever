@@ -98,8 +98,8 @@ struct RuntimeOptions {
     bool interactive_dialogs = false;
     // Player volume preferences, 0..100 (100 = as the game mixes it): music is decoded ATRAC audio, effects the voice
     // mixer (sceSasCore).
-    int music_volume = 100;
-    int sfx_volume = 100;
+    double music_volume = 100;
+    double sfx_volume = 100;
     // The PSP's system language, as sceUtilityGetSystemParamInt(8) reports it: 0 Japanese, 1 English, 2 French,
     // 3 Spanish, 4 German, 5 Italian. English by default. A game that reads it starts in that language.
     int system_language = 1;
@@ -179,7 +179,7 @@ public:
     // game) is not seen by the program as a long stall.
     void skip_time(std::uint64_t us);
     // The player's volume preferences (0..100), changeable while the program runs.
-    void set_volumes(int music, int sfx) noexcept {
+    void set_volumes(double music, double sfx) noexcept {
         options_.music_volume = music;
         options_.sfx_volume = sfx;
     }

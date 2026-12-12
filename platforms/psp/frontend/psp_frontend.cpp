@@ -119,7 +119,8 @@ struct Frontend::Impl {
     float menu_bar_y{};       // where the pointer holding it was
     MenuPad menu_pad;
     std::vector<std::uint32_t> soft_menu; // software path: the menu's picture, 480x272
-    int music_volume{100}, sfx_volume{100};
+    double music_volume{100}, sfx_volume{100};
+    bool fine_volume = false;
     host::KeyBindings keys; // what the Controls tab edits; the host reads them on every poll
     host::PadBindings pad;
     int capture_id{};       // the Controls row waiting for a key or a button, 0 when none
@@ -1027,6 +1028,7 @@ enum MenuId {
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact,
     kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend,
+    kFineVolume,
     kVkLevelBase // + an index into kGraphicsLadders: its level choice
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
@@ -1508,9 +1510,17 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         qol.items.push_back(move);
     }
 
-    overlay::MenuTab audio{"Audio", {menu_item(Kind::Slider, kMusic, "Music", impl.music_volume),
-                                      menu_item(Kind::Slider, kSfx, "Sound effects", impl.sfx_volume)},
-                           "Changes apply immediately.", {}};
+    const auto volume_slider = [&](int id, const char *label, double volume) {
+        auto row = menu_item(Kind::Slider, id, label, static_cast<int>(std::lround(volume * 10)));
+        row.percent_tenths = true;
+        row.max = 1000;
+        row.step = impl.fine_volume ? 1 : 10;
+        return row;
+    };
+    overlay::MenuTab audio{"Audio", {volume_slider(kMusic, "Music", impl.music_volume),
+                                     volume_slider(kSfx, "Sound effects", impl.sfx_volume),
+                                     menu_item(Kind::Toggle, kFineVolume, "Fine adjustment (0.1%)", impl.fine_volume)},
+                           "Changes apply immediately. Default step is 1%.", {}};
 
     overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
     for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(resolution_name(n));
@@ -2341,8 +2351,9 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             return true;
         }
         switch (e.id) {
-        case kMusic:impl.music_volume = e.value; apply_volumes(impl, rt); break;
-        case kSfx: impl.sfx_volume = e.value; apply_volumes(impl, rt); break;
+        case kFineVolume: impl.fine_volume = e.value != 0; refresh_menu(impl); break;
+        case kMusic: impl.music_volume = e.value / 10.0; apply_volumes(impl, rt); break;
+        case kSfx: impl.sfx_volume = e.value / 10.0; apply_volumes(impl, rt); break;
         case kFullscreen: impl.host.toggle_fullscreen(); break;
         case kSmooth: impl.live.smooth_textures = e.value != 0; break;
         case kTexturePack:

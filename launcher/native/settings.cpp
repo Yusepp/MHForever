@@ -290,8 +290,9 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         s["fpsAuto"] = true; // a choice made with Auto on offer: never migrated
     }
     num("frameGen", 0, 4); // Off, Auto, x2..x4
-    num("musicVolume", 0, 100);
-    num("sfxVolume", 0, 100);
+    for (const char *key : {"musicVolume", "sfxVolume"}) {
+        if (partial[key].is_number()) s[key] = std::round(std::clamp(partial[key].as_number(), 0.0, 100.0) * 10) / 10;
+    }
     num("shadowQuality", 0, 2);
     num("shadowDarkness", 0, 100);
     num("aaMode", 0, 2);

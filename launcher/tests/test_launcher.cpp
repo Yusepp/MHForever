@@ -532,7 +532,7 @@ int main(int argc, char **argv) {
         {
             std::ofstream(l.controls_file()) << "keymap=south=KeyZ,select=,west=KeyX,start=Space,jump=KeyP,north=" << std::string(40, 'Y')
                                              << "\npadmap=south=dpad_up+right_trigger,up=south,west=banana,stick=right\nunknown=1\nroom=AB12-CD34\nserver=psp.mgn.pub"
-                                             << "\nmusic-volume=40\nsfx-volume=35\n";
+                                             << "\nmusic-volume=41\nsfx-volume=35.7\n";
         }
         l.import_game_controls();
         const Json from_game = l.state();
@@ -544,8 +544,8 @@ int main(int argc, char **argv) {
         CHECK(from_game["settings"]["pad"]["stick"].as_string() == "right");
         CHECK(from_game["settings"]["adhocRoom"].as_string() == "AB12CD34"); // the room chosen in the game's Online tab
         CHECK(from_game["settings"]["adhocServer"].as_string() == "psp.mgn.pub"); // and the server
-        CHECK(from_game["settings"]["musicVolume"].as_number() == 40); // the volumes set in the game's Audio tab
-        CHECK(from_game["settings"]["sfxVolume"].as_number() == 35);
+        CHECK(from_game["settings"]["musicVolume"].as_number() == 41); // the volumes set in the game's Audio tab
+        CHECK(from_game["settings"]["sfxVolume"].as_number() == 35.7);
         CHECK(!fs::exists(l.controls_file())); // taken over: the file is gone
         {
             std::ofstream(l.controls_file()) << "room=\nserver=bad host!\nmusic-volume=150\nsfx-volume=loud\n"; // back to the public halls in the game
@@ -554,7 +554,7 @@ int main(int argc, char **argv) {
         CHECK(l.state()["settings"]["adhocRoom"].as_string().empty());
         CHECK(l.state()["settings"]["adhocServer"].as_string() == "psp.mgn.pub"); // not a server: unchanged
         CHECK(l.state()["settings"]["musicVolume"].as_number() == 100); // kept within 0..100
-        CHECK(l.state()["settings"]["sfxVolume"].as_number() == 35);    // not a number: unchanged
+        CHECK(l.state()["settings"]["sfxVolume"].as_number() == 35.7);    // not a number: unchanged
         // The options the game's menu changes while playing come back under the launcher's names; others are ignored.
         const bool true_values_before = l.state()["settings"]["trueWeaponValues"].as_bool();
         {
@@ -601,7 +601,7 @@ int main(int argc, char **argv) {
         CHECK(again.state()["settings"]["fullscreen"].as_bool());
         CHECK(again.state()["settings"]["fps"].as_number() == 90);
         CHECK(again.state()["settings"]["gatheringAssistance"].as_bool());
-        CHECK(again.state()["settings"]["sfxVolume"].as_number() == 35); // the game's volume survives a restart
+        CHECK(again.state()["settings"]["sfxVolume"].as_number() == 35.7); // the game's volume survives a restart
         CHECK(again.state()["settings"]["language"].as_string() == "es");
         CHECK(again.state()["settings"]["keys"]["south"].as_string() == "KeyZ");
         CHECK(again.state()["settings"]["keys"]["select"].as_string().empty());

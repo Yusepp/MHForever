@@ -191,7 +191,7 @@ that stretched the launcher's own window over the game was dropped on purpose: l
 fullscreen, resizing, closing the game while it is up) is fragile on Windows and impossible on the Steam Deck's game
 mode, where no second window can be shown.
 
-- Sections: **Game** (back to the game, quit with a confirmation), **Audio** (music, sound effects), **Video** (internal
+- Sections: **Game** (back to the game, quit with a confirmation), **Audio** (music and sound effects in 1% steps, or 0.1% with Fine adjustment), **Video** (internal
   resolution 1x to 10x, frame rate 30 to 180 fps, fullscreen, smooth textures, texture pack, HUD scale), **Controls**, and **Online** when a server
   is set. Since 2026-11-09 the Game section also changes, while playing, the enhancements whose hooks read a switch every
   time (`Frontend::add_game_option`): true weapon values (not for FUComplete, which has its own), fast supply box, the

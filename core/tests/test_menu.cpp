@@ -91,6 +91,22 @@ int main() {
     MHF_CHECK(menu.view().items()[1].value == 0);
     MHF_CHECK(menu.press(Key::Accept).kind == Kind::None); // Accept does nothing on a slider
 
+    // Audio uses tenths of a percent. Normal mode advances ten units and fine mode advances one.
+    for (int step : {10, 1}) {
+        Menu audio;
+        auto view = sample();
+        auto &row = view.tabs[1].items[1];
+        row.max = 1000;
+        row.value = 500;
+        row.percent_tenths = true;
+        row.step = step;
+        audio.set(view);
+        audio.click_tab(1);
+        MHF_CHECK(audio.press(Key::Right).value == 500 + step);
+        MHF_CHECK(audio.press(Key::Left).value == 500);
+        MHF_CHECK(audio.drag_slider(1, 0.357f).value == (step == 10 ? 360 : 357));
+    }
+
     // The tab keys work from anywhere and wrap.
     menu.press(Key::NextTab);
     MHF_CHECK(menu.view().tab == 2 && selected_id(menu) == kScale);

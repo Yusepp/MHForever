@@ -194,8 +194,8 @@ int main(int argc, char **argv) {
         else if (a == "--font" && i + 1 < argc) options.custom_font = argv[++i]; // a font file of the player's
         else if (a == "--auto-dialogs") auto_dialogs = true;
         else if (a == "--smooth-textures") smooth_textures = true;
-        else if (a == "--music-volume" && i + 1 < argc) options.music_volume = std::clamp(std::stoi(argv[++i]), 0, 100);
-        else if (a == "--sfx-volume" && i + 1 < argc) options.sfx_volume = std::clamp(std::stoi(argv[++i]), 0, 100);
+        else if (a == "--music-volume" && i + 1 < argc) options.music_volume = std::max(0.0, std::min(100.0, std::stod(argv[++i])));
+        else if (a == "--sfx-volume" && i + 1 < argc) options.sfx_volume = std::max(0.0, std::min(100.0, std::stod(argv[++i])));
         else if (a == "--language" && i + 1 < argc) {
             // The PSP's system language, which the game reads with sceUtilityGetSystemParamInt(8): it preselects the
             // language on the boot's language screen.

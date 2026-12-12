@@ -193,7 +193,7 @@ public:
 
     // Decodes up to one frame of the game's timeline into `out` (stereo 16-bit), scaled by the player's music volume
     // (0..100). Returns the samples written.
-    int decode(psprecomp::GuestMemory &mem, std::uint32_t out, int volume) {
+    int decode(psprecomp::GuestMemory &mem, std::uint32_t out, double volume) {
         if (finished_) return 0;
         const bool looping = loop_num_ != 0 && loop_end_ >= 0;
         const int last = looping ? loop_end_ : end_sample_;
@@ -368,7 +368,7 @@ void AtracDecodeData(Runtime &rt, Context &ctx) {
         ret(ctx, kErrorAllDataDecoded);
         return;
     }
-    const int count = t->decode(rt.memory(), arg(ctx, 1), std::clamp(rt.options().music_volume, 0, 100));
+    const int count = t->decode(rt.memory(), arg(ctx, 1), std::clamp(rt.options().music_volume, 0.0, 100.0));
     store(rt, arg(ctx, 2), static_cast<std::uint32_t>(count));
     store(rt, arg(ctx, 3), t->finished() ? 1u : 0u);
     store(rt, arg(ctx, 4), 0xFFFFFFFFu); // all the data is in memory
