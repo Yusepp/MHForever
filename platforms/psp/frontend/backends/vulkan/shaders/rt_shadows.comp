@@ -20,7 +20,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 1, binding = 0) uniform accelerationStructureEXT u_tlas;
 layout(set = 1, binding = 1, rgba8) uniform writeonly image2D u_rt_shadow_out;
-// Probe GI (flags bit5): rgb = the probes' light against the area's typical / 2.5 (0.4 = unchanged), a = weight.
+// Probe GI (flags bit5): rgb = weighted GI factor / 2.5, a = probe luminance / 2.5 (0.4 = unchanged).
 layout(set = 1, binding = 2, rgba8) uniform writeonly image2D u_rt_gi_out;
 
 #include "rt_gi_trace.glsl"
@@ -117,8 +117,11 @@ const float kGiLayer = 25.0; // cm
 
 vec3 gi_pixel_ray(RtShadowParams p, RtGiParams g, ivec2 gid, vec3 pos, vec3 n, vec3 probe_irr) {
     uint frame = p.out_slots.w;
-    vec2 u = fract(vec2(ign(vec2(gid)), ign(vec2(gid.yx) + vec2(37.0, 11.0))) +
-                   vec2(0.6180340, 0.7548777) * float(frame & 1023u));
+    // Spatially scramble the sequence: transposed IGN coordinates correlate along
+    // diagonals when the neighbourhood contains only one pixel parity.
+    uint scramble = gi_hash(uint(gid.y) * p.out_slots.x + uint(gid.x));
+    vec2 offset = vec2(scramble & 65535u, scramble >> 16u) * (1.0 / 65536.0);
+    vec2 u = fract(offset + vec2(0.6180340, 0.7548777) * float((frame >> 1u) & 1023u));
     vec3 up_ref = abs(n.y) > 0.96 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
     vec3 t = normalize(cross(up_ref, n));
     vec3 b = cross(n, t);
@@ -146,9 +149,21 @@ vec3 gi_pixel_ray(RtShadowParams p, RtGiParams g, ivec2 gid, vec3 pos, vec3 n, v
     return gi_shade_hit(p.gi, g, origin + dir * th, hn, albedo, glows, seed);
 }
 
+vec3 gi_ratio(vec3 irradiance, vec3 reference) {
+    vec3 ratio = irradiance / reference;
+    ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.0722))), ratio, 0.85);
+    return clamp(ratio, vec3(0.35), vec3(2.2));
+}
+
 void main() {
     RtShadowParams p = pc.buf.p;
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    // Pair adjacent groups over a 16x8 rectangle. Each group handles one parity,
+    // keeping contact rays in whole waves. An unpaired last group stays in raster order.
+    if ((p.flags & 256u) != 0u && (gl_WorkGroupID.x | 1u) < gl_NumWorkGroups.x) {
+        uint parity = (gl_WorkGroupID.x ^ gl_LocalInvocationID.y) & 1u;
+        gid.x = (gid.x & ~15) + int(2u * gl_LocalInvocationID.x + parity);
+    }
     if (gid.x >= int(p.out_slots.x) || gid.y >= int(p.out_slots.y)) return;
 
     ivec2 full_max = ivec2(p.vz_and_size.zw) - ivec2(1);
@@ -204,7 +219,7 @@ void main() {
     }
 
     if (is_sky) {
-        if ((p.flags & 32u) != 0u) imageStore(u_rt_gi_out, gid, vec4(0.4, 0.4, 0.4, 0.0));
+        if ((p.flags & 32u) != 0u) imageStore(u_rt_gi_out, gid, vec4(0.4));
         if ((p.flags & 208u) != 0u) {
             imageStore(u_rt_shadow_out, gid, vec4(0.02, 0.03, 0.12, 1.0));
             return;
@@ -253,23 +268,27 @@ void main() {
         RtGiParams g = p.gi.p;
         float conf;
         vec3 irr = gi_sample(g, P_world, N_world, normalize(p.inv_view[3].xyz - P_world), conf);
-        // Half the 8x8 tiles trace a GI ray per pixel each frame, in a checkerboard that swaps every frame (whole
-        // groups, so the other half costs nothing: a wave runs as long as its slowest lane); the lighting pass's
-        // resolve carries the others' history.
-        bool ray_px = ((gl_WorkGroupID.x + gl_WorkGroupID.y + p.out_slots.w) & 1u) == 0u;
-        if ((p.flags & 256u) != 0u && conf > 0.0 && ray_px) irr = gi_pixel_ray(p, g, gid, P_world, N_world, irr);
-        vec3 ratio = irr / gi_reference(g, N_world);
-        ratio = mix(vec3(dot(ratio, vec3(0.2126, 0.7152, 0.0722))), ratio, 0.85);
-        ratio = clamp(ratio, vec3(0.35), vec3(2.2));
+        // Interleave individual texels so every gap has four adjacent candidates this frame.
+        // MHF_VK_DEBUG_RTGI=5 traces both phases for a full-coverage reference.
+        bool ray_px = (p.flags & 1024u) != 0u || ((uint(gid.x + gid.y) + p.out_slots.w) & 1u) == 0u;
+        // Keep the full contact sample. The resolve estimates its reliability against
+        // neighbouring rays and the probe-only samples on the opposite parity.
         float weight = conf * g.grid.w;
+        vec3 reference = gi_reference(g, N_world);
+        vec3 probe = mix(vec3(1.0), gi_ratio(irr, reference), weight);
+        vec3 factor = probe;
+        if ((p.flags & 256u) != 0u && conf > 0.0 && ray_px) {
+            vec3 hit = gi_pixel_ray(p, g, gid, P_world, N_world, irr);
+            factor = mix(vec3(1.0), gi_ratio(hit, reference), weight);
+        }
         // MHF_VK_DEBUG_RTGI=1: the probe irradiance (Reinhard, gamma 2); =2: what the composite multiplies the
         // ambient by (grey 0.5 = unchanged). Magenta = no probe covers the pixel.
         if ((p.flags & 80u) != 0u) {
-            vec3 dbg = (p.flags & 16u) != 0u ? sqrt(irr / (1.0 + irr)) : mix(vec3(1.0), ratio, weight) * 0.4;
+            vec3 dbg = (p.flags & 16u) != 0u ? sqrt(irr / (1.0 + irr)) : factor * 0.4;
             imageStore(u_rt_shadow_out, gid, vec4(conf > 0.0 ? dbg : vec3(0.9, 0.1, 0.8), 1.0));
             return;
         }
-        imageStore(u_rt_gi_out, gid, vec4(ratio * 0.4, weight));
+        imageStore(u_rt_gi_out, gid, vec4(factor, dot(probe, vec3(0.2126, 0.7152, 0.0722))) * 0.4);
     }
 
     vec3 base_origin = P_world + N_world * 6.0;

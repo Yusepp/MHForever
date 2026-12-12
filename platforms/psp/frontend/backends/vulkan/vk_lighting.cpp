@@ -1895,7 +1895,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     static const bool s_debug_rt_albedo = [] {
         const char *a = std::getenv("MHF_VK_DEBUG_RTALBEDO");
         const int gi_view = RayTracedShadows::gi_debug_view();
-        return (a != nullptr && a[0] == '1') || (gi_view != 0 && gi_view != 4);
+        return (a != nullptr && a[0] == '1') || (gi_view >= 1 && gi_view <= 3);
     }();
     // The RT shadow and GI images always share the trace dimensions, even with GI disabled.
     const bool run_temporal_shadow = has_reproj && want_temporal && in.temporal_shadows && rt_shadow_slot != 0u &&
@@ -2050,7 +2050,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.bindless_slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.width;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.height;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
     slots[kPassComposite].rt_gi[0] = in.rt_gi_slot;
-    slots[kPassComposite].rt_gi[2] = RayTracedShadows::gi_debug_view() == 4 ? 1u : 0u; // MHF_VK_DEBUG_RTGI=4
+    slots[kPassComposite].rt_gi[2] = RayTracedShadows::gi_debug_view() >= 4 ? 1u : 0u; // 4: resolved GI, 5: full coverage
     // A resolve's own slot: raw input and size, shadow_from_view the reprojection, shadow_info the previous history.
     const auto fill_resolve_slot = [&](std::size_t idx, const TemporalHistory &h, bool usable, std::uint32_t raw_slot,
                                        std::uint32_t raw_w, std::uint32_t raw_h) {
@@ -2087,11 +2087,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     if (run_temporal_gi) {
         fill_resolve_slot(kPassTemporalGi, gi_hist_, gi_hist_usable, in.rt_gi_slot, in.rt_gi_w, in.rt_gi_h);
+        // Raw GTAO already holds half-resolution view normals in GB at the GI sample positions.
+        slots[kPassTemporalGi].aux_slots[0] = base.ext_slots[1];
         slots[kPassComposite].rt_gi[0] = gi_hist_.out().bindless_slot;
         slots[kPassComposite].rt_gi[1] = 1u; // rgb = the accumulated factor itself
         // The checkerboard rt_shadows.comp traced this frame (its out_slots.w parity).
         const std::uint64_t seq = in.render_seq != 0u ? in.render_seq : in.frame_index;
-        slots[kPassTemporalGi].shadow_info[3] = static_cast<std::uint32_t>(seq & 1u);
+        slots[kPassTemporalGi].shadow_info[3] = RayTracedShadows::gi_debug_view() == 5
+                                                   ? 2u : static_cast<std::uint32_t>(seq & 1u);
     }
     if (aa == AaPass::Fxaa) {
         slots[kPassAa] = base; slots[kPassAa].aux_slots[0] = lit_tmp_tex_.bindless_slot; slots[kPassAa].aux_slots[2] = scene_w; slots[kPassAa].aux_slots[3] = scene_h;

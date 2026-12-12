@@ -66,7 +66,7 @@ struct LightingParams {
     uvec4 grade_info;      // x = grade LUT atlas slot (0 = none), y = row A | row B << 8 | rows << 16,
                            // z = B weight * 65535, w = overlay row | overlay weight * 65535 << 16
     uvec4 rt_gi;           // x = half-res probe GI output slot (0 = off), y = 1: it is the temporal resolve's
-                           // (rgb = the factor, alpha packed), else rt_shadows.comp's (rgb = factor / 2.5, a = weight);
+                           // (rgb = the factor, alpha packed), else rt_shadows.comp's (rgb = factor / 2.5, a = probe luminance / 2.5);
                            // z = 1: MHF_VK_DEBUG_RTGI=4 shows the factor (grey 0.4 = unchanged)
 };
 
@@ -227,10 +227,10 @@ float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info, out float void
 }
 
 // The ray-traced GI factor the ambient is multiplied by (p.rt_gi): the contact rays' temporal resolve holds it as is,
-// rt_shadows.comp's probe-only output as factor / 2.5 with its weight.
+// rt_shadows.comp's probe-only output as the weighted factor / 2.5.
 vec3 rt_gi_factor(LightingParams p, vec2 uv) {
     vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
-    return p.rt_gi.y != 0u ? gi.rgb : mix(vec3(1.0), gi.rgb * 2.5, gi.a);
+    return p.rt_gi.y != 0u ? gi.rgb : gi.rgb * 2.5;
 }
 
 float linear_eye_z(LightingParams p, float d) {
@@ -375,6 +375,14 @@ void main() {
         vec3 L = normalize(p.sun_dir_view.xyz);
         vec3 U = normalize(p.world_up_view.xyz);
 
+        ivec2 mat_max = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
+        uint mat_raw = texelFetch(u_mat_id, clamp(ip, ivec2(0), mat_max), 0).r;
+        uint mat_id = mat_raw & 0xFu;
+        float mat_alpha = float(mat_raw >> 4u) / 15.0;
+
+        // ge_draw reserves opacity code 14 on default and metal for skinned receivers.
+        bool actor_rt = p.shadow_info.z != 0u && (mat_id == 0u || mat_id == 5u) && (mat_raw >> 4u) == 14u;
+
         // Multi-bounce AO + Screen-Space Contact Shadows + Unified RT (Sun / Point-Light / RTAO) or Sun Shadow Map.
         float sun_shadow = 1.0;
         float pt_shadow = 1.0;
@@ -383,18 +391,25 @@ void main() {
             //   R = 4-spp soft sun shadow (outdoors), G = 2-spp dynamic point-light shadow (campfires/caves),
             //   B = 2-spp short-range 3D RTAO (halo-free grounding outdoors & in caves!).
             const float kGauss[5] = float[5](0.24659696, 0.70468809, 1.0, 0.70468809, 0.24659696);
+            // Slightly widen the existing depth-aware kernel without extra samples.
+            const float kSoft[5] = float[5](0.36, 0.775, 1.0, 0.775, 0.36);
+            // Rays sample even full-resolution pixels. Odd pixels sit halfway between
+            // two rays, so center the same Gaussian there using four symmetric taps.
+            float outer = actor_rt ? 0.60 : 0.496585;
+            float halfPhase[5] = float[5](0.0, outer, 1.0, 1.0, outer);
             ivec2 lbase = (ivec2(gl_LocalInvocationID.xy) >> 1) + ivec2(2);
             vec3 rt_sum = vec3(0.0);
             float rt_w = 0.0;
             float inv_range = 1.0 / max(2.0, 0.04 * z_eye);
             for (int dy = -2; dy <= 2; ++dy) {
-                float wy = kGauss[dy + 2];
+                float wy = (ip.y & 1) != 0 ? halfPhase[dy + 2] : (actor_rt ? kSoft[dy + 2] : kGauss[dy + 2]);
                 int ly = lbase.y + dy;
                 for (int dx = -2; dx <= 2; ++dx) {
                     int lx = lbase.x + dx;
                     float ds = s_rtd[ly][lx];
                     float dw = ds > 0.0 ? max(0.0, 1.0 - abs(ds - z_eye) * inv_range) : 0.0;
-                    float w = dw * dw * (wy * kGauss[dx + 2]);
+                    float wx = (ip.x & 1) != 0 ? halfPhase[dx + 2] : (actor_rt ? kSoft[dx + 2] : kGauss[dx + 2]);
+                    float w = dw * dw * (wx * wy);
                     rt_sum += s_rt[ly][lx] * w;
                     rt_w += w;
                 }
@@ -500,11 +515,6 @@ void main() {
             sun_shadow = mix(near_lit, far_lit, far_w);
         }
         // Fetch categorical MaterialClass (low 4 bits) + surface opacity (high 4 bits) from R8_UINT MRT.
-        ivec2 mat_max = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
-        uint mat_raw = texelFetch(u_mat_id, clamp(ip, ivec2(0), mat_max), 0).r;
-        uint mat_id = mat_raw & 0xFu;
-        float mat_alpha = float(mat_raw >> 4u) / 15.0;
-
         // Filament-style Material-Aware AO: decouple indirect diffuse AO from direct sunlight/contact shadows
         // and prevent SSAO from muddying water, snow, foliage, or emissives.
         float ao_mat = ao;
@@ -523,6 +533,13 @@ void main() {
             ao_mat = mix(1.0, ao, 0.65);
         }
 
+        if (actor_rt) {
+            ao_mat = mix(1.0, ao_mat, 0.75);
+            contact_mat = mix(1.0, contact_mat, 0.68);
+            sun_shadow = mix(1.0, sun_shadow, 0.68);
+            pt_shadow = mix(1.0, pt_shadow, 0.68);
+        }
+
         vec3 shadow_tint_lin = srgb_to_linear_hdr(p.shadow_tint.rgb);
         float ao_shaped = (bid == 3u) ? pow(ao_mat, 0.85) : (is_cave ? pow(ao_mat, 1.25) : ao_mat);
         vec3 mb_ao = multi_bounce_ao(ao_shaped, albedo_est);
@@ -533,7 +550,7 @@ void main() {
         vec3 sun_floor = (mat_id == 3u) ? (shadow_tint_lin * 0.78 + vec3(0.08, 0.12, 0.18)) : (shadow_tint_lin * 0.54);
         vec3 tinted_cs = mix(cs_floor, vec3(1.0), contact_mat);
         vec3 tinted_sun_sh = mix(sun_floor, vec3(1.0), sun_shadow);
-        col_lin *= tinted_ao * tinted_cs * tinted_sun_sh;
+        vec3 attenuation = tinted_ao * tinted_cs * tinted_sun_sh;
 
         // Ray-traced probe GI (vkRtGi): the factor (the light here, from the probes and the contact rays, against the
         // area's typical lit surface) scales the ambient share of the game's baked lighting (all of it in shade, about
@@ -541,8 +558,10 @@ void main() {
         // lights. Water and non-surfaces (fire, lava, weather and haze cards) keep their look, as with AO.
         if (p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
             float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
-            col_lin *= mix(vec3(1.0), rt_gi_factor(p, uv), 1.0 - 0.5 * sun_part);
+            attenuation *= mix(vec3(1.0), rt_gi_factor(p, uv), 1.0 - 0.5 * sun_part);
         }
+        // Retain some baked detail even where contact, sun, AO and GI all darken the same pixel.
+        col_lin *= actor_rt ? max(attenuation, vec3(0.20)) : attenuation;
 
         // 2. World-up Hemisphere Ambient Bounce (soft, never highlights individual flat polygons).
         if (p.ground_bounce.a > 0.001) {
@@ -709,7 +728,11 @@ void main() {
                     vec3 n_micro0 = normalize(N + r0 * 0.52);
                     // pow(x, 160) in [0.58, 0.96] <=> x in [0.9966, 0.9997]: exact range with 0 transcendentals.
                     float sparkle = smoothstep(0.9966, 0.9997, clamp(dot(n_micro0, H), 0.0, 1.0));
-                    float dist_aa = smoothstep(1400.0, 220.0, z_eye) * smoothstep(0.14, 0.42, ndotv);
+                    // Fade the hashed crystals as one render pixel spans multiple cells.
+                    vec2 footprint = 2.0 * z_eye * abs(p.proj_info.xy) / p.vz_and_size.zw;
+                    float cells = 1.75 * max(footprint.x, footprint.y) / max(ndotv, 0.14);
+                    float dist_aa = (1.0 - smoothstep(220.0, 1400.0, z_eye)) * smoothstep(0.14, 0.42, ndotv);
+                    dist_aa *= 1.0 - smoothstep(0.65, 1.65, cells);
                     float glint = sparkle * dist_aa * sun_vis * smoothstep(0.12, 0.42, ndotl) * (1.0 - snow_dep * 0.7);
                     col_lin += vec3(0.94, 0.98, 1.06) * (glint * 0.36);
                 }

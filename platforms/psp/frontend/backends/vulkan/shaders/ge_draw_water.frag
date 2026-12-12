@@ -228,7 +228,8 @@ void main() {
         float ra = clamp(orig_c.a, 0.0, 1.0);
         o_color = vec4(rock_srgb, ra);
         uint ra4 = uint(ra * 15.0 + 0.5);
-        o_mat_id = (ra4 << 4u);
+        // Default rock material reserves opacity code 14 for skinned meshes.
+        o_mat_id = ((ra4 == 14u ? 13u : ra4) << 4u);
         return;
     }
     // Poison water (the Swamp's toxic marsh, MaterialClass::PoisonWater): a thick, opaque liquid, not clear water.

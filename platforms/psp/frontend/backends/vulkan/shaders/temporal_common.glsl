@@ -94,5 +94,8 @@ vec4 sample_history(LightingParams p, ivec2 gid, ivec2 gsize, float z, ivec2 ful
         acc += v * w;
         wsum += w;
     }
+    // A surviving corner of the bilinear footprint is weak evidence at a moving edge.
+    // Fade previous lighting there, preserving full history on continuous surfaces.
+    reactive = max(reactive, 1.0 - smoothstep(0.05, 0.65, wsum));
     return wsum > 0.01 ? acc / wsum : vec4(0.0);
 }

@@ -124,9 +124,11 @@ vec3 blackbody_hdr(float heat, bool is_hdr) {
 void main() {
     o_obj_motion = vec4(v_obj_motion, 0.0);
     vec4 c = v_color;
+    bool skinned = false;
     uint mat_id = 0u;
     if (kSpecClear == 0u) {
         DrawParams p = pc.params.items[pc.draw_idx];
+        skinned = (p.tex_func_bits & 2048u) != 0u;
         mat_id = p.pbr_slots.w & 0xFFu;
         uint bits = p.tex_func_bits;
         if (kSpecTextured != 0u && ((bits & 0x400u) != 0u)) {
@@ -427,6 +429,10 @@ void main() {
     // Pack MaterialClass (low 4 bits) + surface opacity (high 4 bits, 0..15) into the single R8_UINT byte
     // so water reflections & ripples fade smoothly along vertex-alpha shorelines with zero hard quad edges!
     uint a4 = uint(clamp(c.a, 0.0, 1.0) * 15.0 + 0.5);
+    // Default and metal only need the opaque (15) threshold for rain. Reserve 14 for
+    // animated receivers in lighting_composite, leaving actual color alpha and water intact.
+    if (out_mat == 0u || out_mat == 5u)
+        a4 = skinned ? 14u : (a4 == 14u ? 13u : a4);
     o_mat_id = (out_mat & 0xFu) | (a4 << 4u);
     // Reactive mask for the upscaler (alpha_bits 24..31, set by reactive_bits): how much this surface's look changes
     // without moving (fire, sparks, smoke, water), by its coverage: colour for additive effects, alpha otherwise.

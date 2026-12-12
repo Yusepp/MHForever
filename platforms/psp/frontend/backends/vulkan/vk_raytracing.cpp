@@ -687,7 +687,7 @@ std::uint32_t world_lights(const ViewPointLight *lights, std::uint32_t count, co
 int RayTracedShadows::gi_debug_view() noexcept {
     static const int mode = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_RTGI");
-        return v != nullptr && v[0] >= '1' && v[0] <= '4' ? v[0] - '0' : 0;
+        return v != nullptr && v[0] >= '1' && v[0] <= '5' ? v[0] - '0' : 0;
     }();
     return mode;
 }
@@ -862,7 +862,8 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     rp.flags = (in.temporal_shadows ? 512u : 0u) | (is_cave ? 1u : 0u) | (want_godrays ? 2u : 0u) | (s_debug_albedo ? 4u : 0u) |
                (tlas_albedo_[fs] != 0u ? 8u : 0u) | (have_gi && gi_debug_view() == 1 ? 16u : 0u) |
                (gi_written_ ? 32u : 0u) | (have_gi && gi_debug_view() == 2 ? 64u : 0u) |
-               (have_gi && gi_debug_view() == 3 ? 128u : 0u) | (gi_written_ && gi_rays_ ? 256u : 0u);
+               (have_gi && gi_debug_view() == 3 ? 128u : 0u) | (gi_written_ && gi_rays_ ? 256u : 0u) |
+               (gi_debug_view() == 5 ? 1024u : 0u);
     rp.albedo_bda = tlas_albedo_[fs];
     rp.gi_bda = gi_params_for_trace_;
     gi_params_for_trace_ = 0u;

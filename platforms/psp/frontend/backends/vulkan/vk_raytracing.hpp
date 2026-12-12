@@ -44,7 +44,7 @@ struct alignas(16) RtShadowParams {
     // bit0 = is_cave, bit1 = godrays, bit2 = MHF_VK_DEBUG_RTALBEDO view, bit3 = albedo set,
     // bit4..bit8 = probe GI (gi_bda set): bit4 = MHF_VK_DEBUG_RTGI=1 view, bit5 = write the GI factor,
     // bit6 = MHF_VK_DEBUG_RTGI=2 view, bit7 = MHF_VK_DEBUG_RTGI=3 view, bit8 = contact rays (vkRtGiContact)
-    // bit9 = rotate shadow samples for temporal filtering
+    // bit9 = rotate shadow samples for temporal filtering, bit10 = full contact GI coverage (debug)
     std::uint32_t flags = 0u;
     VkDeviceAddress albedo_bda = 0; // static BLAS triangle albedo (RGBA8 sRGB), indexed by primitive
     VkDeviceAddress gi_bda = 0;     // this frame's RtGiParams
@@ -143,7 +143,7 @@ public:
                    int frame_slot, std::uint32_t full_w, std::uint32_t full_h, const float view_mat[16],
                    const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda);
     // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies, 3 probe states,
-    // 4 that factor as the composite reads it (after the temporal filter, with per-pixel GI rays).
+    // 4 the resolved factor, 5 the resolved factor with contact rays at every half-resolution texel.
     [[nodiscard]] static int gi_debug_view() noexcept;
     // The half-res probe GI output (lighting_composite's rt_gi) of the last trace(), 0 when it wrote none.
     [[nodiscard]] std::uint32_t gi_slot() const noexcept { return gi_written_ ? gi_out_.bindless_slot : 0u; }
