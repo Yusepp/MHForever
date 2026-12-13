@@ -126,6 +126,15 @@ if(MHF_BUILD_TESTS)
     mhf_target_warnings(test_adhocctl)
     add_test(NAME psp_adhocctl COMMAND test_adhocctl)
 
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(test_adhoc_relay tests/test_adhoc_relay.cpp)
+        target_include_directories(test_adhoc_relay PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src)
+        target_link_libraries(test_adhoc_relay PRIVATE mhf_psp_runtime)
+        mhf_target_warnings(test_adhoc_relay)
+        add_test(NAME psp_adhoc_relay COMMAND test_adhoc_relay)
+        set_tests_properties(psp_adhoc_relay PROPERTIES TIMEOUT 20)
+    endif()
+
     # Against a real ad hoc server; skipped unless MHF_ADHOC_TEST_SERVER names one.
     add_executable(test_adhocctl_server tests/test_adhocctl_server.cpp)
     target_include_directories(test_adhocctl_server PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src)

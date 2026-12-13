@@ -429,6 +429,8 @@ bool Runtime::adhoc_in_hall() { return hle::net_state(*this).adhocctl->state() =
 Runtime::AdhocHall Runtime::adhoc_hall() {
     const adhoc::Adhocctl &c = *hle::net_state(*this).adhocctl;
     AdhocHall hall;
+    const auto &sockets = hle::net_state(*this).sockets;
+    if (sockets && !sockets->empty()) hall.diagnostics = sockets->diagnostics();
     if (c.state() != adhoc::State::Connected) return hall;
     hall.in = true;
     hall.room = c.joined_room();

@@ -95,6 +95,7 @@ static int peek_wrapped(int sock, void *enet_handle, char *buf, int len){
 
 static int send_till_done(int fd, void *enet_handle, const char *buf, int len, bool non_block, bool *abort){
 	int write_offset = 0;
+	int retries = 0;
 	while(write_offset != len){
 		if (*abort){
 			return ABORTED;
@@ -105,11 +106,13 @@ static int send_till_done(int fd, void *enet_handle, const char *buf, int len, b
 				delay(0);
 				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			}
-			delay(0);
+			// A partial control message cannot be restarted on the same stream.
+			if (++retries >= 250) return -1;
+			delay(1);
 			continue;
 		}
-		if (write_status == -1){
-			return write_status;
+		if (write_status <= 0){
+			return -1;
 		}
 		write_offset += write_status;
 	}
@@ -165,6 +168,7 @@ static void *create_adhocctl_v1_session(const struct adhocctl_addr_v4 *addr4, co
 	enum adhocctl_call_status call_status = login_v1(slot->sock_fd, slot->enet_handle, game_code, nickname, mac);
 	if (call_status != ADHOCCTL_CALL_SUCCESS){
 		LOG("%s: failed sending login packet\n", __func__);
+		close_wrapped(slot->sock_fd, slot->enet_handle);
 		slot->in_use = false;
 		return NULL;
 	}

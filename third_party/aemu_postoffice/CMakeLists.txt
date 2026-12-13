@@ -22,8 +22,9 @@ else()
 endif()
 # Users include "postoffice_client.h" and "adhocctl.h".
 target_include_directories(mhf_aemu_postoffice PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/client
     ${CMAKE_CURRENT_SOURCE_DIR}/adhocctl/client
 )
-# Warnings are off: this is upstream code we keep unchanged.
+# Warnings are off: this is vendored code with local patches documented in NOTICE.md.
 target_compile_options(mhf_aemu_postoffice PRIVATE -w)

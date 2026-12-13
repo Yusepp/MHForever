@@ -2,6 +2,7 @@
 #include <ws2ipdef.h>
 #include <windows.h>
 #include <profileapi.h>
+#include <mstcpip.h>
 
 #include <string.h>
 #include <stdio.h>
@@ -252,4 +253,14 @@ bool native_hung_up(int fd){
 		return false;
 	}
 	return true;
+}
+
+int native_tcp_rtt_us(int fd){
+#ifdef SIO_TCP_INFO
+	DWORD version = 0, bytes = 0;
+	TCP_INFO_v0 info = {0};
+	if (WSAIoctl(fd, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &bytes, NULL, NULL) == 0)
+		return (int)info.RttUs;
+#endif
+	return -1;
 }

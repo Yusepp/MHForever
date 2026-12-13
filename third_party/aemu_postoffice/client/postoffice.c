@@ -140,35 +140,71 @@ static void close_wrapped(int sock, void *enet_handle){
 	close_enet(enet_handle);
 }
 
+// Session allocation scans the descriptor fields under this same lock.
+static void set_sock(int *slot, int value){
+	lock_sock_alloc_mutex();
+	*slot = value;
+	unlock_sock_alloc_mutex();
+}
+
+static int tcp_socket(void *handle, bool pdp){
+	int sock;
+	if (pdp){
+		struct pdp_session *s = handle;
+		if (s->dead || s->abort || s->enet_handle) return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+		sock = s->sock;
+	} else {
+		struct ptp_session *s = handle;
+		if (s->dead || s->abort || s->enet_handle) return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+		sock = s->sock;
+	}
+	return sock;
+}
+
+int postoffice_tcp_rtt_us(void *handle, bool pdp){
+	int sock = tcp_socket(handle, pdp);
+	return sock < 0 ? -1 : native_tcp_rtt_us(sock);
+}
+
+int postoffice_tcp_write(void *handle, bool pdp, const char *data, int length){
+	int sock = tcp_socket(handle, pdp);
+	if (sock < 0) return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+	int n = native_send(sock, data, length);
+	if (n > 0 || n == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) return n;
+	if (pdp) ((struct pdp_session *)handle)->dead = true;
+	else ((struct ptp_session *)handle)->dead = true;
+	close_wrapped(sock, NULL);
+	return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
+}
+
 #define ABORTED -100
 
-static int send_till_done(int fd, void *enet_handle, bool enet_reliable, const char *buf, int len, bool non_block, bool *abort){
+static int send_till_done(int fd, void *enet_handle, bool enet_reliable, const char *buf, int len, bool non_block, bool *abort, bool (*cancel)(void *), void *arg){
 	int write_offset = 0;
 	while(write_offset != len){
-		if (*abort){
+		if (*abort || (cancel && cancel(arg))){
 			return ABORTED;
 		}
 		int write_status = send_wrapped(fd, enet_handle, enet_reliable, &buf[write_offset], len - write_offset);
 		if (write_status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK){
 			if (non_block && write_offset == 0){
-				delay(0);
 				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			}
-			delay(0);
+			delay(1);
 			continue;
 		}
-		if (write_status == -1){
-			return write_status;
+		if (write_status <= 0){
+			return -1;
 		}
 		write_offset += write_status;
 	}
 	return write_offset;
 }
 
-static int recv_till_done(int fd, void *enet_handle, char *buf, int len, bool non_block, bool *abort){
+static int recv_till_done(int fd, void *enet_handle, char *buf, int len, bool non_block, bool *abort, bool (*cancel)(void *), void *arg){
 	int read_offset = 0;
 	while(read_offset != len){
-		if (*abort){
+		if (*abort || (cancel && cancel(arg))){
 			return ABORTED;
 		}
 		int recv_status = recv_wrapped(fd, enet_handle, &buf[read_offset], len - read_offset);
@@ -178,11 +214,10 @@ static int recv_till_done(int fd, void *enet_handle, char *buf, int len, bool no
 		if (recv_status < 0){
 			if (recv_status == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK){
 				if (non_block && read_offset == 0){
-					delay(0);
 					return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 				}
 				// Continue block receving, either in block mode or we already received part of the message
-				delay(0);
+				delay(1);
 				continue;
 			}
 			return recv_status;
@@ -199,8 +234,8 @@ static bool create_and_init_socket(const struct aemu_postoffice_sock_addr *addr4
 	}
 
 	bool abort = false;
-	int write_status = send_till_done(sock[0], enet_handle[0], true, (char *)init_packet, init_packet_len, false, &abort);
-	if (write_status == -1){
+	int write_status = send_till_done(sock[0], enet_handle[0], true, (char *)init_packet, init_packet_len, false, &abort, abort_connection, abort_connection_arg);
+	if (write_status < 0){
 		LOG("%s: failed sending init packet\n", caller_name);
 		close_wrapped(sock[0], enet_handle[0]);
 		return false;
@@ -240,10 +275,10 @@ static void *pdp_create(const struct aemu_postoffice_sock_addr *addr4, const str
 
 	if (!created){
 		*state = AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
-		session->sock = -1;
+		set_sock(&session->sock, -1);
 		return NULL;
 	}
-	session->sock = sock;
+	set_sock(&session->sock, sock);
 
 	memcpy(session->pdp_mac, pdp_mac, 6);
 	session->pdp_port = pdp_port;
@@ -297,7 +332,7 @@ int pdp_send(void *pdp_handle, const char *pdp_mac, int pdp_port, const char *bu
 	memcpy(&session->send_buf[sizeof(pdp_header)], buf, len);
 
 	session->sending = true;
-	int send_status = send_till_done(session->sock, session->enet_handle, session->enet_reliable, session->send_buf, sizeof(pdp_header) + len, non_block, &session->abort);
+	int send_status = send_till_done(session->sock, session->enet_handle, session->enet_reliable, session->send_buf, sizeof(pdp_header) + len, non_block, &session->abort, NULL, NULL);
 	session->sending = false;
 	if (send_status == ABORTED){
 		return AEMU_POSTOFFICE_CLIENT_SESSION_DEAD;
@@ -347,6 +382,8 @@ static int pdp_drain_blocks_to_ring_buf(struct pdp_session *session){
 
 			aemu_postoffice_pdp header;
 			int peek_len = peek_wrapped(session->sock, session->enet_handle, (char *)&header, sizeof(header));
+			// Deliver queued datagrams before reporting a following FIN.
+			if (peek_len == 0 && session->buffered_data > 0) return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			if (peek_len == 0){
 				LOG("%s: remote closed the socket\n", __func__);
 				close_wrapped(session->sock, session->enet_handle);
@@ -465,7 +502,7 @@ int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len
 				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			}else{
 				// yield so that on the PSP new data can get into the recv buffer
-				delay(0);
+				delay(1);
 				continue;
 			}
 		}
@@ -476,7 +513,7 @@ int pdp_recv(void *pdp_handle, char *pdp_mac, int *pdp_port, char *buf, int *len
 				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			}else{
 				// yield so that on the PSP new data can get into the recv buffer
-				delay(0);
+				delay(1);
 				continue;
 			}
 		}
@@ -510,13 +547,11 @@ void pdp_delete(void *pdp_handle){
 	session->abort = true;
 
 	// make sure we are clear of send/recv operations
-	do{
-		delay(50);
-	}while(session->sending || session->recving);
+	while(session->sending || session->recving) delay(1);
 
 	if (!session->dead)
 		close_wrapped(session->sock, session->enet_handle);
-	session->sock = -1;
+	set_sock(&session->sock, -1);
 }
 
 int pdp_peek_next_size(void *pdp_handle){
@@ -616,10 +651,10 @@ static void *ptp_listen(const struct aemu_postoffice_sock_addr *addr4, const str
 
 	if (!created){
 		*state = AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
-		session->sock = -1;
+		set_sock(&session->sock, -1);
 		return NULL;
 	}
-	session->sock = sock;
+	set_sock(&session->sock, sock);
 
 	memcpy(session->ptp_mac, ptp_mac, 6);
 	session->ptp_port = ptp_port;
@@ -660,7 +695,7 @@ void *ptp_accept(void *ptp_listen_handle, char *ptp_mac, int *ptp_port, bool non
 
 	struct aemu_postoffice_ptp_connect connect_packet;
 	session->accepting = true;
-	int recv_status = recv_till_done(session->sock, session->enet_handle, (char *)&connect_packet, sizeof(connect_packet), nonblock, &session->abort);
+	int recv_status = recv_till_done(session->sock, session->enet_handle, (char *)&connect_packet, sizeof(connect_packet), nonblock, &session->abort, abort_connection, abort_connection_arg);
 	session->accepting = false;
 	if (recv_status == ABORTED){
 		// getting aborted
@@ -703,7 +738,7 @@ void *ptp_accept(void *ptp_listen_handle, char *ptp_mac, int *ptp_port, bool non
 	}
 
 	// Prepare init packet
-	struct aemu_postoffice_init init_packet;
+	struct aemu_postoffice_init init_packet = {0};
 	init_packet.init_type = AEMU_POSTOFFICE_INIT_PTP_ACCEPT;
 	memcpy(init_packet.src_addr, session->ptp_mac, 6);
 	init_packet.sport = session->ptp_port;
@@ -720,26 +755,26 @@ void *ptp_accept(void *ptp_listen_handle, char *ptp_mac, int *ptp_port, bool non
 
 	if (!created){
 		*state = AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
-		new_session->sock = -1;
+		set_sock(&new_session->sock, -1);
 		return NULL;
 	}
-	new_session->sock = sock;
+	set_sock(&new_session->sock, sock);
 
 	// Consume the ack packet
 	bool abort = false;
-	int read_status = recv_till_done(new_session->sock, new_session->enet_handle, (char *)&connect_packet, sizeof(connect_packet), false, &abort);
+	int read_status = recv_till_done(new_session->sock, new_session->enet_handle, (char *)&connect_packet, sizeof(connect_packet), false, &abort, abort_connection, abort_connection_arg);
 	if (read_status == 0){
 		LOG("%s: remote closed the socket during initial recv\n", __func__);
 		*state = AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
 		close_wrapped(new_session->sock, new_session->enet_handle);
-		new_session->sock = -1;
+		set_sock(&new_session->sock, -1);
 		return NULL;
 	}
-	if (read_status == -1){
+	if (read_status < 0){
 		LOG("%s: socket error receiving initial packet\n", __func__);
 		*state = AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
 		close_wrapped(new_session->sock, new_session->enet_handle);
-		new_session->sock = -1;
+		set_sock(&new_session->sock, -1);
 		return NULL;
 	}
 
@@ -775,7 +810,7 @@ static void *ptp_connect(const struct aemu_postoffice_sock_addr *addr4, const st
 	}
 
 	// Prepare init packet
-	struct aemu_postoffice_init init_packet;
+	struct aemu_postoffice_init init_packet = {0};
 	init_packet.init_type = AEMU_POSTOFFICE_INIT_PTP_CONNECT;
 	memcpy(init_packet.src_addr, src_ptp_mac, 6);
 	init_packet.sport = ptp_sport;
@@ -787,27 +822,27 @@ static void *ptp_connect(const struct aemu_postoffice_sock_addr *addr4, const st
 
 	if (!created){
 		*state = AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
-		new_session->sock = -1;
+		set_sock(&new_session->sock, -1);
 		return NULL;
 	}
-	new_session->sock = sock;
+	set_sock(&new_session->sock, sock);
 
 	// Consume the ack packet
 	struct aemu_postoffice_ptp_connect connect_packet;
 	bool abort = false;
-	int read_status = recv_till_done(new_session->sock, new_session->enet_handle, (char *)&connect_packet, sizeof(connect_packet), false, &abort);
+	int read_status = recv_till_done(new_session->sock, new_session->enet_handle, (char *)&connect_packet, sizeof(connect_packet), false, &abort, abort_connection, abort_connection_arg);
 	if (read_status == 0){
 		LOG("%s: remote closed the socket during initial recv\n", __func__);
 		*state = AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
 		close_wrapped(new_session->sock, new_session->enet_handle);
-		new_session->sock = -1;
+		set_sock(&new_session->sock, -1);
 		return NULL;
 	}
-	if (read_status == -1){
+	if (read_status < 0){
 		LOG("%s: socket error receiving initial packet\n", __func__);
 		*state = AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
 		close_wrapped(new_session->sock, new_session->enet_handle);
-		new_session->sock = -1;
+		set_sock(&new_session->sock, -1);
 		return NULL;
 	}
 
@@ -851,7 +886,7 @@ int ptp_send(void *ptp_handle, const char *buf, int len, bool non_block){
 	};
 
 	session->sending = true;
-	int send_status = send_till_done(session->sock, session->enet_handle, true, (char *)&header, sizeof(header), non_block, &session->abort);
+	int send_status = send_till_done(session->sock, session->enet_handle, true, (char *)&header, sizeof(header), non_block, &session->abort, NULL, NULL);
 	session->sending = false;
 	if (send_status == ABORTED){
 		// getting aborted
@@ -869,7 +904,7 @@ int ptp_send(void *ptp_handle, const char *buf, int len, bool non_block){
 	}
 
 	session->sending = true;
-	send_status = send_till_done(session->sock, session->enet_handle, true, buf, len, false, &session->abort);
+	send_status = send_till_done(session->sock, session->enet_handle, true, buf, len, false, &session->abort, NULL, NULL);
 	session->sending = false;
 	if (send_status == ABORTED){
 		// getting aborted
@@ -893,6 +928,8 @@ static int ptp_drain_blocks_to_ring_buf(struct ptp_session *session){
 			if (peek_result == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK){
 				return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			}
+			// Preserve the final payload when the peer closes immediately.
+			if (peek_result == 0 && session->recv_ring_buf_used > 0) return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 			if (peek_result == 0){
 				LOG("%s: remote closed the socket\n", __func__);
 				close_wrapped(session->sock, session->enet_handle);
@@ -1003,7 +1040,7 @@ int ptp_recv(void *ptp_handle, char *buf, int *len, bool non_block){
 			}
 		}
 		// yield so that on the PSP new data can get into the recv buffer
-		delay(0);
+		delay(1);
 	}
 
 	if (session->recv_ring_buf_used == 0){
@@ -1027,13 +1064,11 @@ void ptp_close(void *ptp_handle){
 	session->abort = true;
 
 	// make sure we are clear of send/recv operations
-	do{
-		delay(50);
-	}while(session->sending || session->recving);
+	while(session->sending || session->recving) delay(1);
 
 	if (!session->dead)
 		close_wrapped(session->sock, session->enet_handle);
-	session->sock = -1;
+	set_sock(&session->sock, -1);
 }
 
 void ptp_listen_close(void *ptp_listen_handle){
@@ -1047,13 +1082,11 @@ void ptp_listen_close(void *ptp_listen_handle){
 	session->abort = true;
 
 	// make sure we are clear of send/recv operations
-	do{
-		delay(50);
-	}while(session->accepting);
+	while(session->accepting) delay(1);
 
 	if (!session->dead)
 		close_wrapped(session->sock, session->enet_handle);
-	session->sock = -1;
+	set_sock(&session->sock, -1);
 }
 
 int ptp_peek_next_size(void *ptp_handle){

@@ -194,6 +194,7 @@ public:
     // The hall the game is in: whether it is in one, the room it belongs to ("" the public halls) and the names of the
     // other players there, as the server reports them.
     struct AdhocHall {
+        std::string diagnostics;
         bool in = false;
         std::string room;
         std::vector<std::string> players;

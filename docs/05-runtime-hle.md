@@ -190,11 +190,24 @@ every datagram. `--adhoc-nick` and `--adhoc-mac` set the name and the virtual MA
   and it can only be changed with no game loaded. In "Automatic" it falls back to direct P2P and the two never meet.
 - Sockets (`Sockets`) use the relay of the same server (the next port up, 27313): PDP datagrams (up to 10 KiB) and PTP
   streams. Logging a socket in to the relay and pairing a PTP connection take time, so they run on short-lived threads and
-  the calls say "would block" meanwhile; the HLE waits the way the PSP's calls do (the guest thread sleeps in 1 ms steps, the
-  others keep running) until the call's own timeout. Ports go on the wire plus 10000, as in PPSSPP, so both meet.
+  the calls report "would block" meanwhile. The calling guest thread sleeps in steps of 1 to 4 ms, capped at its remaining
+  timeout. A broadcast shares one timeout across destinations. Ports go on the wire plus 10000, as in PPSSPP.
+- Each socket accepts one relay frame at a time. A nonblocking TCP write usually sends the whole frame. On a short write
+  a shared worker retries just the unsent suffix every 1 to 8 ms, independently of rendering. A full queue returns
+  "would block". PTP flush waits for the queue and socket writability. Closing a socket allows up to two seconds to
+  drain a pending frame in the background. Library shutdown cancels outstanding traffic.
+- Pairing checks for cancellation and times out after 15 seconds from the start of the relay connection attempt.
+  Lost PDP sockets and PTP listeners log in again on demand with exponential backoff from 1 to 8 seconds.
+  Established PTP streams report disconnects to the game. Replaying a partially sent stream on a new connection
+  could duplicate game actions.
+- The Online menu samples network diagnostics once a second with sockets open. Relay RTT is the highest TCP round-trip
+  estimate among active data sockets. It measures the connection to the relay only. When unavailable the menu shows
+  the last relay setup time. Queue age tracks the oldest pending frame. A stall counts once after 500 ms pending.
+  Socket resets count lost PDP sockets and listeners. Last receive measures time since the game read data.
 - The game does not use GameMode or Matching; it joins its group through the network configuration dialog.
-- Tests: `psp_adhocctl` (no network); `psp_adhocctl_server` (two players against a real server, including datagrams and a
-  stream) runs when `MHF_ADHOC_TEST_SERVER` names one, for example the reference server of aemu_postoffice built from
+- `psp_adhocctl` tests the control state machine offline. On Linux, `psp_adhoc_relay` uses loopback TCP to test
+  congestion, byte ordering, socket isolation, listener recovery, final data before EOF and cancellation.
+  `psp_adhocctl_server` runs against a real server when `MHF_ADHOC_TEST_SERVER` names one, for example the reference server of aemu_postoffice built from
   source. The aemu client allows one session to be created at a time, so the test starts its players one after the other.
   With `MHF_ADHOC_TEST_KEEPALIVE=1` it also stays idle for 45 s to prove the pings keep the connection. Note for a reference
   server run in WSL2: libstdc++'s `high_resolution_clock` is the wall clock, which WSL2 steps when it syncs with Windows, and the

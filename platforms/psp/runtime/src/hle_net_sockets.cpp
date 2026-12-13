@@ -70,7 +70,12 @@ std::uint32_t wait_for(Runtime &rt, std::uint32_t timeout_us, bool nonblocking, 
             next_report = now + 5000000u;
         }
         if (timeout_us != 0 && now - start >= timeout_us) return se::kTimeout;
-        rt.kernel().wait(Kernel::WaitType::Delay, 0, now + kPollStepUs);
+        // Keep short waits responsive. When the relay is stalled, back off
+        // without sleeping past the timeout supplied by the guest.
+        const auto elapsed = now - start;
+        const auto step = kPollStepUs * (elapsed < 32000 ? 1u : elapsed < 250000 ? 2u : 4u);
+        const auto delay = timeout_us == 0 ? step : std::min(step, timeout_us - elapsed);
+        rt.kernel().wait(Kernel::WaitType::Delay, 0, now + delay);
         if (rt.kernel().exiting()) return se::kTimeout;
     }
 }
@@ -126,8 +131,13 @@ void PdpSend(Runtime &rt, Context &ctx) {
         targets.push_back(destination);
     }
     NET_TRACE("sceNetAdhocPdpSend(%d, %zu target(s), port %u, %d bytes)", id, targets.size(), port, length);
+    // A broadcast has one guest timeout across all relay destinations.
+    const auto start = rt.kernel().now_us();
     for (const ad::Mac &target : targets) {
-        const std::uint32_t result = wait_for(rt, timeout, nonblocking, [&] {
+        const auto elapsed = rt.kernel().now_us() - start;
+        if (!nonblocking && timeout != 0 && elapsed >= timeout) return ret(ctx, se::kTimeout);
+        const auto remaining = nonblocking || timeout == 0 ? 0u : timeout - static_cast<std::uint32_t>(elapsed);
+        const std::uint32_t result = wait_for(rt, remaining, nonblocking, [&] {
             return s.sockets->pdp_send(id, target, port, data.data(), static_cast<std::uint32_t>(data.size()));
         }, "sceNetAdhocPdpSend", id);
         s.note_datagram('s', result, static_cast<std::uint32_t>(data.size()));

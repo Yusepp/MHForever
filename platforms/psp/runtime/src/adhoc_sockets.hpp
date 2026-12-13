@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -89,6 +90,7 @@ public:
 
     // Closes everything (the game left the ad hoc library, or the server was lost).
     void close_all();
+    [[nodiscard]] std::string diagnostics();
     // No socket is open.
     [[nodiscard]] bool empty() const;
 
@@ -102,10 +104,25 @@ private:
     void release(int id);
     [[nodiscard]] bool pdp_port_in_use(std::uint16_t port) const;
     [[nodiscard]] std::uint16_t ephemeral_port() const;
-    void start_pdp_login(Socket &s);
-    void start_listen_login(Socket &s);
+    void start_relay_login(Socket &s);
     void start_ptp_connect(Socket &s);
-    void shut(Socket &s);
+    void shut(Socket &s, bool drain = false);
+    static void close_handle(Socket &s);
+
+    // Only sockets with an unsent suffix need background servicing. The same
+    // lock protects vendor session reads (which may close the descriptor).
+    void service();
+    void discard(Socket &s);
+    std::uint32_t transmit(const std::shared_ptr<Socket> &socket, const void *header, std::size_t size, const std::uint8_t *data, std::uint32_t length);
+    bool write_once(Socket &s);
+    std::mutex io_;
+    std::condition_variable wake_;
+    std::vector<std::shared_ptr<Socket>> pending_;
+    std::thread sender_;
+    bool stopping_ = false;
+    unsigned stalls_ = 0, reconnects_ = 0;
+    std::atomic<int> setup_ms_{-1};
+    Clock::time_point last_rx_{};
 
     Config config_;
     mutable std::mutex mutex_;             // the table; the sockets themselves are used by one guest thread at a time

@@ -32,6 +32,12 @@ struct aemu_postoffice_sock6_addr{
 extern "C" {
 #endif
 
+int postoffice_tcp_rtt_us(void *handle, bool pdp); // -1 when unavailable
+
+// MHForever: one nonblocking write of already framed TCP data. Caller serializes
+// access with reads and close, and retains the unsent suffix on short writes.
+int postoffice_tcp_write(void *handle, bool pdp, const char *data, int length);
+
 int init_aemu_postoffice(bool with_enet); // returns 0 on success, -1 on error
 int pump_enet_aemu_postoffice(); // returns 0 on success,, 1 on idle, -1 on error, this has to be called frequently to facilitate enet functionalities
 void deinit_aemu_postoffice();

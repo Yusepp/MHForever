@@ -8,6 +8,9 @@
 #include <cstring>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -24,7 +27,9 @@ using Clock = std::chrono::steady_clock;
 constexpr std::uint16_t kDefaultPort = 27312;
 constexpr auto kPollInterval = std::chrono::milliseconds(5);
 constexpr auto kPingInterval = std::chrono::seconds(2); // the server drops a client silent for 30 s
-constexpr auto kRetryInterval = std::chrono::seconds(4);
+constexpr auto kRetryInterval = std::chrono::seconds(2);
+// Leave time for a TCP connect inside the game's 15 second Netconf wait.
+constexpr auto kMaxRetryInterval = std::chrono::seconds(8);
 
 
 } // namespace
@@ -131,6 +136,7 @@ void AemuLink::run() {
     void *session = nullptr;
     auto next_attempt = Clock::now();
     auto last_ping = Clock::now();
+    auto retry = kRetryInterval;
     const auto push = [this](LinkEvent e) {
         std::lock_guard lock(mutex_);
         events_.push_back(std::move(e));
@@ -143,7 +149,8 @@ void AemuLink::run() {
             }
             if (!open_session(session)) {
                 session = nullptr;
-                next_attempt = Clock::now() + kRetryInterval;
+                next_attempt = Clock::now() + retry;
+                retry = std::min(retry * 2, kMaxRetryInterval);
                 continue;
             }
             online_ = true;
@@ -157,14 +164,24 @@ void AemuLink::run() {
             commands.swap(commands_);
         }
         bool lost = false;
-        for (const Command &c : commands) {
+        while (!commands.empty()) {
+            const Command &c = commands.front();
             adhocctl_call_status status = ADHOCCTL_CALL_SUCCESS;
             switch (c.kind) {
             case Command::Kind::Connect: status = adhocctl_connect(session, c.group.data()); break;
             case Command::Kind::Disconnect: status = adhocctl_disconnect(session); break;
             case Command::Kind::Scan: status = adhocctl_scan(session); break;
             }
-            if (status == ADHOCCTL_CALL_ERROR) lost = true;
+            if (status == ADHOCCTL_CALL_WOULDBLOCK) {
+                std::lock_guard lock(mutex_);
+                commands_.insert(commands_.begin(), commands.begin(), commands.end());
+                break;
+            }
+            if (status == ADHOCCTL_CALL_ERROR) {
+                lost = true;
+                break;
+            }
+            commands.pop_front();
         }
 
         // What the server says.
@@ -202,7 +219,9 @@ void AemuLink::run() {
 
         if (!lost && Clock::now() - last_ping >= kPingInterval) {
             last_ping = Clock::now();
-            if (adhocctl_ping(session) == ADHOCCTL_CALL_ERROR) lost = true;
+            const auto result = adhocctl_ping(session);
+            if (result == ADHOCCTL_CALL_ERROR) lost = true;
+            if (result == ADHOCCTL_CALL_SUCCESS) retry = kRetryInterval;
         }
         if (lost) {
             std::fprintf(stderr, "[net] lost the ad hoc server\n");
@@ -212,7 +231,8 @@ void AemuLink::run() {
             LinkEvent e;
             e.kind = LinkEvent::Kind::Error;
             push(std::move(e));
-            next_attempt = Clock::now() + kRetryInterval;
+            next_attempt = Clock::now() + retry;
+            retry = std::min(retry * 2, kMaxRetryInterval);
             continue;
         }
         std::this_thread::sleep_for(kPollInterval);

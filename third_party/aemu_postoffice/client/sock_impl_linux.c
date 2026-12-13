@@ -195,7 +195,7 @@ int native_send(int fd, const char *buf, int len){
 	#endif
 	if (write_status == -1){
 		int err = errno;
-		if (err == EAGAIN || err == EWOULDBLOCK){
+		if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR){
 			return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 		}
 		LOG("%s: failed sending, %s\n", __func__, strerror(errno));
@@ -211,7 +211,7 @@ int native_recv(int fd, char *buf, int len){
 	}
 	if (recv_status < 0){
 		int err = errno;
-		if (err == EAGAIN || err == EWOULDBLOCK){
+		if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR){
 			return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 		}
 		// Other errors
@@ -232,7 +232,7 @@ int native_peek(int fd, char *buf, int len){
 	}
 	if (read_result == -1){
 		int err = errno;
-		if (err == EAGAIN || err == EWOULDBLOCK){
+		if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR){
 			return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 		}
 		LOG("%s: failed peeking, %s\n", __func__, strerror(errno));
@@ -265,4 +265,13 @@ bool native_hung_up(int fd){
 		return false;
 	}
 	return true;
+}
+
+int native_tcp_rtt_us(int fd){
+#ifdef __linux__
+	struct tcp_info info = {0};
+	socklen_t size = sizeof(info);
+	if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) == 0) return (int)info.tcpi_rtt;
+#endif
+	return -1;
 }
