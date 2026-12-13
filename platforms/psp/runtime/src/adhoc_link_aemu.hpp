@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -47,7 +48,11 @@ private:
         GroupName group{};
     };
     void run();
-    bool open_session(void *&session);
+    struct SessionCloser {
+        void operator()(void *session) const noexcept;
+    };
+    using Session = std::unique_ptr<void, SessionCloser>;
+    Session open_session();
 
     Config config_;
     std::thread thread_;

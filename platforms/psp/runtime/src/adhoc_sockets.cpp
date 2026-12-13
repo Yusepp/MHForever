@@ -86,7 +86,27 @@ struct Sockets::Socket {
     // The pairing of an incoming connection (listening sockets).
     std::thread accept_worker;
     std::atomic<int> accept_job{0};
-    void *accepted_handle = nullptr;
+    struct StreamCloser {
+        void operator()(void *stream) const noexcept { ::ptp_close(stream); }
+    };
+    std::unique_ptr<void, StreamCloser> accepted_handle;
+
+    // Workers publish the handle atomically. The socket owns it until reset,
+    // including when a newly accepted connection cannot enter the table.
+    void close_handle() noexcept {
+        void *owned = handle.exchange(nullptr);
+        if (owned) {
+            switch (kind) {
+            case Kind::Pdp: ::pdp_delete(owned); break;
+            case Kind::PtpListen: ::ptp_listen_close(owned); break;
+            default: ::ptp_close(owned); break;
+            }
+        }
+        state = PtpState::Closed;
+    }
+
+    ~Socket() { close_handle(); }
+
     Mac accepted_mac{};
     int accepted_port = 0;
 };
@@ -245,7 +265,7 @@ void Sockets::service() {
             }
             if (s->drain_until != Clock::time_point{} && (s->frame.empty() || now >= s->drain_until)) {
                 if (!s->frame.empty()) std::fprintf(stderr, "[net] relay close timed out with %zu unsent bytes\n", s->frame.size() - s->offset);
-                close_handle(*s);
+                s->close_handle();
                 return true;
             }
             return s->frame.empty();
@@ -359,10 +379,7 @@ void Sockets::shut(Socket &s, bool drain) {
     s.abort = true;
     if (s.worker.joinable()) s.worker.join();
     if (s.accept_worker.joinable()) s.accept_worker.join();
-    if (s.accepted_handle != nullptr) {
-        ::ptp_close(s.accepted_handle);
-        s.accepted_handle = nullptr;
-    }
+    s.accepted_handle.reset();
     std::lock_guard lock(io_);
     // Keep an accepted final frame alive after the guest releases its id.
     // Library teardown cancels all remaining traffic immediately.
@@ -372,19 +389,7 @@ void Sockets::shut(Socket &s, bool drain) {
         return;
     }
     discard(s);
-    close_handle(s);
-}
-
-void Sockets::close_handle(Socket &s) {
-    void *handle = s.handle.exchange(nullptr);
-    if (handle != nullptr) {
-        switch (s.kind) {
-        case Socket::Kind::Pdp: ::pdp_delete(handle); break;
-        case Socket::Kind::PtpListen: ::ptp_listen_close(handle); break;
-        default: ::ptp_close(handle); break;
-        }
-    }
-    s.state = PtpState::Closed;
+    s.close_handle();
 }
 
 bool Sockets::empty() const {
@@ -400,7 +405,7 @@ void Sockets::close_all() {
         }
     }
     std::lock_guard lock(io_);
-    for (const auto &s : pending_) close_handle(*s);
+    for (const auto &s : pending_) s->close_handle();
     pending_.clear();
 }
 
@@ -447,7 +452,7 @@ std::uint32_t Sockets::pdp_send(int id, const Mac &destination, std::uint16_t po
     if (status != sockerr::kDisconnected) return status;
     discard(*s);
     ++reconnects_;
-    ::pdp_delete(s->handle.exchange(nullptr));
+    s->close_handle();
     s->backoff();
     return sockerr::kWouldBlock;
 }
@@ -466,8 +471,7 @@ std::uint32_t Sockets::pdp_recv(int id, Mac &source, std::uint16_t &port, std::u
     if (next == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
         discard(*s);
         ++reconnects_;
-        void *dead = s->handle.exchange(nullptr);
-        if (dead != nullptr) ::pdp_delete(dead);
+        s->close_handle();
         s->backoff();
         return sockerr::kWouldBlock;
     }
@@ -532,7 +536,7 @@ std::uint32_t Sockets::ptp_connect(int id) {
         if (!reap(s->worker, s->job)) return sockerr::kWouldBlock;
         std::lock_guard lock(io_);
         discard(*s);
-        close_handle(*s);
+        s->close_handle();
         s->last_poll = {};
     }
     if (s->job == 1) return sockerr::kWouldBlock;
@@ -560,8 +564,7 @@ std::int64_t Sockets::ptp_accept(int id, Mac &peer, std::uint16_t &port) {
     }
     if (s->accept_job == 2) {
         (void)reap(s->accept_worker, s->accept_job);
-        void *accepted = s->accepted_handle;
-        s->accepted_handle = nullptr;
+        auto accepted = std::move(s->accepted_handle);
         if (accepted == nullptr) return as_status(sockerr::kWouldBlock);
         s->retry = kLoginRetry;
         auto connection = std::make_shared<Socket>();
@@ -570,14 +573,10 @@ std::int64_t Sockets::ptp_accept(int id, Mac &peer, std::uint16_t &port) {
         connection->local_port = s->local_port;
         connection->peer = s->accepted_mac;
         connection->peer_port = from_wire(s->accepted_port);
-        connection->handle = accepted;
+        connection->handle = accepted.release();
         connection->state = PtpState::Established;
         const int new_id = allocate(connection);
-        if (new_id == 0) {
-            ::ptp_close(accepted);
-            connection->handle = nullptr;
-            return as_status(sockerr::kNoSpace);
-        }
+        if (new_id == 0) return as_status(sockerr::kNoSpace);
         peer = connection->peer;
         port = connection->peer_port;
         return new_id;
@@ -585,7 +584,7 @@ std::int64_t Sockets::ptp_accept(int id, Mac &peer, std::uint16_t &port) {
     if (s->accept_job == 1) return as_status(sockerr::kWouldBlock);
     const int request = ::ptp_listen_has_request(listener);
     if (request < 0) {
-        ::ptp_listen_close(s->handle.exchange(nullptr));
+        s->close_handle();
         ++reconnects_;
         s->backoff();
     } else if (request > 0) {
@@ -595,7 +594,7 @@ std::int64_t Sockets::ptp_accept(int id, Mac &peer, std::uint16_t &port) {
             int state = 0;
             int from_port = 0;
             char mac[6] = {};
-            socket.accepted_handle = ::ptp_accept(listener, mac, &from_port, true, &aborted, &job, &state);
+            socket.accepted_handle.reset(::ptp_accept(listener, mac, &from_port, true, &aborted, &job, &state));
             std::memcpy(socket.accepted_mac.data(), mac, 6);
             socket.accepted_port = from_port;
             socket.accept_job = 2;

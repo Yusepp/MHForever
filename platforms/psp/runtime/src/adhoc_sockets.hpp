@@ -108,7 +108,6 @@ private:
     void start_relay_login(Socket &s);
     void start_ptp_connect(Socket &s);
     void shut(Socket &s, bool drain = false);
-    static void close_handle(Socket &s);
 
     // The worker samples live sockets and retries pending writes. The same
     // lock protects vendor session reads (which may close the descriptor).

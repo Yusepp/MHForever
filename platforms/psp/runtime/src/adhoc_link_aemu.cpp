@@ -48,8 +48,8 @@ bool AemuLink::resolve_ipv4(const std::string &host, std::uint32_t &address) {
     hints.ai_socktype = SOCK_STREAM;
     addrinfo *found = nullptr;
     if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || found == nullptr) return false;
-    address = reinterpret_cast<const sockaddr_in *>(found->ai_addr)->sin_addr.s_addr;
-    freeaddrinfo(found);
+    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(found, &freeaddrinfo);
+    address = reinterpret_cast<const sockaddr_in *>(addresses->ai_addr)->sin_addr.s_addr;
     return true;
 }
 
@@ -108,13 +108,17 @@ std::vector<LinkEvent> AemuLink::take_events() {
     return out;
 }
 
-bool AemuLink::open_session(void *&session) {
+void AemuLink::SessionCloser::operator()(void *session) const noexcept {
+    destroy_adhocctl_session(session);
+}
+
+AemuLink::Session AemuLink::open_session() {
     std::string host;
     std::uint16_t port = kDefaultPort;
     std::uint32_t ip = 0;
     if (!split_address(config_.host, host, port) || !resolve_ipv4(host, ip)) {
         std::fprintf(stderr, "[net] cannot find the ad hoc server \"%s\"\n", config_.host.c_str());
-        return false;
+        return {};
     }
     adhocctl_addr_v4 address{};
     address.ip = ip;
@@ -125,19 +129,19 @@ bool AemuLink::open_session(void *&session) {
     std::memcpy(product, config_.product_code.c_str(), std::min<std::size_t>(config_.product_code.size(), sizeof(product)));
     std::memcpy(nickname, config_.nickname.c_str(), std::min<std::size_t>(config_.nickname.size(), 127));
     std::memcpy(mac, config_.mac.data(), 6);
-    session = create_adhocctl_v1_session_v4(
+    Session session(create_adhocctl_v1_session_v4(
         &address, nullptr, product, nickname, mac, false, [](void *flag) { return static_cast<std::atomic<bool> *>(flag)->load(); },
-        &stop_);
+        &stop_));
     if (session == nullptr) {
         std::fprintf(stderr, "[net] cannot log in to the ad hoc server %s:%u\n", host.c_str(), port);
-        return false;
+        return {};
     }
     std::fprintf(stderr, "[net] logged in to the ad hoc server %s:%u as \"%s\"\n", host.c_str(), port, config_.nickname.c_str());
-    return true;
+    return session;
 }
 
 void AemuLink::run() {
-    void *session = nullptr;
+    Session session;
     auto next_attempt = Clock::now();
     auto last_ping = Clock::now();
     auto retry = kRetryInterval;
@@ -151,8 +155,8 @@ void AemuLink::run() {
                 std::this_thread::sleep_for(kPollInterval);
                 continue;
             }
-            if (!open_session(session)) {
-                session = nullptr;
+            session = open_session();
+            if (!session) {
                 next_attempt = Clock::now() + retry;
                 retry = std::min(retry * 2, kMaxRetryInterval);
                 continue;
@@ -172,9 +176,9 @@ void AemuLink::run() {
             const Command &c = commands.front();
             adhocctl_call_status status = ADHOCCTL_CALL_SUCCESS;
             switch (c.kind) {
-            case Command::Kind::Connect: status = adhocctl_connect(session, c.group.data()); break;
-            case Command::Kind::Disconnect: status = adhocctl_disconnect(session); break;
-            case Command::Kind::Scan: status = adhocctl_scan(session); break;
+            case Command::Kind::Connect: status = adhocctl_connect(session.get(), c.group.data()); break;
+            case Command::Kind::Disconnect: status = adhocctl_disconnect(session.get()); break;
+            case Command::Kind::Scan: status = adhocctl_scan(session.get()); break;
             }
             if (status == ADHOCCTL_CALL_WOULDBLOCK) {
                 std::lock_guard lock(mutex_);
@@ -191,7 +195,7 @@ void AemuLink::run() {
         // What the server says.
         for (int budget = 0; budget < 64 && !lost; ++budget) {
             adhocctl_event event{};
-            adhocctl_get_event(session, &event);
+            adhocctl_get_event(session.get(), &event);
             if (event.type == ADHOCCTL_CLIENT_EVENT_WOULD_BLOCK) break;
             LinkEvent e;
             switch (event.type) {
@@ -223,14 +227,13 @@ void AemuLink::run() {
 
         if (!lost && Clock::now() - last_ping >= kPingInterval) {
             last_ping = Clock::now();
-            const auto result = adhocctl_ping(session);
+            const auto result = adhocctl_ping(session.get());
             if (result == ADHOCCTL_CALL_ERROR) lost = true;
             if (result == ADHOCCTL_CALL_SUCCESS) retry = kRetryInterval;
         }
         if (lost) {
             std::fprintf(stderr, "[net] lost the ad hoc server\n");
-            destroy_adhocctl_session(session);
-            session = nullptr;
+            session.reset();
             online_ = false;
             LinkEvent e;
             e.kind = LinkEvent::Kind::Error;
@@ -241,7 +244,6 @@ void AemuLink::run() {
         }
         std::this_thread::sleep_for(kPollInterval);
     }
-    if (session != nullptr) destroy_adhocctl_session(session);
     online_ = false;
 }
 
