@@ -91,6 +91,7 @@ public:
     // Closes everything (the game left the ad hoc library, or the server was lost).
     void close_all();
     [[nodiscard]] std::string diagnostics();
+    [[nodiscard]] bool warning();
     // No socket is open.
     [[nodiscard]] bool empty() const;
 
@@ -109,15 +110,16 @@ private:
     void shut(Socket &s, bool drain = false);
     static void close_handle(Socket &s);
 
-    // Only sockets with an unsent suffix need background servicing. The same
+    // The worker samples live sockets and retries pending writes. The same
     // lock protects vendor session reads (which may close the descriptor).
+    void monitor(const std::shared_ptr<Socket> &s);
     void service();
     void discard(Socket &s);
     std::uint32_t transmit(const std::shared_ptr<Socket> &socket, const void *header, std::size_t size, const std::uint8_t *data, std::uint32_t length);
     bool write_once(Socket &s);
     std::mutex io_;
     std::condition_variable wake_;
-    std::vector<std::shared_ptr<Socket>> pending_;
+    std::vector<std::shared_ptr<Socket>> active_, pending_;
     std::thread sender_;
     bool stopping_ = false;
     unsigned stalls_ = 0, reconnects_ = 0;

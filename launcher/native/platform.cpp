@@ -34,6 +34,17 @@ std::string to_utf8(const fs::path &p) {
     return std::string(reinterpret_cast<const char *>(u.data()), u.size());
 }
 
+std::string computer_name() {
+#if defined(_WIN32)
+    wchar_t name[MAX_COMPUTERNAME_LENGTH + 1]{};
+    DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+    return GetComputerNameW(name, &size) ? "win:" + to_utf8(name) : "windows";
+#else
+    char name[256]{};
+    return gethostname(name, sizeof(name) - 1) == 0 ? std::string("unix:") + name : "unix";
+#endif
+}
+
 void set_env(const char *name, const fs::path &value) {
 #if defined(_WIN32)
     const std::wstring wide(name, name + std::strlen(name));

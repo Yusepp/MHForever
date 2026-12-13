@@ -23,6 +23,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iterator>
@@ -1454,20 +1455,31 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
     plan.args.push_back(host::format_padmap(pad_bindings_from(s["pad"])));
     plan.args.push_back("--controls-file"); // where the game writes what the player changes in its menu
     plan.args.push_back(platform::to_utf8(controls_file()));
-    if (const std::string server = s["adhocServer"].as_string(); !server.empty()) {
-        // Online play: the server, and a virtual MAC that is the same on every launch (a locally administered address made
-        // from the identity, which never leaves this computer).
+    const std::string server = s["adhocServer"].as_string();
+    if (!server.empty() || std::string_view(entry->game) == "mhfu") {
+        // Scope only the game network identity, leaving friend codes intact.
+        const char *instance = std::getenv("MHF_ADHOC_INSTANCE");
+        const std::string nick = instance ? printable(instance, 48) : "";
+        if (!nick.empty()) {
+            plan.args.push_back("--adhoc-nick");
+            plan.args.push_back(nick);
+        }
         Sha256 sha;
-        const std::string material = "mhf-adhoc-mac" + data_["identitySeed"].as_string();
+        std::string material = "mhf-adhoc-mac" + data_["identitySeed"].as_string();
+        // Never send the computer name. A copied profile on another computer
+        // should be distinct even when the server is chosen after startup.
+        material += ":" + platform::computer_name() + ":" + nick;
         sha.update(material.data(), material.size());
         const auto digest = sha.finish();
         char mac[18];
         std::snprintf(mac, sizeof mac, "02:%02X:%02X:%02X:%02X:%02X", digest[0], digest[1], digest[2], digest[3], digest[4]);
-        plan.args.push_back("--adhoc-server");
-        plan.args.push_back(server);
+        if (!server.empty()) {
+            plan.args.push_back("--adhoc-server");
+            plan.args.push_back(server);
+        }
         plan.args.push_back("--adhoc-mac");
         plan.args.push_back(mac);
-        if (const std::string room = s["adhocRoom"].as_string(); !room.empty()) {
+        if (const std::string room = s["adhocRoom"].as_string(); !server.empty() && !room.empty()) {
             plan.args.push_back("--adhoc-room");
             plan.args.push_back(room);
         }

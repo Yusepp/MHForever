@@ -426,6 +426,11 @@ bool Runtime::adhoc_server_pending() { return hle::net_state(*this).server_pendi
 
 bool Runtime::adhoc_in_hall() { return hle::net_state(*this).adhocctl->state() == adhoc::State::Connected; }
 
+bool Runtime::adhoc_warning() {
+    const auto &s = hle::net_state(*this);
+    return s.sockets && s.sockets->warning();
+}
+
 Runtime::AdhocHall Runtime::adhoc_hall() {
     const adhoc::Adhocctl &c = *hle::net_state(*this).adhocctl;
     AdhocHall hall;

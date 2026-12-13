@@ -1,6 +1,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -195,7 +196,7 @@ int native_send(int fd, const char *buf, int len){
 	#endif
 	if (write_status == -1){
 		int err = errno;
-		if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR){
+		if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR || err == ENOBUFS){
 			return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 		}
 		LOG("%s: failed sending, %s\n", __func__, strerror(errno));
@@ -267,11 +268,22 @@ bool native_hung_up(int fd){
 	return true;
 }
 
-int native_tcp_rtt_us(int fd){
+void native_game_buffer(int fd){
+	// One maximum relay frame plus headroom. Keep the receive window unchanged.
+	int bytes = 64 * 1024;
+	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof(bytes));
+}
+
+int native_tcp_stats(int fd, uint32_t *retrans, uint32_t *outstanding){
 #ifdef __linux__
 	struct tcp_info info = {0};
 	socklen_t size = sizeof(info);
-	if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) == 0) return (int)info.tcpi_rtt;
+	if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) == 0){
+		int queued = 0;
+		if (ioctl(fd, TIOCOUTQ, &queued) == 0 && queued > 0) *outstanding = (uint32_t)queued;
+		*retrans = info.tcpi_total_retrans;
+		return (int)info.tcpi_rtt;
+	}
 #endif
 	return -1;
 }

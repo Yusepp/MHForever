@@ -12,6 +12,7 @@
 namespace mhf::launcher::platform {
 
 std::filesystem::path executable_dir();
+std::string computer_name();
 
 void random_bytes(std::uint8_t *out, std::size_t size);
 

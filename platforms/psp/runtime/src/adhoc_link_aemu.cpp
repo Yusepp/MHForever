@@ -1,6 +1,7 @@
 #include "adhoc_link_aemu.hpp"
 
 #include "adhocctl.h"
+#include "postoffice_client.h"
 
 #include <algorithm>
 #include <chrono>
@@ -36,8 +37,11 @@ constexpr auto kMaxRetryInterval = std::chrono::seconds(8);
 
 bool AemuLink::resolve_ipv4(const std::string &host, std::uint32_t &address) {
 #if defined(_WIN32)
-    WSADATA data;
-    WSAStartup(MAKEWORD(2, 2), &data);
+    static const int startup = [] {
+        WSADATA data{};
+        return WSAStartup(MAKEWORD(2, 2), &data);
+    }();
+    if (startup != 0) return false;
 #endif
     addrinfo hints{};
     hints.ai_family = AF_INET;
@@ -242,3 +246,27 @@ void AemuLink::run() {
 }
 
 } // namespace mhf::psp::adhoc
+
+namespace mhf::psp {
+
+int check_adhoc_relay(const std::string &host, std::stop_token stop) {
+    using Clock = std::chrono::steady_clock;
+    std::string address;
+    std::uint16_t port = 0;
+    aemu_postoffice_sock_addr relay{};
+    if (!adhoc::AemuLink::split_address(host, address, port) || port == 65535 ||
+        !adhoc::AemuLink::resolve_ipv4(address, relay.addr) || stop.stop_requested()) return -1;
+    relay.port = htons(static_cast<std::uint16_t>(port + 1));
+    struct Probe {
+        std::stop_token stop;
+        Clock::time_point start;
+    } probe{stop, Clock::now()};
+    const auto cancel = [](void *arg) {
+        const auto &p = *static_cast<Probe *>(arg);
+        return p.stop.stop_requested() || Clock::now() - p.start >= std::chrono::seconds(2);
+    };
+    if (postoffice_check_relay(&relay, cancel, &probe) != 0) return -1;
+    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - probe.start).count());
+}
+
+} // namespace mhf::psp

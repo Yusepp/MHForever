@@ -7,7 +7,8 @@
 
 int native_connect_tcp_sock(const struct aemu_postoffice_sock_addr *addr4, const struct aemu_postoffice_sock_addr *bind_addr4, const struct aemu_postoffice_sock6_addr *addr6, const struct aemu_postoffice_sock6_addr *bind_addr6, bool (*abort_connection)(void *arg), void *abort_connection_arg);
 int native_close_tcp_sock(int sock);
-int native_tcp_rtt_us(int fd);
+int native_tcp_stats(int fd, uint32_t *retrans, uint32_t *outstanding);
+void native_game_buffer(int fd);
 int native_send(int fd, const char *buf, int len);
 int native_recv(int fd, char *buf, int len);
 int native_peek(int fd, char *buf, int len);

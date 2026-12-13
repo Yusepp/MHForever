@@ -32,7 +32,10 @@ struct aemu_postoffice_sock6_addr{
 extern "C" {
 #endif
 
-int postoffice_tcp_rtt_us(void *handle, bool pdp); // -1 when unavailable
+// RTT in microseconds (-1 unavailable), retransmitted bytes on Windows or
+// segments on Linux, and outstanding bytes. Only sample an active TCP handle.
+int postoffice_tcp_stats(void *handle, bool pdp, uint32_t *retrans, uint32_t *outstanding);
+int postoffice_check_relay(const struct aemu_postoffice_sock_addr *addr, bool (*cancel)(void *), void *arg);
 
 // MHForever: one nonblocking write of already framed TCP data. Caller serializes
 // access with reads and close, and retains the unsent suffix on short writes.

@@ -200,6 +200,7 @@ public:
         std::vector<std::string> players;
     };
     [[nodiscard]] AdhocHall adhoc_hall();
+    [[nodiscard]] bool adhoc_warning();
     // Online play: another ad hoc server ("host" or "host:port"). It takes over as soon as that cuts nothing off: at
     // once in the village, after the game left the hall or the quest it is in otherwise. adhoc_server() is the one
     // chosen; adhoc_server_pending() says it is still waiting.
@@ -260,6 +261,8 @@ private:
 
 // Room codes (docs/14-rooms-and-friends.md section 3): "k7qf-29xm" -> "K7QF29XM", "" when not a valid code; a new
 // random one; and the way players read and type one, "K7QF-29XM".
+// TCP connection time (ms) to the server's relay, excluding DNS. Worker thread only.
+[[nodiscard]] int check_adhoc_relay(const std::string &host, std::stop_token stop);
 [[nodiscard]] std::string adhoc_room_code(std::string_view text);
 [[nodiscard]] std::string new_adhoc_room_code();
 [[nodiscard]] std::string format_adhoc_room_code(const std::string &code);

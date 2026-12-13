@@ -3,6 +3,7 @@
 // until the socket can do it or the call's timeout passes.
 
 #include "hle_net.hpp"
+#include "mhf/psp/host.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -75,7 +76,10 @@ std::uint32_t wait_for(Runtime &rt, std::uint32_t timeout_us, bool nonblocking, 
         const auto elapsed = now - start;
         const auto step = kPollStepUs * (elapsed < 32000 ? 1u : elapsed < 250000 ? 2u : 4u);
         const auto delay = timeout_us == 0 ? step : std::min(step, timeout_us - elapsed);
-        rt.kernel().wait(Kernel::WaitType::Delay, 0, now + delay);
+        // Retry by the next PSP display tick, even during congestion. Do
+        // not let an adaptive wait skip a tick or change the vblank clock.
+        const auto until_vblank = kVblankPeriodUs - now % kVblankPeriodUs;
+        rt.kernel().wait(Kernel::WaitType::Delay, 0, now + std::min(delay, until_vblank));
         if (rt.kernel().exiting()) return se::kTimeout;
     }
 }

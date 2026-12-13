@@ -161,9 +161,16 @@ static int tcp_socket(void *handle, bool pdp){
 	return sock;
 }
 
-int postoffice_tcp_rtt_us(void *handle, bool pdp){
+int postoffice_check_relay(const struct aemu_postoffice_sock_addr *addr, bool (*cancel)(void *), void *arg){
+	int sock = native_connect_tcp_sock(addr, NULL, NULL, NULL, cancel, arg);
+	if (sock < 0) return -1;
+	native_close_tcp_sock(sock);
+	return 0;
+}
+
+int postoffice_tcp_stats(void *handle, bool pdp, uint32_t *retrans, uint32_t *outstanding){
 	int sock = tcp_socket(handle, pdp);
-	return sock < 0 ? -1 : native_tcp_rtt_us(sock);
+	return sock < 0 ? -1 : native_tcp_stats(sock, retrans, outstanding);
 }
 
 int postoffice_tcp_write(void *handle, bool pdp, const char *data, int length){
@@ -233,6 +240,7 @@ static bool create_and_init_socket(const struct aemu_postoffice_sock_addr *addr4
 		return false;
 	}
 
+	if (!enet) native_game_buffer(sock[0]);
 	bool abort = false;
 	int write_status = send_till_done(sock[0], enet_handle[0], true, (char *)init_packet, init_packet_len, false, &abort, abort_connection, abort_connection_arg);
 	if (write_status < 0){

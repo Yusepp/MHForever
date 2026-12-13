@@ -28,16 +28,9 @@ static void to_native_sock6_addr(native_sock6_addr *dst, const struct aemu_posto
 	memcpy(dst->sin6_addr.s6_addr, src->addr, 16);
 }
 
-static void init_winsock2(){
-	static bool initialized = false;
-	if (!initialized){
-		initialized = true;
-		WSADATA data;
-		int init_result = WSAStartup(MAKEWORD(2,2), &data);
-		if (init_result != 0){
-			printf("%s: warning: WSAStartup seems to have failed, %d\n", __func__, init_result);
-		}
-	}
+static BOOL CALLBACK init_winsock2(PINIT_ONCE once, PVOID parameter, PVOID *context){
+	WSADATA data;
+	return WSAStartup(MAKEWORD(2,2), &data) == 0;
 }
 
 static int connect_with_timeout(int sock, native_sock_addr *addr, int addrlen, int timeout_ms, int *error, bool (*abort_connection)(void *arg), void *abort_connection_arg){
@@ -92,7 +85,8 @@ static int connect_with_timeout(int sock, native_sock_addr *addr, int addrlen, i
 }
 
 int native_connect_tcp_sock(const struct aemu_postoffice_sock_addr *addr4, const struct aemu_postoffice_sock_addr *bind_addr4, const struct aemu_postoffice_sock6_addr *addr6, const struct aemu_postoffice_sock6_addr *bind_addr6, bool (*abort_connection)(void *arg), void *abort_connection_arg){
-	init_winsock2();
+	static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+	if (!InitOnceExecuteOnce(&once, init_winsock2, NULL, NULL)) return AEMU_POSTOFFICE_CLIENT_SESSION_NETWORK;
 
 	native_sock_addr native_addr4;
 	native_sock6_addr native_addr6;
@@ -183,7 +177,7 @@ int native_send(int fd, const char *buf, int len){
 	int write_status = send(fd, buf, len, 0);
 	if (write_status == -1){
 		int err = WSAGetLastError();
-		if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS){
+		if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAENOBUFS){
 			return AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK;
 		}
 		LOG("%s: failed sending, %d\n", __func__, err);
@@ -255,12 +249,21 @@ bool native_hung_up(int fd){
 	return true;
 }
 
-int native_tcp_rtt_us(int fd){
+void native_game_buffer(int fd){
+	// One maximum relay frame plus headroom. Keep the receive window unchanged.
+	int bytes = 64 * 1024;
+	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof(bytes));
+}
+
+int native_tcp_stats(int fd, uint32_t *retrans, uint32_t *outstanding){
 #ifdef SIO_TCP_INFO
 	DWORD version = 0, bytes = 0;
 	TCP_INFO_v0 info = {0};
-	if (WSAIoctl(fd, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &bytes, NULL, NULL) == 0)
+	if (WSAIoctl(fd, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &bytes, NULL, NULL) == 0){
+		*retrans = info.BytesRetrans;
+		*outstanding = info.BytesInFlight;
 		return (int)info.RttUs;
+	}
 #endif
 	return -1;
 }

@@ -1,4 +1,5 @@
 #include "adhoc_sockets.hpp"
+#include "relay_health.hpp"
 
 #include "adhoc_link_aemu.hpp"
 
@@ -73,7 +74,9 @@ struct Sockets::Socket {
     std::vector<char> frame;
     std::size_t offset = 0;
     Clock::time_point queued{}, drain_until{};
-    bool warned = false, failed = false;
+    bool warned = false, failed = false, monitored = false;
+    RelayHealth health;
+    Clock::time_point last_poll{};
 
     void backoff() {
         retry_at = Clock::now() + retry;
@@ -148,6 +151,7 @@ std::uint16_t Sockets::ephemeral_port() const {
 // One complete relay frame per socket. Backpressure stays visible to the PSP
 // instead of building up seconds of stale game traffic in another large FIFO.
 std::uint32_t Sockets::transmit(const std::shared_ptr<Socket> &socket, const void *header, std::size_t size, const std::uint8_t *data, std::uint32_t length) {
+    monitor(socket);
     Socket &s = *socket;
     if (s.failed) return sockerr::kDisconnected;
     if (!s.frame.empty()) return sockerr::kWouldBlock;
@@ -160,13 +164,18 @@ std::uint32_t Sockets::transmit(const std::shared_ptr<Socket> &socket, const voi
         s.queued = Clock::now();
         s.warned = false;
         pending_.push_back(socket);
-        if (!sender_.joinable()) sender_ = std::thread(&Sockets::service, this);
         wake_.notify_one();
     }
     return 0;
 }
 
 bool Sockets::write_once(Socket &s) {
+    if (!s.offset && s.health.congested) {
+        std::uint32_t retries = 0, bytes = 0;
+        if (postoffice_tcp_stats(s.handle, s.kind == Socket::Kind::Pdp, &retries, &bytes) >= 0 && bytes >= 8192)
+            return true;
+        s.health.congested = false;
+    }
     const int n = postoffice_tcp_write(s.handle, s.kind == Socket::Kind::Pdp, s.frame.data() + s.offset,
                                        static_cast<int>(s.frame.size() - s.offset));
     if (n == AEMU_POSTOFFICE_CLIENT_SESSION_WOULD_BLOCK) return true;
@@ -177,20 +186,54 @@ bool Sockets::write_once(Socket &s) {
 }
 
 void Sockets::discard(Socket &s) {
+    std::erase_if(active_, [&](const auto &entry) { return entry.get() == &s; });
+    s.monitored = false;
+    s.health = {};
     std::erase_if(pending_, [&](const auto &entry) { return entry.get() == &s; });
     s.frame.clear();
     s.failed = false;
+}
+
+// The guest and worker share the vendor's bounded receive ring. During
+// normal frames the guest reads directly. A late frame lets the worker
+// prefetch complete data without advancing PSP time or touching guest RAM.
+void Sockets::monitor(const std::shared_ptr<Socket> &s) {
+    if (s->monitored) return;
+    s->monitored = true;
+    active_.push_back(s);
+    if (!sender_.joinable()) sender_ = std::thread(&Sockets::service, this);
+    wake_.notify_one();
 }
 
 void Sockets::service() {
     using namespace std::chrono_literals;
     std::unique_lock lock(io_);
     auto interval = 1ms;
+    auto next_sample = Clock::now();
+    auto next_read = next_sample;
     while (!stopping_) {
-        wake_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
+        wake_.wait(lock, [this] { return stopping_ || !pending_.empty() || !active_.empty(); });
         if (stopping_) break;
-        bool progress = false;
         const auto now = Clock::now();
+        if (now >= next_read) {
+            bool streams = false;
+            for (auto &s : active_) {
+                const bool pdp = s->kind == Socket::Kind::Pdp;
+                if (now >= next_sample) {
+                    std::uint32_t retries = 0, bytes = 0;
+                    const int rtt = postoffice_tcp_stats(s->handle, pdp, &retries, &bytes);
+                    s->health.sample(rtt, retries, bytes);
+                }
+                if (!pdp && s->last_poll != Clock::time_point{}) {
+                    streams = true;
+                    if (now - s->last_poll > 40ms && now - s->last_poll < 2s)
+                        (void)::ptp_peek_next_size(s->handle);
+                }
+            }
+            if (now >= next_sample) next_sample = now + 250ms;
+            next_read = std::min(next_sample, now + (streams ? 16ms : 100ms));
+        }
+        bool progress = false;
         std::erase_if(pending_, [&](const auto &s) {
             const auto before = s->offset;
             write_once(*s);
@@ -209,30 +252,45 @@ void Sockets::service() {
         });
         if (pending_.empty()) {
             interval = 1ms;
-            continue;
+            wake_.wait_until(lock, next_read);
+        } else {
+            wake_.wait_for(lock, interval);
+            interval = progress ? 1ms : std::min(interval * 2, 8ms);
         }
-        wake_.wait_for(lock, interval);
-        interval = progress ? 1ms : std::min(interval * 2, 8ms);
     }
 }
 
+bool Sockets::warning() {
+    std::lock_guard lock(io_);
+    return std::any_of(active_.begin(), active_.end(), [](const auto &s) {
+        return s->health.warning || (s->warned && !s->frame.empty());
+    });
+}
+
 std::string Sockets::diagnostics() {
-    std::scoped_lock lock(io_, mutex_);
+    std::lock_guard lock(io_);
     const auto now = Clock::now();
     const auto age = [&](Clock::time_point t) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count();
     };
-    int rtt = -1;
-    // Sample the worst active data connection only when the menu refreshes.
-    for (const auto &s : table_) {
-        if (!s || s->kind == Socket::Kind::PtpListen) continue;
-        if (void *handle = s->handle.load()) {
-            rtt = std::max(rtt, postoffice_tcp_rtt_us(handle, s->kind == Socket::Kind::Pdp));
-        }
+    int rtt = -1, variation = 0;
+    std::uint64_t retries = 0;
+    for (const auto &s : active_) {
+        rtt = std::max(rtt, s->health.rtt_us);
+        variation = std::max(variation, s->health.variation_us);
+        retries += s->health.retrans;
     }
     const int setup = setup_ms_;
     std::string text = setup < 0 ? "Relay setup pending" : "Last relay setup " + std::to_string(setup) + " ms";
-    if (rtt >= 0) text = "Relay RTT " + std::to_string((rtt + 500) / 1000) + " ms";
+    if (rtt >= 0) {
+        text = "Relay RTT " + std::to_string((rtt + 500LL) / 1000) + " ms   Variation " + std::to_string((variation + 500LL) / 1000) + " ms";
+        text += "   Retransmits " + std::to_string(retries);
+#if defined(_WIN32)
+        text += " bytes";
+#else
+        text += " segments";
+#endif
+    }
     if (last_rx_ != Clock::time_point{}) text += "   Last receive " + std::to_string(age(last_rx_)) + " ms ago";
     text += "   Queue " + std::to_string(pending_.empty() ? 0 : age(pending_.front()->queued)) + " ms";
     return text + "   Stalls " + std::to_string(stalls_) + "   Socket resets " + std::to_string(reconnects_);
@@ -309,6 +367,7 @@ void Sockets::shut(Socket &s, bool drain) {
     // Keep an accepted final frame alive after the guest releases its id.
     // Library teardown cancels all remaining traffic immediately.
     if (drain && !s.frame.empty()) {
+        std::erase_if(active_, [&](const auto &entry) { return entry.get() == &s; });
         s.drain_until = Clock::now() + std::chrono::seconds(2);
         return;
     }
@@ -402,6 +461,7 @@ std::uint32_t Sockets::pdp_recv(int id, Mac &source, std::uint16_t &port, std::u
         return sockerr::kWouldBlock;
     }
     std::lock_guard lock(io_);
+    monitor(s);
     const int next = ::pdp_peek_next_size(handle);
     if (next == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
         discard(*s);
@@ -466,6 +526,15 @@ std::uint32_t Sockets::ptp_connect(int id) {
     const auto s = find(id);
     if (!s || s->kind != Socket::Kind::PtpClient) return s ? sockerr::kNotOpened : sockerr::kInvalidSocketId;
     if (s->state == PtpState::Established) return 0;
+    // Only the guest can request a new connection. Retire a broken stream
+    // before publishing another handle under this id. Never replay its bytes.
+    if (s->state == PtpState::Closed && s->handle != nullptr) {
+        if (!reap(s->worker, s->job)) return sockerr::kWouldBlock;
+        std::lock_guard lock(io_);
+        discard(*s);
+        close_handle(*s);
+        s->last_poll = {};
+    }
     if (s->job == 1) return sockerr::kWouldBlock;
     if (s->job == 2) {
         (void)reap(s->worker, s->job);
@@ -558,6 +627,8 @@ std::uint32_t Sockets::ptp_recv(int id, std::uint8_t *buffer, std::uint32_t &len
     if (handle == nullptr) return sockerr::kWouldBlock;
     int received = static_cast<int>(length);
     std::lock_guard lock(io_);
+    monitor(s);
+    s->last_poll = Clock::now();
     const int result = ::ptp_recv(handle, reinterpret_cast<char *>(buffer), &received, true);
     if (result == AEMU_POSTOFFICE_CLIENT_OK) {
         last_rx_ = Clock::now();

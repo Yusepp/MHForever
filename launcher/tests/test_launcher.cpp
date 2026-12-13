@@ -1122,6 +1122,32 @@ int main(int argc, char **argv) {
             const auto plan = l.plan_launch("mhfu");
             CHECK(plan.error.empty());
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--language") == plan.args.end());
+            // Offline launches also need a stable address when going online
+            // from the game menu. A second instance must get a distinct one.
+            const auto arg = [](const Launcher::LaunchPlan &launch, const char *key) {
+                const auto it = std::find(launch.args.begin(), launch.args.end(), key);
+                return it == launch.args.end() || it + 1 == launch.args.end() ? std::string{} : it[1];
+            };
+            const auto instance = [](const char *name) {
+#if defined(_WIN32)
+                _putenv_s("MHF_ADHOC_INSTANCE", name ? name : "");
+#else
+                if (name) setenv("MHF_ADHOC_INSTANCE", name, 1);
+                else unsetenv("MHF_ADHOC_INSTANCE");
+#endif
+            };
+            const char *env = std::getenv("MHF_ADHOC_INSTANCE");
+            const std::string saved = env ? env : "";
+            instance("ConsoleOne");
+            const auto first = l.plan_launch("mhfu");
+            CHECK(arg(first, "--adhoc-mac").starts_with("02:"));
+            CHECK(arg(first, "--adhoc-mac") == arg(l.plan_launch("mhfu"), "--adhoc-mac"));
+            instance("ConsoleTwo");
+            const auto second = l.plan_launch("mhfu");
+            CHECK(arg(second, "--adhoc-nick") == "ConsoleTwo");
+            CHECK(arg(first, "--adhoc-mac") != arg(second, "--adhoc-mac"));
+            CHECK(arg(first, "--name") == arg(second, "--name"));
+            instance(saved.empty() ? nullptr : saved.c_str());
             // Offline (no ad hoc server), friends still show in the game's menu: they meet through the relays.
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--adhoc-server") == plan.args.end());
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--friends-file") != plan.args.end());

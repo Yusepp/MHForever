@@ -171,7 +171,11 @@ Online play for the PSP's ad hoc mode over the PSP community's ad hoc servers (`
 set (`--adhoc-server host[:port]` or `MHF_ADHOC_SERVER`): nothing is contacted before the game first uses the ad hoc libraries.
 `MHF_TRACE_ADHOC=1` logs the calls and, once a second, how many datagrams the game sent and read; `=2` also dumps the start of
 every datagram. `--adhoc-nick` and `--adhoc-mac` set the name and the virtual MAC other players see
-(a MAC made from the nickname when not given).
+(the standalone game derives a MAC from the nickname and product code when omitted).
+The launcher derives a locally administered virtual MAC from its identity seed, platform and computer name,
+including when the player starts offline. A copied profile therefore gets a different address on a differently
+named computer. For multiple copies on one machine or identical hostnames set a distinct `MHF_ADHOC_INSTANCE`
+per launcher. It also supplies the network nickname. The friend code and saved hunter stay unchanged.
 
 - `sceNet`, `sceWlanDrv`, `sceNetApctl`, `sceNetInet`: a console with no internet; the MAC calls answer with the virtual MAC.
 - `sceNetAdhocctl` (init, term, handlers, scan, scan info, peer list, disconnect) is `Adhocctl`, a state machine with no guest
@@ -200,13 +204,27 @@ every datagram. `--adhoc-nick` and `--adhoc-mac` set the name and the virtual MA
   Lost PDP sockets and PTP listeners log in again on demand with exponential backoff from 1 to 8 seconds.
   Established PTP streams report disconnects to the game. Replaying a partially sent stream on a new connection
   could duplicate game actions.
-- The Online menu samples network diagnostics once a second with sockets open. Relay RTT is the highest TCP round-trip
-  estimate among active data sockets. It measures the connection to the relay only. When unavailable the menu shows
-  the last relay setup time. Queue age tracks the oldest pending frame. A stall counts once after 500 ms pending.
-  Socket resets count lost PDP sockets and listeners. Last receive measures time since the game read data.
+- Gameplay TCP sockets request a 64 KiB send buffer. Two samples with at least 8 KiB outstanding and no decrease
+  defer starting another relay frame until the backlog falls. A partial write always continues. The worker samples
+  every 250 ms and checks for relief on each retry. Temporary send buffer exhaustion is retried in order.
+  When a quest stream goes unpolled for 40 ms the worker can fill the existing receive ring for up to two seconds.
+  The game still decides when to read it. No extra playback delay or changes to the PSP clock are introduced.
+- **Online → Network diagnostics** refreshes once per second. RTT and variation are the largest active relay
+  estimates. Variation smooths changes in TCP RTT, which cannot measure remote hunter movement or game packet jitter.
+  Retransmissions sum the active connections' kernel counters in segments on Linux and bytes on Windows.
+  When TCP statistics are unavailable the menu falls back to setup time. Queue age tracks the oldest pending frame.
+  A stall counts once after 500 ms pending. Socket resets count lost PDP sockets and listeners.
+  Last receive measures time since the game read data.
+- Warnings flag a risk of interruption. A stalled write or persistent pressure triggers a three-second
+  notice at most once every 30 seconds. Pressure rises on RTT of at least 300 ms, variation of at least 60 ms,
+  additional retransmissions or a persistent backlog. Three bad samples trigger a warning and clean samples clear it.
+- **Compare relays** opens one TCP connection per listed relay only on request, without login or gameplay data.
+  Times exclude DNS and include TCP setup. A relay accepting TCP may still reject a login. The player chooses
+  whether to switch. An active hunt stays on its current server.
 - The game does not use GameMode or Matching; it joins its group through the network configuration dialog.
 - `psp_adhocctl` tests the control state machine offline. On Linux, `psp_adhoc_relay` uses loopback TCP to test
-  congestion, byte ordering, socket isolation, listener recovery, final data before EOF and cancellation.
+  relay probes, warnings, congestion, byte ordering, socket isolation, PDP and listener recovery, fragmented reads,
+  final data before EOF and cancellation.
   `psp_adhocctl_server` runs against a real server when `MHF_ADHOC_TEST_SERVER` names one, for example the reference server of aemu_postoffice built from
   source. The aemu client allows one session to be created at a time, so the test starts its players one after the other.
   With `MHF_ADHOC_TEST_KEEPALIVE=1` it also stays idle for 45 s to prove the pings keep the connection. Note for a reference

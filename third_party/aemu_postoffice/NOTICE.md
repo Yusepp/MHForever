@@ -6,7 +6,8 @@ postoffice relay (TCP 27313, or UDP through ENet), as used by PPSSPP and by the 
 - Origin: https://github.com/Kethen/aemu_postoffice, commit `51e8409e5eb7608681bcdb2aadcb79bd30eeec78` (2026-10-22).
 - License: GNU GPL version 3 (`LICENSE`). MHForever is GPL-3.0-or-later, so binaries that include this code are
   distributed under the GPL version 3.
-- Local changes add single-write TCP support, RTT sampling, cancellable pairing and bounded control writes.
+- Local changes add single-write TCP support, TCP statistics, relay connection timing, gameplay send buffer tuning,
+  cancellable pairing and bounded control writes.
   They also synchronize socket allocation, preserve buffered data on EOF and avoid unconditional close delays.
 - Only what a desktop client needs was copied, in the original layout: `client/` (without the PSP-only
   files, the tests and the build scripts), `adhocctl/client/`, `adhocctl/packets_v1.h`, `adhocctl/pspstructs.h`,

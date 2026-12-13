@@ -159,6 +159,10 @@ struct Frontend::Impl {
     std::map<std::string, std::chrono::steady_clock::time_point> invited;
     // The hall the game is in (Runtime::adhoc_hall), looked at once a second while the menu is open, and the player's name.
     Runtime::AdhocHall hall;
+    std::chrono::steady_clock::time_point last_network_warning{};
+    std::map<std::string_view, int> relay_times;
+    std::atomic<bool> relay_check_done{false};
+    std::jthread relay_check;
     std::string nickname;
     std::chrono::steady_clock::time_point hall_looked{};
     std::filesystem::file_time_type friends_time{};
@@ -858,6 +862,17 @@ void watch_friends(Frontend::Impl &impl, Runtime &rt) {
     static thread_local std::chrono::steady_clock::time_point last_check{};
     if (now - last_check < std::chrono::milliseconds(250)) return;
     last_check = now;
+    if (impl.gpu_state == 1 && !impl.dialog_visible && !impl.notice_shown &&
+        now - impl.last_network_warning > std::chrono::seconds(30) && rt.adhoc_warning()) {
+        impl.last_network_warning = now;
+        impl.notice_until = now + std::chrono::seconds(3);
+        impl.notice_shown = true;
+        impl.ensure_dialog_thread(rt);
+        std::lock_guard lock(impl.dialog_mutex);
+        impl.notice_pending = Frontend::Impl::Notice{"Unstable connection", "Check relay timing in Online."};
+        impl.dialog_cv.notify_one();
+        return;
+    }
     const bool changed = look_at_friends(impl);
     const std::string room = rt.adhoc_room(), server = rt.adhoc_server();
     std::vector<std::string> here;
@@ -1033,7 +1048,7 @@ enum MenuId {
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact,
     kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend,
-    kFineVolume,
+    kFineVolume, kCheckRelays,
     kVkLevelBase // + an index into kGraphicsLadders: its level choice
 };
 constexpr int kGameOptionBase = 3000; // the QoL tab's options of the game: kGameOptionBase + an index into Impl::game_options
@@ -1313,6 +1328,11 @@ overlay::MenuItem server_row(const Frontend::Impl &impl) {
     server.options.emplace_back("Offline");
     for (std::size_t i = 0; i < std::size(kServers); ++i) {
         server.options.emplace_back(kServers[i].name);
+        if (!impl.relay_check.joinable()) {
+            const auto time = impl.relay_times.find(kServers[i].host);
+            if (time != impl.relay_times.end())
+                server.options.back() += time->second < 0 ? " (unavailable)" : " (" + std::to_string(time->second) + " ms)";
+        }
         if (kServers[i].host == impl.server) {
             server.value = static_cast<int>(i) + 1;
             server.detail = std::string(kServers[i].location);
@@ -1325,13 +1345,30 @@ overlay::MenuItem server_row(const Frontend::Impl &impl) {
     return server;
 }
 
+void add_servers(overlay::MenuTab &tab, const Frontend::Impl &impl) {
+    tab.items.push_back(server_row(impl));
+    const bool checking = impl.relay_check.joinable();
+    auto row = menu_item(overlay::MenuItem::Kind::Button, kCheckRelays, checking ? "Checking relays..." : "Compare relays");
+    row.detail = "Time one TCP connection to each listed relay. No login or server change.";
+    tab.items.push_back(row);
+    if (!checking && !impl.relay_times.empty()) {
+        std::string results;
+        for (const auto &s : kServers) {
+            const int ms = impl.relay_times.at(s.host);
+            if (!results.empty()) results += "   ";
+            results += std::string(s.name) + (ms < 0 ? " unavailable" : " " + std::to_string(ms) + " ms");
+        }
+        tab.items.push_back(menu_item(overlay::MenuItem::Kind::Info, 0, results));
+    }
+}
+
 // The Online section: public halls (everyone on the server, PPSSPP and PSP players too) or a private room's halls.
 // Offline, only the server to go online with.
 overlay::MenuTab menu_online(const Frontend::Impl &impl) {
     using Kind = overlay::MenuItem::Kind;
     if (!impl.online) {
         overlay::MenuTab tab{"Online", {}, "Choose a server to meet other players in the Gathering Hall.", "Offline"};
-        tab.items.push_back(server_row(impl));
+        add_servers(tab, impl);
         if (!impl.room_note.empty()) tab.items.push_back(menu_item(Kind::Info, 0, impl.room_note));
         return tab;
     }
@@ -1433,7 +1470,7 @@ overlay::MenuTab menu_online(const Frontend::Impl &impl) {
     }
 
     tab.items.push_back(menu_item(Kind::Heading, 0, ""));
-    tab.items.push_back(server_row(impl));
+    add_servers(tab, impl);
     if (!impl.hall.diagnostics.empty()) {
         tab.items.push_back(menu_item(Kind::Heading, 0, "Network diagnostics"));
         tab.items.push_back(menu_item(Kind::Info, 0, impl.hall.diagnostics));
@@ -2241,6 +2278,18 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             apply_bindings(impl);
             refresh_menu(impl);
             return true;
+        case kCheckRelays:
+            if (!impl.relay_check.joinable()) {
+                impl.relay_check = std::jthread([&impl](std::stop_token stop) {
+                    for (const auto &server : kServers) {
+                        if (stop.stop_requested()) return;
+                        impl.relay_times[server.host] = check_adhoc_relay(std::string(server.host), stop);
+                    }
+                    impl.relay_check_done = true;
+                });
+                refresh_menu(impl);
+            }
+            return true;
         case kFriendsMore:
             impl.friends_expanded = !impl.friends_expanded;
             refresh_menu(impl);
@@ -2748,6 +2797,10 @@ bool step_menu(Frontend::Impl &impl, Runtime &rt) {
     using Key = overlay::Menu::Key;
     bool open = true;
     const bool friends_changed = look_at_friends(impl);
+    if (impl.capture_id == 0 && impl.relay_check_done.exchange(false)) {
+        impl.relay_check.join();
+        refresh_menu(impl);
+    }
     const bool hall_changed = impl.online && look_at_hall(impl, rt);
     if ((friends_changed || hall_changed) && impl.capture_id == 0) refresh_menu(impl); // who is online and in the hall, as it changes
     const bool capturing = impl.capture_id != 0; // a Controls row waits for a key or a button: nothing else acts
