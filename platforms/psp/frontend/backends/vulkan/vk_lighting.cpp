@@ -229,11 +229,19 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
     ssgi_source_pipe_ = make_pipe(shaders::kSsgiSourceCompSpv);
     glow_blur_pipe_ = make_pipe(shaders::kGlowBlurCompSpv);
-    comp_pipe_ = make_pipe_layout(shaders::kLightingCompositeCompSpv, comp_pipe_layout_, nullptr);
-    const std::uint32_t inplace_val = 1u;
-    const VkSpecializationMapEntry inplace_entry{0, 0, sizeof(std::uint32_t)};
-    const VkSpecializationInfo inplace_spec{1, &inplace_entry, sizeof(inplace_val), &inplace_val};
-    comp_inplace_pipe_ = make_pipe_layout(shaders::kLightingCompositeCompSpv, comp_pipe_layout_, &inplace_spec);
+    auto make_comp_pipe = [&](std::uint32_t inplace, std::uint32_t has_rt) -> VkPipeline {
+        const std::array<std::uint32_t, 2> vals{inplace, has_rt};
+        const std::array<VkSpecializationMapEntry, 2> entries{{
+            {0, 0, sizeof(std::uint32_t)},
+            {1, sizeof(std::uint32_t), sizeof(std::uint32_t)},
+        }};
+        const VkSpecializationInfo spec{static_cast<std::uint32_t>(entries.size()), entries.data(), sizeof(vals), vals.data()};
+        return make_pipe_layout(shaders::kLightingCompositeCompSpv, comp_pipe_layout_, &spec);
+    };
+    comp_pipe_ = make_comp_pipe(0u, 0u);
+    comp_inplace_pipe_ = make_comp_pipe(1u, 0u);
+    comp_pipe_rt_ = make_comp_pipe(0u, 1u);
+    comp_inplace_pipe_rt_ = make_comp_pipe(1u, 1u);
     mist_pipe_ = make_pipe_layout(shaders::kGroundMistCompSpv, comp_pipe_layout_, nullptr);
     exposure_pipe_ = make_pipe(shaders::kExposureCompSpv);
     fxaa_pipe_ = make_pipe(shaders::kFxaaPrehudCompSpv);
@@ -571,6 +579,8 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(glow_blur_pipe_);
     kill_pipe(comp_pipe_);
     kill_pipe(comp_inplace_pipe_);
+    kill_pipe(comp_pipe_rt_);
+    kill_pipe(comp_inplace_pipe_rt_);
     kill_pipe(exposure_pipe_);
     kill_pipe(fxaa_pipe_);
     kill_pipe(smaa_edges_pipe_);
@@ -866,14 +876,13 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         needs_recreate(bloom_tex_, qw, qh) ||
         needs_recreate(bloom_blur_tex_, qw, qh) || needs_recreate(ssgi_tex_, qw, qh) ||
         needs_recreate(ssgi_blur_tex_, qw, qh) || needs_recreate(ssgi_source_tex_, qw, qh) ||
-        needs_recreate(mist_tex_, hw, hh) ||
         needs_recreate(exposure_tex_, 1u, 1u);
     if (!any_recreate) return true;
     ssgi_valid_ = false;
 
     // A resolution change rewrites the storage sets below in place, so no submitted frame may still use them.
     const std::array existing{gtao_tex_.image, gtao_blur_tex_.image, bloom_tex_.image,
-                              bloom_blur_tex_.image, ssgi_tex_.image, ssgi_blur_tex_.image, ssgi_source_tex_.image, mist_tex_.image,
+                              bloom_blur_tex_.image, ssgi_tex_.image, ssgi_blur_tex_.image, ssgi_source_tex_.image,
                               exposure_tex_.image};
     if (std::ranges::any_of(existing, [](VkImage image) { return image != VK_NULL_HANDLE; }))
         ctx.wait_idle();
@@ -2034,7 +2043,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassSsgi].tex_slots[0] = ssgi_source_tex_.bindless_slot; // the taps read the quarter-res copy
     slots[kPassSsgi].sun_screen[3] = temporal_seed;
     slots[kPassSsgiSource]  = base; slots[kPassSsgiSource].aux_slots[2]  = ssgi_source_tex_.width; slots[kPassSsgiSource].aux_slots[3] = ssgi_source_tex_.height;
-    slots[kPassGtaoDenoise] = base; slots[kPassGtaoDenoise].aux_slots[2] = gtao_blur_tex_.width;  slots[kPassGtaoDenoise].aux_slots[3] = gtao_blur_tex_.height;
+    slots[kPassGtaoDenoise] = base; slots[kPassGtaoDenoise].ext_slots[0] = 0u;
+    slots[kPassGtaoDenoise].aux_slots[2] = gtao_blur_tex_.width; slots[kPassGtaoDenoise].aux_slots[3] = gtao_blur_tex_.height;
     slots[kPassBloomBlur]   = base; slots[kPassBloomBlur].aux_slots[0]   = bloom_tex_.bindless_slot;   slots[kPassBloomBlur].aux_slots[2]   = bloom_blur_tex_.width; slots[kPassBloomBlur].aux_slots[3] = bloom_blur_tex_.height;
     slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.bindless_slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.width;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.height;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
@@ -2234,10 +2244,18 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
     }
 
+    // Ground mist runs at half res in its own pass when the composite would draw it (the shader's own test).
+    // Determine it here so mist_pipe_ can overlap with Stage 2 denoise/blur instead of serializing before composite.
+    const LightingComputeParams &cp_mist = slots[kPassComposite];
+    const bool run_mist = (cp_mist.ext_slots[3] & 2048u) != 0u && cp_mist.env_time[3] > 0.5f &&
+                          cp_mist.ground_fog_info[3] > 1.0f && cp_mist.mist_tint[3] > 0.5f &&
+                          ensure_mist_target(ctx, desc, std::max(scene_w / 2u, 1u), std::max(scene_h / 2u, 1u));
+    slots[kPassComposite].mist_motion[1] = run_mist ? static_cast<float>(mist_tex_.bindless_slot) : 0.0f;
+
     // Bind global bindless Set 0 once; individual passes only rebind Set 1.
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &bindless_set, 0, nullptr);
 
-    // Stage 1: Enabled half/quarter-res passes + 1-WG adaptive exposure run in parallel across GPU CUs.
+    // Stage 1 (Wave 1): All independent half/quarter-res gathers + RT temporal resolves + 1-WG exposure overlap.
     auto run_pass = [&](VkPipeline pipe, VkDescriptorSet out_set, std::uint32_t w, std::uint32_t h, std::size_t idx) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 1, 1, &out_set, 0, nullptr);
@@ -2245,28 +2263,25 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(addr), &addr);
         vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
     };
-
+    const auto run_resolve = [&](VkPipeline pipe, TemporalHistory &h, std::size_t idx) {
+        run_pass(pipe, h.out_set(), h.out().width, h.out().height, idx);
+        queue_to_read(h.out().image);
+    };
     const auto run_timed_gather = [&](LightingGpuTiming::Pass pass, VkPipeline pipe, VkDescriptorSet set,
                                       std::uint32_t w, std::uint32_t h, std::size_t idx) {
         timing.mark(cmd, pass, false);
         run_pass(pipe, set, w, h, idx);
         timing.mark(cmd, pass, true);
     };
+
     const bool run_gather = need_gtao_pass || need_bloom_src || run_ssgi;
     if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, false);
-    if (run_ssgi) {
-        // The bounce reads its quarter-res source; the other gather passes wait for it too (it is short).
+    if (run_ssgi)
         run_pass(ssgi_source_pipe_, ssgi_source_set_, ssgi_source_tex_.width, ssgi_source_tex_.height, kPassSsgiSource);
-        queue_to_read(ssgi_source_tex_.image);
-        flush_barriers();
-    }
     if (need_gtao_pass)
         run_timed_gather(LightingGpuTiming::Gtao, gtao_pipe_, gtao_set_, gtao_tex_.width, gtao_tex_.height, kPassGtao);
     if (need_bloom_src)
         run_timed_gather(LightingGpuTiming::BloomExtract, bloom_pipe_, bloom_set_, bloom_tex_.width, bloom_tex_.height, kPassBloom);
-    if (run_ssgi)
-        run_timed_gather(LightingGpuTiming::Ssgi, ssgi_pipe_, ssgi_set_, ssgi_tex_.width, ssgi_tex_.height, kPassSsgi);
-    if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, true);
     if (run_exposure) {
         timing.mark(cmd, LightingGpuTiming::Exposure, false);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, exposure_pipe_);
@@ -2279,44 +2294,74 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         exposure_reset_ = false;
         exposure_last_frame_ = in.frame_index;
     }
+    // RT shadow & GI temporal resolves only depend on rt_shadows/rt_gi (already finished): overlap them with Wave 1!
+    if (run_temporal_shadow) run_resolve(temporal_shadow_pipe_, shadow_hist_, kPassTemporalShadow);
+    if (run_temporal_gi) run_resolve(temporal_gi_pipe_, gi_hist_, kPassTemporalGi);
+    if (run_temporal_shadow) shadow_hist_.advance();
+    if (run_temporal_gi) gi_hist_.advance();
 
-    // Stage 2: Bilateral GTAO/ContactShadow denoise + Kawase Bloom/SSGI blur.
+    // Barrier 1: transition Wave 1 outputs -> SHADER_READ_ONLY (and mist_tex_ -> GENERAL for Wave 2).
+    if (run_ssgi)       queue_to_read(ssgi_source_tex_.image);
     if (need_gtao_pass) queue_to_read(gtao_tex_.image);
     if (need_bloom_src) queue_to_read(bloom_tex_.image);
-    if (run_ssgi)       queue_to_read(ssgi_tex_.image);
     if (run_exposure)   queue_to_read(exposure_tex_.image);
+    if (run_mist)       queue_to_general(mist_tex_.image);
     flush_barriers();
+
+    // Stage 2 (Wave 2): SSGI bounce + AO temporal (or denoise) + Bloom blur + Ground Mist overlap on GPU CUs.
     const bool run_denoise = need_gtao_pass || want_bloom || run_ssgi || run_temporal_shadow || run_temporal_gi;
     if (run_denoise) ctx.checkpoint(cmd, Context::Pass::Denoise);
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, false);
-    const auto run_resolve = [&](VkPipeline pipe, TemporalHistory &h, std::size_t idx) {
-        run_pass(pipe, h.out_set(), h.out().width, h.out().height, idx);
-        queue_to_read(h.out().image);
-    };
-    if (run_temporal_ao) run_resolve(temporal_resolve_pipe_, ao_hist_, kPassTemporalAo);
-    if (run_temporal_ssgi) run_resolve(temporal_ssgi_pipe_, ssgi_hist_, kPassTemporalSsgi);
-    if (run_temporal_shadow) run_resolve(temporal_shadow_pipe_, shadow_hist_, kPassTemporalShadow);
-    if (run_temporal_gi) run_resolve(temporal_gi_pipe_, gi_hist_, kPassTemporalGi);
-    flush_barriers();
-    if (run_temporal_ao) ao_hist_.advance();
-    if (run_temporal_ssgi) ssgi_hist_.advance();
-    if (run_temporal_shadow) shadow_hist_.advance();
-    if (run_temporal_gi) gi_hist_.advance();
-    if (need_gtao_pass) run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.width, gtao_blur_tex_.height, kPassGtaoDenoise);
-    if (want_bloom)     run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.width, bloom_blur_tex_.height, kPassBloomBlur);
     if (run_ssgi) {
-        run_pass(glow_blur_pipe_, ssgi_blur_set_, ssgi_blur_tex_.width, ssgi_blur_tex_.height, kPassSsgiBlur);
+        run_timed_gather(LightingGpuTiming::Ssgi, ssgi_pipe_, ssgi_set_, ssgi_tex_.width, ssgi_tex_.height, kPassSsgi);
+        queue_to_read(ssgi_tex_.image);
+    }
+    if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, true);
+    if (run_temporal_ao) {
+        run_resolve(temporal_resolve_pipe_, ao_hist_, kPassTemporalAo);
+        ao_hist_.advance();
+    } else if (need_gtao_pass) {
+        run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.width, gtao_blur_tex_.height, kPassGtaoDenoise);
+        queue_to_read(gtao_blur_tex_.image);
+    }
+    if (want_bloom) {
+        run_pass(glow_blur_pipe_, bloom_blur_set_, bloom_blur_tex_.width, bloom_blur_tex_.height, kPassBloomBlur);
+        queue_to_read(bloom_blur_tex_.image);
+    }
+    if (run_mist) {
+        ctx.checkpoint(cmd, Context::Pass::Mist);
+        const VkDescriptorSet froxel_set = froxel_dispatched ? froxel_.sample_set() : froxel_.fallback_sample_set();
+        const std::array<VkDescriptorSet, 4> mist_sets = {bindless_set, mist_set_, froxel_set, mat_set};
+        const VkDeviceAddress mist_addr = params_bda + kPassComposite * sizeof(LightingComputeParams);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mist_pipe_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 4, mist_sets.data(), 0, nullptr);
+        vkCmdPushConstants(cmd, comp_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mist_addr), &mist_addr);
+        vkCmdDispatch(cmd, (mist_tex_.width + 7u) / 8u, (mist_tex_.height + 7u) / 8u, 1u);
+        queue_to_read(mist_tex_.image);
+        // Rebind Set 0 for pipe_layout_ before Wave 3 passes.
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 1, &bindless_set, 0, nullptr);
     }
 
-    if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, true);
+    // Barrier 2: only needed when Wave 3 reads ssgi_tex_ or ao_hist_.out().
+    if (run_ssgi || run_temporal_ao) flush_barriers();
 
-    // Barrier batch: transition produced targets -> SHADER_READ_ONLY.
-    if (need_gtao_pass) queue_to_read(gtao_blur_tex_.image);
-    if (want_bloom)     queue_to_read(bloom_blur_tex_.image);
+    // Stage 3 (Wave 3): GTAO denoise (after temporal AO) + SSGI temporal/blur.
+    if (run_temporal_ao && need_gtao_pass) {
+        run_pass(gtao_denoise_pipe_, gtao_blur_set_, gtao_blur_tex_.width, gtao_blur_tex_.height, kPassGtaoDenoise);
+        queue_to_read(gtao_blur_tex_.image);
+    }
     if (run_ssgi) {
+        if (run_temporal_ssgi) {
+            run_resolve(temporal_ssgi_pipe_, ssgi_hist_, kPassTemporalSsgi);
+            ssgi_hist_.advance();
+            flush_barriers();
+        }
+        run_pass(glow_blur_pipe_, ssgi_blur_set_, ssgi_blur_tex_.width, ssgi_blur_tex_.height, kPassSsgiBlur);
         queue_to_read(ssgi_blur_tex_.image);
         ssgi_valid_ = true;
     }
+
+    if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, true);
 
     // Interactive Deformable Snow Heightfield (512x512 R16F, 24m x 24m, stepped once per 30 Hz game frame):
     // Active in snow biomes (PokkeVillage / SnowyPeak) when PBR Materials are enabled.
@@ -2489,12 +2534,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         ((static_cast<std::uint32_t>(std::lround(storm_water_mood * 255.0f)) & 0xFFu) << 16u);
     slots[kPassComposite].ext_slots[1] = weather_pack;
     fill_grade(slots[kPassComposite], mask, in.frame_index, active_weather, weather_intensity, grade_fog_surge);
-    // Ground mist runs at half res in its own pass when the composite would draw it (the shader's own test).
-    const LightingComputeParams &cp = slots[kPassComposite];
-    const bool run_mist = (cp.ext_slots[3] & 2048u) != 0u && cp.env_time[3] > 0.5f && cp.ground_fog_info[3] > 1.0f &&
-                          cp.mist_tint[3] > 0.5f &&
-                          ensure_mist_target(ctx, desc, std::max(scene_w / 2u, 1u), std::max(scene_h / 2u, 1u));
-    slots[kPassComposite].mist_motion[1] = run_mist ? static_cast<float>(mist_tex_.bindless_slot) : 0.0f;
 
     const bool run_weather_pass = (active_weather != WeatherKind::None) && (weather_intensity > 0.01f) &&
                                   (fog_view != nullptr) && (weather_pipe_ != VK_NULL_HANDLE);
@@ -2778,22 +2817,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     auto run_comp = [&](VkPipeline pipe, VkDescriptorSet out_set) {
         timing.mark(cmd, LightingGpuTiming::Composite, false);
         const VkDescriptorSet froxel_set = froxel_dispatched ? froxel_.sample_set() : froxel_.fallback_sample_set();
-        std::array<VkDescriptorSet, 4> sets = {bindless_set, mist_set_, froxel_set, mat_set};
+        const std::array<VkDescriptorSet, 4> sets = {bindless_set, out_set, froxel_set, mat_set};
         const VkDeviceAddress addr = params_bda + kPassComposite * sizeof(LightingComputeParams);
-        if (run_mist) {
-            ctx.checkpoint(cmd, Context::Pass::Mist);
-            // Half-res ground mist first, same layout and params; the composite upsamples it.
-            queue_to_general(mist_tex_.image);
-            flush_barriers();
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mist_pipe_);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 4, sets.data(), 0, nullptr);
-            vkCmdPushConstants(cmd, comp_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(addr), &addr);
-            vkCmdDispatch(cmd, (mist_tex_.width + 7u) / 8u, (mist_tex_.height + 7u) / 8u, 1u);
-            queue_to_read(mist_tex_.image);
-            flush_barriers();
-        }
         ctx.checkpoint(cmd, Context::Pass::Composite);
-        sets[1] = out_set;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe_layout_, 0, 4, sets.data(), 0, nullptr);
         vkCmdPushConstants(cmd, comp_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(addr), &addr);
@@ -2801,10 +2827,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         timing.mark(cmd, LightingGpuTiming::Composite, true);
     };
 
+    const bool comp_has_rt = (slots[kPassComposite].shadow_info[2] != 0u || slots[kPassComposite].rt_gi[0] != 0u);
+    const VkPipeline active_comp_pipe = comp_has_rt ? comp_pipe_rt_ : comp_pipe_;
+    const VkPipeline active_comp_inplace_pipe = comp_has_rt ? comp_inplace_pipe_rt_ : comp_inplace_pipe_;
+
     if (want_aa) {
         flush_barriers();
         // Stage 3: Unified full-res composite reading src_color_slot + 3D froxel volume -> writing lit_tmp_tex_.
-        run_comp(comp_pipe_, lit_tmp_set_);
+        run_comp(active_comp_pipe, lit_tmp_set_);
 
         // Stage 3b: Toroidal 3D Weather Volume & 120 Hz Combat Hit VFX (pre-AA).
         if (run_overlay_vfx) {
@@ -2836,7 +2866,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         push_barrier(scene_color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                      0, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
-        run_comp(comp_pipe_, scene_set);
+        run_comp(active_comp_pipe, scene_set);
         if (run_overlay_vfx) {
             run_weather(scene_color, scene_color_view, VK_IMAGE_LAYOUT_GENERAL,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -2848,7 +2878,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         flush_barriers();
-        run_comp(comp_inplace_pipe_, scene_set);
+        run_comp(active_comp_inplace_pipe, scene_set);
         if (run_overlay_vfx) {
             run_weather(scene_color, scene_color_view, VK_IMAGE_LAYOUT_GENERAL,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,

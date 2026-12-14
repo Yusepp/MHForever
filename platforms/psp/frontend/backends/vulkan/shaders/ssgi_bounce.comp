@@ -67,13 +67,11 @@ void main() {
     uint cslot = p.tex_slots.x;
     ivec2 quarter_max = ivec2(p.aux_slots.zw) - ivec2(1);
 
-    float d0 = texelFetch(u_textures[dslot], ip, 0).r;
-    if (d0 >= 0.99992 || d0 <= 0.00001) {
+    float z0 = texelFetch(u_textures[cslot], gid, 0).a;
+    if (z0 <= 0.0) {
         imageStore(u_ssgi_out, gid, vec4(0.0));
         return;
     }
-
-    float z0 = linear_eye_z(p, d0);
     vec2 uv0 = (vec2(ip) + 0.5) / p.vz_and_size.zw;
 
     // 8-tap golden-spiral bounce gather. Its rotation is static (no flicker on fire and torches) unless the

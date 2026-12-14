@@ -54,7 +54,7 @@ public:
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, BindlessDescriptors &desc);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
-    [[nodiscard]] bool ready() const noexcept { return pipe_ != VK_NULL_HANDLE; }
+    [[nodiscard]] bool ready() const noexcept { return pipe_ != VK_NULL_HANDLE && opaque_pipe_ != VK_NULL_HANDLE; }
     [[nodiscard]] std::uint32_t map_slot() const noexcept { return valid_ ? depth_.bindless_slot : 0u; }
     [[nodiscard]] std::uint32_t far_slot() const noexcept { return valid_ && far_valid_ ? far_.bindless_slot : 0u; }
     [[nodiscard]] bool valid() const noexcept { return valid_; }
@@ -77,13 +77,14 @@ public:
 private:
     void render_cascade(VkCommandBuffer cmd, VkDescriptorSet bindless_set, Image &img, std::uint32_t cascade,
                         const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
-                        void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches);
+                        VkDeviceAddress params_bda, std::size_t max_batches);
     void record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set, const std::vector<ShadowBatch> &batches,
                       VkBuffer vb_handle, VkDeviceSize vb_offset,
-                      void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const;
+                      VkDeviceAddress params_bda, std::size_t max_batches) const;
 
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
-    VkPipeline pipe_ = VK_NULL_HANDLE;
+    VkPipeline pipe_ = VK_NULL_HANDLE;        // alpha-tested cutouts (has fragment shader with discard)
+    VkPipeline opaque_pipe_ = VK_NULL_HANDLE; // opaque depth-only (vertex-only, preserves Early-Z / Hi-Z)
 
     Image depth_; // 2048x2048 D16 sun shadow map, cascade 0 (29 m)
     Image far_;   // 2048x2048 D16 cascade 1 (116 m)

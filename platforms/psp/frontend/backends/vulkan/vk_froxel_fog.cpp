@@ -407,15 +407,39 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
     if (!ready() || !view_mat || !inv_view || !inject_cpu || !integ_cpu || !fluid_cpu) return false;
     ensure_fallback(cmd);
 
-    auto trans = [&](Image &t, VkImageLayout new_l, VkAccessFlags2 dst_acc) {
-        if (t.layout == new_l && new_l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
+    auto make_bar = [](Image &t, VkImageLayout new_l, VkAccessFlags2 dst_acc) -> VkImageMemoryBarrier2 {
         const bool undef = (t.layout == VK_IMAGE_LAYOUT_UNDEFINED);
-        const VkAccessFlags2 src_acc = undef ? 0
+        const VkAccessFlags2 src_acc = undef ? 0u
             : (t.layout == VK_IMAGE_LAYOUT_GENERAL ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        Context::cmd_transition_image(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT, t.layout, new_l,
-                                      undef ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                      src_acc, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dst_acc);
+        VkImageMemoryBarrier2 b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask = undef ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.srcAccessMask = src_acc;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.dstAccessMask = dst_acc;
+        b.oldLayout = t.layout;
+        b.newLayout = new_l;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = t.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         t.layout = new_l;
+        return b;
+    };
+    auto trans_batch = [&](std::initializer_list<VkImageMemoryBarrier2> list) {
+        std::array<VkImageMemoryBarrier2, 4> bars{};
+        std::uint32_t count = 0;
+        for (const auto &b : list) {
+            if (b.image != VK_NULL_HANDLE &&
+                !(b.oldLayout == b.newLayout && b.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+                bars[count++] = b;
+        }
+        if (count == 0u) return;
+        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, count, bars.data()};
+        vkCmdPipelineBarrier2(cmd, &dep);
+    };
+    auto trans = [&](Image &t, VkImageLayout new_l, VkAccessFlags2 dst_acc) {
+        trans_batch({make_bar(t, new_l, dst_acc)});
     };
 
     // 0. Detect zone teleports & lock static ground-mist floor to the area's marsh floor.
@@ -485,8 +509,10 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
 
     if (!run_fluid) {
         // Keep bound sample_sets_ images in SHADER_READ_ONLY_OPTIMAL without running the fluid solver.
-        trans(fluid_state_[last_fluid_idx_], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        trans(ambient_tex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        trans_batch({make_bar(fluid_state_[last_fluid_idx_], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+                     make_bar(ambient_tex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
     } else if (step_fluid) {
         const int new_cell_x = static_cast<int>(std::floor((center_x - 0.5f * kFluidWorldSize) / kTexelCm));
         const int new_cell_z = static_cast<int>(std::floor((center_z - 0.5f * kFluidWorldSize) / kTexelCm));
@@ -559,17 +585,19 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
         std::memcpy(fluid_cpu, &fp, sizeof(fp));
 
         // Stage 1: MacCormack Advection + Bridson Curl-Noise + Actor Momentum (state[fprev] -> state[fcur]).
-        trans(fluid_state_[fprev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        trans(fluid_state_[fcur],  VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        trans_batch({make_bar(fluid_state_[fprev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+                     make_bar(fluid_state_[fcur], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)});
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, advect_pipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, advect_pipe_layout_, 0, 1, &advect_sets_[fcur], 0, nullptr);
         vkCmdPushConstants(cmd, advect_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fluid_bda), &fluid_bda);
         vkCmdDispatch(cmd, gx, gy, 1u);
 
         // Stage 2: Fedkiw Vorticity Confinement + Divergence (state[fcur] -> state[fprev], press[0]).
-        trans(fluid_state_[fcur],  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        trans(fluid_state_[fprev], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        trans(fluid_press_[0],     VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        trans_batch({make_bar(fluid_state_[fcur], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+                     make_bar(fluid_state_[fprev], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+                     make_bar(fluid_press_[0], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)});
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vort_div_pipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vort_div_pipe_layout_, 0, 1, &vort_div_sets_[fcur], 0, nullptr);
         vkCmdDispatch(cmd, gx, gy, 1u);
@@ -617,17 +645,19 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
         }
 
         // Stage 4: Stam Helmholtz-Hodge Incompressible Projection (state[fprev] + press[0] -> state[fcur]).
-        trans(fluid_state_[fprev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        trans(fluid_press_[0],     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        trans(fluid_state_[fcur],  VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        trans_batch({make_bar(fluid_state_[fprev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+                     make_bar(fluid_press_[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+                     make_bar(fluid_state_[fcur], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)});
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, project_pipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, project_pipe_layout_, 0, 1, &project_sets_[fcur], 0, nullptr);
         vkCmdDispatch(cmd, gx, gy, 1u);
 
-        trans(fluid_state_[fcur], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
         // Stage 5: the resting mist field around the box, for the shells ground_mist.comp draws outside it.
-        trans(ambient_tex_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        trans_batch({make_bar(fluid_state_[fcur], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+                     make_bar(ambient_tex_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)});
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ambient_pipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, advect_pipe_layout_, 0, 1, &ambient_set_, 0, nullptr);
         vkCmdPushConstants(cmd, advect_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fluid_bda), &fluid_bda);
@@ -695,8 +725,9 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
     }
     const int cur = ping_;
     const int prev = 1 - ping_;
-    trans(scatter_vol_[prev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    trans(scatter_vol_[cur],  VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    trans_batch({make_bar(scatter_vol_[prev], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+                 make_bar(scatter_vol_[cur], VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)});
 
     const float p00 = std::fabs(proj[0]) > 1e-4f ? proj[0] : 1.0f;
     const float p11 = std::fabs(proj[5]) > 1e-4f ? proj[5] : 1.76f;
@@ -731,8 +762,9 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
     vkCmdPushConstants(cmd, inject_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(inject_bda), &inject_bda);
     vkCmdDispatch(cmd, (kWidth + 7u) / 8u, (kHeight + 1u) / 2u, (kDepth + 3u) / 4u);
 
-    trans(scatter_vol_[cur], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    trans(integ_vol_,        VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    trans_batch({make_bar(scatter_vol_[cur], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+                 make_bar(integ_vol_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)});
 
     FroxelIntegrateParams intp{};
     intp.slice_info[0] = kNearZ;

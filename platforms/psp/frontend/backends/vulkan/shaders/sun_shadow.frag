@@ -39,8 +39,8 @@ void main() {
     ShadowDrawParams p = pc.buf.p;
     uint af = p.tex_alpha.z & 7u;
     if (af != 1u && p.tex_alpha.w != 0u && p.tex_alpha.x != 0u) {
-        float ta = texture(sampler2D(u_textures[nonuniformEXT(p.tex_alpha.x)],
-                                     u_samplers[nonuniformEXT(p.tex_alpha.y)]),
+        float ta = texture(sampler2D(u_textures[p.tex_alpha.x],
+                                     u_samplers[p.tex_alpha.y]),
                            v_uv).a;
         uint mask = (p.tex_alpha.z >> 16u) & 0xFFu;
         uint ref = ((p.tex_alpha.z >> 8u) & 0xFFu) & mask;

@@ -24,6 +24,7 @@ layout(set = 2, binding = 2) uniform sampler2D u_ground_height;
 layout(set = 3, binding = 0) uniform utexture2D u_mat_id;
 
 layout(constant_id = 0) const uint kSpecInPlace = 0u;
+layout(constant_id = 1) const uint kSpecHasRt = 0u;
 
 struct ViewPointLight {
     vec4 pos_radius;      // xyz = view-space pos (+Y down, -Z forward), w = radius
@@ -82,6 +83,9 @@ shared uint s_tile_lights[2];
 shared ViewPointLight s_lights[64];
 shared vec3 s_rt[8][8];
 shared float s_rtd[8][8];
+shared vec4 s_half_gtao[6][6];
+shared vec4 s_half_mist[6][6];
+shared float s_half_d[6][6];
 
 vec3 multi_bounce_ao(float ao, vec3 albedo) {
     vec3 a =  2.0404 * albedo - 0.3324;
@@ -313,7 +317,7 @@ void main() {
     }
 
     // 0b. Cooperative 8x8 half-res LDS tile for the 5x5 RT bilateral upsample (25x fewer global fetches!).
-    if (p.shadow_info.z != 0u) {
+    if (kSpecHasRt != 0u && p.shadow_info.z != 0u) {
         ivec2 rts = textureSize(u_textures[p.shadow_info.z], 0);
         ivec2 rtmax = rts - ivec2(1);
         ivec2 full_max_rt = sz - ivec2(1);
@@ -322,6 +326,33 @@ void main() {
         s_rt[lxy.y][lxy.x] = texelFetch(u_textures[p.shadow_info.z], rc, 0).rgb;
         float rd = texelFetch(u_textures[dslot], clamp(rc * 2, ivec2(0), full_max_rt), 0).r;
         s_rtd[lxy.y][lxy.x] = rd > 0.00001 && rd < 0.99992 ? linear_eye_z(p, rd) : 0.0;
+        barrier();
+    }
+
+    // 0c. Cooperative 6x6 half-res LDS tile for 2x2 GTAO and 3x3 Ground Mist bilateral upsamples.
+    const ivec2 half_origin = ivec2(gl_WorkGroupID.xy) * 4 - ivec2(1);
+    const bool need_gtao_tile = (p.tex_slots.z != 0u);
+    const uint mist_slot_tile = uint(p.mist_motion.y);
+    if (need_gtao_tile || mist_slot_tile != 0u) {
+        if (lid < 36u) {
+            ivec2 txy = ivec2(lid % 6u, lid / 6u);
+            ivec2 hc_raw = half_origin + txy;
+            ivec2 full_max_t = sz - ivec2(1);
+            if (need_gtao_tile) {
+                ivec2 gmax_t = textureSize(u_textures[p.tex_slots.z], 0) - ivec2(1);
+                ivec2 gc = clamp(hc_raw, ivec2(0), gmax_t);
+                s_half_gtao[txy.y][txy.x] = texelFetch(u_textures[p.tex_slots.z], gc, 0);
+                s_half_d[txy.y][txy.x] = texelFetch(u_textures[dslot], clamp(gc * 2, ivec2(0), full_max_t), 0).r;
+            }
+            if (mist_slot_tile != 0u) {
+                ivec2 mmax_t = textureSize(u_textures[mist_slot_tile], 0) - ivec2(1);
+                ivec2 mc = clamp(hc_raw, ivec2(0), mmax_t);
+                s_half_mist[txy.y][txy.x] = texelFetch(u_textures[mist_slot_tile], mc, 0);
+                if (!need_gtao_tile) {
+                    s_half_d[txy.y][txy.x] = texelFetch(u_textures[dslot], clamp(mc * 2, ivec2(0), full_max_t), 0).r;
+                }
+            }
+        }
         barrier();
     }
 
@@ -336,9 +367,6 @@ void main() {
 
     // 1. Depth-aware bilateral upsample of denoised half-res GTAO, Contact Shadows & smooth normal.
     if (!is_sky && p.tex_slots.z != 0u) {
-        ivec2 gsize = textureSize(u_textures[p.tex_slots.z], 0);
-        ivec2 gmax = gsize - ivec2(1);
-        ivec2 full_max = sz - ivec2(1);
         vec2 gpos = vec2(ip) * 0.5 - 0.25;
         ivec2 base = ivec2(floor(gpos));
         vec2 f = clamp(gpos - vec2(base), 0.0, 1.0);
@@ -349,11 +377,10 @@ void main() {
         float w_sum = 0.0;
         for (int dy = 0; dy <= 1; ++dy) {
             for (int dx = 0; dx <= 1; ++dx) {
-                ivec2 gc = clamp(base + ivec2(dx, dy), ivec2(0), gmax);
-                ivec2 fc = clamp(gc * 2, ivec2(0), full_max);
-                float ds = texelFetch(u_textures[dslot], fc, 0).r;
+                ivec2 lc = (base + ivec2(dx, dy)) - half_origin;
+                float ds = s_half_d[lc.y][lc.x];
                 float valid = (ds < 0.99992 && ds > 0.00001) ? 1.0 : 0.0;
-                vec4 g = texelFetch(u_textures[p.tex_slots.z], gc, 0);
+                vec4 g = s_half_gtao[lc.y][lc.x];
                 float bw = (dx == 1 ? f.x : 1.0 - f.x) * (dy == 1 ? f.y : 1.0 - f.y);
                 float dw = exp(-abs(ds - d_here) * 3500.0) * valid;
                 float w = bw * dw + 1e-4;
@@ -381,12 +408,12 @@ void main() {
         float mat_alpha = float(mat_raw >> 4u) / 15.0;
 
         // ge_draw reserves opacity code 14 on default and metal for skinned receivers.
-        bool actor_rt = p.shadow_info.z != 0u && (mat_id == 0u || mat_id == 5u) && (mat_raw >> 4u) == 14u;
+        bool actor_rt = (kSpecHasRt != 0u) && p.shadow_info.z != 0u && (mat_id == 0u || mat_id == 5u) && (mat_raw >> 4u) == 14u;
 
         // Multi-bounce AO + Screen-Space Contact Shadows + Unified RT (Sun / Point-Light / RTAO) or Sun Shadow Map.
         float sun_shadow = 1.0;
         float pt_shadow = 1.0;
-        if (p.shadow_info.z != 0u) {
+        if (kSpecHasRt != 0u && p.shadow_info.z != 0u) {
             // Unified Hardware RT Lighting (VK_KHR_ray_query): 5x5 depth-aware bilateral upsample from 8x8 LDS tile:
             //   R = 4-spp soft sun shadow (outdoors), G = 2-spp dynamic point-light shadow (campfires/caves),
             //   B = 2-spp short-range 3D RTAO (halo-free grounding outdoors & in caves!).
@@ -420,7 +447,7 @@ void main() {
             pt_shadow = mix(0.22, 1.0, rt_val.g);
             // Blend smooth distance-weighted 3D RTAO with GTAO for rock-solid, shimmer-free grounding everywhere!
             ao = mix(ao, mix(0.42, 1.0, rt_val.b), 0.34);
-        } else if (!is_cave && p.shadow_info.x != 0u) {
+        } else if (kSpecHasRt == 0u && !is_cave && p.shadow_info.x != 0u) {
             // Convert +Y-down view space back to PSP +Y-up view space with normal-offset bias.
             float sh_ndotl = clamp(dot(N, L), 0.0, 1.0);
             vec3 N_psp = vec3(N.x, -N.y, N.z);
@@ -556,7 +583,7 @@ void main() {
         // area's typical lit surface) scales the ambient share of the game's baked lighting (all of it in shade, about
         // half in full sun): darker in corners and under roofs, brighter and tinted beside lit or coloured surfaces and
         // lights. Water and non-surfaces (fire, lava, weather and haze cards) keep their look, as with AO.
-        if (p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
+        if (kSpecHasRt != 0u && p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
             float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
             attenuation *= mix(vec3(1.0), rt_gi_factor(p, uv), 1.0 - 0.5 * sun_part);
         }
@@ -651,7 +678,8 @@ void main() {
         bool is_snow_surface = (mat_id == 3u) || (bid == 2u && !is_cave && mat_id == 0u && abs(dot(N, U)) > 0.65);
         if (want_pbr_mat && (is_snow_surface || (mat_id >= 4u && mat_id <= 7u))) {
             float ndotv = max(dot(N, V), 0.02);
-            vec3 H = normalize(L + V);
+            vec3 hv = L + V;
+            vec3 H = dot(hv, hv) > 1e-6 ? normalize(hv) : N;
             float ndoth = clamp(dot(N, H), 0.0, 1.0);
             float vdoth = clamp(dot(V, H), 0.0, 1.0);
             vec3 ground_lin = srgb_to_linear_hdr(p.ground_bounce.rgb);
@@ -892,11 +920,7 @@ void main() {
     }
 
     // 5a. Ground mist: depth-aware upsample of ground_mist.comp's half-res scatter + transmittance.
-    uint mist_slot = uint(p.mist_motion.y);
-    if (mist_slot != 0u) {
-        ivec2 msize = textureSize(u_textures[mist_slot], 0);
-        ivec2 mmax = msize - ivec2(1);
-        ivec2 full_max = sz - ivec2(1);
+    if (mist_slot_tile != 0u) {
         // A 3x3 tent (radius 1.25 half-res texels) rather than a 2x2 bilinear: softens the half-res steps and the
         // shell dither (ground_mist.comp) while the depth weight keeps the mist off foreground edges.
         vec2 mpos = vec2(ip) * 0.5 - 0.25;
@@ -905,12 +929,12 @@ void main() {
         float mw_sum = 0.0;
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
-                ivec2 mc = clamp(mbase + ivec2(dx, dy), ivec2(0), mmax);
-                float ds = texelFetch(u_textures[dslot], clamp(mc * 2, ivec2(0), full_max), 0).r;
+                ivec2 lc = (mbase + ivec2(dx, dy)) - half_origin;
+                float ds = s_half_d[lc.y][lc.x];
                 vec2 tent = max(vec2(0.0), 1.0 - abs(vec2(mbase + ivec2(dx, dy)) - mpos) / 1.25);
                 float bw = tent.x * tent.y;
                 float w = bw * exp(-abs(ds - d_here) * 3500.0) + 1e-4;
-                m_sum += texelFetch(u_textures[mist_slot], mc, 0) * w;
+                m_sum += s_half_mist[lc.y][lc.x] * w;
                 mw_sum += w;
             }
         }

@@ -92,7 +92,7 @@ float gi_sign_not_zero(float v) { return v >= 0.0 ? 1.0 : -1.0; }
 
 // Octahedral map of the unit sphere onto [-1, 1]^2, +Y (world up) at the centre.
 vec2 gi_oct_encode(vec3 n) {
-    vec3 a = n.xzy / (abs(n.x) + abs(n.y) + abs(n.z));
+    vec3 a = n.xzy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
     vec2 e = a.xy;
     if (a.z < 0.0) e = (1.0 - abs(a.yx)) * vec2(gi_sign_not_zero(a.x), gi_sign_not_zero(a.y));
     return e;

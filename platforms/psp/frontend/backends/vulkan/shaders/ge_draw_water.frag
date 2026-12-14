@@ -406,7 +406,7 @@ void main() {
                                    (1.0 - smoothstep(post_tol * 0.55, post_tol, best_delta));
                         vec2 bg_uv = clamp(sample_uv * bg_vp, vec2(0.5), bg_vp - vec2(0.5)) /
                                      vec2(max(bg_sz, ivec2(1)));
-                        ssr_col = srgb_to_linear(texture(sampler2D(u_textures[bg_col_slot], u_samplers[wf.slots.w]), bg_uv).rgb);
+                        ssr_col = srgb_to_linear(textureLod(sampler2D(u_textures[bg_col_slot], u_samplers[wf.slots.w]), bg_uv, 0.0).rgb);
                         break;
                     }
                 }

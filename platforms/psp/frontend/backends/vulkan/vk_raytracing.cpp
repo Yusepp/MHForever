@@ -821,14 +821,26 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
 
     refresh_rt_set(ctx, fs);
 
-    for (Image *img : {&out_, &gi_out_}) {
-        const bool fresh = img->layout == VK_IMAGE_LAYOUT_UNDEFINED;
-        Context::cmd_transition_image(cmd, img->image, VK_IMAGE_ASPECT_COLOR_BIT, img->layout, VK_IMAGE_LAYOUT_GENERAL,
-                                      fresh ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
-                                            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                      fresh ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img->layout = VK_IMAGE_LAYOUT_GENERAL;
+    const bool have_gi = gi_params_for_trace_ != 0u;
+    gi_written_ = have_gi && gi_apply_;
+    {
+        std::array<VkImageMemoryBarrier2, 2> bars{};
+        std::uint32_t count = 0;
+        auto push = [&](Image &img) {
+            const bool fresh = img.layout == VK_IMAGE_LAYOUT_UNDEFINED;
+            bars[count++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                             fresh ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                             fresh ? 0u : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                             img.layout, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                             img.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            img.layout = VK_IMAGE_LAYOUT_GENERAL;
+        };
+        push(out_);
+        if (gi_written_) push(gi_out_);
+        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, count, bars.data()};
+        vkCmdPipelineBarrier2(cmd, &dep);
     }
 
     RtShadowParams rp{};
@@ -857,8 +869,6 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
         const char *v = std::getenv("MHF_VK_DEBUG_RTALBEDO");
         return v != nullptr && v[0] == '1';
     }();
-    const bool have_gi = gi_params_for_trace_ != 0u;
-    gi_written_ = have_gi && gi_apply_;
     rp.flags = (in.temporal_shadows ? 512u : 0u) | (is_cave ? 1u : 0u) | (want_godrays ? 2u : 0u) | (s_debug_albedo ? 4u : 0u) |
                (tlas_albedo_[fs] != 0u ? 8u : 0u) | (have_gi && gi_debug_view() == 1 ? 16u : 0u) |
                (gi_written_ ? 32u : 0u) | (have_gi && gi_debug_view() == 2 ? 64u : 0u) |
@@ -875,12 +885,22 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params_bda), &params_bda);
     vkCmdDispatch(cmd, (hw + 7u) / 8u, (hh + 7u) / 8u, 1u);
 
-    for (Image *img : {&out_, &gi_out_}) {
-        Context::cmd_transition_image(cmd, img->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
-                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    {
+        std::array<VkImageMemoryBarrier2, 2> bars{};
+        std::uint32_t count = 0;
+        auto push = [&](Image &img) {
+            bars[count++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                             VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                             img.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        };
+        push(out_);
+        if (gi_written_) push(gi_out_);
+        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, count, bars.data()};
+        vkCmdPipelineBarrier2(cmd, &dep);
     }
     return true;
 }

@@ -262,7 +262,8 @@ public:
                ssgi_pipe_ != VK_NULL_HANDLE && ssgi_source_pipe_ != VK_NULL_HANDLE && mist_pipe_ != VK_NULL_HANDLE &&
                glow_blur_pipe_ != VK_NULL_HANDLE &&
                comp_pipe_ != VK_NULL_HANDLE &&
-               comp_inplace_pipe_ != VK_NULL_HANDLE && exposure_pipe_ != VK_NULL_HANDLE &&
+               comp_inplace_pipe_ != VK_NULL_HANDLE && comp_pipe_rt_ != VK_NULL_HANDLE &&
+               comp_inplace_pipe_rt_ != VK_NULL_HANDLE && exposure_pipe_ != VK_NULL_HANDLE &&
                fxaa_pipe_ != VK_NULL_HANDLE && smaa_edges_pipe_ != VK_NULL_HANDLE &&
                smaa_weights_pipe_ != VK_NULL_HANDLE && smaa_blend_pipe_ != VK_NULL_HANDLE;
     }
@@ -423,6 +424,8 @@ private:
     VkPipeline glow_blur_pipe_ = VK_NULL_HANDLE;
     VkPipeline comp_pipe_ = VK_NULL_HANDLE;
     VkPipeline comp_inplace_pipe_ = VK_NULL_HANDLE;
+    VkPipeline comp_pipe_rt_ = VK_NULL_HANDLE;
+    VkPipeline comp_inplace_pipe_rt_ = VK_NULL_HANDLE;
     VkPipeline exposure_pipe_ = VK_NULL_HANDLE;
     VkPipeline fxaa_pipe_ = VK_NULL_HANDLE;
     VkPipeline smaa_edges_pipe_ = VK_NULL_HANDLE;

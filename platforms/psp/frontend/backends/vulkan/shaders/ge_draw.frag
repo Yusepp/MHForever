@@ -145,8 +145,8 @@ void main() {
                 );
                 for (int i = 0; i < 8; ++i) {
                     vec2 suv = clamp(v_uv + kRing[i] * vec2(coc, coc * 1.77), vec2(0.001), vec2(0.999));
-                    b += texture(sampler2D(u_textures[p.tex_idx],
-                                           u_samplers[p.sampler_idx]), suv) * 0.09;
+                    b += textureLod(sampler2D(u_textures[p.tex_idx],
+                                              u_samplers[p.sampler_idx]), suv, 0.0) * 0.09;
                 }
                 t = b;
             }
@@ -210,7 +210,8 @@ void main() {
                 // Support both glTF ORM (G=rough, B=metal) and grayscale roughness maps (R==G==B -> metal=0).
                 float is_gray = step(abs(rm.r - rm.g) + abs(rm.g - rm.b), 0.015);
                 float metal = mix(clamp(rm.b, 0.0, 1.0), 0.0, is_gray);
-                vec3 H = normalize(L + V);
+                vec3 hv = L + V;
+                vec3 H = dot(hv, hv) > 1e-6 ? normalize(hv) : N;
                 float ndotl = clamp(dot(N, L), 0.0, 1.0);
                 float ndotv = max(dot(N, V), 0.02);
                 float ndoth = clamp(dot(N, H), 0.0, 1.0);
@@ -273,16 +274,19 @@ void main() {
 
             // Three refracted virtual depth layers + Voronoi stress veins (skipped on opaque powdery frost where bare_ice == 0).
             if (bare_ice > 0.005) {
-                vec3 t_d1 = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                    v_uv + par_uv * 0.35, p.jitter_and_lod.z).rgb * v_color.rgb;
-                vec3 t_d2 = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                    v_uv + par_uv * 0.75, p.jitter_and_lod.z).rgb * v_color.rgb;
-                float t_d3r = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                      v_uv + par_uv * 1.16, p.jitter_and_lod.z).r * v_color.r;
-                float t_d3g = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                      v_uv + par_uv * 1.24, p.jitter_and_lod.z).g * v_color.g;
-                float t_d3b = texture(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
-                                      v_uv + par_uv * 1.32, p.jitter_and_lod.z).b * v_color.b;
+                float grad_scale = exp2(p.jitter_and_lod.z);
+                vec2 gdx = duv1 * grad_scale;
+                vec2 gdy = duv2 * grad_scale;
+                vec3 t_d1 = textureGrad(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                        v_uv + par_uv * 0.35, gdx, gdy).rgb * v_color.rgb;
+                vec3 t_d2 = textureGrad(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                        v_uv + par_uv * 0.75, gdx, gdy).rgb * v_color.rgb;
+                float t_d3r = textureGrad(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                          v_uv + par_uv * 1.16, gdx, gdy).r * v_color.r;
+                float t_d3g = textureGrad(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                          v_uv + par_uv * 1.24, gdx, gdy).g * v_color.g;
+                float t_d3b = textureGrad(sampler2D(u_textures[p.tex_idx], u_samplers[p.sampler_idx]),
+                                          v_uv + par_uv * 1.32, gdx, gdy).b * v_color.b;
                 vec3 t_d3 = vec3(t_d3r, t_d3g, t_d3b);
                 vec3 interior = t_d1 * vec3(0.66, 0.90, 0.99) * 0.48
                               + t_d2 * vec3(0.36, 0.78, 0.96) * 0.32
@@ -385,25 +389,23 @@ void main() {
         // (smoke, snow puffs, dust, fireballs, flames) near solid geometry intersections!
         uint soft_depth_slot = bits >> 12u;
         if (soft_depth_slot != 0u && p.zmax_pad.y > 0.0) {
+            vec2 dz_frag = vec2(dFdx(gl_FragCoord.z), dFdy(gl_FragCoord.z));
             ivec2 dsize = textureSize(u_textures[soft_depth_slot], 0);
             ivec2 dip = clamp(ivec2(gl_FragCoord.xy), ivec2(0), dsize - ivec2(1));
             float scene_d = texelFetch(u_textures[soft_depth_slot], dip, 0).r;
-            if (scene_d < 0.99992) {
+            if (scene_d < 0.99992 && length(dz_frag) < 3e-6) {
                 // Camera-facing billboards have near-zero screen-space depth slope (constant Z across the quad);
                 // angled floor/wall/cave transition meshes have large depth slope (> 4e-5) and must never be erased!
-                vec2 dz_frag = vec2(dFdx(gl_FragCoord.z), dFdy(gl_FragCoord.z));
-                if (length(dz_frag) < 3e-6) {
-                    // Perspective depth delta scales with (1 - d)^2; scale fade smoothly across view distance.
-                    float inv_z = max(1.0 - gl_FragCoord.z, 0.002);
-                    float fade_range = p.zmax_pad.y * inv_z;
-                    float diff = scene_d - gl_FragCoord.z;
-                    float soft_fade = clamp(diff / max(fade_range, 1e-6), 0.0, 1.0);
-                    soft_fade = soft_fade * soft_fade * (3.0 - 2.0 * soft_fade);
-                    if ((bits & 0x200u) != 0u) {
-                        c.rgb *= soft_fade; // additive (ONE+ONE) fire/sparks
-                    }
-                    c.a *= soft_fade;
+                // Perspective depth delta scales with (1 - d)^2; scale fade smoothly across view distance.
+                float inv_z = max(1.0 - gl_FragCoord.z, 0.002);
+                float fade_range = p.zmax_pad.y * inv_z;
+                float diff = scene_d - gl_FragCoord.z;
+                float soft_fade = clamp(diff / max(fade_range, 1e-6), 0.0, 1.0);
+                soft_fade = soft_fade * soft_fade * (3.0 - 2.0 * soft_fade);
+                if ((bits & 0x200u) != 0u) {
+                    c.rgb *= soft_fade; // additive (ONE+ONE) fire/sparks
                 }
+                c.a *= soft_fade;
             }
         }
     }

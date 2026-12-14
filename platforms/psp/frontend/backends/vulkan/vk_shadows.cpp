@@ -117,9 +117,14 @@ bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layou
     gpci.pDynamicState = &dyn;
     gpci.layout = layout_;
 
-    const VkResult res = vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &pipe_);
+    VkGraphicsPipelineCreateInfo gpcis[2]{gpci, gpci};
+    gpcis[1].stageCount = 1; // opaque depth-only: vertex stage only, keeps full Early-Z / Hi-Z rate
+    VkPipeline pipes[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+    const VkResult res = vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 2, gpcis, nullptr, pipes);
     vkDestroyShaderModule(ctx.device, vs, nullptr);
     vkDestroyShaderModule(ctx.device, fs, nullptr);
+    pipe_ = pipes[0];
+    opaque_pipe_ = pipes[1];
     if (res != VK_SUCCESS) {
         shutdown(ctx, desc);
         return false;
@@ -128,6 +133,10 @@ bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layou
 }
 
 void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
+    if (opaque_pipe_ != VK_NULL_HANDLE) {
+        vkDestroyPipeline(ctx.device, opaque_pipe_, nullptr);
+        opaque_pipe_ = VK_NULL_HANDLE;
+    }
     if (pipe_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx.device, pipe_, nullptr);
         pipe_ = VK_NULL_HANDLE;
@@ -144,8 +153,7 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
 
 void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
                                const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
-                               void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) const {
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_);
+                               VkDeviceAddress params_bda, std::size_t max_batches) const {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &bindless_set, 0, nullptr);
     VkViewport vp{0.0f, 0.0f, static_cast<float>(kMapSize), static_cast<float>(kMapSize), 0.0f, 1.0f};
     VkRect2D sc{{0, 0}, {kMapSize, kMapSize}};
@@ -153,28 +161,27 @@ void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_se
     vkCmdSetScissor(cmd, 0, 1, &sc);
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb_handle, &vb_offset);
 
-    auto *dst_params = reinterpret_cast<ShadowDrawParams *>(params_cpu);
+    VkPipeline bound = VK_NULL_HANDLE;
     const std::size_t n = std::min(batches.size(), max_batches);
     for (std::size_t i = 0; i < n; ++i) {
         const ShadowBatch &b = batches[i];
         if (b.v_count == 0u) continue;
-        ShadowDrawParams &dp = dst_params[i];
-        std::memcpy(dp.uv_xform, b.uv_xform, sizeof(dp.uv_xform));
-        dp.tex_alpha[0] = b.tex_slot;
-        dp.tex_alpha[1] = b.sampler_idx;
-        dp.tex_alpha[2] = b.alpha_bits;
-        dp.tex_alpha[3] = b.textured;
+        const bool alpha_cutout = (b.alpha_bits & 7u) != 1u && b.textured != 0u && b.tex_slot != 0u;
+        const VkPipeline want = alpha_cutout ? pipe_ : opaque_pipe_;
+        if (want != bound) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
+            bound = want;
+        }
         const VkDeviceAddress paddr = params_bda + i * sizeof(ShadowDrawParams);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(paddr), &paddr);
         vkCmdDraw(cmd, b.v_count, 1u, b.v_offset, 0u);
     }
-
 }
 
 void SunShadowMap::render_cascade(VkCommandBuffer cmd, VkDescriptorSet bindless_set, Image &img, std::uint32_t cascade,
                                   const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
-                                  void *params_cpu, VkDeviceAddress params_bda, std::size_t max_batches) {
+                                  VkDeviceAddress params_bda, std::size_t max_batches) {
     // 5. Transition shadow map -> DEPTH_ATTACHMENT_OPTIMAL and clear to 1.0.
     Context::cmd_transition_image(
         cmd, img.image, VK_IMAGE_ASPECT_DEPTH_BIT, img.layout, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
@@ -202,7 +209,7 @@ void SunShadowMap::render_cascade(VkCommandBuffer cmd, VkDescriptorSet bindless_
 
     vkCmdBeginRendering(cmd, &ri);
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 8u, 4u, &cascade);
-    record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
+    record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_bda, max_batches);
 
     vkCmdEndRendering(cmd);
 
@@ -319,12 +326,19 @@ bool SunShadowMap::render(VkCommandBuffer cmd, const Context &ctx, BindlessDescr
 
     auto *dst_params = static_cast<ShadowDrawParams *>(params_cpu);
     for (std::size_t i = 0, n = std::min(batches.size(), max_batches); i < n; ++i) {
-        if (batches[i].v_count != 0u)
-            std::memcpy(dst_params[i].shadow_vp, shadow_vp_, sizeof(shadow_vp_));
+        const ShadowBatch &b = batches[i];
+        if (b.v_count == 0u) continue;
+        ShadowDrawParams &dp = dst_params[i];
+        std::memcpy(dp.shadow_vp, shadow_vp_, sizeof(shadow_vp_));
+        std::memcpy(dp.uv_xform, b.uv_xform, sizeof(dp.uv_xform));
+        dp.tex_alpha[0] = b.tex_slot;
+        dp.tex_alpha[1] = b.sampler_idx;
+        dp.tex_alpha[2] = b.alpha_bits;
+        dp.tex_alpha[3] = b.textured;
     }
     // 5. Cascade 0, then cascade 1 from the same draws: the vertex shader rescales clip space for the far map.
-    render_cascade(cmd, bindless_set, depth_, 0u, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
-    if (far) render_cascade(cmd, bindless_set, far_, 1u, batches, vb_handle, vb_offset, params_cpu, params_bda, max_batches);
+    render_cascade(cmd, bindless_set, depth_, 0u, batches, vb_handle, vb_offset, params_bda, max_batches);
+    if (far) render_cascade(cmd, bindless_set, far_, 1u, batches, vb_handle, vb_offset, params_bda, max_batches);
     far_valid_ = far;
     valid_ = true;
     return true;
