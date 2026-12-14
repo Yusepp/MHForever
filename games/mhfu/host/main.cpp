@@ -187,9 +187,6 @@ constexpr std::uint64_t world_draw_tag(std::uint32_t object, std::uint32_t targe
     return target ? (static_cast<std::uint64_t>(target) << 32u) | object : 0u;
 }
 
-#if defined(MHF_HAS_FRONTEND)
-#endif
-
 struct WorldDrawScope {
     std::uint32_t begin{}, object{}, target{};
     std::uint64_t source{};
@@ -1913,7 +1910,7 @@ int main(int argc, char **argv) {
         else if (a == "--trace") options.trace_imports = true;
         else if (a == "--quiet-overlays") g_log_overlays = false;
         else if (a == "--dump-frames" && i + 1 < argc) dump_folder = argv[++i];
-        else if (a == "--dump-every" && i + 1 < argc) dump_every = static_cast<unsigned>(std::stoul(argv[++i]));
+        else if (a == "--dump-every" && i + 1 < argc) dump_every = std::max(1u, static_cast<unsigned>(std::stoul(argv[++i])));
         else if (a == "--dump-from" && i + 1 < argc) dump_from = std::stod(argv[++i]);
         else if (a == "--seconds" && i + 1 < argc) seconds = std::stod(argv[++i]);
         else if (a == "--window") window = true;
@@ -2196,6 +2193,7 @@ int main(int argc, char **argv) {
         if (auto text_arc = mhf::mhfu::load_game_text_archive(options.disc_image, exe); !text_arc.empty()) {
             g_item_loadouts.set_text_archive(std::move(text_arc));
             g_smithy_tree.set_text_archive(&g_item_loadouts.text_archive());
+        }
         g_item_loadouts.set_wishlist_live({
             [](const psprecomp::GuestMemory &memory) { return g_smithy_tree.wishlist_view(memory); },
             [](const mhf::mhfu::Wish &wish) { g_smithy_tree.remove_wish(wish); },
@@ -2209,7 +2207,6 @@ int main(int argc, char **argv) {
                 return o.at_us != 0u && now - o.at_us < kCombineNoticeUs ? std::pair{o.result, o.made}
                                                                          : std::pair<std::uint16_t, bool>{};
             }});
-        }
         std::function<void()> extra;
         if (!dump_folder.empty() || seconds > 0 || !script.empty() || language_pick) {
             if (!dump_folder.empty()) std::filesystem::create_directories(dump_folder);
@@ -2876,9 +2873,15 @@ int main(int argc, char **argv) {
                 frontend.set_mouse_look([] { return g_analog_camera.load() && g_mouse_camera.load(); });
             }
             // Widescreen: the shape the frontend works out from the window reaches the game's camera at every poll.
-            extra = [rt = &runtime, fe = &frontend, previous = std::move(extra)]() {
+            extra = [rt = &runtime, fe = &frontend, previous = std::move(extra), last_fog_us = std::uint64_t{0}]() mutable {
                 keep_camera_aspect(*rt, fe->game_aspect());
-                if constexpr (kFucomplete) publish_fog_camera(*rt, *fe);
+                if constexpr (kFucomplete) {
+                    const std::uint64_t now = rt->now_us();
+                    if (now - last_fog_us >= 8'000u) {
+                        last_fog_us = now;
+                        publish_fog_camera(*rt, *fe);
+                    }
+                }
                 if (previous) previous();
             };
             if constexpr (kFucomplete) {

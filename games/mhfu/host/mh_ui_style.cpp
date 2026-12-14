@@ -116,7 +116,8 @@ void draw_tinted_icon(mhf::overlay::Painter &painter, float x, float y, float dr
         return;
     }
     const auto &src = *sprite.pixels;
-    std::vector<std::uint32_t> tinted(src.size());
+    thread_local std::vector<std::uint32_t> tinted;
+    tinted.assign(src.size(), 0u);
     for (std::size_t i = 0; i < src.size(); ++i) {
         const std::uint32_t px = src[i];
         const std::uint32_t a = (px >> 24u) & 0xFFu;

@@ -592,6 +592,7 @@ bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
     toast_until_us_ = 0u;
     view_ = View::kTree;
     const std::uint32_t list = list_.load(std::memory_order_relaxed);
+    if (list == 0u || !memory.contains(list, kListSize)) return false;
     if (!row) { // the list was rebuilt under its highlight: back to its top
         memory.store16(list + kListPage, 0u);
         memory.store16(list + kListCursor, 0u);
@@ -667,10 +668,10 @@ void SmithyTree::close(psprecomp::GuestMemory &memory) {
 }
 
 void SmithyTree::show_class(const psprecomp::GuestMemory &memory, std::uint8_t weapon_class, std::int16_t focus) {
-    class_ = weapon_class;
+    class_ = static_cast<std::uint8_t>(weapon_class % kWeaponClasses);
     // The layout never changes: worked out once per class.
-    auto &layout = class_cells_[weapon_class % kWeaponClasses];
-    if (layout.empty()) layout = catalog_->tree(weapon_class);
+    auto &layout = class_cells_[class_];
+    if (layout.empty()) layout = catalog_->tree(class_);
     cells_ = layout;
     cell_of_.assign(catalog_->weapons().size(), -1);
     rows_.clear();

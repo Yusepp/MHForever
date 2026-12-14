@@ -322,8 +322,13 @@ void QuestTimerSkip::render_card(mhf::overlay::Painter &painter, int language) c
     const float med_size = 20.0f;
     const float med_x = cx - med_size * 0.5f;
     const float med_y = y0 + 38.0f;
-    const auto medallion = build_radial_medallion(hold_progress_, holding_);
-    painter.image(med_x, med_y, med_size, medallion.data(), 96, 1.0f);
+    static const auto kIdleMedallion = build_radial_medallion(0.0f, false);
+    if (!holding_ && hold_progress_ <= 0.0f) {
+        painter.image(med_x, med_y, med_size, kIdleMedallion.data(), 96, 1.0f);
+    } else {
+        const auto medallion = build_radial_medallion(hold_progress_, holding_);
+        painter.image(med_x, med_y, med_size, medallion.data(), 96, 1.0f);
+    }
 
     const float cap_w = 11.5f;
     const float cap_h = 6.2f;

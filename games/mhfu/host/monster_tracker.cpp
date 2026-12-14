@@ -97,7 +97,7 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
     const std::uint32_t enemy_mgr = memory.load32(*symbols_.enemy_manager);
     const std::uint32_t quest_mgr = memory.load32(*symbols_.quest_manager);
     if (game_sys == 0u || player_mgr == 0u || enemy_mgr == 0u || quest_mgr == 0u ||
-        !memory.contains(game_sys + kGameSysQuestPhase, 1u) ||
+        !memory.contains(game_sys, kGameSysQuestPhase + 1u) ||
         !memory.contains(player_mgr + kPlayerManagerPlayers, 24u) ||
         !memory.contains(enemy_mgr + kEnemyManagerSlots, static_cast<std::uint32_t>(kMaxEnemySlots) * 4u)) {
         clear();

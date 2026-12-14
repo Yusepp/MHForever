@@ -174,8 +174,13 @@ std::optional<overlay::SongPanel> HornSongs::read(psp::Runtime &rt) {
             if (quest_menu_open(memory, game_sys, memory.load32(*region::mh_cockpit))) return std::nullopt;
         }
         if (memory.load8(game_sys + kGameSysWeapon + 1) != kBlademasterWeapon) return std::nullopt;
-        const std::uint32_t weapon = *region::mh_blademaster_weapons + memory.load16(game_sys + kGameSysWeapon + 2) * kWeaponInfoSize;
-        if (memory.load8(*region::mh_weapon_model_classes + memory.load16(weapon)) != kHuntingHorn) return std::nullopt;
+        const std::uint32_t weapon_id = memory.load16(game_sys + kGameSysWeapon + 2);
+        if (weapon_id >= 1150u) return std::nullopt;
+        const std::uint32_t weapon = *region::mh_blademaster_weapons + weapon_id * kWeaponInfoSize;
+        if (!memory.contains(weapon, kWeaponInfoSize)) return std::nullopt;
+        const std::uint32_t model = memory.load16(weapon);
+        if (model >= 553u || !memory.contains(*region::mh_weapon_model_classes + model, 1u)) return std::nullopt;
+        if (memory.load8(*region::mh_weapon_model_classes + model) != kHuntingHorn) return std::nullopt;
         const std::uint32_t note_set = memory.load8(weapon + kWeaponNoteSet);
         if (note_set >= kNoteSets) return std::nullopt;
 

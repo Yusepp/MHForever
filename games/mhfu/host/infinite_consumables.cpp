@@ -38,10 +38,9 @@ void InfiniteConsumables::clear(psprecomp::GuestMemory *memory) noexcept {
             remove_temp_item(*memory, game_sys, temp_whetstone_slot_, kItemWhetstone);
             remove_temp_item(*memory, game_sys, temp_paintball_slot_, kItemPaintball);
         }
-    } else {
-        temp_whetstone_slot_.reset();
-        temp_paintball_slot_.reset();
     }
+    temp_whetstone_slot_.reset();
+    temp_paintball_slot_.reset();
     prev_slots_.fill({});
     in_quest_ = false;
 }

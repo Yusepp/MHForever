@@ -166,6 +166,7 @@ void DamageNumbers::on_enemy_damage_hook(const psprecomp::GuestMemory &memory, s
         std::bit_cast<float>(memory.load32(enemy_ptr + kEnemyPos + 4u)),
         std::bit_cast<float>(memory.load32(enemy_ptr + kEnemyPos + 8u)),
     };
+    if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return;
     record_hit(damage, pos, now_us);
 }
 
