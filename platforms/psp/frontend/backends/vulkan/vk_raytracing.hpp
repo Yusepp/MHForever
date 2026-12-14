@@ -148,7 +148,8 @@ public:
     // `full_w` x `full_h` is the frame trace() will run at (its output must exist before the slot's set is used).
     bool update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, VkDescriptorSet bindless_set,
                    int frame_slot, std::uint32_t full_w, std::uint32_t full_h, const float view_mat[16],
-                   const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda);
+                   const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda,
+                   VkImageView mat_view = VK_NULL_HANDLE);
     // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies, 3 probe states,
     // 4 the resolved factor, 5 the resolved factor with contact rays at every half-resolution texel.
     [[nodiscard]] static int gi_debug_view() noexcept;

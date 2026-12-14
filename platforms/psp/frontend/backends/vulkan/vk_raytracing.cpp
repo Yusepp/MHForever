@@ -712,15 +712,19 @@ int RayTracedShadows::gi_debug_view() noexcept {
 bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                                  VkDescriptorSet bindless_set, int frame_slot, std::uint32_t full_w,
                                  std::uint32_t full_h, const float view_mat[16], const RtGiLight &light,
-                                 void *params_cpu, VkDeviceAddress params_bda) {
+                                 void *params_cpu, VkDeviceAddress params_bda, VkImageView mat_view) {
     gi_params_for_trace_ = 0u;
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
     if (gi_pipe_ == VK_NULL_HANDLE || !tlas_valid_[fs] || tlas_[fs] == VK_NULL_HANDLE || params_cpu == nullptr ||
         params_bda == 0u) {
         return false;
     }
-    // trace() uses the same set later in this command buffer: settle its image now so it is not rewritten then.
+    // trace() uses the same set later in this command buffer: settle its images now so it is not rewritten then.
     if (!ensure_output(ctx, desc, std::max(full_w / 2u, 1u), std::max(full_h / 2u, 1u))) return false;
+    if (mat_view != VK_NULL_HANDLE && rt_mat_view_[fs] != mat_view) {
+        rt_mat_view_[fs] = mat_view;
+        rt_desc_dirty_[fs] = true;
+    }
     refresh_rt_set(ctx, fs);
 
     const VkDeviceAddress irr_before = gi_irr_.address, depth_before = gi_depth_.address;
