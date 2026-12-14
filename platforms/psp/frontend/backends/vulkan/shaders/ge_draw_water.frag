@@ -147,9 +147,9 @@ vec2 eval_rain_ripples(vec2 wxz, float t, float rain_int, float close_w, out flo
         vec2 g = wxz / cell_sizes[layer] + vec2(float(layer) * 0.41, float(layer) * 0.67);
         vec2 id = floor(g);
         vec2 lv = fract(g);
-        vec3 h = fract(sin(vec3(dot(id, vec2(127.1, 311.7)),
-                                dot(id, vec2(269.5, 183.3)),
-                                dot(id, vec2(419.2, 371.9)))) * 43758.5453);
+        vec3 p3 = fract(vec3(id.xyx) * vec3(0.1031, 0.1030, 0.0973));
+        p3 += dot(p3, p3.yzx + 33.33);
+        vec3 h = fract((p3.xxy + p3.yzz) * p3.zyx);
         float life = fract(t * speeds[layer] + h.z);
         vec2 center = vec2(0.20) + h.xy * 0.60;
         vec2 d = lv - center;
@@ -341,9 +341,39 @@ void main() {
     float fresnel = mix(0.55, max(max_fresnel * 1.65, 0.82), pow(1.0 - ndotv, 1.7));
     vec3 ssr_col = orig_lin;
     float ssr_conf = 0.0;
-    if (poison < 0.5 && z_water < 18000.0) {
+    float trace_conf = 0.0;
+    vec3 refl_ray = reflect(-V, normalize(mix(U, N_water, 0.12)));
+
+    // Sample planar mirror first (1 depth + 1 color fetch): when planar_conf == 1.0 on opaque water
+    // (shore_alpha >= 0.999), the planar result completely overwrites SSR and trace_conf does not affect
+    // out_alpha, so we can skip the entire 32+5 step SSR raymarch with zero visual difference.
+    bool planar_hit = false;
+    vec3 planar_col = vec3(0.0);
+    float planar_conf = 0.0;
+    MirrorBuf mirror = MirrorBuf(wf.planar_mirror);
+    if (poison < 0.5 && wf.planar.z != 0u && !cutout_puddle && mirror.depth.z > 0.5 &&
+        abs(dot(mirror.plane.xyz, P) - mirror.plane.w) < 60.0) {
+        vec2 puv = clamp(uv + (N_water.xy - U.xy) * 0.05, vec2(0.001), vec2(0.999));
+        float pd = textureLod(sampler2D(u_textures[wf.planar.y], u_samplers[wf.slots.w]), puv, 0.0).r;
+        if (pd < 0.99998) {
+            planar_hit = true;
+            planar_col = srgb_to_linear(
+                textureLod(sampler2D(u_textures[wf.planar.x], u_samplers[wf.slots.w]), puv, 0.0).rgb);
+            // Weaker looking down, where water shows what lies under it more than what it reflects.
+            planar_conf = (1.0 - smoothstep(12000.0, 18000.0, z_water)) *
+                          mix(0.35, 1.0, smoothstep(0.85, 0.45, ndotv));
+        }
+    }
+
+    bool skip_ssr = planar_hit && planar_conf >= 0.999 && shore_alpha >= 0.999;
+    if (!skip_ssr && poison < 0.5 && z_water < 18000.0) {
         vec2 inv_proj = wf.proj_info.xy;
-        vec3 ray = reflect(-V, normalize(mix(U, N_water, 0.12)));
+        vec3 ray = refl_ray;
+        // Hoist linear_eye_z constants once outside the 32+5 raymarch loop.
+        float inv_vz = 1.0 / max(abs(wf.vz_and_size.x), 1e-3);
+        float z_kA = 65535.0 * inv_vz;
+        float z_kB = wf.proj_info.z - wf.vz_and_size.y * inv_vz;
+        float z_p14 = wf.proj_info.w;
         // 2-stage raymarch (32 steps total):
         //   steps 0..17: fine near/mid-field precision (hunter, thin monsters like Ioprey, piers, boats, lily pads)
         //   steps 18..31: exponential horizon reach (distant trees, hills, cliffs, snowy mountains up to 200m+)
@@ -361,53 +391,65 @@ void main() {
                     any(greaterThan(sample_uv, vec2(0.998)))) break;
                 ivec2 sample_ip = clamp(ivec2(sample_uv * bg_vp), ivec2(0), bg_max);
                 float sample_d = texelFetch(u_textures[bg_dep_slot], sample_ip, 0).r;
-                float scene_z = linear_eye_z(wf, sample_d);
-                float delta = eye_z - scene_z;
-                float coarse_tol = max(32.0, step_len * 2.5);
-                if (sample_d < 0.99998 && delta > 0.0 && delta < coarse_tol) {
-                    float lo = prev_t;
-                    float hi = ray_t;
-                    float best_delta = delta;
-                    float best_eye_z = eye_z;
-                    for (int j = 0; j < 5; ++j) {
-                        float mid = (lo + hi) * 0.5;
-                        vec3 qmid = P + ray * mid;
-                        float mid_z = -qmid.z;
-                        vec2 mid_uv = (qmid.xy / (mid_z * inv_proj)) * 0.5 + 0.5;
-                        ivec2 mid_ip = clamp(ivec2(mid_uv * bg_vp), ivec2(0), bg_max);
-                        float mid_d = texelFetch(u_textures[bg_dep_slot], mid_ip, 0).r;
-                        float mid_scene_z = (mid_d < 0.99998) ? linear_eye_z(wf, mid_d) : 1e9;
-                        float mid_delta = mid_z - mid_scene_z;
-                        if (mid_d < 0.99998 && mid_delta > 0.0 && mid_delta < coarse_tol) {
-                            hi = mid;
-                            sample_uv = mid_uv;
-                            sample_ip = mid_ip;
-                            scene_z = mid_scene_z;
-                            best_delta = mid_delta;
-                            best_eye_z = mid_z;
-                        } else {
-                            lo = mid;
+                if (sample_d < 0.99998) {
+                    float denom = sample_d * z_kA + z_kB;
+                    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
+                    float scene_z = clamp(abs(z_p14 / denom), 0.1, 20000.0);
+                    float delta = eye_z - scene_z;
+                    float coarse_tol = max(32.0, step_len * 2.5);
+                    if (delta > 0.0 && delta < coarse_tol) {
+                        float lo = prev_t;
+                        float hi = ray_t;
+                        float best_delta = delta;
+                        float best_eye_z = eye_z;
+                        for (int j = 0; j < 5; ++j) {
+                            float mid = (lo + hi) * 0.5;
+                            vec3 qmid = P + ray * mid;
+                            float mid_z = -qmid.z;
+                            vec2 mid_uv = (qmid.xy / (mid_z * inv_proj)) * 0.5 + 0.5;
+                            ivec2 mid_ip = clamp(ivec2(mid_uv * bg_vp), ivec2(0), bg_max);
+                            float mid_d = texelFetch(u_textures[bg_dep_slot], mid_ip, 0).r;
+                            bool mid_hit = false;
+                            float mid_scene_z = 1e9;
+                            float mid_delta = -1.0;
+                            if (mid_d < 0.99998) {
+                                float md = mid_d * z_kA + z_kB;
+                                if (abs(md) < 1e-5) md = (md >= 0.0 ? 1e-5 : -1e-5);
+                                mid_scene_z = clamp(abs(z_p14 / md), 0.1, 20000.0);
+                                mid_delta = mid_z - mid_scene_z;
+                                mid_hit = (mid_delta > 0.0 && mid_delta < coarse_tol);
+                            }
+                            if (mid_hit) {
+                                hi = mid;
+                                sample_uv = mid_uv;
+                                sample_ip = mid_ip;
+                                scene_z = mid_scene_z;
+                                best_delta = mid_delta;
+                                best_eye_z = mid_z;
+                            } else {
+                                lo = mid;
+                            }
                         }
-                    }
-                    // After 5 binary-search steps (hi - lo = step_len / 32), true surface hits converge
-                    // to a tiny residual depth error, whereas rays passing behind a foreground silhouette
-                    // (monster/character bottom edge or puddle rock rim) stay stuck at a large depth cliff.
-                    // Rejecting non-converged silhouette hits eliminates vertical curtain/filament streaks.
-                    float post_tol = max(6.0, min(step_len * 0.45, 18.0 + best_eye_z * 0.010));
-                    vec2 sample_ndc = ((vec2(sample_ip) + 0.5) / bg_vp) * 2.0 - 1.0;
-                    vec3 scene_p = vec3(sample_ndc * inv_proj * scene_z, -scene_z);
-                    float above_water = dot(scene_p - P, U);
-                    if (above_water > 0.0 && best_delta < post_tol) {
-                        vec2 edge = smoothstep(vec2(0.0), vec2(0.05), sample_uv) *
-                                    (1.0 - smoothstep(vec2(0.95), vec2(1.0), sample_uv));
-                        float min_h = cutout_puddle ? 8.0 : 2.0;
-                        ssr_conf = edge.x * edge.y * (1.0 - smoothstep(12000.0, 18000.0, z_water)) *
-                                   smoothstep(0.0, min_h, above_water) *
-                                   (1.0 - smoothstep(post_tol * 0.55, post_tol, best_delta));
-                        vec2 bg_uv = clamp(sample_uv * bg_vp, vec2(0.5), bg_vp - vec2(0.5)) /
-                                     vec2(max(bg_sz, ivec2(1)));
-                        ssr_col = srgb_to_linear(textureLod(sampler2D(u_textures[bg_col_slot], u_samplers[wf.slots.w]), bg_uv, 0.0).rgb);
-                        break;
+                        // After 5 binary-search steps (hi - lo = step_len / 32), true surface hits converge
+                        // to a tiny residual depth error, whereas rays passing behind a foreground silhouette
+                        // (monster/character bottom edge or puddle rock rim) stay stuck at a large depth cliff.
+                        // Rejecting non-converged silhouette hits eliminates vertical curtain/filament streaks.
+                        float post_tol = max(6.0, min(step_len * 0.45, 18.0 + best_eye_z * 0.010));
+                        vec2 sample_ndc = ((vec2(sample_ip) + 0.5) / bg_vp) * 2.0 - 1.0;
+                        vec3 scene_p = vec3(sample_ndc * inv_proj * scene_z, -scene_z);
+                        float above_water = dot(scene_p - P, U);
+                        if (above_water > 0.0 && best_delta < post_tol) {
+                            vec2 edge = smoothstep(vec2(0.0), vec2(0.05), sample_uv) *
+                                        (1.0 - smoothstep(vec2(0.95), vec2(1.0), sample_uv));
+                            float min_h = cutout_puddle ? 8.0 : 2.0;
+                            ssr_conf = edge.x * edge.y * (1.0 - smoothstep(12000.0, 18000.0, z_water)) *
+                                       smoothstep(0.0, min_h, above_water) *
+                                       (1.0 - smoothstep(post_tol * 0.55, post_tol, best_delta));
+                            vec2 bg_uv = clamp(sample_uv * bg_vp, vec2(0.5), bg_vp - vec2(0.5)) /
+                                         vec2(max(bg_sz, ivec2(1)));
+                            ssr_col = srgb_to_linear(textureLod(sampler2D(u_textures[bg_col_slot], u_samplers[wf.slots.w]), bg_uv, 0.0).rgb);
+                            break;
+                        }
                     }
                 }
                 prev_t = ray_t;
@@ -417,33 +459,17 @@ void main() {
         }
     }
 
-    // Planar mirror (the scene redrawn mirrored in this area's water plane): sees what the screen-space trace cannot,
-    // trees and cliffs off the top of the screen when the camera looks down. Only for water at the mirrored height.
-    // The mirror only gives a better reflection colour: how much of the surface shows (its alpha) stays as the trace
-    // and the sky set it, or the game's translucent marsh water turns into opaque slabs of mirrored sky.
-    float trace_conf = ssr_conf;
-    MirrorBuf mirror = MirrorBuf(wf.planar_mirror);
-    if (poison < 0.5 && wf.planar.z != 0u && !cutout_puddle && mirror.depth.z > 0.5 &&
-        abs(dot(mirror.plane.xyz, P) - mirror.plane.w) < 60.0) {
-        vec2 puv = clamp(uv + (N_water.xy - U.xy) * 0.05, vec2(0.001), vec2(0.999));
-        float pd = textureLod(sampler2D(u_textures[wf.planar.y], u_samplers[wf.slots.w]), puv, 0.0).r;
-        if (pd < 0.99998) {
-            vec3 planar_col = srgb_to_linear(
-                textureLod(sampler2D(u_textures[wf.planar.x], u_samplers[wf.slots.w]), puv, 0.0).rgb);
-            // Weaker looking down, where water shows what lies under it more than what it reflects.
-            float planar_conf = (1.0 - smoothstep(12000.0, 18000.0, z_water)) *
-                                mix(0.35, 1.0, smoothstep(0.85, 0.45, ndotv));
-            ssr_col = mix(ssr_col, planar_col, planar_conf);
-            ssr_conf = max(ssr_conf, planar_conf);
-        }
+    trace_conf = ssr_conf;
+    if (planar_hit) {
+        ssr_col = mix(ssr_col, planar_col, planar_conf);
+        ssr_conf = max(ssr_conf, planar_conf);
     }
 
     // Sky fallback for open water: the reflected ray's elevation picks between the area's horizon and zenith tint.
     float sky_conf = 0.0, sky_strength = 0.0;
     vec3 sky_lin = wf.sky_horizon.rgb;
     if (!cutout_puddle) {
-        vec3 sky_ray = reflect(-V, normalize(mix(U, N_water, 0.12)));
-        float elevation = dot(sky_ray, U);
+        float elevation = dot(refl_ray, U);
         sky_lin = mix(wf.sky_horizon.rgb, wf.sky_zenith.rgb, smoothstep(0.0, 0.7, elevation));
         // Physical (Schlick, water F0 = 0.02) strength: the sky shows on distant, grazing water and barely below
         // the camera, where the game's own water colour stays.

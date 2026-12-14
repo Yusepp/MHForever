@@ -192,8 +192,10 @@ void main() {
 
             if (dens_scale > 0.005 && end_t > start_t) {
                 float since = clamp(p.mist_motion.x, 0.0, 0.1);
-                vec2 ambient_drift = (fog_wind_drift(p.env_time.x, kFogWindGround) -
-                                      fog_wind_drift(p.env_time.x - since, kFogWindGround)).xz;
+                vec2 wind_now = fog_wind_drift(p.env_time.x, kFogWindGround).xz;
+                vec2 ambient_drift = (since > 1e-5)
+                    ? (wind_now - fog_wind_drift(p.env_time.x - since, kFogWindGround).xz)
+                    : vec2(0.0);
                 float span = end_t - start_t;
                 // Resolve vertical density changes and long grazing paths within the old sample budget.
                 int steps = clamp(int(ceil(span * (abs(ray_w.y) / 12.0 + 1.0 / 90.0))), 2, 20);
@@ -221,7 +223,9 @@ void main() {
                         vec4 fl = texture(u_ground_fluid, fuv);
                         // The fluid steps once per game frame: between steps, carry the field along its own velocity
                         // (texels/s) so the mist moves smoothly at any frame rate.
-                        fl = texture(u_ground_fluid, fuv - fl.rg * (since / 256.0));
+                        if (since > 1e-5 && dot(fl.rg, fl.rg) > 1e-4) {
+                            fl = texture(u_ground_fluid, fuv - fl.rg * (since / 256.0));
+                        }
                         sim_vel  = fl.rg * in_sim;
                         sim_d    = fl.b;
                         sim_vort = clamp(fl.a * 0.16, 0.0, 0.85) * in_sim;
@@ -234,7 +238,7 @@ void main() {
                         ambient_d = texture(u_ground_ambient, ((Qr - orig_xz) * inv_wsize + 1.0) / 3.0).r;
                     }
                     float density_w = fog_mist_density(Q.xz, sim_vel, sim_d, ambient_d, sim_vort, in_sim, lf, surge,
-                                                       p.env_time.x, nslot, lsamp);
+                                                       p.env_time.x, wind_now, nslot, lsamp);
 
                     // Extinction per centimetre, calibrated to eight legacy samples over a 4 m path.
                     float density = density_w * env_w * dens_scale * (1.0 - smoothstep(0.45, 1.0, lf));

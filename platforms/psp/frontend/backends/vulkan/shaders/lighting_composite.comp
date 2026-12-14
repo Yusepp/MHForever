@@ -203,33 +203,6 @@ vec3 linear_to_srgb(vec3 c) {
     return clamp(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * a, vec3(0.0), vec3(1.0));
 }
 
-// void_frac: share of the surrounding cells probed as having no walkable ground (off the map, cliffs, deep water).
-float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info, out float void_frac) {
-    void_frac = 0.0;
-    if (hf_info.w < 1.5) return basin_y;
-    int n = int(hf_info.w);
-    vec2 cell = (wxz - hf_info.xy) / hf_info.z - vec2(0.5);
-    ivec2 i0 = ivec2(floor(cell));
-    vec2 f = fract(cell);
-    if (i0.x < -1 || i0.y < -1 || i0.x >= n || i0.y >= n) return basin_y;
-    ivec2 c00 = clamp(i0,                ivec2(0), ivec2(n - 1));
-    ivec2 c10 = clamp(i0 + ivec2(1, 0),  ivec2(0), ivec2(n - 1));
-    ivec2 c01 = clamp(i0 + ivec2(0, 1),  ivec2(0), ivec2(n - 1));
-    ivec2 c11 = clamp(i0 + ivec2(1, 1),  ivec2(0), ivec2(n - 1));
-    float h00 = texelFetch(u_ground_height, c00, 0).r;
-    float h10 = texelFetch(u_ground_height, c10, 0).r;
-    float h01 = texelFetch(u_ground_height, c01, 0).r;
-    float h11 = texelFetch(u_ground_height, c11, 0).r;
-    void_frac = 0.25 * (float(h00 < -9200.0) + float(h10 < -9200.0) + float(h01 < -9200.0) + float(h11 < -9200.0));
-    float w00 = (h00 > -8000.0) ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
-    float w10 = (h10 > -8000.0) ? f.x * (1.0 - f.y) : 0.0;
-    float w01 = (h01 > -8000.0) ? (1.0 - f.x) * f.y : 0.0;
-    float w11 = (h11 > -8000.0) ? f.x * f.y : 0.0;
-    float wsum = w00 + w10 + w01 + w11;
-    if (wsum < 0.001) return basin_y;
-    return (h00 * w00 + h10 * w10 + h01 * w01 + h11 * w11) / wsum;
-}
-
 // The ray-traced GI factor the ambient is multiplied by (p.rt_gi): the contact rays' temporal resolve holds it as is,
 // rt_shadows.comp's probe-only output as the weighted factor / 2.5.
 vec3 rt_gi_factor(LightingParams p, vec2 uv) {
@@ -281,78 +254,80 @@ void main() {
     bool is_sky = (!in_bounds || d_here >= 0.99992 || d_here <= 0.00001);
     float z_eye = is_sky ? 0.0 : linear_eye_z(p, d_here);
 
-    // 0. Lock-free 2D screen-tile culling for up to 64 world-space dynamic point lights.
+    // 0. Cooperative LDS setup: merge independent light-cull + RT tile + GTAO/mist tile behind minimal barriers.
     uint lid = gl_LocalInvocationIndex;
+    const ivec2 half_origin = ivec2(gl_WorkGroupID.xy) * 4 - ivec2(1);
+    const bool need_rt_tile = (kSpecHasRt != 0u && p.shadow_info.z != 0u);
+    const bool need_gtao_tile = (p.tex_slots.z != 0u);
+    const uint mist_slot_tile = uint(p.mist_motion.y);
+    const bool need_half_tile = (need_gtao_tile || mist_slot_tile != 0u);
     if (p.light_count > 0u) {
         if (lid < 2u) s_tile_lights[lid] = 0u;
         barrier();
-        if (lid < p.light_count) {
-            // Only the lane owning this light reads the device address. Pixels
-            // consume the bounded shared copy after the tile barrier.
-            ViewPointLight pl = p.lights.items[lid];
-            s_lights[lid] = pl;
-            float r = pl.pos_radius.w;
-            float neg_z = -pl.pos_radius.z;
-            if (neg_z + r > 0.1) {
-                vec2 tile_min_uv = vec2(gl_WorkGroupID.xy * 8u) / p.vz_and_size.zw;
-                vec2 tile_max_uv = min(vec2((gl_WorkGroupID.xy + 1u) * 8u), p.vz_and_size.zw) / p.vz_and_size.zw;
-                vec2 ndc_min = tile_min_uv * 2.0 - 1.0;
-                vec2 ndc_max = tile_max_uv * 2.0 - 1.0;
-                bool overlaps = true;
-                if (neg_z > r + 0.5) {
-                    float p00 = 1.0 / max(abs(p.proj_info.x), 1e-5);
-                    float p11 = 1.0 / max(abs(p.proj_info.y), 1e-5);
-                    vec2 c_ndc = vec2(pl.pos_radius.x * p00, pl.pos_radius.y * p11) / neg_z;
-                    float z_near = max(neg_z - r, 0.5);
-                    vec2 r_ndc = vec2(r * p00, r * p11) / z_near;
-                    overlaps = (c_ndc.x + r_ndc.x >= ndc_min.x) && (c_ndc.x - r_ndc.x <= ndc_max.x) &&
-                               (c_ndc.y + r_ndc.y >= ndc_min.y) && (c_ndc.y - r_ndc.y <= ndc_max.y);
-                }
-                if (overlaps) {
-                    atomicOr(s_tile_lights[lid >> 5u], 1u << (lid & 31u));
-                }
+    }
+    if (p.light_count > 0u && lid < p.light_count) {
+        // Only the lane owning this light reads the device address. Pixels
+        // consume the bounded shared copy after the tile barrier.
+        ViewPointLight pl = p.lights.items[lid];
+        s_lights[lid] = pl;
+        float r = pl.pos_radius.w;
+        float neg_z = -pl.pos_radius.z;
+        if (neg_z + r > 0.1) {
+            vec2 tile_min_uv = vec2(gl_WorkGroupID.xy * 8u) / p.vz_and_size.zw;
+            vec2 tile_max_uv = min(vec2((gl_WorkGroupID.xy + 1u) * 8u), p.vz_and_size.zw) / p.vz_and_size.zw;
+            vec2 ndc_min = tile_min_uv * 2.0 - 1.0;
+            vec2 ndc_max = tile_max_uv * 2.0 - 1.0;
+            bool overlaps = true;
+            if (neg_z > r + 0.5) {
+                float p00 = 1.0 / max(abs(p.proj_info.x), 1e-5);
+                float p11 = 1.0 / max(abs(p.proj_info.y), 1e-5);
+                vec2 c_ndc = vec2(pl.pos_radius.x * p00, pl.pos_radius.y * p11) / neg_z;
+                float z_near = max(neg_z - r, 0.5);
+                vec2 r_ndc = vec2(r * p00, r * p11) / z_near;
+                overlaps = (c_ndc.x + r_ndc.x >= ndc_min.x) && (c_ndc.x - r_ndc.x <= ndc_max.x) &&
+                           (c_ndc.y + r_ndc.y >= ndc_min.y) && (c_ndc.y - r_ndc.y <= ndc_max.y);
+            }
+            if (overlaps) {
+                atomicOr(s_tile_lights[lid >> 5u], 1u << (lid & 31u));
             }
         }
-        barrier();
     }
-
-    // 0b. Cooperative 8x8 half-res LDS tile for the 5x5 RT bilateral upsample (25x fewer global fetches!).
-    if (kSpecHasRt != 0u && p.shadow_info.z != 0u) {
+    // 0b. Cooperative 8x8 half-res LDS tile for the 5x5 RT bilateral upsample (also supplies depth to inner 6x6!).
+    ivec2 full_max_t = sz - ivec2(1);
+    if (need_rt_tile) {
         ivec2 rts = textureSize(u_textures[p.shadow_info.z], 0);
         ivec2 rtmax = rts - ivec2(1);
-        ivec2 full_max_rt = sz - ivec2(1);
         ivec2 lxy = ivec2(gl_LocalInvocationID.xy);
         ivec2 rc = clamp(ivec2(gl_WorkGroupID.xy) * 4 - ivec2(2) + lxy, ivec2(0), rtmax);
         s_rt[lxy.y][lxy.x] = texelFetch(u_textures[p.shadow_info.z], rc, 0).rgb;
-        float rd = texelFetch(u_textures[dslot], clamp(rc * 2, ivec2(0), full_max_rt), 0).r;
+        float rd = texelFetch(u_textures[dslot], clamp(rc * 2, ivec2(0), full_max_t), 0).r;
         s_rtd[lxy.y][lxy.x] = rd > 0.00001 && rd < 0.99992 ? linear_eye_z(p, rd) : 0.0;
-        barrier();
+        if (need_half_tile && lxy.x >= 1 && lxy.x <= 6 && lxy.y >= 1 && lxy.y <= 6) {
+            s_half_d[lxy.y - 1][lxy.x - 1] = rd;
+        }
     }
-
     // 0c. Cooperative 6x6 half-res LDS tile for 2x2 GTAO and 3x3 Ground Mist bilateral upsamples.
-    const ivec2 half_origin = ivec2(gl_WorkGroupID.xy) * 4 - ivec2(1);
-    const bool need_gtao_tile = (p.tex_slots.z != 0u);
-    const uint mist_slot_tile = uint(p.mist_motion.y);
-    if (need_gtao_tile || mist_slot_tile != 0u) {
-        if (lid < 36u) {
-            ivec2 txy = ivec2(lid % 6u, lid / 6u);
-            ivec2 hc_raw = half_origin + txy;
-            ivec2 full_max_t = sz - ivec2(1);
-            if (need_gtao_tile) {
-                ivec2 gmax_t = textureSize(u_textures[p.tex_slots.z], 0) - ivec2(1);
-                ivec2 gc = clamp(hc_raw, ivec2(0), gmax_t);
-                s_half_gtao[txy.y][txy.x] = texelFetch(u_textures[p.tex_slots.z], gc, 0);
+    if (need_half_tile && lid < 36u) {
+        ivec2 txy = ivec2(lid % 6u, lid / 6u);
+        ivec2 hc_raw = half_origin + txy;
+        if (need_gtao_tile) {
+            ivec2 gmax_t = textureSize(u_textures[p.tex_slots.z], 0) - ivec2(1);
+            ivec2 gc = clamp(hc_raw, ivec2(0), gmax_t);
+            s_half_gtao[txy.y][txy.x] = texelFetch(u_textures[p.tex_slots.z], gc, 0);
+            if (!need_rt_tile) {
                 s_half_d[txy.y][txy.x] = texelFetch(u_textures[dslot], clamp(gc * 2, ivec2(0), full_max_t), 0).r;
             }
-            if (mist_slot_tile != 0u) {
-                ivec2 mmax_t = textureSize(u_textures[mist_slot_tile], 0) - ivec2(1);
-                ivec2 mc = clamp(hc_raw, ivec2(0), mmax_t);
-                s_half_mist[txy.y][txy.x] = texelFetch(u_textures[mist_slot_tile], mc, 0);
-                if (!need_gtao_tile) {
-                    s_half_d[txy.y][txy.x] = texelFetch(u_textures[dslot], clamp(mc * 2, ivec2(0), full_max_t), 0).r;
-                }
+        }
+        if (mist_slot_tile != 0u) {
+            ivec2 mmax_t = textureSize(u_textures[mist_slot_tile], 0) - ivec2(1);
+            ivec2 mc = clamp(hc_raw, ivec2(0), mmax_t);
+            s_half_mist[txy.y][txy.x] = texelFetch(u_textures[mist_slot_tile], mc, 0);
+            if (!need_gtao_tile && !need_rt_tile) {
+                s_half_d[txy.y][txy.x] = texelFetch(u_textures[dslot], clamp(mc * 2, ivec2(0), full_max_t), 0).r;
             }
         }
+    }
+    if (p.light_count > 0u || need_rt_tile || need_half_tile) {
         barrier();
     }
 
@@ -933,7 +908,7 @@ void main() {
                 float ds = s_half_d[lc.y][lc.x];
                 vec2 tent = max(vec2(0.0), 1.0 - abs(vec2(mbase + ivec2(dx, dy)) - mpos) / 1.25);
                 float bw = tent.x * tent.y;
-                float w = bw * exp(-abs(ds - d_here) * 3500.0) + 1e-4;
+                float w = (bw > 0.0) ? (bw * exp(-abs(ds - d_here) * 3500.0) + 1e-4) : 1e-4;
                 m_sum += s_half_mist[lc.y][lc.x] * w;
                 mw_sum += w;
             }

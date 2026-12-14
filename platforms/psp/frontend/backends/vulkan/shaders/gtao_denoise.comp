@@ -37,7 +37,7 @@ layout(push_constant) uniform LightingPush {
     LightingParamsBuf buf;
 } pc;
 
-shared vec4 s_gtao[10][10];
+shared vec2 s_ao_cs[10][10];
 shared float s_depth[10][10];
 
 void main() {
@@ -50,6 +50,8 @@ void main() {
     uint hslot = p.ext_slots.x; // temporal history (r = ao, g = contact), 0 = none
 
     // Cooperatively populate a 10x10 LDS tile (8x8 workgroup + 1-pixel halo) before the 3x3 bilateral pass.
+    // Neighbors only need (ao, contact); fetching only hslot when temporal AO is active avoids 100 wasted
+    // gslot fetches per workgroup and halves LDS from vec4 to vec2.
     ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
     uint lid = gl_LocalInvocationIndex;
     for (uint idx = lid; idx < 100u; idx += 64u) {
@@ -57,12 +59,12 @@ void main() {
         uint tx = idx % 10u;
         ivec2 sg = clamp(base + ivec2(int(tx), int(ty)), ivec2(0), gmax);
         ivec2 sip = clamp(sg * 2, ivec2(0), full_max);
-        vec4 g = texelFetch(u_textures[gslot], sg, 0);
-        if (hslot != 0u) { // the accumulated AO and contact, with this frame's normal
-            vec2 h = texelFetch(u_textures[hslot], sg, 0).rg;
-            g = vec4(h.x, g.g, g.b, h.y);
+        if (hslot != 0u) {
+            s_ao_cs[ty][tx] = texelFetch(u_textures[hslot], sg, 0).rg;
+        } else {
+            vec4 g = texelFetch(u_textures[gslot], sg, 0);
+            s_ao_cs[ty][tx] = vec2(g.r, g.a);
         }
-        s_gtao[ty][tx] = g;
         s_depth[ty][tx] = texelFetch(u_textures[dslot], sip, 0).r;
     }
     barrier();
@@ -71,7 +73,7 @@ void main() {
     if (gid.x >= gsize.x || gid.y >= gsize.y) return;
 
     ivec2 lpos = ivec2(gl_LocalInvocationID.xy) + ivec2(1);
-    vec4 center = s_gtao[lpos.y][lpos.x];
+    vec2 center_ac = s_ao_cs[lpos.y][lpos.x];
     float d0 = s_depth[lpos.y][lpos.x];
     if (d0 >= 0.99992 || d0 <= 0.00001) {
         imageStore(u_gtao_blur_out, gid, vec4(1.0, 0.5, 0.5, 1.0));
@@ -80,8 +82,8 @@ void main() {
 
     // 9-tap (3x3) depth-weighted bilateral filter on AO (.r) and Contact Shadows (.a),
     // keeping center reconstructed normal (.gb) crisp so specular & rim stay sharp.
-    float ao_sum = center.r * 0.25;
-    float cs_sum = center.a * 0.25;
+    float ao_sum = center_ac.x * 0.25;
+    float cs_sum = center_ac.y * 0.25;
     float w_sum = 0.25;
 
     const ivec2 kOffs[8] = ivec2[8](
@@ -99,13 +101,14 @@ void main() {
         if (dn >= 0.99992 || dn <= 0.00001) continue;
         float dw = exp(-abs(dn - d0) * 3200.0);
         float w = kWeights[i] * dw;
-        vec4 s = s_gtao[np.y][np.x];
-        ao_sum += s.r * w;
-        cs_sum += s.a * w;
+        vec2 s = s_ao_cs[np.y][np.x];
+        ao_sum += s.x * w;
+        cs_sum += s.y * w;
         w_sum += w;
     }
 
+    vec2 center_n = texelFetch(u_textures[gslot], gid, 0).gb;
     float ao = clamp(ao_sum / w_sum, 0.0, 1.0);
     float cs = clamp(cs_sum / w_sum, 0.0, 1.0);
-    imageStore(u_gtao_blur_out, gid, vec4(ao, center.g, center.b, cs));
+    imageStore(u_gtao_blur_out, gid, vec4(ao, center_n.x, center_n.y, cs));
 }
