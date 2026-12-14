@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstring>
 
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 namespace mhf::psp::gpu {
 
 namespace {
@@ -298,6 +301,10 @@ void Ge::execute(std::uint32_t word, std::uint32_t pc) {
         if (regs_[cmd] != data) {
             regs_[cmd] = data;
             ++state_generation_;
+            if ((cmd >= kViewportXScale && cmd <= kOffsetY) || cmd == kFog1 || cmd == kFog2 ||
+                cmd == kMaterialAmbient || cmd == kMaterialAlpha) {
+                vp_dirty_ = true;
+            }
         }
         return;
     }
@@ -344,6 +351,79 @@ Ge::DecodedVertex Ge::decode_vertex(std::uint32_t address, const VertexLayout &l
     const unsigned morphs = ((vt >> 18u) & 7u) + 1u;
     // Use the draw-hoisted pointer for non-indexed draws, else resolve once for the vertex (+ morph targets).
     const std::uint8_t *const base_ptr = pre_resolved != nullptr ? pre_resolved : host(address, l.size * morphs);
+    DecodedVertex out{};
+    if (morphs == 1u && base_ptr != nullptr) {
+        auto r16 = [](const std::uint8_t *p) noexcept {
+            std::uint16_t v;
+            std::memcpy(&v, p, 2);
+            return v;
+        };
+        auto r32 = [](const std::uint8_t *p) noexcept {
+            std::uint32_t v;
+            std::memcpy(&v, p, 4);
+            return v;
+        };
+        if (weight != 0) {
+            const std::uint8_t *p = base_ptr + l.weight_offset;
+            const unsigned n = std::min(weights, 8u);
+            if (weight == 1) {
+                for (unsigned i = 0; i < n; ++i) out.weights[i] = static_cast<float>(p[i]) * (1.0f / 128.0f);
+            } else if (weight == 2) {
+                for (unsigned i = 0; i < n; ++i) out.weights[i] = static_cast<float>(r16(p + i * 2u)) * (1.0f / 32768.0f);
+            } else {
+                for (unsigned i = 0; i < n; ++i) out.weights[i] = std::bit_cast<float>(r32(p + i * 4u));
+            }
+        }
+        if (tc != 0) {
+            const std::uint8_t *p = base_ptr + l.tc_offset;
+            if (tc == 1) {
+                const float scale = through ? 1.0f : (1.0f / 128.0f);
+                out.uv[0] = static_cast<float>(p[0]) * scale;
+                out.uv[1] = static_cast<float>(p[1]) * scale;
+            } else if (tc == 2) {
+                const float scale = through ? 1.0f : (1.0f / 32768.0f);
+                out.uv[0] = static_cast<float>(r16(p)) * scale;
+                out.uv[1] = static_cast<float>(r16(p + 2u)) * scale;
+            } else {
+                out.uv[0] = std::bit_cast<float>(r32(p));
+                out.uv[1] = std::bit_cast<float>(r32(p + 4u));
+            }
+        }
+        if (color != 0) {
+            const std::uint8_t *p = base_ptr + l.color_offset;
+            if (color == 7) unpack(r32(p), out.color);
+            else unpack(decode16(r16(p), color - 4u), out.color);
+            out.has_color = true;
+        }
+        if (normal != 0) {
+            const std::uint8_t *p = base_ptr + l.normal_offset;
+            if (normal == 1) {
+                for (unsigned i = 0; i < 3; ++i) out.normal[i] = static_cast<float>(static_cast<std::int8_t>(p[i])) * (1.0f / 128.0f);
+            } else if (normal == 2) {
+                for (unsigned i = 0; i < 3; ++i) out.normal[i] = static_cast<float>(static_cast<std::int16_t>(r16(p + i * 2u))) * (1.0f / 32768.0f);
+            } else {
+                for (unsigned i = 0; i < 3; ++i) out.normal[i] = std::bit_cast<float>(r32(p + i * 4u));
+            }
+            out.has_normal = true;
+        }
+        const unsigned pf = pos != 0 ? pos : 3u;
+        const std::uint8_t *p = base_ptr + l.pos_offset;
+        if (pf == 1) {
+            const float scale = through ? 1.0f : (1.0f / 128.0f);
+            for (unsigned i = 0; i < 3; ++i) out.pos[i] = static_cast<float>(static_cast<std::int8_t>(p[i])) * scale;
+        } else if (pf == 2) {
+            if (through) {
+                out.pos[0] = static_cast<float>(static_cast<std::int16_t>(r16(p)));
+                out.pos[1] = static_cast<float>(static_cast<std::int16_t>(r16(p + 2u)));
+                out.pos[2] = static_cast<float>(r16(p + 4u));
+            } else {
+                for (unsigned i = 0; i < 3; ++i) out.pos[i] = static_cast<float>(static_cast<std::int16_t>(r16(p + i * 2u))) * (1.0f / 32768.0f);
+            }
+        } else {
+            for (unsigned i = 0; i < 3; ++i) out.pos[i] = std::bit_cast<float>(r32(p + i * 4u));
+        }
+        return out;
+    }
     auto read_u8 = [&](std::uint32_t off) -> std::uint8_t {
         return base_ptr != nullptr ? base_ptr[off] : rd8(address + off);
     };
@@ -369,7 +449,6 @@ Ge::DecodedVertex Ge::decode_vertex(std::uint32_t address, const VertexLayout &l
     auto u16 = [&](std::uint32_t off) { return static_cast<float>(read_u16(off)); };
     auto f32 = [&](std::uint32_t off) { return std::bit_cast<float>(read_u32(off)); };
 
-    DecodedVertex out{};
     for (unsigned m = 0; m < morphs; ++m) {
         const std::uint32_t v = m * l.size;
         const float mw = morphs > 1 ? morph_[m] : 1.0f;
@@ -663,22 +742,25 @@ void Ge::draw_primitive(std::uint32_t data) {
     ++stats_.primitives;
     stats_.vertices += count;
 
-    // Hoist draw-constant float24 & material unpacks once per draw (used by draw.viewport, to_screen, transform).
-    vp_setup_.xscale = float24(regs_[kViewportXScale]);
-    vp_setup_.yscale = float24(regs_[kViewportYScale]);
-    vp_setup_.zscale = float24(regs_[kViewportZScale]);
-    vp_setup_.xcenter = float24(regs_[kViewportXCenter]);
-    vp_setup_.ycenter = float24(regs_[kViewportYCenter]);
-    vp_setup_.zcenter = float24(regs_[kViewportZCenter]);
-    vp_setup_.offset_x = static_cast<float>(regs_[kOffsetX] & 0xFFFFu) / 16.0f;
-    vp_setup_.offset_y = static_cast<float>(regs_[kOffsetY] & 0xFFFFu) / 16.0f;
-    vp_setup_.tex_scale_u = float24(regs_[kTexScaleU]);
-    vp_setup_.tex_scale_v = float24(regs_[kTexScaleV]);
-    vp_setup_.tex_offset_u = float24(regs_[kTexOffsetU]);
-    vp_setup_.tex_offset_v = float24(regs_[kTexOffsetV]);
-    vp_setup_.fog1 = float24(regs_[kFog1]);
-    vp_setup_.fog2 = float24(regs_[kFog2]);
-    unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), vp_setup_.mat_ambient);
+    // Refresh draw-constant float24 & material unpacks only when those registers changed.
+    if (vp_dirty_) {
+        vp_setup_.xscale = float24(regs_[kViewportXScale]);
+        vp_setup_.yscale = float24(regs_[kViewportYScale]);
+        vp_setup_.zscale = float24(regs_[kViewportZScale]);
+        vp_setup_.xcenter = float24(regs_[kViewportXCenter]);
+        vp_setup_.ycenter = float24(regs_[kViewportYCenter]);
+        vp_setup_.zcenter = float24(regs_[kViewportZCenter]);
+        vp_setup_.offset_x = static_cast<float>(regs_[kOffsetX] & 0xFFFFu) / 16.0f;
+        vp_setup_.offset_y = static_cast<float>(regs_[kOffsetY] & 0xFFFFu) / 16.0f;
+        vp_setup_.tex_scale_u = float24(regs_[kTexScaleU]);
+        vp_setup_.tex_scale_v = float24(regs_[kTexScaleV]);
+        vp_setup_.tex_offset_u = float24(regs_[kTexOffsetU]);
+        vp_setup_.tex_offset_v = float24(regs_[kTexOffsetV]);
+        vp_setup_.fog1 = float24(regs_[kFog1]);
+        vp_setup_.fog2 = float24(regs_[kFog2]);
+        unpack(regs_[kMaterialAmbient] | (regs_[kMaterialAlpha] << 24u), vp_setup_.mat_ambient);
+        vp_dirty_ = false;
+    }
 
     // Timing the drawing commands costs a clock read each; only with MHF_GE_TIMING=1 (the [perf] display list line).
     static const bool timed = std::getenv("MHF_GE_TIMING") != nullptr;
@@ -706,8 +788,7 @@ void Ge::draw_primitive(std::uint32_t data) {
     const std::uint8_t *const idx_ptr = (idx_stride != 0u && count > 0u) ? host(iaddr, count * idx_stride) : nullptr;
     const std::uint8_t *const vtx_base = (index_format == 0u && count > 0u) ? host(vaddr, count * vsize) : nullptr;
     std::vector<Vertex> &verts = verts_;
-    verts.clear();
-    verts.reserve(count);
+    verts.resize(count);
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t index = i;
         if (index_format == 1) {
@@ -730,8 +811,8 @@ void Ge::draw_primitive(std::uint32_t data) {
         const std::uint32_t src_addr = vaddr + index * vsize;
         const std::uint8_t *const vtx_ptr = vtx_base != nullptr ? vtx_base + i * vsize : nullptr;
         const auto decoded = decode_vertex(src_addr, layout, vtx_ptr);
-        verts.push_back(transform(decoded));
-        verts.back().source = src_addr;
+        verts[i] = transform(decoded);
+        verts[i].source = src_addr;
     }
     if (yielded) {
         ++backend_decode_yields_;
@@ -1179,15 +1260,26 @@ void Ge::block_transfer(std::uint32_t data) {
 // ---------------------------------------------------------------- textures
 
 void Ge::load_clut(std::uint32_t data) {
-    ++clut_generation_;
-    ++state_generation_;
     const std::uint32_t address = (regs_[kClutAddr] & 0xFFFFF0u) | ((regs_[kClutAddrUpper] & 0x0F0000u) << 8u);
     const std::uint32_t bytes = std::min<std::uint32_t>((data & 0x3Fu) * 32u, 1024u);
     clut_last_bytes_ = bytes;
     clut_max_bytes_ = std::max(clut_max_bytes_, bytes);
-    for (std::uint32_t i = 0; i < bytes / 4u; ++i) {
-        clut_[i] = rd32(address + i * 4u);
+    if (const std::uint8_t *src = host(address, bytes)) {
+        if (bytes == 0u || std::memcmp(clut_.data(), src, bytes) == 0) return;
+        std::memcpy(clut_.data(), src, bytes);
+    } else {
+        bool changed = false;
+        for (std::uint32_t i = 0; i < bytes / 4u; ++i) {
+            const std::uint32_t w = rd32(address + i * 4u);
+            if (clut_[i] != w) {
+                clut_[i] = w;
+                changed = true;
+            }
+        }
+        if (!changed) return;
     }
+    ++clut_generation_;
+    ++state_generation_;
 }
 
 std::uint32_t Ge::clut_lookup(std::uint32_t index) const {
@@ -1537,40 +1629,31 @@ void Ge::decode_texture(std::uint32_t *out) const {
 
 std::uint64_t Ge::texture_hash() const {
     const TextureInfo t = texture_info();
-    // FNV-1a over 64-bit words: fast and good enough to tell textures apart.
-    std::uint64_t h = 0xCBF29CE484222325ull;
-    auto mix = [&h](std::uint64_t v) {
-        h ^= v;
-        h *= 0x100000001B3ull;
+    const std::uint64_t meta[3] = {
+        t.address,
+        (static_cast<std::uint64_t>(t.format) << 32u) | (static_cast<std::uint64_t>(t.width) << 16u) | t.height,
+        static_cast<std::uint64_t>(t.stride) | (t.swizzled ? 0x10000ull : 0ull),
     };
-    mix(t.address);
-    mix((static_cast<std::uint64_t>(t.format) << 32u) | (t.width << 16u) | t.height);
-    mix(t.stride | (t.swizzled ? 0x10000u : 0u));
+    std::uint64_t h = XXH3_64bits(meta, sizeof(meta));
     if (const std::uint8_t *p = host(t.address, t.bytes)) {
-        std::uint32_t i = 0;
-        for (; i + 8u <= t.bytes; i += 8u) {
-            std::uint64_t v;
-            std::memcpy(&v, p + i, 8);
-            mix(v);
-        }
-        for (; i < t.bytes; ++i) mix(p[i]);
+        h = XXH3_64bits_withSeed(p, t.bytes, h);
     }
     if (t.format >= 4u && t.format <= 7u) {
         const std::uint32_t cf = regs_[kClutFormat];
-        mix(cf);
+        h = XXH3_64bits_withSeed(&cf, sizeof(cf), h);
         if (t.format == 4u) {
             // CLUT4 only reads 16 entries from the active palette slice.
             const std::uint32_t fmt = cf & 3u;
             const std::uint32_t start = ((cf >> 16u) & 0x1Fu) * 16u;
             const std::uint32_t word_start = (fmt == 3u) ? (start & 0xFFu) : ((start >> 1u) & 0xFFu);
             const std::uint32_t word_count = (fmt == 3u) ? 16u : 8u;
+            std::uint32_t slice[16];
             for (std::uint32_t k = 0; k < word_count; ++k) {
-                mix(clut_[(word_start + k) & 0xFFu]);
+                slice[k] = clut_[(word_start + k) & 0xFFu];
             }
+            h = XXH3_64bits_withSeed(slice, word_count * sizeof(std::uint32_t), h);
         } else {
-            for (std::uint32_t i = 0; i < 256u; i += 2u) {
-                mix(static_cast<std::uint64_t>(clut_[i]) | (static_cast<std::uint64_t>(clut_[i + 1u]) << 32u));
-            }
+            h = XXH3_64bits_withSeed(clut_.data(), sizeof(clut_), h);
         }
     }
     return h;

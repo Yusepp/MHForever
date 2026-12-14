@@ -153,6 +153,7 @@ private:
         float mat_ambient[4]{};
     };
     ViewportSetup vp_setup_{};
+    bool vp_dirty_{true};
 
     // Rasterizer.
     void draw_triangle(const Vertex &a, const Vertex &b, const Vertex &c);

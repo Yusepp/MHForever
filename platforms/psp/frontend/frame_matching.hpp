@@ -202,7 +202,7 @@ struct RigidMotion {
     std::array<float, 3> translation{};
     Matrix inverse{};
 };
-[[nodiscard]] RigidMotion rigid_motion(const Matrix &m) noexcept;
+[[nodiscard]] RigidMotion rigid_motion(const Matrix &m, bool compute_inverse = true) noexcept;
 [[nodiscard]] Matrix rigid_at(const RigidMotion &motion, float t) noexcept; // 0 the identity, 1 the motion
 
 // Where a draw is between two frames, in eye space (view times world), when the camera moved by `camera`: its own

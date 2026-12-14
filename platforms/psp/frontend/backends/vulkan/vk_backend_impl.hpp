@@ -1275,7 +1275,11 @@ private:
     interpolation::Matcher native_matcher_;
     std::uint64_t native_pair_scene_{};
     bool native_object_blend_ = true; // MHF_NATIVE_OBJECT_BLEND=0 turns it off
-    std::unordered_map<std::uint64_t, std::uint32_t> native_key_counts_;
+    struct NativeKeyCount {
+        std::uint64_t key = 0;
+        std::uint32_t count = 0;
+    };
+    std::vector<NativeKeyCount> native_key_counts_;
     std::array<unsigned, 3> native_pair_counts_{}; // eligible, paired, vertex-paired draws of the last pairing
     std::vector<vk::RawGpuVertex> native_pair_prior_raw_; // CPU side of native_raw_prev_ (shadows, motion trace)
     std::uint64_t native_pair_prior_scene_{};

@@ -385,6 +385,9 @@ const Matching &Matcher::match(
     // older draw against where the newer one is, in eye space.
     if (out.camera_found && thresholds.max_own_motion > 0.0f) {
         const Matrix &c = out.camera;
+        const float max_own_sq = thresholds.max_own_motion * thresholds.max_own_motion;
+        float max_own_found_sq = 0.0f;
+        float max_rej_found_sq = 0.0f;
         // Only the translation column of view times world is used; summarize()
         // stores it (eye_translation_of, the same sums as multiply()).
         for (std::size_t i = 0; i < older.size(); ++i) {
@@ -394,23 +397,24 @@ const Matching &Matcher::match(
             const DrawSummary &to = newer[static_cast<std::size_t>(partner)];
             const std::array<float, 3> before_column = from.eye_translation;
             const std::array<float, 3> after_column = to.eye_translation;
-            float distance = 0.0f;
+            float distance_sq = 0.0f;
             for (std::size_t row = 0; row < 3u; ++row) {
                 const float predicted = c[row] * before_column[0] + c[4u + row] * before_column[1] +
                     c[8u + row] * before_column[2] + c[12u + row];
                 const float d = after_column[row] - predicted;
-                distance += d * d;
+                distance_sq += d * d;
             }
-            distance = std::sqrt(distance);
-            if (distance > thresholds.max_own_motion) {
+            if (distance_sq > max_own_sq) {
                 out.newer_of[i] = Matching::kFollowCamera;
                 ++out.rejected;
-                out.max_rejected_motion = std::max(out.max_rejected_motion, distance);
+                if (distance_sq > max_rej_found_sq) max_rej_found_sq = distance_sq;
                 if (shared_[i] != 0u) ++out.rejected_shared;
-            } else {
-                out.max_own_motion = std::max(out.max_own_motion, distance);
+            } else if (distance_sq > max_own_found_sq) {
+                max_own_found_sq = distance_sq;
             }
         }
+        if (max_own_found_sq > 0.0f) out.max_own_motion = std::max(out.max_own_motion, std::sqrt(max_own_found_sq));
+        if (max_rej_found_sq > 0.0f) out.max_rejected_motion = std::max(out.max_rejected_motion, std::sqrt(max_rej_found_sq));
     }
 
     float max_angle = thresholds.max_camera_angle_degrees;
@@ -765,9 +769,9 @@ void put_rotation(Matrix &m, const Vec3 &u, float angle) noexcept {
 
 } // namespace
 
-RigidMotion rigid_motion(const Matrix &m) noexcept {
+RigidMotion rigid_motion(const Matrix &m, bool compute_inverse) noexcept {
     RigidMotion motion{};
-    if (!affine_inverse(m, motion.inverse)) return motion;
+    if (compute_inverse && !affine_inverse(m, motion.inverse)) return motion;
     // The nearest rotation's quaternion, from the columns normalised.
     std::array<Vec3, 3> column{};
     for (std::size_t c = 0; c < 3u; ++c) {
@@ -877,7 +881,7 @@ bool rigid_between(const Matrix &older, const Matrix &newer, RigidMotion &out) n
     }
     const float det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
     if (det <= 0.0f) return false;
-    out = rigid_motion(m);
+    out = rigid_motion(m, /*compute_inverse=*/false);
     return out.valid;
 }
 

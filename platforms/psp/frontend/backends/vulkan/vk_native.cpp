@@ -23,8 +23,10 @@ void VkBackend::prepare_native_draws(const InterpSnapshot &scene, std::vector<Pr
         }
         draw.old_start = i < starts.size() ? starts[i] : 0u;
         draw.max_deform_bits = shared_deform_bits;
-        interpolation::Matrix inverse;
-        draw.world_invertible = interpolation::affine_inverse(summaries[i].world, inverse);
+        if (!summaries[i].skinned && summaries[i].perspective) {
+            interpolation::Matrix inverse;
+            draw.world_invertible = interpolation::affine_inverse(summaries[i].world, inverse);
+        }
     }
     if (trace)
         std::fprintf(stderr,
@@ -61,10 +63,26 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
     // One skinned instance of a mesh in both frames (monsters, the hunter, weapons) may deform further in a
     // tick than instanced herds, which keep the tighter guard against pairing neighbours.
     native_key_counts_.clear();
+    auto add_key = [&](std::uint64_t key, std::uint32_t delta) {
+        native_key_counts_.push_back({key, delta});
+    };
     for (const auto &draw : previous.summaries)
-        if (draw.skinned) native_key_counts_[draw.key_hash] += 1u;
+        if (draw.skinned) add_key(draw.key_hash, 1u);
     for (const auto &draw : scene.summaries)
-        if (draw.skinned) native_key_counts_[draw.key_hash] += 0x10000u;
+        if (draw.skinned) add_key(draw.key_hash, 0x10000u);
+    std::sort(native_key_counts_.begin(), native_key_counts_.end(),
+              [](const NativeKeyCount &a, const NativeKeyCount &b) { return a.key < b.key; });
+    if (!native_key_counts_.empty()) {
+        std::size_t out_idx = 0;
+        for (std::size_t k = 1; k < native_key_counts_.size(); ++k) {
+            if (native_key_counts_[k].key == native_key_counts_[out_idx].key) {
+                native_key_counts_[out_idx].count += native_key_counts_[k].count;
+            } else {
+                native_key_counts_[++out_idx] = native_key_counts_[k];
+            }
+        }
+        native_key_counts_.resize(out_idx + 1u);
+    }
     for (std::size_t old = 0; old < matching.newer_of.size(); ++old) {
         const auto partner = matching.newer_of[old];
         if (partner < 0 || static_cast<std::size_t>(partner) >= scene.summaries.size()) continue;
@@ -104,8 +122,11 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
             pair.new_start = previous.draw_raw_start[old];
             pair.has_vertex_pair = true;
             ++native_pair_counts_[2];
-            const auto keys = native_key_counts_.find(current.key_hash);
-            pair.unique_skin = keys != native_key_counts_.end() && keys->second == 0x00010001u;
+            const auto it = std::lower_bound(
+                native_key_counts_.begin(), native_key_counts_.end(), current.key_hash,
+                [](const NativeKeyCount &entry, std::uint64_t key) { return entry.key < key; });
+            pair.unique_skin = it != native_key_counts_.end() && it->key == current.key_hash &&
+                               it->count == 0x00010001u;
         }
     }
     return previous.scene;
@@ -986,17 +1007,23 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         std::fprintf(stderr, "[vk][native-lock] owner=native_stage scene=%llu begin_us=%lld end_us=%lld\n",
                      static_cast<unsigned long long>(scene), render_trace_us(stage_begin), render_trace_us(stage_release));
     }
-    const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    std::memcpy(dst.buffer.mapped, source.raw_verts.data(), bytes);
-    const auto copied = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    prepare_native_draws(source, pending_native_draws_, log_endpoint && native_admission_trace_);
+    // Launch pairing BEFORE the vertex memcpy + prepare_native_draws so it overlaps with staging work on
+    // another core rather than starting microseconds before activate_native_scene() checks is_ready().
     if (native_pair_job_.valid()) native_pair_job_.wait(); // it reads the staged draws being replaced
     if (native_object_blend_) {
         native_pair_staged_.scene = scene;
         native_pair_staged_.summaries = source.summaries;
         native_pair_staged_.draw_raw_start = source.draw_raw_start;
         native_pair_staged_.draw_raw_count = source.draw_raw_count;
+        native_pair_launched_ = std::chrono::steady_clock::now();
+        native_pair_job_.start([this, window] {
+            return pair_native_draws(native_pair_staged_, window);
+        });
     }
+    const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::memcpy(dst.buffer.mapped, source.raw_verts.data(), bytes);
+    const auto copied = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    prepare_native_draws(source, pending_native_draws_, log_endpoint && native_admission_trace_);
     const auto staged = (pace_trace_ || native_lock_trace_ || native_admission_trace_)
                             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lock.lock();
@@ -1010,12 +1037,6 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     }
 
     const bool current = native_scene_pending_ && blend_newer_.scene == scene;
-    // Pairing runs beside the worker; activation, about a guest tick later, collects it.
-    if (current && native_object_blend_) native_pair_launched_ = std::chrono::steady_clock::now();
-    if (current && native_object_blend_)
-        native_pair_job_.start([this, window] {
-            return pair_native_draws(native_pair_staged_, window);
-        });
     if (current) {
         swap_inputs();
         native_raw_ready_ = true;
