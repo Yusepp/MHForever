@@ -190,7 +190,8 @@ Reuses previous native frames for the noisy screen-space lighting terms: GTAO's 
 - **History:** `TemporalHistory` owns each ping-pong pair: half-res `RGBA16F` (ao, contact, length, eye depth) and quarter-res `RGBA32F` (bounce rgb; eye depth and length packed in alpha). Created on first use; recreated on a size change.
 - **Restarts:** camera cuts and the first frame after non-native frames (no `native_prev_from_curr_`), area changes (`exposure_reset_`), the game's own frames (the guest lighting pipeline never gets a reprojection), and a toggle or size change.
 - **Object motion:** when FSR or frame generation already draws the eye-space object motion target, the resolves add it, so moving hunters and monsters keep their own history, and SSGI restarts under blended draws (reactive mask). Otherwise the filter reprojects with the camera alone: the target would cost the 3D pass 0.34 ms.
-- **Forest and Hills haze.** Areas 8 and 10 end the 3D scene with a blended haze layer. The material registry matches both texture and palette. Enhanced HDR draws of this haze (blend mode `0xA2`) retain the depth test and colour blend while leaving scene depth intact for lighting and reprojection. To check a replay, inspect the pre-HUD depth and `MHF_VK_DEBUG_MAT=1` during a camera pan. Trees, ground and hunter should remain distinct.
+- **Forest and Hills haze.** Areas 8 and 10 end the 3D scene with a blended haze layer. The material registry matches both texture and palette. Enhanced HDR draws of this haze (blend mode `0xA2`) retain the depth test and colour blend while leaving scene depth intact for lighting and reprojection. To check a replay, inspect the pre-HUD depth and `MHF_VK_DEBUG_MAT=1` during a camera pan. Trees, ground and hunter should remain distinct. The material audit log records the original GE depth-write flag before this override.
+- **Foliage:** When upscaling, leaf textures retain the resolution-dependent mip bias without the extra level of sharpening. Alpha-tested leaves contribute up to 0.125 reactivity at partial coverage. Blended foliage without depth writes contributes about 0.25 times coverage. FSR and the RT shadow and GI resolves share this mask. Depth rejection still applies.
 - **SSGI every frame:** the native path runs SSGI on every dispatch while the filter is on, instead of every other frame with a hold.
 - **Cost** (jungle replay): the resolves add about 0.1 ms to the lighting passes.
 - **Debug:** `MHF_VK_DEBUG_TEMPORAL=1` tints the AO history length in the composite: red = just restarted, green = full.
@@ -266,3 +267,31 @@ DDGI-style irradiance probes traced with inline ray queries against the RT shado
 2. **Thread safety on `vkQueueSubmit` / `LiveSettings`:** The GE thread and Presenter thread may both submit to the graphics queue on single-queue GPUs. **Mitigation:** Wrap `vkQueueSubmit2` / `vkQueuePresentKHR` behind a lightweight per-queue mutex (sub-microsecond lock) while keeping all command buffer recording lock-free on separate per-thread `VkCommandPool`s.
 3. **Cross-compiling Windows releases without a Windows Vulkan SDK:** **Mitigation:** `volk` + `Vulkan-Headers` + `VMA` are 100% header/C source and require **zero** `vulkan-1.lib` import library; `SDL3` dynamically loads `vulkan-1.dll` on Windows at runtime.
 4. **Validation & Regression Parity:** **Mitigation:** Support `MHF_VK_VALIDATION=1` in dev builds to enable `VK_LAYER_KHRONOS_validation` + GPU-assisted validation, and `MHF_VK_READBACK=1` for automated pixel comparisons against the software renderer and OpenGL backend.
+
+### Material audit
+
+Use enhanced lighting and a configured texture pack for texture identification. These developer
+views apply to keyed 3D batches. They do not install materials or override water, shadow, weather
+or PBR decisions. Leave the environment variables unset for normal play.
+
+- `MHF_VK_DEBUG_MAT=1` shows the existing composited material attachment.
+- `MHF_VK_DEBUG_MAT=proposed` tints keyed draws by class, with gray for unknown.
+- `MHF_VK_DEBUG_MAT=difference` tints only proposed additions.
+- `MHF_VK_DEBUG_MAT=confidence` shows current registry matches in green (A), observed
+  candidates in cyan (B), visual candidates in yellow (C), uncertain candidates in orange
+  (D) and unassigned keys in red (E). Grades B through D come from the supplied file.
+- `MHF_VK_DEBUG_MAT=unknown` highlights unresolved live keys in pink.
+
+Supply `MHF_VK_MAT_CANDIDATES=/absolute/path/audit_candidates.txt` for proposal views.
+Each whitespace-separated record contains a hexadecimal data hash, decimal MaterialClass
+ID (1–15) and grade (B, C or D). For example, `deadbeef 7 C` proposes foliage.
+Duplicate hashes or invalid records invalidate the file. The file is local to the audit.
+A proposal applies to every palette and zone where the actual registry left the key unknown.
+Check each palette and stage before promoting a hash. The draw tints precede post-processing
+and follow the normal blend and visibility rules. Suppressed weather may appear only in logs.
+
+Set `MHF_VK_DUMP_MAT_KEYS=1` for first observations and shutdown totals. The context includes
+native stage, zone, data and palette, size, format, draw flags and material pair. The flags
+in `[mat-count]` encode blending, alpha test, depth writes, skinning and pack replacement
+in bits 0 through 4. Counts cover guest batches before filtering and distinct guest frames,
+excluding native replays. Preserve the log before relaunching.

@@ -733,7 +733,7 @@ bool texture_mean_rgb(const textures::TextureFacts &f, const textures::MemoryRea
 }
 
 MaterialClass LightingPipeline::note_texture(std::uint64_t content_hash, const textures::TextureFacts &facts,
-                                             const textures::MemoryReader &reader, bool is_blended,
+                                             const textures::MemoryReader &reader,
                                              std::uint32_t *out_data_hash, std::uint32_t *out_clut_hash) {
     if (!zone_keys_) return MaterialClass::Unknown;
     CachedTexSem sem{};
@@ -801,19 +801,6 @@ MaterialClass LightingPipeline::note_texture(std::uint64_t content_hash, const t
                              int(cached.poison));
         }
         if (cached.poison > 0) mat = MaterialClass::PoisonWater;
-    }
-    if (s_dump_mat && sem.has_key) {
-        const std::uint64_t log_k = (static_cast<std::uint64_t>(sem.clut_hash) << 32u) | sem.data_hash;
-        if (logged_mat_keys_.emplace(log_k, 1u).second) {
-            const char *zname = (live_ && active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < live_->shadow_zone_names.size())
-                                    ? live_->shadow_zone_names[active_zone_].c_str()
-                                    : "unknown";
-            std::fprintf(stderr,
-                         "[vk][mat-key] zone=%d(%s) data=0x%08x clut=0x%08x %ux%u blended=%u mat=%u\n",
-                         active_zone_, zname, sem.data_hash, sem.clut_hash,
-                         static_cast<unsigned>(facts.width), static_cast<unsigned>(facts.height),
-                         is_blended ? 1u : 0u, static_cast<unsigned>(mat));
-        }
     }
     return mat;
 }

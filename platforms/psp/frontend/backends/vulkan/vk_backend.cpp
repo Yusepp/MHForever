@@ -9,11 +9,25 @@
 
 #include "vk_backend_impl.hpp"
 
+#include <fstream>
+
 namespace mhf::psp {
 
 namespace vkimpl {
 
 bool VkBackend::init() {
+    const auto *dump = std::getenv("MHF_VK_DUMP_MAT_KEYS");
+    const auto *mode = std::getenv("MHF_VK_DEBUG_MAT");
+    material_audit_.init(dump && *dump == '1', mode ? mode : "");
+    if (material_audit_.enabled()) {
+        if (const auto *path = std::getenv("MHF_VK_MAT_CANDIDATES")) {
+            std::ifstream input(path);
+            if (!material_audit_.load(input))
+                std::fprintf(stderr, "[vk] cannot load material candidates from %s\n", path);
+        } else if (material_audit_.needs_candidates()) {
+            std::fprintf(stderr, "[vk] no MHF_VK_MAT_CANDIDATES supplied\n");
+        }
+    }
     if (const char *v = std::getenv("MHF_VK_PROFILE"); v != nullptr && v[0] == '1') {
         prof_.enabled = true;
         prof_.window_start = std::chrono::steady_clock::now();
@@ -232,6 +246,7 @@ void VkBackend::shutdown() {
         present_worker_.request_stop();
         present_worker_.join();
     }
+    material_audit_.finish();
     if (ctx_.device != VK_NULL_HANDLE) destroy_device_objects();
     ctx_.shutdown();
 }
@@ -876,6 +891,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 setup_.texture_mips = fit->second.texture_mips;
                 setup_.linear_override = fit->second.linear_override;
                 setup_.is_killcam = fit->second.is_killcam;
+                setup_.pack_active = fit->second.pack_active;
                 setup_.material_id = fit->second.material_id;
                 setup_.poison_water = fit->second.poison_water;
                 setup_.tex_mean = fit->second.tex_mean;
@@ -901,11 +917,10 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                     return facts;
                 };
                 if (!setup_.through && live_->enhanced_lighting.load(std::memory_order_relaxed)) {
-                    const bool blended = (ge.reg(kAlphaBlendEnable) & 1u) != 0;
                     setup_.material_id = static_cast<std::uint8_t>(lighting_.note_texture(
                         h, build_facts(),
                         [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
-                        blended, &setup_.tex_data_hash, &setup_.tex_clut_hash));
+                        &setup_.tex_data_hash, &setup_.tex_clut_hash));
                     // Poison water is shallow water to everything but the water shader.
                     if (setup_.material_id == static_cast<std::uint8_t>(MaterialClass::PoisonWater)) {
                         setup_.material_id = static_cast<std::uint8_t>(MaterialClass::ShallowWater);
@@ -973,6 +988,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                     if (pit != pack_cache_.end() && pit->second.slot != 0) {
                         pack_slot = pit->second.slot;
                         if (!need_query) pack_streamer_.touch(pack_slot, frame_number_, &pit->second.pbr_slots);
+                        setup_.pack_active = true;
                         setup_.tex_slot = pack_slot;
                         setup_.pbr_slots = pit->second.pbr_slots;
                         setup_.texture_mips = pit->second.has_mips;
@@ -1035,6 +1051,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                 bind.texture_mips = setup_.texture_mips;
                 bind.linear_override = setup_.linear_override;
                 bind.is_killcam = setup_.is_killcam;
+                bind.pack_active = setup_.pack_active;
                 bind.material_id = setup_.material_id;
                 bind.poison_water = setup_.poison_water;
                 bind.tex_mean = setup_.tex_mean;
@@ -1118,21 +1135,26 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     // Reactive weight for the upscaler (ge_draw.frag): effects whose look changes without moving keep less history.
     // Additive effects (fire, sparks, glints) cover by their colour, blended ones (smoke, dust, rain, haze) by alpha,
     // water by a flat share for its animated surface and reflections.
+    const auto mat_cls = static_cast<MaterialClass>(setup.material_id);
+    // Cutout coverage aliases under the extra negative upscaler bias. Keep the
+    // resolution compensation and remove only the extra level of sharpening.
+    const bool foliage = hdr_3d && textured && !setup.through && mat_cls == MaterialClass::Foliage;
     std::uint32_t reactive = 0u;
     if (hdr_3d && !clear && !setup.through) {
-        const auto cls = static_cast<MaterialClass>(setup.material_id);
         const bool overlay = (R(kAlphaBlendEnable) & 1u) != 0 && (R(kZWriteDisable) & 1u) != 0;
-        if (setup.is_additive_vfx || cls == MaterialClass::Fire || cls == MaterialClass::WaterSparkle)
+        if (setup.is_additive_vfx || mat_cls == MaterialClass::Fire || mat_cls == MaterialClass::WaterSparkle)
             reactive = 0x80u | 114u; // 0.9, by colour
-        else if (is_soft_particle || overlay || cls == MaterialClass::WeatherSheet || cls == MaterialClass::HazeIgnore)
+        else if (foliage && overlay && !is_soft_particle)
+            reactive = 32u;          // Stable blended leaves retain more lighting history than smoke.
+        else if (is_soft_particle || overlay || mat_cls == MaterialClass::WeatherSheet || mat_cls == MaterialClass::HazeIgnore)
             reactive = 114u;         // 0.9, by alpha
-        else if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater)
+        else if (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater)
             reactive = 38u;          // 0.3
     }
     dp.alpha_bits = (alpha_test ? (R(kAlphaTest) & 0xFFFFFFu) : 1u) | (reactive << 24u);
     dp.jitter_and_lod[0] = jitter_ndc_x;
     dp.jitter_and_lod[1] = jitter_ndc_y;
-    dp.jitter_and_lod[2] = mip_lod_bias;
+    dp.jitter_and_lod[2] = foliage && mip_lod_bias < 0.0f ? std::min(0.0f, mip_lod_bias + 1.0f) : mip_lod_bias;
     dp.jitter_and_lod[3] = (fog && want_vk_effect(LiveSettings::kVkEffectFroxelFog) &&
                             want_vk_effect(LiveSettings::kVkEffectVolumetricFog))
                                ? 1.0f
@@ -1166,10 +1188,11 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                               (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
                                LiveSettings::kVkEffectPbrMaterials) != 0u;
     dp.pbr_slots[3] = (!clear && !setup.through)
-                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u))
+                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u) |
+                             (static_cast<std::uint32_t>(setup.audit_tint) << 16))
                           : 0u;
     if (!reflection_replay && !clear && !setup.through && textured &&
-        setup.material_id == static_cast<std::uint8_t>(MaterialClass::SplashAtlas) &&
+        mat_cls == MaterialClass::SplashAtlas &&
         (R(kAlphaBlendEnable) & 1u) != 0 && (R(kBlendMode) & 0xFFFu) == 0x32u &&
         (R(kZTestEnable) & 1u) != 0 && (R(kZWriteDisable) & 1u) != 0 &&
         want_vk_effect(LiveSettings::kVkEffectWaterReflections)) {
@@ -1178,9 +1201,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     if (use_forward_water) {
         dp.pbr_slots[0] = static_cast<std::uint32_t>(water_params_addr & 0xFFFFFFFFull);
         dp.pbr_slots[1] = static_cast<std::uint32_t>(water_params_addr >> 32u);
-        const auto mcls = static_cast<MaterialClass>(setup.material_id);
-        dp.pbr_slots[2] = ((mcls == MaterialClass::ShallowWater || mcls == MaterialClass::CutoutPuddle) ? 1u : 0u) |
-                          ((mcls == MaterialClass::CutoutPuddle) ? 2u : 0u) | (setup.poison_water ? 4u : 0u);
+        dp.pbr_slots[2] = ((mat_cls == MaterialClass::ShallowWater || mat_cls == MaterialClass::CutoutPuddle) ? 1u : 0u) |
+                          ((mat_cls == MaterialClass::CutoutPuddle) ? 2u : 0u) | (setup.poison_water ? 4u : 0u);
     } else if (textured && !clear && !setup.through && want_vk_effect(LiveSettings::kVkEffectPbrMaterials) &&
         (setup.pbr_slots.normal_slot != 0u || setup.pbr_slots.rough_metal_slot != 0u ||
          setup.pbr_slots.emissive_slot != 0u)) {
@@ -1215,8 +1237,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     vk::GePipelineKey pkey{};
     pkey.spec_clear = clear ? 1u : 0u;
     pkey.spec_textured = textured ? 1u : 0u;
-    const auto mat_cls_draw = static_cast<MaterialClass>(setup.material_id);
-    const bool is_water_mat = (mat_cls_draw == MaterialClass::Water || mat_cls_draw == MaterialClass::ShallowWater);
+    const bool is_water_mat = (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater);
     pkey.spec_alpha_test = (alpha_test || is_water_mat) ? 1u : 0u;
     pkey.spec_zrange = zrange ? 1u : 0u;
     pkey.hdr_3d = hdr_3d ? 1u : 0u;
@@ -1261,7 +1282,6 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                      (!keep_alpha ? VK_COLOR_COMPONENT_A_BIT : 0u);
     }
 
-    const auto mat_cls = static_cast<MaterialClass>(setup.material_id);
     const bool is_non_surface_mat = (mat_cls == MaterialClass::Fire || mat_cls == MaterialClass::WeatherSheet ||
                                      mat_cls == MaterialClass::HazeIgnore || mat_cls == MaterialClass::WaterSparkle);
     const bool z_write = (R(kZWriteDisable) & 1u) == 0;
@@ -1269,10 +1289,9 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     // alpha-blend enabled!) MUST write its own MaterialClass (0 for untagged terrain) so it cleanly overwrites
     // any water plane extending underneath it. Only non-depth-writing overlays/particles skip writing mat_id.
     const bool write_mat = !reflection_replay && hdr_3d && !clear && !setup.through && !is_soft_particle && !is_non_surface_mat &&
-                           (z_write || mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater);
+                           (z_write || is_water_mat);
     const VkColorComponentFlags mat_write_mask = write_mat ? VK_COLOR_COMPONENT_R_BIT : 0u;
-    if (write_mat && (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater ||
-                      mat_cls == MaterialClass::CutoutPuddle)) {
+    if (write_mat && (is_water_mat || mat_cls == MaterialClass::CutoutPuddle)) {
         main_has_water_ = true;
         if (setup.poison_water) main_has_poison_water_ = true;
     }
@@ -1470,6 +1489,22 @@ void VkBackend::draw_batch() {
         }
     }
 
+    // Observe guest batches once, before native interpolation or reflection replay.
+    if (material_audit_.enabled() && setup_.tex_data_hash && !clear && !setup_.through) {
+        const auto location = live_->lighting_location.load(std::memory_order_relaxed);
+        const int mapped = static_cast<int>(location & 0xffffu) - 1;
+        const int zone = mapped >= 0 ? mapped : lighting_.active_zone();
+        const auto &names = live_->shadow_zone_names;
+        const char *name = zone >= 0 && static_cast<std::size_t>(zone) < names.size() ? names[zone].c_str() : "unknown";
+        const unsigned flags = (R(kAlphaBlendEnable) & 1u) | ((R(kAlphaTestEnable) & 1u) << 1) |
+                               (((R(kZWriteDisable) & 1u) ^ 1u) << 2) | (setup_.is_skinned ? 8u : 0u) |
+                               (setup_.pack_active ? 16u : 0u);
+        const auto current = setup_.poison_water ? static_cast<unsigned>(MaterialClass::PoisonWater) : setup_.material_id;
+        setup_.audit_tint = static_cast<std::uint16_t>(material_audit_.observe(
+            frame_number_, location >> 16, zone, name, setup_.tex_data_hash, setup_.tex_clut_hash,
+            static_cast<unsigned>(setup_.tex_width), static_cast<unsigned>(setup_.tex_height),
+            R(kTexFormat) & 15u, flags, current));
+    }
     const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
     const bool is_untex_rain_streak = !clear && active_lighting().active_weather_is_rain() &&
                                       !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&
