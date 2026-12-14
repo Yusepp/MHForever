@@ -41,5 +41,5 @@ void test_record_render_and_expire() {
 
 int main() {
     test_record_render_and_expire();
-    return 0;
+    return mhf::test::finish("mhfu_damage_numbers");
 }

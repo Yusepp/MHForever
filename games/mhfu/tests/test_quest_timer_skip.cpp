@@ -79,5 +79,5 @@ int main() {
     test_skips_after_hold();
     test_ignores_active_quest_and_disabled();
     test_ignores_initial_3s_fanfare();
-    return 0;
+    return mhf::test::finish("mhfu_quest_timer_skip");
 }

@@ -74,5 +74,5 @@ void test_quest_start_tracker_and_capturable() {
 
 int main() {
     test_quest_start_tracker_and_capturable();
-    return 0;
+    return mhf::test::finish("mhfu_monster_tracker");
 }

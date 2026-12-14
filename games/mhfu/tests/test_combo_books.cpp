@@ -40,5 +40,5 @@ void test_requires_all_five_books() {
 
 int main() {
     test_requires_all_five_books();
-    return 0;
+    return mhf::test::finish("mhfu_combo_books");
 }

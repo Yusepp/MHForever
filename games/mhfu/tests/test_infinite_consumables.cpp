@@ -62,5 +62,5 @@ void test_temp_whetstone_and_paintball_granted_and_cleaned_up() {
 int main() {
     test_infinite_paintballs_and_whetstone();
     test_temp_whetstone_and_paintball_granted_and_cleaned_up();
-    return 0;
+    return mhf::test::finish("mhfu_infinite_consumables");
 }
