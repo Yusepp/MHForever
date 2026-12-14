@@ -223,6 +223,7 @@ void VkBackend::shutdown() {
         native_render_worker_.request_stop();
         native_render_worker_.join();
     }
+    native_pair_job_.stop();
     if (test_gpu_release_.joinable()) test_gpu_release_.join();
     if (present_watch_.joinable()) {
         present_watch_.request_stop();
@@ -395,14 +396,22 @@ void VkBackend::ensure_recording(std::source_location from) {
     }
     f.recording = true;
     {
-        // Native and guest frames no longer wait for each other on the CPU (only for their own slot), and native
-        // frames share their images (targets, history, frame generation outputs): each command buffer starts after
-        // all work before it. The GPU only drains at the boundary.
-        const VkMemoryBarrier2 all{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
-                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
-        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &all, 0, nullptr, 0, nullptr};
+        // Native and guest frames share images across submissions (render targets, temporal history, FG outputs).
+        // Scope to actual producer/consumer stages rather than ALL_COMMANDS so the GPU avoids a full-pipeline drain.
+        VkPipelineStageFlags2 dst_stages =
+            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        if (ctx_.caps.ray_query) dst_stages |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        const VkMemoryBarrier2 cross_submit{
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            dst_stages, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &cross_submit, 0, nullptr, 0, nullptr};
         vkCmdPipelineBarrier2(f.cmd, &dep);
     }
     if (guest_gpu_queries_ && !recording_native_) {
@@ -828,20 +837,22 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                              VK_IMAGE_ASPECT_COLOR_BIT);
                         }
-                        transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-                        transition_resource(copy_tex_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                        VkImageCopy cp{};
-                        cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                        cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                        cp.extent = {rt.color.width, rt.color.height, 1};
-                        vkCmdCopyImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                       copy_tex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-                        transition_resource(copy_tex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                        setup_.tex_slot = copy_tex_.bindless_slot;
-                        setup_.self_sampled = true;
+                        if (copy_tex_.image != VK_NULL_HANDLE) {
+                            transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                            transition_resource(copy_tex_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                            VkImageCopy cp{};
+                            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                            cp.extent = {rt.color.width, rt.color.height, 1};
+                            vkCmdCopyImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                           copy_tex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+                            transition_resource(copy_tex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                            setup_.tex_slot = copy_tex_.bindless_slot;
+                            setup_.self_sampled = true;
+                        }
                     } else {
                         ensure_recording();
                         end_render_pass();
@@ -2172,16 +2183,49 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
     }
 
     const std::uint32_t dst_off = dst_vram & 0x001FFFFFu;
-    const std::uint32_t fmt = bytes_per_pixel == 4u ? 3u : sit->second.format;
-    RenderTarget &dst_rt = ensure_target(dst_off, dst_stride > 0 ? dst_stride : sit->second.stride, fmt, dy + height);
+    // References into std::unordered_map survive rehashing from ensure_target(), iterators do not.
     RenderTarget &src_rt = sit->second;
+    const std::uint32_t fmt = bytes_per_pixel == 4u ? 3u : src_rt.format;
+    RenderTarget &dst_rt = ensure_target(dst_off, dst_stride > 0 ? dst_stride : src_rt.stride, fmt, dy + height);
+    if (src_rt.color.empty() || dst_rt.color.empty()) return;
 
     ensure_recording();
     end_render_pass();
-    transition_resource(src_rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    transition_resource(dst_rt.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageLayout src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkImageLayout dst_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    if (&src_rt == &dst_rt) {
+        if (src_rt.color.layout == VK_IMAGE_LAYOUT_GENERAL) {
+            const VkImageMemoryBarrier2 bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                            VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, src_rt.color.image,
+                                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &bar};
+            vkCmdPipelineBarrier2(recording_cmd(), &dep);
+        } else {
+            transition_resource(src_rt.color, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+        src_layout = dst_layout = VK_IMAGE_LAYOUT_GENERAL;
+    } else {
+        transition_resource(src_rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        if (dst_rt.color.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+            const VkImageMemoryBarrier2 bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
+                                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dst_rt.color.image,
+                                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &bar};
+            vkCmdPipelineBarrier2(recording_cmd(), &dep);
+        } else {
+            transition_resource(dst_rt.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+    }
 
     VkImageBlit region{};
     region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2190,8 +2234,8 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
     region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.dstOffsets[0] = {static_cast<std::int32_t>(dx) * scale_, static_cast<std::int32_t>(dy) * scale_, 0};
     region.dstOffsets[1] = {static_cast<std::int32_t>(dx + width) * scale_, static_cast<std::int32_t>(dy + height) * scale_, 1};
-    vkCmdBlitImage(recording_cmd(), src_rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   dst_rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+    vkCmdBlitImage(recording_cmd(), src_rt.color.image, src_layout,
+                   dst_rt.color.image, dst_layout, 1, &region, VK_FILTER_NEAREST);
     dst_rt.last_draw = frame_number_;
     dst_rt.content_scene = frame_number_ + 1u;
 }
@@ -2752,7 +2796,6 @@ void VkBackend::read_back() {
 void VkBackend::upload_overlay_if_needed() {
     upload_perf_panel_if_needed();
     if (!overlay_) return;
-    std::vector<std::uint32_t> pixels;
     int w = 0, h = 0;
     std::uint64_t generation = 0;
     bool upload = false;
@@ -2766,32 +2809,34 @@ void VkBackend::upload_overlay_if_needed() {
         if (now_visible && overlay_->generation != overlay_gen_) {
             w = overlay_->width;
             h = overlay_->height;
-            pixels = overlay_->pixels;
+            overlay_upload_scratch_.assign(overlay_->pixels.begin(), overlay_->pixels.end());
             generation = overlay_->generation;
             upload = true;
         }
     }
-    if (upload && !pixels.empty() &&
-        upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pixels.data())) {
+    if (upload && !overlay_upload_scratch_.empty() &&
+        upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h),
+                          overlay_upload_scratch_.data())) {
         overlay_gen_ = generation;
     }
 }
 
 void VkBackend::upload_perf_panel_if_needed() {
     OverlayImage &panel = live_->perf.panel;
-    std::vector<std::uint32_t> pixels;
     int w = 0, h = 0;
     std::uint64_t generation = 0;
     {
         std::lock_guard lock(panel.mutex);
         perf_visible_ = panel.visible && panel.width > 0 && panel.height > 0;
         if (!perf_visible_ || panel.generation == perf_gen_) return;
-        pixels = panel.pixels;
+        perf_upload_scratch_.assign(panel.pixels.begin(), panel.pixels.end());
         w = panel.width;
         h = panel.height;
         generation = panel.generation;
     }
-    if (upload_texture_2d(perf_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pixels.data()))
+    if (!perf_upload_scratch_.empty() &&
+        upload_texture_2d(perf_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h),
+                          perf_upload_scratch_.data()))
         perf_gen_ = generation;
 }
 

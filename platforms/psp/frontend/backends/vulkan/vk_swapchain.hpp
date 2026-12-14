@@ -56,5 +56,7 @@ inline int vrr_from_interval(std::uint64_t interval) noexcept {
 }
 // Writes the swapchain's settings to the log: size, present mode and the ones offered, images, refresh and VRR.
 void log_swapchain(const Swapchain &swapchain, const char *why);
+// Converts a timestamp from `domain` into nanoseconds (scales QPC ticks on Windows).
+std::uint64_t time_domain_to_ns(VkTimeDomainKHR domain, std::uint64_t raw) noexcept;
 
 } // namespace mhf::psp::vk

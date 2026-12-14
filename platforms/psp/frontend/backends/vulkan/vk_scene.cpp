@@ -150,14 +150,14 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
         }
     }
 
-    // Batch all 4 image transitions before the water blits into one vkCmdPipelineBarrier2.
-    auto make_bar = [](vk::Image &res, VkImageLayout new_layout, VkPipelineStageFlags2 dst_stage,
-                       VkAccessFlags2 dst_access) {
+    // Batch all 4 image transitions before and after the water blits into one vkCmdPipelineBarrier2 each.
+    auto make_bar = [](vk::Image &res, VkImageLayout new_layout,
+                       VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                       VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
         VkImageMemoryBarrier2 b{};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        b.srcStageMask = res.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
-                                                                 : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        b.srcAccessMask = res.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.srcStageMask = res.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : src_stage;
+        b.srcAccessMask = res.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : src_access;
         b.dstStageMask = dst_stage;
         b.dstAccessMask = dst_access;
         b.oldLayout = res.layout;
@@ -172,13 +172,22 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     {
         std::array<VkImageMemoryBarrier2, 4> pre{};
         std::uint32_t n = 0;
-        auto push = [&](vk::Image &r, VkImageLayout nl, VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
-            if (r.image != VK_NULL_HANDLE && r.layout != nl) pre[n++] = make_bar(r, nl, ds, da);
+        auto push = [&](vk::Image &r, VkImageLayout nl, VkPipelineStageFlags2 ss, VkAccessFlags2 sa,
+                        VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
+            if (r.image != VK_NULL_HANDLE && r.layout != nl) pre[n++] = make_bar(r, nl, ss, sa, ds, da);
         };
-        push(src_col, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        push(images.water_bg_color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        push(rt.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        push(images.water_bg_depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        push(src_col, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+             VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        push(images.water_bg_color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0u,
+             VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        push(rt.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+             VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        push(images.water_bg_depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0u,
+             VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         if (n > 0) {
             const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, n, pre.data()};
             vkCmdPipelineBarrier2(recording_cmd(), &dep);
@@ -204,13 +213,17 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     {
         const std::array<VkImageMemoryBarrier2, 4> post{{
             make_bar(images.water_bg_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
             make_bar(images.water_bg_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
             make_bar(src_col, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_BLIT_BIT, 0u,
                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
             make_bar(rt.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_BLIT_BIT, 0u,
                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
         }};

@@ -142,7 +142,6 @@ struct FrameSlice {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore image_available = VK_NULL_HANDLE;
-    std::array<VkSemaphore, kFgBundle - 1u> fg_image_available{}; // frame generation: generated images beside it
     std::uint64_t timeline_value = 0;
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
@@ -173,8 +172,6 @@ struct FrameSlice {
         if (vkAllocateCommandBuffers(ctx.device, &alloc, &cmd) != VK_SUCCESS) return fail();
         const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
         if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return fail();
-        for (auto &sem : fg_image_available)
-            if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &sem) != VK_SUCCESS) return fail();
         if (!vertices.create(ctx, "frame vertex ring", vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
             !params.create(ctx, "frame params ring", params_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
             !staging.create(ctx, "frame staging ring", staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
@@ -204,14 +201,11 @@ struct FrameSlice {
         staging.destroy(ctx);
         overlay_staging.destroy_now(ctx);
         if (image_available) vkDestroySemaphore(ctx.device, image_available, nullptr);
-        for (auto sem : fg_image_available)
-            if (sem) vkDestroySemaphore(ctx.device, sem, nullptr);
         if (pool) vkDestroyCommandPool(ctx.device, pool, nullptr);
         // The rings stay in place (slices point at them); everything else returns to its initial value.
         pool = VK_NULL_HANDLE;
         cmd = VK_NULL_HANDLE;
         image_available = VK_NULL_HANDLE;
-        fg_image_available.fill(VK_NULL_HANDLE);
         timeline_value = 0;
         placement_output = -1;
         recording = false;
@@ -1049,6 +1043,7 @@ private:
     struct FrameGenPresentCmd {
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        std::array<VkSemaphore, kFgBundle> image_available{}; // synced with `timeline` (blits), not the native slot
         std::uint64_t timeline = 0; // signalled once its blits are done
     };
     std::array<FrameGenPresentCmd, 4> fg_present_cmds_{};
@@ -1065,7 +1060,7 @@ private:
     VkDescriptorSet fg_set_ = VK_NULL_HANDLE; // the one of fg_sets_ naming the current images
     std::uint32_t fg_set_index_ = 0;
     VkQueryPool fg_queries_ = VK_NULL_HANDLE; // begin/end of the generation (pace trace)
-    std::array<bool, kFramesInFlight> fg_query_written_{}; // per native slot
+    std::array<bool, 4> fg_query_written_{}; // per fg_present_cmds_ slot
     double fg_gpu_us_sum_ = 0.0;
     std::uint32_t fg_gpu_samples_ = 0;
     bool init_frame_gen();
@@ -1322,7 +1317,72 @@ private:
         return draw.pair < native_pairs_.size() ? &native_pairs_[draw.pair] : nullptr;
     }
     std::chrono::steady_clock::time_point native_pair_launched_{}, native_pair_deferred_{};
-    std::future<std::uint64_t> native_pair_job_; // last: waits for the job before the members it reads go
+    // Persistent single-slot worker for pair_native_draws (replaces 30 Hz std::async OS thread spawn/join).
+    struct NativePairWorker {
+        std::mutex mutex;
+        std::condition_variable_any cv;
+        std::function<std::uint64_t()> task;
+        std::uint64_t result = 0;
+        bool has_job = false;
+        bool done = false;
+        std::jthread thread;
+
+        ~NativePairWorker() { stop(); }
+        void stop() {
+            if (thread.joinable()) {
+                thread.request_stop();
+                cv.notify_all();
+                thread.join();
+            }
+        }
+        bool valid() {
+            std::lock_guard lock(mutex);
+            return has_job;
+        }
+        bool is_ready() {
+            std::lock_guard lock(mutex);
+            return !has_job || done;
+        }
+        void wait() {
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [this] { return !has_job || done; });
+        }
+        std::uint64_t get() {
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [this] { return !has_job || done; });
+            has_job = false;
+            done = false;
+            return result;
+        }
+        void start(std::function<std::uint64_t()> fn) {
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [this] { return !has_job || done; });
+                task = std::move(fn);
+                has_job = true;
+                done = false;
+                if (!thread.joinable()) {
+                    thread = std::jthread([this](std::stop_token st) {
+                        std::unique_lock lk(mutex);
+                        while (cv.wait(lk, st, [this] { return static_cast<bool>(task); })) {
+                            auto job = std::move(task);
+                            task = nullptr;
+                            lk.unlock();
+                            const std::uint64_t r = job();
+                            lk.lock();
+                            result = r;
+                            done = true;
+                            cv.notify_all();
+                        }
+                    });
+                }
+            }
+            cv.notify_one();
+        }
+    };
+    NativePairWorker native_pair_job_; // last: stops and joins before the members it reads go
+    std::vector<std::uint32_t> overlay_upload_scratch_;
+    std::vector<std::uint32_t> perf_upload_scratch_;
     int raw_old_slot_ = -1;
     int raw_next_slot_ = 0;
 

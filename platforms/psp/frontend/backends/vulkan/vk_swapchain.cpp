@@ -5,6 +5,13 @@
 #include <cstdio>
 #include <string>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace mhf::psp::vk {
 
 bool Swapchain::create(const Context &ctx, int width, int height) {
@@ -103,7 +110,16 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
-    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    VkCompositeAlphaFlagBitsKHR composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    for (const VkCompositeAlphaFlagBitsKHR candidate :
+         {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+          VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR}) {
+        if ((caps.supportedCompositeAlpha & candidate) != 0u) {
+            composite_alpha = candidate;
+            break;
+        }
+    }
+    sci.compositeAlpha = composite_alpha;
     sci.presentMode = next_present_mode;
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = old;
@@ -168,7 +184,8 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
             std::array<std::uint64_t, 2> stamps{};
             std::uint64_t deviation = 0;
             if (vkGetCalibratedTimestampsKHR(ctx.device, 2u, infos.data(), stamps.data(), &deviation) == VK_SUCCESS)
-                timing.steady_offset_ns = static_cast<std::int64_t>(stamps[0] - stamps[1]);
+                timing.steady_offset_ns = static_cast<std::int64_t>(time_domain_to_ns(timing.domain, stamps[0]) -
+                                                                    time_domain_to_ns(kSteadyDomain, stamps[1]));
         }
         VkSwapchainTimingPropertiesEXT props{VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT, nullptr};
         if (vkGetSwapchainTimingPropertiesEXT(ctx.device, handle, &props, &counter) == VK_SUCCESS) {
@@ -256,6 +273,24 @@ void Swapchain::destroy(const Context &ctx) {
 bool Swapchain::recreate(const Context &ctx, int width, int height) {
     ctx.wait_idle();
     return create(ctx, width, height);
+}
+
+std::uint64_t time_domain_to_ns(VkTimeDomainKHR domain, std::uint64_t raw) noexcept {
+#ifdef _WIN32
+    if (domain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
+        static const std::uint64_t freq = []() noexcept {
+            LARGE_INTEGER f{};
+            return QueryPerformanceFrequency(&f) && f.QuadPart > 0 ? static_cast<std::uint64_t>(f.QuadPart) : 0ULL;
+        }();
+        if (freq == 0u) return raw;
+        const std::uint64_t sec = raw / freq;
+        const std::uint64_t rem = raw % freq;
+        return sec * 1'000'000'000ULL + (rem * 1'000'000'000ULL) / freq;
+    }
+#else
+    (void)domain;
+#endif
+    return raw;
 }
 
 } // namespace mhf::psp::vk

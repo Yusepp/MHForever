@@ -327,10 +327,15 @@ VkBackend::PresentCompletion VkBackend::queue_present(const PresentJob &job) {
     if (job.id != 0u) info.pNext = job.timing.id2 ? static_cast<const void *>(&present_id2) : &present_id;
     const auto requested = native_lock_trace_ ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
-    std::lock_guard lock(ctx_.graphics_queue_mutex);
-    const auto started = std::chrono::steady_clock::now();
-    const auto result = vkQueuePresentKHR(ctx_.graphics_queue, &info);
-    const auto returned = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point started{};
+    VkResult result = VK_SUCCESS;
+    std::chrono::steady_clock::time_point returned{};
+    {
+        std::lock_guard lock(ctx_.graphics_queue_mutex);
+        started = std::chrono::steady_clock::now();
+        result = vkQueuePresentKHR(ctx_.graphics_queue, &info);
+        returned = std::chrono::steady_clock::now();
+    }
     PresentCompletion completion{result, returned, std::chrono::duration_cast<std::chrono::microseconds>(returned - started),
                                  native_lock_trace_ ? std::chrono::duration_cast<std::chrono::microseconds>(started - requested)
                                                     : std::chrono::microseconds::zero()};
@@ -370,7 +375,8 @@ void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &c
             if (!report.reportComplete || report.presentStageCount == 0u) continue;
             const auto &last = report.pPresentStages[report.presentStageCount - 1u];
             if (completion.scanout_count < completion.scanouts.size())
-                completion.scanouts[completion.scanout_count++] = {report.presentId, last.time, last.stage};
+                completion.scanouts[completion.scanout_count++] = {
+                    report.presentId, vk::time_domain_to_ns(job.timing.domain, last.time), last.stage};
         }
         if (result != VK_INCOMPLETE) return;
     }

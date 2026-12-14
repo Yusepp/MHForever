@@ -89,8 +89,9 @@ bool VkBackend::init_frame_gen() {
     const VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, fg_pool_, 2, layouts};
     if (vkAllocateDescriptorSets(ctx_.device, &dsai, fg_sets_.data()) != VK_SUCCESS) return fail();
     const VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
-                                     2u * kFramesInFlight, 0};
+                                     2u * static_cast<std::uint32_t>(fg_present_cmds_.size()), 0};
     if (vkCreateQueryPool(ctx_.device, &qpci, nullptr, &fg_queries_) != VK_SUCCESS) fg_queries_ = VK_NULL_HANDLE;
+    const VkSemaphoreCreateInfo sem_ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
     for (auto &present : fg_present_cmds_) {
         const VkCommandPoolCreateInfo pool_ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                               VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx_.families.graphics};
@@ -98,6 +99,8 @@ bool VkBackend::init_frame_gen() {
         const VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, present.pool,
                                                VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
         if (vkAllocateCommandBuffers(ctx_.device, &cbai, &present.cmd) != VK_SUCCESS) return fail();
+        for (auto &sem : present.image_available)
+            if (vkCreateSemaphore(ctx_.device, &sem_ci, nullptr, &sem) != VK_SUCCESS) return fail();
     }
     return true;
 }
@@ -119,9 +122,13 @@ void VkBackend::destroy_frame_gen() {
     fg_keys_.destroy_now(ctx_);
     if (fg_queries_ != VK_NULL_HANDLE) vkDestroyQueryPool(ctx_.device, fg_queries_, nullptr);
     fg_queries_ = VK_NULL_HANDLE;
-    for (auto &pc : fg_present_cmds_)
+    for (auto &pc : fg_present_cmds_) {
+        for (auto sem : pc.image_available)
+            if (sem != VK_NULL_HANDLE) vkDestroySemaphore(ctx_.device, sem, nullptr);
         if (pc.pool != VK_NULL_HANDLE) vkDestroyCommandPool(ctx_.device, pc.pool, nullptr);
+    }
     fg_present_cmds_ = {};
+    fg_query_written_ = {};
     if (fg_pipe_ != VK_NULL_HANDLE) vkDestroyPipeline(ctx_.device, fg_pipe_, nullptr);
     if (fg_pipe_layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(ctx_.device, fg_pipe_layout_, nullptr);
     if (fg_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(ctx_.device, fg_pool_, nullptr);
@@ -442,13 +449,17 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     }
     upload_overlay_if_needed();
 
+    // Wait on the oldest present bundle first so its acquire semaphores, command pool and timestamp queries are free.
+    const std::size_t present_idx = fg_present_next_ % fg_present_cmds_.size();
+    auto &blits = fg_present_cmds_[present_idx];
+    ctx_.wait_timeline(ctx_.graphics_timeline, blits.timeline);
+
     // Acquire every image first: the number acquired is the number of frames shown.
-    FrameSlice &f = recording_frame();
     std::array<std::uint32_t, kFgBundle> images{};
     std::array<VkSemaphore, kFgBundle> acquired{};
     std::uint32_t count = 0;
     for (; count < frames; ++count) {
-        const VkSemaphore sem = count + 1u == frames ? f.image_available : f.fg_image_available[count];
+        const VkSemaphore sem = blits.image_available[count];
         const VkResult acq =
             vkAcquireNextImageKHR(ctx_.device, swapchain_.handle, 0u, sem, VK_NULL_HANDLE, &images[count]);
         if (acq == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
@@ -461,6 +472,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         present_retry_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
         return false;
     }
+    ++fg_present_next_;
     if (count < frames) {
         // Fewer images than planned: the ones there are reach B sooner.
         if (native_fg_ >= 2)
@@ -472,12 +484,12 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     std::uint32_t generated = 0;
     while (generated < count && phases[generated] < 0.999f) ++generated;
 
-    // GPU time of generation and blits, two queries per native slot, read back when the slot is reused.
-    const std::uint32_t query = 2u * static_cast<std::uint32_t>(native_slot_);
+    // GPU time of generation and blits, two queries per present bundle, read back once blits.timeline completes.
+    const std::uint32_t query = 2u * static_cast<std::uint32_t>(present_idx);
     const bool time_gpu = pace_trace_ && fg_queries_ != VK_NULL_HANDLE && recording_native_;
     if (time_gpu) {
         std::array<std::uint64_t, 2> ticks{};
-        if (fg_query_written_[native_slot_] &&
+        if (fg_query_written_[present_idx] &&
             vkGetQueryPoolResults(ctx_.device, fg_queries_, query, 2u, sizeof(ticks), ticks.data(),
                                   sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             fg_gpu_us_sum_ += static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) * native_gpu_ns_per_tick_ / 1000.0;
@@ -491,7 +503,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         }
         vkCmdResetQueryPool(recording_cmd(), fg_queries_, query, 2u);
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query);
-        fg_query_written_[native_slot_] = true;
+        fg_query_written_[present_idx] = true;
     }
     // Generated frames come in chunks of fg_out_.size(): the first with the real frame, the others after the blits of
     // the chunk before (into the same images), so a long real interval needs no more images.
@@ -523,8 +535,6 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     }
     FrameSlice &slice = recording_frame();
     const VkCommandBuffer render_cmd = slice.cmd;
-    auto &blits = fg_present_cmds_[fg_present_next_++ % fg_present_cmds_.size()];
-    ctx_.wait_timeline(ctx_.graphics_timeline, blits.timeline); // four bundles back: long done
     if (const VkResult r = vkResetCommandPool(ctx_.device, blits.pool, 0); r != VK_SUCCESS) {
         fail_graphics("vkResetCommandPool", r);
         return false;

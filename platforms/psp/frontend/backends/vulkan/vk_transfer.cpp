@@ -1,9 +1,11 @@
 #include "vk_transfer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace mhf::psp::vk {
 
@@ -32,7 +34,9 @@ bool PackStreamer::init(const Context &ctx, Retirer &retirer, const std::string 
     }
     if (!pack_ && !builtin_pack_) return true;
 
-    loader_ = std::make_unique<textures::Loader>(2, 128u << 20, ctx.caps.bc_compression);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned decode_threads = std::clamp(hw / 2u, 2u, 6u);
+    loader_ = std::make_unique<textures::Loader>(decode_threads, 128u << 20, ctx.caps.bc_compression);
     return true;
 }
 
@@ -90,17 +94,18 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
     }
 
     auto *dst = static_cast<std::uint8_t *>(staging.mapped);
-    std::vector<VkBufferImageCopy> copies;
-    copies.reserve(file_mips);
+    constexpr std::uint32_t kMaxCopyMips = 16u;
+    const std::uint32_t copy_mips = std::min(file_mips, kMaxCopyMips);
+    std::array<VkBufferImageCopy, kMaxCopyMips> copies{};
     std::size_t off = 0;
     std::uint32_t mw = img.width, mh = img.height;
-    for (std::uint32_t m = 0; m < file_mips; ++m) {
+    for (std::uint32_t m = 0; m < copy_mips; ++m) {
         std::memcpy(dst + off, img.levels[m].data(), img.levels[m].size());
         VkBufferImageCopy r{};
         r.bufferOffset = off;
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
         r.imageExtent = {mw, mh, 1};
-        copies.push_back(r);
+        copies[m] = r;
         off += img.levels[m].size();
         mw = std::max(1u, mw >> 1u);
         mh = std::max(1u, mh >> 1u);
@@ -112,7 +117,7 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
                                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                   0, mip_levels);
     vkCmdCopyBufferToImage(cmd, staging.buffer, out.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           static_cast<std::uint32_t>(copies.size()), copies.data());
+                           copy_mips, copies.data());
 
     if (gen_mips) {
         std::int32_t bw = static_cast<std::int32_t>(img.width);

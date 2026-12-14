@@ -327,7 +327,7 @@ bool VkBackend::activate_native_scene() {
     if (recording_on_native_worker_ && native_pair_job_.valid() && native_camera_window_ &&
         std::chrono::steady_clock::now() < native_camera_window_->expires &&
         std::chrono::steady_clock::now() - native_pair_launched_ < std::chrono::milliseconds(3) &&
-        native_pair_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        !native_pair_job_.is_ready()) {
         if (pace_trace_ && native_pair_deferred_ != native_pair_launched_) ++pace_pair_late_;
         native_pair_deferred_ = native_pair_launched_;
         return false;
@@ -1013,7 +1013,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     // Pairing runs beside the worker; activation, about a guest tick later, collects it.
     if (current && native_object_blend_) native_pair_launched_ = std::chrono::steady_clock::now();
     if (current && native_object_blend_)
-        native_pair_job_ = std::async(std::launch::async, [this, window] {
+        native_pair_job_.start([this, window] {
             return pair_native_draws(native_pair_staged_, window);
         });
     if (current) {
