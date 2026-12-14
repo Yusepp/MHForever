@@ -283,11 +283,16 @@ void write_report() {
         }
     }
 #endif
-    std::fwrite(t.data, 1, t.size, stderr);
-    std::fflush(stderr);
     wchar_t path[MAX_PATH + 112];
     swprintf(path, MAX_PATH + 112, L"%ls.txt", stem);
     write_file(path, t);
+    // Write to stderr via Win32 WriteFile instead of CRT fwrite(stderr) so a crashed thread holding the CRT lock
+    // cannot deadlock report generation.
+    const HANDLE err_h = GetStdHandle(STD_ERROR_HANDLE);
+    if (err_h != nullptr && err_h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(err_h, t.data, static_cast<DWORD>(t.size), &written, nullptr);
+    }
     // The minidump: every thread's stack and registers and the loaded modules, enough for a debugger with the symbols.
     swprintf(path, MAX_PATH + 112, L"%ls.dmp", stem);
     const HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -314,7 +319,7 @@ DWORD WINAPI writer(void *) {
 // Hands the report to the writer thread, once (a second crashing thread just ends with the first).
 void report(EXCEPTION_POINTERS *exception, const char *signal) {
     static volatile LONG once = 0;
-    if (InterlockedExchange(&once, 1) != 0) return;
+    if (InterlockedExchange(&once, 1) != 0) Sleep(INFINITE);
     if (exception == nullptr) { // abort(): the stack from here
         RtlCaptureContext(&g_abort_context);
         g_abort_record = {};
@@ -432,7 +437,11 @@ void copy_maps(int fd) {
 
 void on_signal(int sig, siginfo_t *info, void *context) {
     static std::atomic_flag once = ATOMIC_FLAG_INIT;
-    if (!once.test_and_set()) {
+    if (once.test_and_set()) {
+        // Another thread is already writing the crash report: park until it terminates the process.
+        for (;;) pause();
+    }
+    {
         Text t;
         header(t);
         t.put("crash: ");

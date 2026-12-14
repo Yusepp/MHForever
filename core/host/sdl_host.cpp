@@ -300,9 +300,15 @@ bool SdlHost::poll() {
                 impl_->trigger_down[right ? 1 : 0] = down;
             }
             break;
-        case SDL_EVENT_GAMEPAD_ADDED:
-            if (GamepadPtr g(SDL_OpenGamepad(e.gdevice.which)); g) impl_->gamepads.push_back(std::move(g));
+        case SDL_EVENT_GAMEPAD_ADDED: {
+            const bool already_open = std::any_of(impl_->gamepads.begin(), impl_->gamepads.end(), [&](const GamepadPtr &g) {
+                return SDL_GetGamepadID(g.get()) == e.gdevice.which;
+            });
+            if (!already_open) {
+                if (GamepadPtr g(SDL_OpenGamepad(e.gdevice.which)); g) impl_->gamepads.push_back(std::move(g));
+            }
             break;
+        }
         case SDL_EVENT_GAMEPAD_REMOVED:
             for (auto it = impl_->gamepads.begin(); it != impl_->gamepads.end(); ++it) {
                 if (SDL_GetGamepadID(it->get()) == e.gdevice.which) {
