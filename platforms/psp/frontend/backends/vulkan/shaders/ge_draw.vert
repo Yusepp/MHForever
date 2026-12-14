@@ -71,17 +71,29 @@ vec3 unpack_oct_normal(uint packed) {
 
 void main() {
     DrawParams p = pc.params.items[pc.draw_idx];
-    float w = 1.0 / a_pos.w;
-    // Vulkan clip space: X in [-1, 1], Y in [-1, 1] (top = -1, bottom = +1, matching PSP row 0 at top), Z in [0, 1].
-    vec2 ndc = a_pos.xy / p.target_size * 2.0 - 1.0 + p.jitter_and_lod.xy;
-    float z = clamp(a_pos.z / 65535.0, 0.0, 1.0);
-    gl_Position = vec4(ndc * w, z * w, w);
+    uint motion_mode = pc.motion_on & 3u;
+    bool clip_space = (pc.motion_on & 4u) != 0u;
+    float w;
+    vec2 ndc_no_jitter_w;
+    if (clip_space) {
+        // place_v2.comp emits homogeneous clip-space (sx*w, sy*w, sz*w, w) at 1x vertex count.
+        w = a_pos.w;
+        ndc_no_jitter_w = (a_pos.xy / p.target_size) * 2.0 - vec2(w);
+        gl_Position = vec4(ndc_no_jitter_w + p.jitter_and_lod.xy * w, a_pos.z / 65535.0, w);
+    } else {
+        w = 1.0 / a_pos.w;
+        // Vulkan clip space: X in [-1, 1], Y in [-1, 1] (top = -1, bottom = +1, matching PSP row 0 at top), Z in [0, 1].
+        vec2 ndc = a_pos.xy / p.target_size * 2.0 - 1.0;
+        ndc_no_jitter_w = ndc * w;
+        float z = clamp(a_pos.z / 65535.0, 0.0, 1.0);
+        gl_Position = vec4((ndc + p.jitter_and_lod.xy) * w, z * w, w);
+    }
     gl_ClipDistance[0] = 1.0;
-    if (pc.motion_on == 2u) {
+    if (motion_mode == 2u) {
         // Back to eye space (+Y down, as ge_draw_water.frag), mirror in the water plane, project again with the
         // game's own depth mapping. Geometry below the water is clipped: it cannot be reflected.
         MirrorBuf m = MirrorBuf(pc.motion);
-        vec3 e = vec3((a_pos.xy / p.target_size * 2.0 - 1.0) * w * m.proj.xy, -w);
+        vec3 e = vec3(ndc_no_jitter_w * m.proj.xy, -w);
         float above = dot(m.plane.xyz, e) - m.plane.w;
         gl_ClipDistance[0] = m.depth.z > 0.5 ? above + 2.0 : -1.0;
         e -= 2.0 * above * m.plane.xyz;
@@ -95,7 +107,7 @@ void main() {
     v_spec = a_spec.rgb;
     v_fog = a_fog;
     v_obj_motion = vec3(0.0);
-    if (pc.motion_on == 1u) {
+    if (motion_mode == 1u) {
         uvec2 m = pc.motion.items[gl_VertexIndex];
         v_obj_motion = vec3(unpackHalf2x16(m.x), unpackHalf2x16(m.y).x);
     }

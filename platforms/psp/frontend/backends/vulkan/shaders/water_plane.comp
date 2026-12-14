@@ -67,16 +67,20 @@ shared uint s_peak;
 shared float s_lo, s_hi; // the height window whose mean is the plane
 
 vec3 eye_of(GpuVertexOut v, vec2 proj_xy) {
-    float w = 1.0 / v.inv_w;
-    vec2 ndc = vec2(v.x / pc.target_w, v.y / pc.target_h) * 2.0 - 1.0;
-    return vec3(ndc * w * proj_xy, -w);
+    // place_v2.comp stores homogeneous (sx*w, sy*w, sz*w, w) in (x, y, z, inv_w).
+    float w = v.inv_w;
+    vec2 ndc_w = vec2(v.x / pc.target_w, v.y / pc.target_h) * 2.0 - vec2(w);
+    return vec3(ndc_w * proj_xy, -w);
 }
 
 // Height and screen weight of a placed triangle; weight 0 when it is culled, clipped away or not level.
 vec2 level_triangle(uint first, vec3 up, vec2 proj_xy) {
     GpuVertexOut a = pc.placed.items[first], b = pc.placed.items[first + 1u], c = pc.placed.items[first + 2u];
-    if (a.inv_w <= 0.0 || b.inv_w <= 0.0 || c.inv_w <= 0.0) return vec2(0.0);
-    float screen = 0.5 * abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+    if (a.inv_w <= 0.01 || b.inv_w <= 0.01 || c.inv_w <= 0.01) return vec2(0.0);
+    vec2 sa = vec2(a.x, a.y) / a.inv_w;
+    vec2 sb = vec2(b.x, b.y) / b.inv_w;
+    vec2 sc = vec2(c.x, c.y) / c.inv_w;
+    float screen = 0.5 * abs((sb.x - sa.x) * (sc.y - sa.y) - (sb.y - sa.y) * (sc.x - sa.x));
     if (screen < 0.25) return vec2(0.0);
     vec3 ea = eye_of(a, proj_xy), eb = eye_of(b, proj_xy), ec = eye_of(c, proj_xy);
     vec3 n = cross(eb - ea, ec - ea);
@@ -94,9 +98,9 @@ void main() {
     vec2 proj_xy = pc.mirror.proj.xy;
     for (uint r = 0u; r < pc.range_count; ++r) {
         uvec2 range = pc.ranges.items[r];
-        // place_v2 writes 6 vertices per input triangle; the first 3 are the triangle, or its clipped first part.
-        for (uint tri = t; tri * 6u + 2u < range.y; tri += 256u) {
-            vec2 hw = level_triangle(range.x + tri * 6u, up, proj_xy);
+        // place_v2 writes 3 clip-space vertices per input triangle (1x).
+        for (uint tri = t; tri * 3u + 2u < range.y; tri += 256u) {
+            vec2 hw = level_triangle(range.x + tri * 3u, up, proj_xy);
             float bin = floor((hw.x - kLowCm) / kBinCm);
             if (hw.y > 0.0 && bin >= 0.0 && bin < float(kBins)) atomicAdd(s_hist[uint(bin)], uint(hw.y + 0.5));
         }
@@ -151,8 +155,8 @@ void main() {
     float sw = 0.0, swh = 0.0;
     for (uint r = 0u; r < pc.range_count; ++r) {
         uvec2 range = pc.ranges.items[r];
-        for (uint tri = t; tri * 6u + 2u < range.y; tri += 256u) {
-            vec2 hw = level_triangle(range.x + tri * 6u, up, proj_xy);
+        for (uint tri = t; tri * 3u + 2u < range.y; tri += 256u) {
+            vec2 hw = level_triangle(range.x + tri * 3u, up, proj_xy);
             if (hw.y > 0.0 && hw.x >= lo && hw.x < hi) {
                 sw += hw.y;
                 swh += hw.y * hw.x;

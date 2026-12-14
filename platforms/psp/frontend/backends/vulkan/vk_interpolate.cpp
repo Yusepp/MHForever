@@ -42,10 +42,10 @@ bool GpuInterpolator::init(const Context &ctx) {
         if (plane_mod) vkDestroyShaderModule(ctx.device, plane_mod, nullptr);
     }
 
-    // Double-buffered 2x output vertex capacity (one per frame-in-flight) so consecutive native frames never
-    // overwrite each other's vertex stream and can overlap asynchronously on the GPU.
-    const VkDeviceSize out_bytes = VkDeviceSize{max_in_vertices_} * 2u * sizeof(gpu_common::GpuVertex);
-    const VkDeviceSize motion_bytes = VkDeviceSize{max_in_vertices_} * 2u * 2u * sizeof(std::uint32_t);
+    // Double-buffered 1x clip-space output vertex capacity (one per frame-in-flight) so consecutive native frames
+    // never overwrite each other's vertex stream and can overlap asynchronously on the GPU.
+    const VkDeviceSize out_bytes = VkDeviceSize{max_in_vertices_} * sizeof(gpu_common::GpuVertex);
+    const VkDeviceSize motion_bytes = VkDeviceSize{max_in_vertices_} * 2u * sizeof(std::uint32_t);
     for (int i = 0; i < kOutSlots; ++i) {
         if (!out_buf_[i].create(ctx, "interpolated vertices", out_bytes,
                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -120,13 +120,13 @@ void GpuInterpolator::dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceA
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.buffer = out_buf_[s].buffer;
     barrier.offset = 0;
-    barrier.size = static_cast<VkDeviceSize>(count) * 2u * sizeof(gpu_common::GpuVertex);
+    barrier.size = static_cast<VkDeviceSize>(count) * sizeof(gpu_common::GpuVertex);
     // The GE vertex shader reads object motion through its buffer address.
     VkBufferMemoryBarrier2 barriers[2]{barrier, barrier};
     barriers[1].dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
     barriers[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     barriers[1].buffer = motion_buf_[s].buffer;
-    barriers[1].size = static_cast<VkDeviceSize>(count) * 2u * 2u * sizeof(std::uint32_t);
+    barriers[1].size = static_cast<VkDeviceSize>(count) * 2u * sizeof(std::uint32_t);
 
     VkDependencyInfo dep{};
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;

@@ -123,25 +123,29 @@ ClipVert mix_clip_vert(ClipVert a, ClipVert b, float t) {
     return o;
 }
 
-GpuVertexOut project_vert(ClipVert cv, DrawTransform tr) {
-    float inv_w = 1.0 / max(cv.clip.w, kNearW);
-    float sx = cv.clip.x * inv_w * tr.vp_scale.x + tr.vp_center.x;
-    float sy = cv.clip.y * inv_w * tr.vp_scale.y + tr.vp_center.y;
-    float sz = clamp(cv.clip.z * inv_w * tr.vp_scale.z + tr.vp_center.z, 0.0, 65535.0);
+GpuVertexOut project_vert_clip(vec4 clip, vec2 uv, uint color_rgba, uint spec_rgba, float fog, vec3 vnorm, DrawTransform tr) {
+    float w = clip.w;
+    float sx_w = clip.x * tr.vp_scale.x + w * tr.vp_center.x;
+    float sy_w = clip.y * tr.vp_scale.y + w * tr.vp_center.y;
+    float sz_w = clip.z * tr.vp_scale.z + w * tr.vp_center.z;
+    if (w > 0.0) {
+        sz_w = clamp(sz_w, 0.0, 65535.0 * w);
+    }
     if (tr.vp_center.w > 1.0) {
-        sx = 240.0 + (sx - 240.0) * tr.vp_center.w;
+        float c240 = 240.0 * w;
+        sx_w = c240 + (sx_w - c240) * tr.vp_center.w;
     }
     GpuVertexOut o;
-    o.x = sx;
-    o.y = sy;
-    o.z = sz;
-    o.inv_w = inv_w;
-    o.u = cv.uv.x;
-    o.v = cv.uv.y;
-    o.color_rgba = pack_u8x4(cv.col);
-    o.spec_rgba = pack_u8x4(cv.spec);
-    o.fog = cv.fog;
-    o.normal_oct = pack_oct_normal(cv.vnorm);
+    o.x = sx_w;
+    o.y = sy_w;
+    o.z = sz_w;
+    o.inv_w = w; // clip-space w (ge_draw.vert consumes directly when motion_on bit 2 is set)
+    o.u = uv.x;
+    o.v = uv.y;
+    o.color_rgba = color_rgba;
+    o.spec_rgba = spec_rgba;
+    o.fog = fog;
+    o.normal_oct = pack_oct_normal(vnorm);
     return o;
 }
 
@@ -149,24 +153,11 @@ bool has_motion() {
     return pc.motion_on != 0u;
 }
 
-void store_vert(uint index, ClipVert cv, DrawTransform tr) {
-    pc.out_verts.items[index] = project_vert(cv, tr);
-    if (has_motion()) pc.out_motion.items[index] = uvec2(packHalf2x16(cv.motion.xy), packHalf2x16(vec2(cv.motion.z, 0.0)));
-}
-
-GpuVertexOut degenerate_vert() {
-    GpuVertexOut deg;
-    deg.x = 0.0; deg.y = 0.0; deg.z = 0.0; deg.inv_w = 1.0;
-    deg.u = 0.0; deg.v = 0.0; deg.color_rgba = 0u; deg.spec_rgba = 0u; deg.fog = 1.0; deg.normal_oct = 0u;
-    return deg;
-}
-
 void main() {
     uint tri = gl_GlobalInvocationID.x;
     uint base = tri * 3u;
     if (base + 2u >= pc.vertex_count) return;
 
-    uint out_base = tri * 6u;
     RawGpuVertex rvs[3];
     rvs[0] = pc.raw_verts_old.items[base + 0u];
     rvs[1] = pc.raw_verts_old.items[base + 1u];
@@ -178,7 +169,6 @@ void main() {
     eye_old[1] = mul_3x4(tr.mv_old, rvs[1].world_pos);
     eye_old[2] = mul_3x4(tr.mv_old, rvs[2].world_pos);
 
-    ClipVert cv[3];
     // At phase 0 the pair still gives the motion from the frame before; positions stay at the old vertex.
     bool has_pair = (tr.pair_info.z & 1u) != 0u && (pc.phase > 0.0 || (has_motion() && pc.motion_dphase > 0.0));
     bool use_deform = false;
@@ -202,87 +192,35 @@ void main() {
         }
     }
 
+    // Emit 1x clip-space vertices (3 verts/tri instead of 6): hardware near-plane clipping handles w <= 0
+    // directly with zero degenerate triangles and half the output VRAM & vertex-shader work.
+    bool write_motion = has_motion();
     for (uint k = 0u; k < 3u; ++k) {
         vec3 eye_p = use_deform ? mix(eye_old[k], eye_new[k], pc.phase) : eye_old[k];
-        cv[k].clip = tr.proj * vec4(eye_p, 1.0);
-        // Paired vertices move along their pair; other draws by the draw's own previous-frame transform.
-        cv[k].motion = use_deform ? (eye_new[k] - eye_old[k]) * pc.motion_dphase
-                                  : mul_3x4(tr.mv_prev, eye_p) - eye_p;
-        cv[k].uv = rvs[k].uv;
-        cv[k].col = unpack_u8x4(rvs[k].color_rgba);
-        cv[k].spec = unpack_u8x4(rvs[k].spec_rgba);
-        cv[k].fog = rvs[k].fog;
-        vec3 vn_old = mul_3x3(tr.mv_old, rvs[k].world_normal);
-        cv[k].vnorm = vn_old;
+        vec4 clip = tr.proj * vec4(eye_p, 1.0);
+        vec2 uv = rvs[k].uv;
+        uint col_u = rvs[k].color_rgba;
+        uint spec_u = rvs[k].spec_rgba;
+        float fog = rvs[k].fog;
+        vec3 vnorm = mul_3x3(tr.mv_old, rvs[k].world_normal);
 
         if (use_deform) {
             vec2 duv = abs(nvs[k].uv - rvs[k].uv);
-            if (duv.x < kMaxUvScroll) cv[k].uv.x = mix(rvs[k].uv.x, nvs[k].uv.x, pc.phase);
-            if (duv.y < kMaxUvScroll) cv[k].uv.y = mix(rvs[k].uv.y, nvs[k].uv.y, pc.phase);
-            cv[k].col = mix(cv[k].col, unpack_u8x4(nvs[k].color_rgba), pc.phase);
-            cv[k].spec = mix(cv[k].spec, unpack_u8x4(nvs[k].spec_rgba), pc.phase);
-            cv[k].fog = mix(rvs[k].fog, nvs[k].fog, pc.phase);
+            if (duv.x < kMaxUvScroll) uv.x = mix(rvs[k].uv.x, nvs[k].uv.x, pc.phase);
+            if (duv.y < kMaxUvScroll) uv.y = mix(rvs[k].uv.y, nvs[k].uv.y, pc.phase);
+            col_u = pack_u8x4(mix(unpack_u8x4(col_u), unpack_u8x4(nvs[k].color_rgba), pc.phase));
+            spec_u = pack_u8x4(mix(unpack_u8x4(spec_u), unpack_u8x4(nvs[k].spec_rgba), pc.phase));
+            fog = mix(fog, nvs[k].fog, pc.phase);
             vec3 vn_new = mul_3x3(tr.mv_new, nvs[k].world_normal);
-            cv[k].vnorm = mix(vn_old, vn_new, pc.phase);
+            vnorm = mix(vnorm, vn_new, pc.phase);
         }
-    }
 
-    // Fast path: all 3 vertices in front of near plane.
-    bool in0 = cv[0].clip.w >= kNearW;
-    bool in1 = cv[1].clip.w >= kNearW;
-    bool in2 = cv[2].clip.w >= kNearW;
-    GpuVertexOut deg = degenerate_vert();
-
-    if (in0 && in1 && in2) {
-        store_vert(out_base + 0u, cv[0], tr);
-        store_vert(out_base + 1u, cv[1], tr);
-        store_vert(out_base + 2u, cv[2], tr);
-        pc.out_verts.items[out_base + 3u] = deg;
-        pc.out_verts.items[out_base + 4u] = deg;
-        pc.out_verts.items[out_base + 5u] = deg;
-        return;
-    }
-
-    if (!in0 && !in1 && !in2) {
-        for (uint k = 0u; k < 6u; ++k) pc.out_verts.items[out_base + k] = deg;
-        return;
-    }
-
-    // Sutherland-Hodgman clip against w = kNearW (produces 3 or 4 polygon vertices).
-    ClipVert poly[4];
-    uint n = 0u;
-    for (uint i = 0u; i < 3u; ++i) {
-        uint j = (i + 1u) % 3u;
-        float da = cv[i].clip.w - kNearW;
-        float db = cv[j].clip.w - kNearW;
-        bool a_in = da >= 0.0;
-        bool b_in = db >= 0.0;
-        if (a_in) {
-            poly[n++] = cv[i];
+        uint out_idx = base + k;
+        pc.out_verts.items[out_idx] = project_vert_clip(clip, uv, col_u, spec_u, fog, vnorm, tr);
+        if (write_motion) {
+            vec3 motion = use_deform ? (eye_new[k] - eye_old[k]) * pc.motion_dphase
+                                     : mul_3x4(tr.mv_prev, eye_p) - eye_p;
+            pc.out_motion.items[out_idx] = uvec2(packHalf2x16(motion.xy), packHalf2x16(vec2(motion.z, 0.0)));
         }
-        if (a_in != b_in) {
-            float t = da / (da - db);
-            poly[n++] = mix_clip_vert(cv[i], cv[j], clamp(t, 0.0, 1.0));
-        }
-    }
-
-    if (n >= 3u) {
-        store_vert(out_base + 0u, poly[0], tr);
-        store_vert(out_base + 1u, poly[1], tr);
-        store_vert(out_base + 2u, poly[2], tr);
-    } else {
-        pc.out_verts.items[out_base + 0u] = deg;
-        pc.out_verts.items[out_base + 1u] = deg;
-        pc.out_verts.items[out_base + 2u] = deg;
-    }
-
-    if (n == 4u) {
-        store_vert(out_base + 3u, poly[0], tr);
-        store_vert(out_base + 4u, poly[2], tr);
-        store_vert(out_base + 5u, poly[3], tr);
-    } else {
-        pc.out_verts.items[out_base + 3u] = deg;
-        pc.out_verts.items[out_base + 4u] = deg;
-        pc.out_verts.items[out_base + 5u] = deg;
     }
 }

@@ -1345,9 +1345,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 last_vb = gpu_vb;
                 last_vb_off = 0;
             }
-            // place_v2.comp emits 2 clipped triangles (6 verts) per input triangle (3 verts).
-            first_vertex = rb.v_offset * 2u;
-            draw_vcount = rb.v_count * 2u;
+            // place_v2.comp emits 1x clip-space vertices (3 verts/tri); hardware clipping handles w <= 0.
+            first_vertex = rb.v_offset;
+            draw_vcount = rb.v_count;
         } else {
             if (!flat_uploaded) return;
             if (last_vb != f.vertices.buffer || last_vb_off != flat_base_off) {
@@ -1365,6 +1365,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             push.motion_on = 1u;
             push.motion_addr = interpolator_.out_motion_address(placement_slot);
         }
+        if (rb.use_gpu_raw) push.motion_on |= 4u;
         vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
         vkCmdDraw(recording_cmd(), draw_vcount, 1, first_vertex, 0);
@@ -1472,8 +1473,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
             if (cls != MaterialClass::Water && cls != MaterialClass::ShallowWater) continue;
             if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) continue;
-            planar_ranges_.push_back(rb.v_offset * 2u);
-            planar_ranges_.push_back(rb.v_count * 2u);
+            planar_ranges_.push_back(rb.v_offset);
+            planar_ranges_.push_back(rb.v_count);
         }
         if (planar_ranges_.empty()) return;
         const float *v = interp_view.data();
