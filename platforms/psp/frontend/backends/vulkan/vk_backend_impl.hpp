@@ -9,7 +9,6 @@
 #include "vk_descriptors.hpp"
 #include "vk_interpolate.hpp"
 #include "vk_lighting.hpp"
-#include "vk_material_audit.hpp"
 #include "vk_pipelines.hpp"
 #include "vk_raytracing.hpp"
 #include "vk_resources.hpp"
@@ -126,8 +125,6 @@ struct DrawSetup {
     std::uint32_t tex_data_hash = 0;
     std::uint32_t tex_clut_hash = 0;
     bool poison_water = false; // material_id is ShallowWater; the water shader shades it as poison
-    bool pack_active = false;
-    std::uint16_t audit_tint = 0;
     std::uint32_t tex_mean = 0u; // the texture's average colour, RGBA8 with alpha 0 = unknown (RT hit albedo)
     bool is_skinned = false;
     bool is_additive_vfx = false;
@@ -916,7 +913,6 @@ private:
     vk::BindlessDescriptors descriptors_;
     vk::Pipelines pipelines_;
     vk::PackStreamer pack_streamer_;
-    MaterialAudit material_audit_;
     vk::LightingPipeline lighting_;
     std::unique_ptr<vk::LightingPipeline> native_lighting_;
     std::uint16_t native_lighting_area_{};
@@ -1114,7 +1110,6 @@ private:
         bool is_killcam = false;
         std::uint8_t material_id = 0;
         bool poison_water = false;
-        bool pack_active = false;
         std::uint32_t tex_mean = 0u;
         std::uint32_t tex_data_hash = 0;
         std::uint32_t tex_clut_hash = 0;
