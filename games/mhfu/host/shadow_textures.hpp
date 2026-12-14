@@ -338,20 +338,20 @@ inline std::vector<mhf::psp::GroundMistProfile> shadow_zone_mist_profiles() {
         if (name.find("hunting/swamp/") != std::string_view::npos) {
             if (name.ends_with("/area6")) {
                 p.enabled = true; p.ground_mist_only = true;
-                p.base_height_cm = 90.0f; p.surge_height_cm = 140.0f;
-                p.base_density = 0.17f;   p.surge_density = 0.42f;
+                p.base_height_cm = 75.0f; p.surge_height_cm = 115.0f;
+                p.base_density = 0.17f;   p.surge_density = 0.27f;
                 p.wind_x = 0.85f; p.wind_z = 0.45f;
                 p.tint[0] = 1.0f; p.tint[1] = 1.0f; p.tint[2] = 1.0f;
             } else if (name.ends_with("/area5")) {
                 p.enabled = true; p.ground_mist_only = true;
-                p.base_height_cm = 90.0f; p.surge_height_cm = 135.0f;
-                p.base_density = 0.19f;   p.surge_density = 0.42f;
+                p.base_height_cm = 75.0f; p.surge_height_cm = 110.0f;
+                p.base_density = 0.19f;   p.surge_density = 0.27f;
                 p.wind_x = 0.70f; p.wind_z = 0.55f;
                 p.tint[0] = 1.0f; p.tint[1] = 1.0f; p.tint[2] = 1.0f;
             } else if (name.ends_with("/area4")) {
                 p.enabled = true; p.ground_mist_only = true;
-                p.base_height_cm = 85.0f; p.surge_height_cm = 130.0f;
-                p.base_density = 0.17f;   p.surge_density = 0.40f;
+                p.base_height_cm = 70.0f; p.surge_height_cm = 105.0f;
+                p.base_density = 0.17f;   p.surge_density = 0.26f;
                 p.wind_x = 0.80f; p.wind_z = 0.40f;
                 p.tint[0] = 1.0f; p.tint[1] = 1.0f; p.tint[2] = 1.0f;
             }

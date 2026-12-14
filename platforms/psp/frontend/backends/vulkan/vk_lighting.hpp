@@ -116,7 +116,8 @@ struct alignas(16) LightingComputeParams {
                                     // z = temporal debug history slot, w = sun penumbra scale (biome, storm)
     std::uint32_t grade_info[4]{};  // x = grade LUT atlas slot (0 = no grading), y = LUT row A | row B << 8 |
                                     // rows << 16, z = weight of B (0..65535), w = overlay row | weight << 16
-    std::uint32_t rt_gi[4]{};       // x = half-res GI output slot (0 = off), y = 1: temporal resolve, z = debug view
+    std::uint32_t rt_gi[4]{};       // x = half-res GI output slot (0 = off), y = 1: temporal resolve, z = debug view,
+                                    // w = raw RT shadow slot for volumetric visibility (0 = off)
 };
 static_assert(sizeof(LightingComputeParams) == 544);
 

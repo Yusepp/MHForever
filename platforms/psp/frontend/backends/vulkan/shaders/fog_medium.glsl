@@ -157,24 +157,24 @@ void fog_mist_colours(vec3 fog_rgb, vec3 scatter_rgb, vec3 tint, float surge,
     mist_crest  = mix(fog_lin * 1.05, fog_lin * 1.15, surge);
 }
 
-// Coverage of one fur shell at layer lf (0 bottom .. 1 top): the fluid density inside the simulated box, noise
-// outside it, with piled-up vortex crests reaching the higher shells and parted wakes staying clear.
+// Density at relative height lf (0 bottom .. 1 top): the fluid density inside the simulated box, noise
+// outside it, with piled-up vortex crests reaching the higher elevations and parted wakes staying clear.
 // ambient_d is the resting field (mist_ambient.glsl) at Q, which the sim relaxes to: outside the sim box the mist is
 // that field, so the box edge blends like with like as it moves with the hunter.
-float fog_mist_shell(vec2 Q_xz, vec2 sim_vel, float sim_d, float ambient_d, float sim_vort, float in_sim, float lf,
+float fog_mist_density(vec2 Q_xz, vec2 sim_vel, float sim_d, float ambient_d, float sim_vort, float in_sim, float lf,
                      float surge, float seconds, uint nslot, uint lsamp) {
     // Seamless fallback outside the 32m Navier-Stokes box + crisp fine smoke tendrils inside.
     float detail = 0.55;
     if (nslot != 0u) {
         vec2 Qa = Q_xz - sim_vel * (2.4 + lf * 1.8) - fog_wind_drift(seconds, kFogWindGround).xz;
-        // Neighbouring shells sample nearby noise so wisps stack into one body instead of separate sheets.
+        // Nearby heights sample nearby noise so wisps stack into one body instead of separate sheets.
         detail = sample_vapor_noise(nslot, lsamp, vec3(Qa.x * 0.0020, lf * 0.22 + seconds * 0.0060, Qa.y * 0.0020));
     }
     float smoke_d = mix(ambient_d, sim_d, in_sim) * (0.78 + 0.45 * detail);
     // High enough that only the denser parts of the field are mist: wisps with clear gaps, not a sheet.
-    float shell_thresh = mix(0.42, 0.36, surge) + lf * 0.30 - sim_vort * 0.28;
+    float threshold = mix(0.42, 0.36, surge) + lf * 0.30 - sim_vort * 0.28;
     // Wide, noise-broken edge so the mist fades out softly instead of ending in a crisp outline.
-    return smoothstep(shell_thresh - 0.12, shell_thresh + 0.45, smoke_d) * mix(0.45, 1.0, detail);
+    return smoothstep(threshold - 0.12, threshold + 0.45, smoke_d) * mix(0.45, 1.0, detail);
 }
 
 #endif

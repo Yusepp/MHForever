@@ -2038,6 +2038,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     slots[kPassBloomBlur]   = base; slots[kPassBloomBlur].aux_slots[0]   = bloom_tex_.bindless_slot;   slots[kPassBloomBlur].aux_slots[2]   = bloom_blur_tex_.width; slots[kPassBloomBlur].aux_slots[3] = bloom_blur_tex_.height;
     slots[kPassSsgiBlur]    = base; slots[kPassSsgiBlur].aux_slots[0]    = ssgi_tex_.bindless_slot;    slots[kPassSsgiBlur].aux_slots[2]    = ssgi_blur_tex_.width;  slots[kPassSsgiBlur].aux_slots[3]  = ssgi_blur_tex_.height;
     slots[kPassComposite]   = base; slots[kPassComposite].ext_slots[1]   = 0u; slots[kPassComposite].aux_slots[2] = scene_w; slots[kPassComposite].aux_slots[3] = scene_h;
+    // Mist needs the raw trace's alpha (sun visibility). The temporal shadow
+    // resolve below replaces shadow_info.z with history whose alpha is eye depth.
+    slots[kPassComposite].rt_gi[3] = rt_shadow_slot;
     slots[kPassComposite].rt_gi[0] = in.rt_gi_slot;
     slots[kPassComposite].rt_gi[2] = RayTracedShadows::gi_debug_view() >= 4 ? 1u : 0u; // 4: resolved GI, 5: full coverage
     // A resolve's own slot: raw input and size, shadow_from_view the reprojection, shadow_info the previous history.
