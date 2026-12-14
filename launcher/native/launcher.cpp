@@ -321,7 +321,12 @@ std::string Launcher::set_fdx_data(const std::string &disc_id, const fs::path &f
         }
     }
     if (source.empty()) return "No FDXDAT folder there. Choose the FDXDAT folder from your Freedom DX download.";
-    const fs::path savedata = install::game_saves_dir(saves_dir_, disc_id) / "PSP" / "SAVEDATA";
+    fs::path saves_dir;
+    {
+        std::lock_guard lock(mutex_);
+        saves_dir = saves_dir_;
+    }
+    const fs::path savedata = install::game_saves_dir(saves_dir, disc_id) / "PSP" / "SAVEDATA";
     const fs::path target = savedata / "FDXDAT";
     const fs::path staged = savedata / ".FDXDAT-incoming";
     fs::remove_all(staged, ec);
@@ -508,7 +513,12 @@ std::optional<psp::ParamSfo> read_save_sfo(const fs::path &dir) {
 Launcher::SaveScan Launcher::scan_saves(const std::string &disc_id, const fs::path &source) {
     SaveScan scan;
     std::error_code ec;
-    const fs::path mine = install::game_saves_dir(saves_dir_, disc_id) / "PSP" / "SAVEDATA";
+    fs::path saves_dir;
+    {
+        std::lock_guard lock(mutex_);
+        saves_dir = saves_dir_;
+    }
+    const fs::path mine = install::game_saves_dir(saves_dir, disc_id) / "PSP" / "SAVEDATA";
     // The saves a copy reads are named after its game id; FUComplete reads the saves of the release its Saves setting
     // picks (its folders carry that release's id), and decrypts them with that release's key.
     std::string wanted = upper_ascii(disc_id);
@@ -571,7 +581,12 @@ Launcher::SaveScan Launcher::scan_saves(const std::string &disc_id, const fs::pa
 Launcher::SaveImport Launcher::import_saves(const std::string &disc_id, const std::vector<SaveCandidate> &chosen) {
     SaveImport result;
     std::error_code ec;
-    const fs::path game_dir = install::game_saves_dir(saves_dir_, disc_id);
+    fs::path saves_dir;
+    {
+        std::lock_guard lock(mutex_);
+        saves_dir = saves_dir_;
+    }
+    const fs::path game_dir = install::game_saves_dir(saves_dir, disc_id);
     const fs::path stick = game_dir / "PSP" / "SAVEDATA";
     const fs::path staging = game_dir / ".import";
     fs::create_directories(stick, ec);

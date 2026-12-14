@@ -36,11 +36,12 @@ bool replace_file(const fs::path &from, const fs::path &to) {
     backup += ".old";
     fs::remove(backup, ec);
     fs::rename(to, backup, ec);
-    if (ec && fs::exists(to)) return false;
+    std::error_code exists_ec;
+    if (ec && fs::exists(to, exists_ec)) return false;
     std::error_code move_ec;
     fs::rename(from, to, move_ec);
     if (move_ec) {
-        if (fs::exists(backup)) fs::rename(backup, to, ec); // put the old file back
+        if (fs::exists(backup, exists_ec)) fs::rename(backup, to, ec); // put the old file back
         return false;
     }
     fs::remove(backup, ec);
@@ -185,7 +186,8 @@ InstallResult install_from_image(const fs::path &iso, const CatalogEntry &entry,
         }
         fs::create_directories(directory, ec);
         const fs::path exe_path = executable_path(data_dir, disc_id);
-        exe_existed_before = fs::exists(exe_path);
+        std::error_code exists_ec;
+        exe_existed_before = fs::exists(exe_path, exists_ec);
         if (ec || !write_file(exe_path, prepared.executable)) {
             return fail(InstallError::Io, "Could not write the game's data to " + directory.string() + ".");
         }

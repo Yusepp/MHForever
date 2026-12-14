@@ -141,6 +141,11 @@ Service::Service(fs::path base_dir, fs::path data_dir, Events events, std::funct
     : shared_(std::make_shared<Shared>(std::move(base_dir), std::move(data_dir), std::move(events), std::move(quit))) {}
 
 Service::~Service() {
+    shared_->pack_cancel.store(true);
+    {
+        std::lock_guard lock(shared_->helixsr_mutex);
+        if (shared_->helixsr) shared_->helixsr->stop();
+    }
     std::lock_guard lock(shared_->ui_mutex);
     shared_->events = nullptr;
     shared_->quit = nullptr;

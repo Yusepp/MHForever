@@ -166,6 +166,7 @@ std::optional<Release> pick(const Json &release, std::string_view suffix) {
     for (const Json &asset : release["assets"].as_array()) {
         const std::string name = asset["name"].as_string();
         if (!std::string_view(name).ends_with(suffix)) continue;
+        if (name.find_first_of("/\\") != std::string::npos || fs::path(name).filename() != fs::path(name)) continue;
         const std::string digest = lower(asset["digest"].as_string());
         if (digest.rfind("sha256:", 0) != 0 || digest.size() != 7 + 64) return std::nullopt;
         r.archive = name;

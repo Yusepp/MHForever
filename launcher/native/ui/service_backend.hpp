@@ -74,6 +74,12 @@ public:
     [[nodiscard]] std::string new_room_code() override;
     [[nodiscard]] double unix_now() override;
 
+    // Where replies from detached threads go: the App, until the backend is destroyed.
+    struct Gate {
+        std::mutex mutex;
+        App *app = nullptr;
+    };
+
 private:
     // A file chosen in SDL's dialog (nothing: cancelled), on the window's thread.
     using Chosen = std::function<void(std::optional<std::filesystem::path>)>;
@@ -82,12 +88,6 @@ private:
     void open_folder(const char *title, Chosen chosen);
     // A Service reply, from its own thread, brought to the window's thread while the backend lives.
     [[nodiscard]] Service::Reply later(std::function<void(Json)> done);
-
-    // Where replies from detached threads go: the App, until the backend is destroyed.
-    struct Gate {
-        std::mutex mutex;
-        App *app = nullptr;
-    };
 
     App &app_;
     std::shared_ptr<Gate> gate_;

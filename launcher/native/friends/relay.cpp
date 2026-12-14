@@ -25,7 +25,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -666,43 +666,47 @@ struct Pool::Impl {
 
     void run(milliseconds timeout) {
         Clock::time_point now = Clock::now();
-        // Windows reports a failed connect in the except set only, never as writable.
-        fd_set reads, writes, failed;
-        FD_ZERO(&reads);
-        FD_ZERO(&writes);
-        FD_ZERO(&failed);
-        Native top = waker.get();
-        FD_SET(waker.get(), &reads);
-        for (const auto &r : relays) {
+#ifdef _WIN32
+        using PollFd = WSAPOLLFD;
+        auto do_poll = [](PollFd *fds, std::size_t n, int ms) {
+            return ::WSAPoll(fds, static_cast<ULONG>(n), ms);
+        };
+#else
+        using PollFd = pollfd;
+        auto do_poll = [](PollFd *fds, std::size_t n, int ms) {
+            return ::poll(fds, static_cast<nfds_t>(n), ms);
+        };
+#endif
+        std::vector<PollFd> fds;
+        fds.reserve(1u + relays.size());
+        fds.push_back(PollFd{waker.get(), POLLIN, 0});
+        std::vector<std::size_t> relay_fd_idx(relays.size(), SIZE_MAX);
+        for (std::size_t i = 0; i < relays.size(); ++i) {
+            const auto &r = relays[i];
             if (!r->sock) continue;
-            const Native s = r->sock.get();
-            top = std::max(top, s);
-            if (r->stage != Stage::Connecting) FD_SET(s, &reads);
-            if (r->stage == Stage::Connecting) FD_SET(s, &failed);
+            short events = 0;
+            if (r->stage != Stage::Connecting) events |= POLLIN;
             if (r->stage == Stage::Connecting || !r->out.empty() || (r->stage == Stage::Handshake && r->tls_wants_write)) {
-                FD_SET(s, &writes);
+                events |= POLLOUT;
             }
+            relay_fd_idx[i] = fds.size();
+            fds.push_back(PollFd{r->sock.get(), events, 0});
         }
-        const auto wait = std::chrono::duration_cast<std::chrono::microseconds>(next_due(now, now + timeout) - now);
-        timeval tv{};
-        tv.tv_sec = static_cast<decltype(tv.tv_sec)>(wait.count() / 1000000);
-        tv.tv_usec = static_cast<decltype(tv.tv_usec)>(wait.count() % 1000000);
-        const int ready = ::select(static_cast<int>(top + 1), &reads, &writes, &failed, &tv);
-        if (ready < 0) {
-            FD_ZERO(&reads);
-            FD_ZERO(&writes);
-            FD_ZERO(&failed);
-        }
-        if (FD_ISSET(waker.get(), &reads)) {
+        const auto wait = std::chrono::duration_cast<milliseconds>(next_due(now, now + timeout) - now);
+        const int wait_ms = static_cast<int>(std::clamp<long long>(wait.count(), 0, 60'000));
+        const int ready = do_poll(fds.data(), fds.size(), wait_ms);
+        if (ready > 0 && (fds[0].revents & POLLIN) != 0) {
             char drain[64];
             while (::recv(waker.get(), drain, sizeof drain, 0) > 0) {
             }
         }
         now = Clock::now();
-        for (const auto &r : relays) {
-            const bool has = static_cast<bool>(r->sock);
-            const bool writable = has && (FD_ISSET(r->sock.get(), &writes) || FD_ISSET(r->sock.get(), &failed));
-            step(*r, has && FD_ISSET(r->sock.get(), &reads), writable, now);
+        for (std::size_t i = 0; i < relays.size(); ++i) {
+            const std::size_t idx = relay_fd_idx[i];
+            const short rev = (ready > 0 && idx != SIZE_MAX) ? fds[idx].revents : 0;
+            const bool readable = (rev & (POLLIN | POLLHUP | POLLERR)) != 0;
+            const bool writable = (rev & (POLLOUT | POLLERR | POLLHUP)) != 0;
+            step(*relays[i], readable, writable, now);
         }
     }
 };

@@ -208,7 +208,7 @@ void Shell::friends_drawer(Ui &ui, Layout &l, int parent) {
     scrim.layer = kScrimLayer;
     scrim.blocks = friends_open_;
     scrim.opacity = shade;
-    scrim.target = friends_open_ ? ui.target("friends.scrim", [this] { friends_open_ = false; }) : -1;
+    scrim.target = friends_open_ ? ui.target("friends.scrim", [this] { friends_open_ = false; }, Access{.name = "Close friends"}) : -1;
     scrim.paint = [](Canvas &c, const Rect &r) { c.fill(r, 0, hex(0x050507, 0.55f)); };
     l.add(parent, std::move(scrim));
 

@@ -248,10 +248,14 @@ void Json::dump_to(std::string &out, bool pretty, int depth) const {
         out += std::get<bool>(v_) ? "true" : "false";
     } else if (is_number()) {
         const double d = std::get<double>(v_);
-        char buf[32];
-        if (d == std::floor(d) && std::fabs(d) < 1e15) std::snprintf(buf, sizeof buf, "%.0f", d);
-        else std::snprintf(buf, sizeof buf, "%.17g", d);
-        out += buf;
+        if (!std::isfinite(d)) {
+            out += "null";
+        } else {
+            char buf[32];
+            if (d == std::floor(d) && std::fabs(d) < 1e15) std::snprintf(buf, sizeof buf, "%.0f", d);
+            else std::snprintf(buf, sizeof buf, "%.17g", d);
+            out += buf;
+        }
     } else if (is_string()) {
         escape(out, std::get<std::string>(v_));
     } else if (is_array()) {

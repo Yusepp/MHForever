@@ -266,7 +266,7 @@ std::optional<Process> Process::start(const fs::path &program, const std::vector
         if (fd >= 0) {
             dup2(fd, 1);
             dup2(fd, 2);
-            close(fd);
+            if (fd > 2) close(fd);
         }
         execv(argv[0], argv.data());
         report_failure(errno);
@@ -302,17 +302,29 @@ Process &Process::operator=(Process &&other) noexcept {
 Process::~Process() = default;
 
 int Process::wait() {
+    if (pid_ <= 0) return -1;
     int status = 0;
     while (waitpid(pid_, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
+        if (errno != EINTR) {
+            pid_ = -1;
+            return -1;
+        }
     }
+    pid_ = -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
 std::optional<int> Process::poll() {
+    if (pid_ <= 0) return -1;
     int status = 0;
     const pid_t r = waitpid(pid_, &status, WNOHANG);
     if (r == 0) return std::nullopt;
+    if (r < 0) {
+        if (errno == EINTR) return std::nullopt;
+        pid_ = -1;
+        return -1;
+    }
+    pid_ = -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 

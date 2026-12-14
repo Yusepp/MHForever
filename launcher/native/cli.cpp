@@ -37,7 +37,8 @@ constexpr const char *kBoolSettings[] = {"fullscreen", "smoothTextures", "packMi
                                          "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout", "analogCamera", "mouseCamera",
                                          "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
                                          "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
-                                         "projectedShadows", "wholeMapShadows", "enhancedLighting", "widescreen"};
+                                         "projectedShadows", "wholeMapShadows", "enhancedLighting", "widescreen",
+                                         "perfOverlay", "perfOverlayKernelMetrics"};
 
 // A switch `--set` takes: those above and each Vulkan effect (vulkan_effects.hpp).
 bool is_bool_setting(std::string_view name) {
@@ -46,7 +47,8 @@ bool is_bool_setting(std::string_view name) {
 }
 constexpr const char *kNumberSettings[] = {"scale", "fps", "hudSize", "musicVolume", "sfxVolume",
                                            "analogCameraTurnSpeed", "analogCameraTiltSpeed", "mouseCameraSpeed", "anisotropy",
-                                           "shadowQuality", "shadowDarkness", "upscaler", "fsrQuality"};
+                                           "shadowQuality", "shadowDarkness", "aaMode", "upscaler", "fsrQuality", "frameGen",
+                                           "perfOverlayLevel", "perfOverlaySize", "perfOverlaySaturation", "perfOverlayOpacity"};
 
 void usage() {
     std::fprintf(stderr,

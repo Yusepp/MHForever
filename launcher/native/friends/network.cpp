@@ -451,6 +451,7 @@ void Client::loop(Key secret, std::vector<std::string> relays, Timing timing) {
         emit(std::move(e));
     };
 
+    try {
     Network net(secret, std::move(on), timing);
     net.set_relays(relays);
     net.start();
@@ -488,6 +489,8 @@ void Client::loop(Key secret, std::vector<std::string> relays, Timing timing) {
     do {
         net.run(std::chrono::milliseconds(50));
     } while (!net.flushed() && Clock::now() < end);
+    } catch (...) {
+    }
     const std::lock_guard lock(mutex_);
     network_ = nullptr;
 }

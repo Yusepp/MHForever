@@ -296,7 +296,6 @@ Report build(const Input &input) {
         const std::string text = read_file(f);
         const std::size_t at = text.find("\ncrash: ");
         if (at == std::string::npos) continue;
-        const std::size_t end = text.find('\n', at + 8);
         r.what = line_at(text, at + 8);
         if (const std::size_t why = text.find("\nreason: "); why != std::string::npos) {
             r.what += ": " + line_at(text, why + 9);
@@ -341,15 +340,17 @@ Report build(const Input &input) {
     fs::path out = folder / (stem + ".zip");
     for (int n = 2; fs::exists(out, ec); ++n) out = folder / (stem + "-" + std::to_string(n) + ".zip");
     const fs::path partial = out.string() + ".part";
+    bool wrote_ok = false;
     {
         std::ofstream f(partial, std::ios::binary | std::ios::trunc);
         const std::string bytes = zip(entries, dos_now());
         f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!f) {
-            r.error = "could not write " + platform::to_utf8(partial);
-            fs::remove(partial, ec);
-            return r;
-        }
+        wrote_ok = static_cast<bool>(f);
+    }
+    if (!wrote_ok) {
+        r.error = "could not write " + platform::to_utf8(partial);
+        fs::remove(partial, ec);
+        return r;
     }
     fs::rename(partial, out, ec);
     if (ec) {

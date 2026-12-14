@@ -28,7 +28,7 @@ namespace {
 
 // What a dialog's callback needs: SDL calls it once, from any thread, and the filter must live until then.
 struct Pending {
-    App *app;
+    std::shared_ptr<ServiceBackend::Gate> gate;
     std::function<void(std::optional<std::filesystem::path>)> chosen;
     std::string filter_name, patterns;
     SDL_DialogFileFilter filter{};
@@ -38,8 +38,12 @@ void SDLCALL on_chosen(void *userdata, const char *const *files, int) {
     std::unique_ptr<Pending> p(static_cast<Pending *>(userdata));
     std::optional<std::filesystem::path> file;
     if (files != nullptr && files[0] != nullptr) file = platform::from_utf8(files[0]);
-    App *app = p->app;
-    app->post([chosen = std::move(p->chosen), file = std::move(file)] { chosen(file); });
+    const std::lock_guard lock(p->gate->mutex);
+    if (p->gate->app == nullptr) return;
+    p->gate->app->post([gate = p->gate, chosen = std::move(p->chosen), file = std::move(file)] {
+        const std::lock_guard ui_lock(gate->mutex);
+        if (gate->app != nullptr) chosen(file);
+    });
 }
 
 } // namespace
@@ -99,7 +103,7 @@ void ServiceBackend::saves_folder(bool reset, std::function<void(Json)> done) {
 }
 
 void ServiceBackend::open_folder(const char *title, Chosen chosen) {
-    auto p = std::make_unique<Pending>(Pending{&app_, std::move(chosen), {}, {}});
+    auto p = std::make_unique<Pending>(Pending{gate_, std::move(chosen), {}, {}});
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, app_.window());
     SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, title);
@@ -109,7 +113,7 @@ void ServiceBackend::open_folder(const char *title, Chosen chosen) {
 }
 
 void ServiceBackend::open_file(const char *title, const char *filter_name, const char *patterns, Chosen chosen) {
-    auto p = std::make_unique<Pending>(Pending{&app_, std::move(chosen), filter_name, patterns});
+    auto p = std::make_unique<Pending>(Pending{gate_, std::move(chosen), filter_name, patterns});
     p->filter = {p->filter_name.c_str(), p->patterns.c_str()};
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, app_.window());
@@ -122,7 +126,7 @@ void ServiceBackend::open_file(const char *title, const char *filter_name, const
 }
 
 void ServiceBackend::save_file(const char *default_name, Chosen chosen) {
-    auto p = std::make_unique<Pending>(Pending{&app_, std::move(chosen), {}, {}});
+    auto p = std::make_unique<Pending>(Pending{gate_, std::move(chosen), {}, {}});
     Pending *raw = p.release();
     SDL_ShowSaveFileDialog(on_chosen, raw, app_.window(), nullptr, 0, default_name);
 }
