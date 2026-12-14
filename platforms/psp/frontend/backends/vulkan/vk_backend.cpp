@@ -155,8 +155,8 @@ bool VkBackend::init() {
         }
         {
             // The performance overlay reads this adapter's counters (Windows: by LUID).
-            VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-            VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+            VkPhysicalDeviceIDProperties id{}; id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            VkPhysicalDeviceProperties2 props{}; props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; props.pNext = &id;
             vkGetPhysicalDeviceProperties2(ctx_.physical_device, &props);
             std::uint64_t luid = 0;
             if (id.deviceLUIDValid) std::memcpy(&luid, id.deviceLUID, sizeof luid); // LUID: low part, then high part

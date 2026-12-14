@@ -119,11 +119,11 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 
     // Wave32 where the device lets us choose: AMD's advice for divergent ray-query kernels (both rt_shadows.comp and
     // rt_gi_probes.comp; context enables subgroupSizeControl whenever the device supports it).
-    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-    VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
+    VkPhysicalDeviceVulkan13Features f13{}; f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES; f13.pNext = nullptr;
+    VkPhysicalDeviceFeatures2 feats{}; feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; feats.pNext = &f13;
     vkGetPhysicalDeviceFeatures2(ctx.physical_device, &feats);
-    VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, nullptr};
-    VkPhysicalDeviceProperties2 props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
+    VkPhysicalDeviceVulkan13Properties p13{}; p13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES; p13.pNext = nullptr;
+    VkPhysicalDeviceProperties2 props13{}; props13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; props13.pNext = &p13;
     vkGetPhysicalDeviceProperties2(ctx.physical_device, &props13);
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave32{
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, 32u};
@@ -286,26 +286,26 @@ bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasS
     }
     std::memcpy(slot.vtx_buf.mapped, verts.data(), vbytes);
 
-    VkAccelerationStructureGeometryTrianglesDataKHR tris{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, nullptr};
+    VkAccelerationStructureGeometryTrianglesDataKHR tris{}; tris.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR; tris.pNext = nullptr;
     tris.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
     tris.vertexData.deviceAddress = slot.vtx_buf.address;
     tris.vertexStride = sizeof(RtVertex);
     tris.maxVertex = tri_count * 3u - 1u;
     tris.indexType = VK_INDEX_TYPE_NONE_KHR;
 
-    VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR, nullptr};
+    VkAccelerationStructureGeometryKHR geom{}; geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR; geom.pNext = nullptr;
     geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
     geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
     geom.geometry.triangles = tris;
 
-    VkAccelerationStructureBuildGeometryInfoKHR bgi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, nullptr};
+    VkAccelerationStructureBuildGeometryInfoKHR bgi{}; bgi.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR; bgi.pNext = nullptr;
     bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
     bgi.flags = flags;
     bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     bgi.geometryCount = 1;
     bgi.pGeometries = &geom;
 
-    VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR, nullptr};
+    VkAccelerationStructureBuildSizesInfoKHR sizes{}; sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR; sizes.pNext = nullptr;
     vkGetAccelerationStructureBuildSizesKHR(ctx.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                                             &bgi, &tri_count, &sizes);
 
@@ -317,7 +317,7 @@ bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasS
                         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false, as_alloc)) {
             return false;
         }
-        VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, nullptr};
+        VkAccelerationStructureCreateInfoKHR asci{}; asci.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR; asci.pNext = nullptr;
         asci.buffer = slot.as_buf.buffer;
         asci.size = slot.as_buf.size;
         asci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
@@ -513,22 +513,22 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
     }
     std::memcpy(inst_buf_[fs].mapped, insts, icount * sizeof(VkAccelerationStructureInstanceKHR));
 
-    VkAccelerationStructureGeometryInstancesDataKHR idata{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR, nullptr};
+    VkAccelerationStructureGeometryInstancesDataKHR idata{}; idata.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR; idata.pNext = nullptr;
     idata.arrayOfPointers = VK_FALSE;
     idata.data.deviceAddress = inst_buf_[fs].address;
 
-    VkAccelerationStructureGeometryKHR tgeom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR, nullptr};
+    VkAccelerationStructureGeometryKHR tgeom{}; tgeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR; tgeom.pNext = nullptr;
     tgeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
     tgeom.geometry.instances = idata;
 
-    VkAccelerationStructureBuildGeometryInfoKHR tbgi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, nullptr};
+    VkAccelerationStructureBuildGeometryInfoKHR tbgi{}; tbgi.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR; tbgi.pNext = nullptr;
     tbgi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
     tbgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     tbgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     tbgi.geometryCount = 1;
     tbgi.pGeometries = &tgeom;
 
-    VkAccelerationStructureBuildSizesInfoKHR tsizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR, nullptr};
+    VkAccelerationStructureBuildSizesInfoKHR tsizes{}; tsizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR; tsizes.pNext = nullptr;
     vkGetAccelerationStructureBuildSizesKHR(ctx.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                                             &tbgi, &icount, &tsizes);
 
@@ -538,7 +538,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false)) {
             return false;
         }
-        VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, nullptr};
+        VkAccelerationStructureCreateInfoKHR asci{}; asci.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR; asci.pNext = nullptr;
         asci.buffer = tlas_buf_[fs].buffer;
         asci.size = tlas_buf_[fs].size;
         asci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;

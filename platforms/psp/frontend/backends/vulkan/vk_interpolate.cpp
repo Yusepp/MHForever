@@ -144,12 +144,12 @@ bool GpuInterpolator::dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDevi
         plane_history_clear_ = false;
     }
     // place_v2's output, the host-written ranges and mirror params, and the last dispatch's history, to this pass.
-    VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    VkMemoryBarrier2 before{}; before.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
     before.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
     before.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
     before.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     before.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    VkDependencyInfo dep{}; dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &before;
     vkCmdPipelineBarrier2(cmd, &dep);
@@ -160,7 +160,7 @@ bool GpuInterpolator::dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDevi
     vkCmdPushConstants(cmd, plane_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, 1u, 1u, 1u);
 
-    VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    VkMemoryBarrier2 after{}; after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
     after.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     after.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     after.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;

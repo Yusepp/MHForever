@@ -78,10 +78,10 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     // Ask the surface whether it can report when images reach the display.
     Timing next_timing{};
     if (ctx.caps.present_timing) {
-        VkPresentTimingSurfaceCapabilitiesEXT tcaps{VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT, nullptr};
-        VkSurfaceCapabilitiesPresentWait2KHR wait2caps{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR, &tcaps};
-        VkSurfaceCapabilitiesPresentId2KHR id2caps{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR, &wait2caps};
-        VkSurfaceCapabilities2KHR caps2{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &id2caps};
+        VkPresentTimingSurfaceCapabilitiesEXT tcaps{}; tcaps.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT; tcaps.pNext = nullptr;
+        VkSurfaceCapabilitiesPresentWait2KHR wait2caps{}; wait2caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR; wait2caps.pNext = &tcaps;
+        VkSurfaceCapabilitiesPresentId2KHR id2caps{}; id2caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR; id2caps.pNext = &wait2caps;
+        VkSurfaceCapabilities2KHR caps2{}; caps2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR; caps2.pNext = &id2caps;
         const VkPhysicalDeviceSurfaceInfo2KHR surface_info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, nullptr,
                                                            ctx.surface};
         if (vkGetPhysicalDeviceSurfaceCapabilities2KHR(ctx.physical_device, &surface_info, &caps2) == VK_SUCCESS &&
@@ -156,7 +156,7 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
         constexpr VkTimeDomainKHR kSteadyDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
 #endif
         // Prefer the platform steady-clock domain so display times compare with std::chrono::steady_clock.
-        VkSwapchainTimeDomainPropertiesEXT domains{VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT, nullptr};
+        VkSwapchainTimeDomainPropertiesEXT domains{}; domains.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT; domains.pNext = nullptr;
         std::uint64_t counter = 0;
         vkGetSwapchainTimeDomainPropertiesEXT(ctx.device, handle, &domains, &counter);
         std::vector<VkTimeDomainKHR> kinds(domains.timeDomainCount);
@@ -187,7 +187,7 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
                 timing.steady_offset_ns = static_cast<std::int64_t>(time_domain_to_ns(timing.domain, stamps[0]) -
                                                                     time_domain_to_ns(kSteadyDomain, stamps[1]));
         }
-        VkSwapchainTimingPropertiesEXT props{VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT, nullptr};
+        VkSwapchainTimingPropertiesEXT props{}; props.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT; props.pNext = nullptr;
         if (vkGetSwapchainTimingPropertiesEXT(ctx.device, handle, &props, &counter) == VK_SUCCESS) {
             timing.refresh_ns = props.refreshDuration;
             timing.vrr = vrr_from_interval(props.refreshInterval);

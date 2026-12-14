@@ -206,9 +206,9 @@ bool Context::init(SDL_Window *win) {
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &dext_count, dexts.data());
         if (!has_extension(dexts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) continue;
 
-        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-        VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
-        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
+        VkPhysicalDeviceVulkan13Features f13{}; f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES; f13.pNext = nullptr;
+        VkPhysicalDeviceVulkan12Features f12{}; f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES; f12.pNext = &f13;
+        VkPhysicalDeviceFeatures2 f2{}; f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; f2.pNext = &f12;
         vkGetPhysicalDeviceFeatures2(pd, &f2);
 
         if (!f13.dynamicRendering || !f13.synchronization2 || !f13.shaderDemoteToHelperInvocation) continue;
@@ -218,9 +218,8 @@ bool Context::init(SDL_Window *win) {
             !f12.runtimeDescriptorArray || !f12.shaderSampledImageArrayNonUniformIndexing) {
             continue;
         }
-        VkPhysicalDeviceDescriptorIndexingProperties di_props{
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES, nullptr};
-        VkPhysicalDeviceProperties2 p2_lim{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &di_props};
+        VkPhysicalDeviceDescriptorIndexingProperties di_props{}; di_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES; di_props.pNext = nullptr;
+        VkPhysicalDeviceProperties2 p2_lim{}; p2_lim.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; p2_lim.pNext = &di_props;
         vkGetPhysicalDeviceProperties2(pd, &p2_lim);
         if (p2_lim.properties.limits.maxPerStageDescriptorSamplers < 65u ||
             di_props.maxPerStageDescriptorUpdateAfterBindSampledImages < 16384u) {
@@ -292,12 +291,10 @@ bool Context::init(SDL_Window *win) {
         caps.memory_budget = true;
     }
 
-    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_query{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, nullptr};
-    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_enable{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, nullptr};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_query{}; eds3_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT; eds3_query.pNext = nullptr;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_enable{}; eds3_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT; eds3_enable.pNext = nullptr;
     if (has_extension(dexts, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &eds3_query};
+        VkPhysicalDeviceFeatures2 qf2{}; qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; qf2.pNext = &eds3_query;
         vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
         if (eds3_query.extendedDynamicState3ColorBlendEnable &&
             eds3_query.extendedDynamicState3ColorBlendEquation &&
@@ -310,7 +307,7 @@ bool Context::init(SDL_Window *win) {
         }
     }
 
-    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
+    VkPhysicalDeviceVulkan13Features f13{}; f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES; f13.pNext = nullptr;
     void **pnext_tail = &f13.pNext;
     if (caps.extended_dynamic_state3) {
         *pnext_tail = &eds3_enable;
@@ -318,18 +315,14 @@ bool Context::init(SDL_Window *win) {
     }
 
     // Optional hardware ray queries (VK_KHR_acceleration_structure + VK_KHR_ray_query + VK_KHR_deferred_host_operations).
-    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_query{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, nullptr};
-    VkPhysicalDeviceRayQueryFeaturesKHR rq_query{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, &as_query};
-    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_enable{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, nullptr};
-    VkPhysicalDeviceRayQueryFeaturesKHR rq_enable{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, nullptr};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_query{}; as_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR; as_query.pNext = nullptr;
+    VkPhysicalDeviceRayQueryFeaturesKHR rq_query{}; rq_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR; rq_query.pNext = &as_query;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_enable{}; as_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR; as_enable.pNext = nullptr;
+    VkPhysicalDeviceRayQueryFeaturesKHR rq_enable{}; rq_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR; rq_enable.pNext = nullptr;
     if (has_extension(dexts, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
         has_extension(dexts, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
         has_extension(dexts, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rq_query};
+        VkPhysicalDeviceFeatures2 qf2{}; qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; qf2.pNext = &rq_query;
         vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
         if (as_query.accelerationStructure && rq_query.rayQuery) {
             dev_exts.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
@@ -346,12 +339,10 @@ bool Context::init(SDL_Window *win) {
     }
 
 #ifdef VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
-    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT fifo_lr_query{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT, nullptr};
-    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT fifo_lr_enable{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT, nullptr};
+    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT fifo_lr_query{}; fifo_lr_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT; fifo_lr_query.pNext = nullptr;
+    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesEXT fifo_lr_enable{}; fifo_lr_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_EXT; fifo_lr_enable.pNext = nullptr;
     if (has_extension(dexts, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fifo_lr_query};
+        VkPhysicalDeviceFeatures2 qf2{}; qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; qf2.pNext = &fifo_lr_query;
         vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
         if (fifo_lr_query.presentModeFifoLatestReady) {
             dev_exts.push_back(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
@@ -364,14 +355,13 @@ bool Context::init(SDL_Window *win) {
 #endif
 
 #if defined(VK_KHR_PRESENT_ID_EXTENSION_NAME) && defined(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)
-    VkPhysicalDevicePresentIdFeaturesKHR present_id_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, nullptr};
-    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
-                                                              &present_id_query};
-    VkPhysicalDevicePresentIdFeaturesKHR present_id_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, nullptr};
-    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, nullptr};
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_query{}; present_id_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR; present_id_query.pNext = nullptr;
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_query{}; present_wait_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR; present_wait_query.pNext = &present_id_query;
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_enable{}; present_id_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR; present_id_enable.pNext = nullptr;
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_enable{}; present_wait_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR; present_wait_enable.pNext = nullptr;
     if (has_extension(dexts, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
         has_extension(dexts, VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &present_wait_query};
+        VkPhysicalDeviceFeatures2 qf2{}; qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; qf2.pNext = &present_wait_query;
         vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
         if (present_id_query.presentId && present_wait_query.presentWait) {
             dev_exts.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
@@ -389,17 +379,15 @@ bool Context::init(SDL_Window *win) {
 #endif
 
     // Display timing feedback: present IDs v2, present wait v2 and VK_EXT_present_timing.
-    VkPhysicalDevicePresentId2FeaturesKHR present_id2_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, nullptr};
-    VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR,
-                                                                &present_id2_query};
-    VkPhysicalDevicePresentTimingFeaturesEXT timing_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT,
-                                                          &present_wait2_query};
-    VkPhysicalDevicePresentId2FeaturesKHR present_id2_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, nullptr};
-    VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, nullptr};
-    VkPhysicalDevicePresentTimingFeaturesEXT timing_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT, nullptr};
+    VkPhysicalDevicePresentId2FeaturesKHR present_id2_query{}; present_id2_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR; present_id2_query.pNext = nullptr;
+    VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_query{}; present_wait2_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR; present_wait2_query.pNext = &present_id2_query;
+    VkPhysicalDevicePresentTimingFeaturesEXT timing_query{}; timing_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT; timing_query.pNext = &present_wait2_query;
+    VkPhysicalDevicePresentId2FeaturesKHR present_id2_enable{}; present_id2_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR; present_id2_enable.pNext = nullptr;
+    VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_enable{}; present_wait2_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR; present_wait2_enable.pNext = nullptr;
+    VkPhysicalDevicePresentTimingFeaturesEXT timing_enable{}; timing_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT; timing_enable.pNext = nullptr;
     if (caps.surface_capabilities2 && has_extension(dexts, VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
         has_extension(dexts, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timing_query};
+        VkPhysicalDeviceFeatures2 qf2{}; qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; qf2.pNext = &timing_query;
         vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
         if (present_id2_query.presentId2 && present_wait2_query.presentWait2) {
             dev_exts.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
@@ -432,10 +420,10 @@ bool Context::init(SDL_Window *win) {
     // Query full Vulkan 1.1/1.2/1.3 core features so optional FSR 4 compute features
     // (FP16/INT8, DP4a dot product, 8/16-bit storage, subgroup size control, storage image without format)
     // are enabled whenever advertised by the GPU.
-    VkPhysicalDeviceVulkan13Features avail_f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, nullptr};
-    VkPhysicalDeviceVulkan12Features avail_f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &avail_f13};
-    VkPhysicalDeviceVulkan11Features avail_f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &avail_f12};
-    VkPhysicalDeviceFeatures2 avail_f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &avail_f11};
+    VkPhysicalDeviceVulkan13Features avail_f13{}; avail_f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES; avail_f13.pNext = nullptr;
+    VkPhysicalDeviceVulkan12Features avail_f12{}; avail_f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES; avail_f12.pNext = &avail_f13;
+    VkPhysicalDeviceVulkan11Features avail_f11{}; avail_f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES; avail_f11.pNext = &avail_f12;
+    VkPhysicalDeviceFeatures2 avail_f2{}; avail_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; avail_f2.pNext = &avail_f11;
     vkGetPhysicalDeviceFeatures2(physical_device, &avail_f2);
 
     f13.shaderIntegerDotProduct = avail_f13.shaderIntegerDotProduct;
@@ -444,12 +432,10 @@ bool Context::init(SDL_Window *win) {
     f13.maintenance4 = avail_f13.maintenance4;
 
 #ifdef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
-    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd_query{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR, nullptr};
-    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd_enable{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR, nullptr};
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd_query{}; csd_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR; csd_query.pNext = nullptr;
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd_enable{}; csd_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR; csd_enable.pNext = nullptr;
     if (has_extension(dexts, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &csd_query};
+        VkPhysicalDeviceFeatures2 qf2{}; qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; qf2.pNext = &csd_query;
         vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
         if (csd_query.computeDerivativeGroupQuads || csd_query.computeDerivativeGroupLinear) {
             dev_exts.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
@@ -462,12 +448,10 @@ bool Context::init(SDL_Window *win) {
 #endif
 
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_query{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, nullptr};
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_enable{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, nullptr};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_query{}; cm_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR; cm_query.pNext = nullptr;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_enable{}; cm_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR; cm_enable.pNext = nullptr;
     if (has_extension(dexts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &cm_query};
+        VkPhysicalDeviceFeatures2 qf2{}; qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; qf2.pNext = &cm_query;
         vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
         if (cm_query.cooperativeMatrix) {
             dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -480,12 +464,10 @@ bool Context::init(SDL_Window *win) {
 #endif
 
 #if defined(_WIN32) && defined(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME)
-    VkPhysicalDeviceCoherentMemoryFeaturesAMD coh_query{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD, nullptr};
-    VkPhysicalDeviceCoherentMemoryFeaturesAMD coh_enable{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD, nullptr};
+    VkPhysicalDeviceCoherentMemoryFeaturesAMD coh_query{}; coh_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD; coh_query.pNext = nullptr;
+    VkPhysicalDeviceCoherentMemoryFeaturesAMD coh_enable{}; coh_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD; coh_enable.pNext = nullptr;
     if (has_extension(dexts, VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME)) {
-        VkPhysicalDeviceFeatures2 qf2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &coh_query};
+        VkPhysicalDeviceFeatures2 qf2{}; qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; qf2.pNext = &coh_query;
         vkGetPhysicalDeviceFeatures2(physical_device, &qf2);
         if (coh_query.deviceCoherentMemory) {
             dev_exts.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
@@ -496,7 +478,7 @@ bool Context::init(SDL_Window *win) {
     }
 #endif
 
-    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+    VkPhysicalDeviceVulkan12Features f12{}; f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES; f12.pNext = &f13;
     f12.timelineSemaphore = VK_TRUE;
     f12.bufferDeviceAddress = VK_TRUE;
     f12.scalarBlockLayout = VK_TRUE;
@@ -514,11 +496,11 @@ bool Context::init(SDL_Window *win) {
     f12.samplerFilterMinmax = avail_f12.samplerFilterMinmax;
     f12.shaderBufferInt64Atomics = avail_f12.shaderBufferInt64Atomics;
 
-    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
+    VkPhysicalDeviceVulkan11Features f11{}; f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES; f11.pNext = &f12;
     f11.storageBuffer16BitAccess = avail_f11.storageBuffer16BitAccess;
     f11.uniformAndStorageBuffer16BitAccess = avail_f11.uniformAndStorageBuffer16BitAccess;
 
-    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
+    VkPhysicalDeviceFeatures2 f2{}; f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; f2.pNext = &f11;
     f2.features.depthClamp = avail_f2.features.depthClamp;
     f2.features.shaderClipDistance = avail_f2.features.shaderClipDistance; // planar water mirror
     f2.features.samplerAnisotropy = avail_f2.features.samplerAnisotropy;

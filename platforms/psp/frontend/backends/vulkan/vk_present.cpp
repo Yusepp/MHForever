@@ -349,13 +349,14 @@ void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &c
     std::array<std::array<VkPresentStageTimeEXT, 4>, kReports> stages{};
     std::array<VkPastPresentationTimingEXT, kReports> reports{};
     for (std::uint32_t i = 0; i < kReports; ++i) {
-        reports[i] = {VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT, nullptr};
+        reports[i] = {};
+        reports[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
         reports[i].presentStageCount = static_cast<std::uint32_t>(stages[i].size());
         reports[i].pPresentStages = stages[i].data();
     }
     const VkPastPresentationTimingInfoEXT info{VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT, nullptr, 0, job.swapchain};
     for (int pass = 0; pass < 4; ++pass) {
-        VkPastPresentationTimingPropertiesEXT props{VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT, nullptr};
+        VkPastPresentationTimingPropertiesEXT props{}; props.sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT; props.pNext = nullptr;
         props.presentationTimingCount = kReports;
         props.pPresentationTimings = reports.data();
         const auto result = vkGetPastPresentationTimingEXT(ctx_.device, &info, &props);
