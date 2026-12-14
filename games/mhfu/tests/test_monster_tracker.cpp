@@ -64,10 +64,24 @@ void test_quest_start_tracker_and_capturable() {
     MHF_CHECK(mem.load16(kEnemy + 0x3D2u) == 0u);
     MHF_CHECK(tracker.capturable_in_area());
 
-    // Elder Dragon (Kirin 0x16) at 10% HP -> never capturable!
-    setup_scene(mem, 0x16u, 100, 1000, 3u);
-    tracker.poll(mem, false, true);
-    MHF_CHECK(!tracker.capturable_in_area());
+    // Entity species IDs, independent of the order of the monster list in the UI.
+    constexpr std::uint8_t capturable[] = {6, 11, 17, 21, 22, 38, 44, 45, 49, 52, 75};
+    for (auto species : capturable) {
+        setup_scene(mem, species, 251, 1000, 3u);
+        tracker.poll(mem, false, true);
+        MHF_CHECK(!tracker.is_enemy_capturable(kEnemy));
+        mem.store16(kEnemy + 0x2E4u, 250u);
+        tracker.poll(mem, false, true);
+        MHF_CHECK(tracker.is_enemy_capturable(kEnemy));
+        MHF_CHECK(!tracker.is_enemy_capturable(kEnemy + 4u));
+    }
+    constexpr std::uint8_t excluded[] = {2, 7, 33, 36, 50, 54, 55, 58, 59, 60, 64, 65, 71, 76, 88};
+    for (auto species : excluded) {
+        setup_scene(mem, species, 100, 1000, 3u);
+        tracker.poll(mem, false, true);
+        MHF_CHECK(!tracker.capturable_in_area());
+        MHF_CHECK(!tracker.is_enemy_capturable(kEnemy));
+    }
 }
 
 } // namespace

@@ -41,22 +41,24 @@ bool is_large_species(const psprecomp::GuestMemory &memory, std::uint32_t table,
 }
 
 // Elder Dragons and siege monsters cannot be captured in MHFU.
-bool is_non_capturable_species(std::uint8_t id) noexcept {
+bool is_non_capturable_species(MonsterSpecies id) noexcept {
+    using enum MonsterSpecies;
     switch (id) {
-    case 0x0Bu: // Lao-Shan Lung
-    case 0x11u: // Fatalis
-    case 0x15u: // Crimson Fatalis
-    case 0x16u: // Kirin
-    case 0x24u: // Ashen Lao-Shan Lung
-    case 0x26u: // Yama Tsukami
-    case 0x2Cu: // Kushala Daora
-    case 0x2Du: // Shen Gaoren
-    case 0x31u: // Lunastra
-    case 0x32u: // Teostra
-    case 0x34u: // Chameleos
-    case 0x3Au: // White Fatalis
-    case 0x47u: // Akantor
-    case 0x5Au: // Ukanlos
+    case Fatalis:
+    case CrimsonFatalis:
+    case WhiteFatalis:
+    case LaoShanLung:
+    case AshenLaoShanLung:
+    case Kirin:
+    case KushalaDaora:
+    case RustedKushalaDaora:
+    case ShenGaoren:
+    case YamaTsukami:
+    case Chameleos:
+    case Lunastra:
+    case Teostra:
+    case Akantor:
+    case Ukanlos:
         return true;
     default: return false;
     }
@@ -146,7 +148,7 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
 
         TrackedMonster m;
         m.address = enemy;
-        m.species_id = species;
+        m.species_id = static_cast<MonsterSpecies>(species);
         m.area = area;
         m.hp = hp;
         m.max_hp = max_hp;
@@ -159,11 +161,11 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
             small_monsters_.push_back(m);
             continue;
         }
-        const bool capturable = !is_non_capturable_species(species) && (static_cast<int>(hp) * 100 <= static_cast<int>(max_hp) * 25);
-        m.capturable = capturable;
+        // Estimate the capture window at or below one quarter of maximum HP.
+        m.capturable = !is_non_capturable_species(m.species_id) && 4 * hp <= max_hp;
         monsters_.push_back(m);
 
-        if (capturable_indicator && capturable && area == player_area_) {
+        if (capturable_indicator && m.capturable && area == player_area_) {
             capturable_in_area_ = true;
         }
 

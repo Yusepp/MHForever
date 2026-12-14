@@ -2622,23 +2622,24 @@ int main(int argc, char **argv) {
                             float rgb[3]{0.0f, 0.0f, 0.0f};
                             float rad = 0.0f, inten = 0.0f;
                             const float pulse = 0.85f + 0.15f * std::sin(t_sec * 5.2f);
+                            using enum mhf::mhfu::MonsterSpecies;
                             switch (m.species_id) {
-                            case 46u: // Lunastra
-                            case 50u: // Teostra
+                            case Lunastra:
+                            case Teostra:
                                 rgb[0] = 1.00f; rgb[1] = 0.38f; rgb[2] = 0.08f; rad = 460.0f; inten = 0.95f * pulse; break;
-                            case 35u: // Kirin
-                            case 15u: // Khezu
-                            case 29u: // Red Khezu
+                            case Kirin:
+                            case Khezu:
+                            case RedKhezu:
                                 rgb[0] = 0.35f; rgb[1] = 0.78f; rgb[2] = 1.00f; rad = 440.0f; inten = 0.90f * pulse; break;
-                            case 16u: // Fatalis
-                            case 26u: // Crimson Fatalis
-                            case 53u: // Akantor
+                            case Fatalis:
+                            case CrimsonFatalis:
+                            case Akantor:
                                 rgb[0] = 1.00f; rgb[1] = 0.28f; rgb[2] = 0.08f; rad = 520.0f; inten = 0.95f * pulse; break;
-                            case 47u: // White Fatalis
+                            case WhiteFatalis:
                                 rgb[0] = 0.95f; rgb[1] = 0.20f; rgb[2] = 0.32f; rad = 520.0f; inten = 0.95f * pulse; break;
-                            case 69u: // Ukanlos
+                            case Ukanlos:
                                 rgb[0] = 0.50f; rgb[1] = 0.85f; rgb[2] = 1.00f; rad = 480.0f; inten = 0.80f * pulse; break;
-                            case 45u: // Chameleos
+                            case Chameleos:
                                 rgb[0] = 0.72f; rgb[1] = 0.24f; rgb[2] = 0.96f; rad = 420.0f; inten = 0.75f * pulse; break;
                             default:
                                 break;

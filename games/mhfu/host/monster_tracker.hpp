@@ -22,9 +22,31 @@ struct MonsterTrackerSymbols {
     }
 };
 
+// The entity species byte indexes the quest species table. Use the same
+// IDs for the minimap and lighting, including subspecies with distinct IDs.
+enum class MonsterSpecies : std::uint8_t {
+    Fatalis = 2,
+    LaoShanLung = 7,
+    Khezu = 15,
+    Kirin = 33,
+    CrimsonFatalis = 36,
+    RedKhezu = 45,
+    AshenLaoShanLung = 50,
+    KushalaDaora = 54,
+    ShenGaoren = 55,
+    YamaTsukami = 58,
+    Chameleos = 59,
+    RustedKushalaDaora = 60,
+    Lunastra = 64,
+    Teostra = 65,
+    WhiteFatalis = 71,
+    Akantor = 76,
+    Ukanlos = 88,
+};
+
 struct TrackedMonster {
     std::uint32_t address{0};
-    std::uint8_t species_id{0};
+    MonsterSpecies species_id{};
     std::uint16_t area{0};
     std::int16_t hp{0};
     std::int16_t max_hp{0};
