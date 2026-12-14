@@ -372,6 +372,7 @@ struct Frontend::Impl {
     }
 
     void dialog_worker() {
+        std::vector<std::uint32_t> worker_pixels;
         for (;;) {
             DialogView view;
             std::optional<overlay::MenuView> menu_view;
@@ -387,10 +388,10 @@ struct Frontend::Impl {
                     notice_pending.reset();
                     const int width = overlay_pixel_w, height = overlay_pixel_h;
                     lock.unlock();
-                    std::vector<std::uint32_t> pixels;
+                    worker_pixels.clear();
                     if (!notice.title.empty()) {
                         if (!menu_renderer) menu_renderer = std::make_unique<overlay::MenuRenderer>(font_directory);
-                        menu_renderer->render_notice(notice.title, notice.detail, width, height, pixels);
+                        menu_renderer->render_notice(notice.title, notice.detail, width, height, worker_pixels);
                     }
                     std::lock_guard overlay_lock(overlay.mutex);
                     // A menu or a dialog that came meanwhile keeps the screen, and taking the notice down leaves
@@ -400,7 +401,7 @@ struct Frontend::Impl {
                     if (down) {
                         if (overlay_owner == OverlayOwner::notice) publish_quest_and_game_locked();
                     } else {
-                        overlay.pixels = std::move(pixels);
+                        std::swap(overlay.pixels, worker_pixels);
                         overlay.width = width;
                         overlay.aspect = 0.0f;
                         overlay.height = height;
@@ -414,7 +415,7 @@ struct Frontend::Impl {
                     const std::optional<SongsView> songs_view = std::move(*songs_pending);
                     songs_pending.reset();
                     lock.unlock();
-                    std::vector<std::uint32_t> pixels;
+                    worker_pixels.clear();
                     if (songs_view) {
                         if (!menu_renderer) menu_renderer = std::make_unique<overlay::MenuRenderer>(font_directory);
                         SongAnchor a = song_anchor(songs_view->spot, songs_view->hud_size);
@@ -425,12 +426,12 @@ struct Frontend::Impl {
                             a.x += (272.0f * songs_view->aspect - 480.0f) * 0.5f;
                         }
                         menu_renderer->render_song_panel(songs_view->panel, a.x, a.y, a.ax, a.ay, songs_view->width, songs_view->height,
-                                                         pixels, songs_view->placing,
+                                                         worker_pixels, songs_view->placing,
                                                          songs_view->bar ? &*songs_view->bar : nullptr,
                                                          static_cast<float>(songs_view->hud_size) / 100.0f);
                     }
                     std::lock_guard overlay_lock(overlay.mutex);
-                    songs_pixels = std::move(pixels);
+                    std::swap(songs_pixels, worker_pixels);
                     songs_w = songs_view ? songs_view->width : 0;
                     songs_h = songs_view ? songs_view->height : 0;
                     songs_aspect = songs_view ? songs_view->aspect : 0.0f;
@@ -459,11 +460,11 @@ struct Frontend::Impl {
                     width = overlay_pixel_w;
                     height = overlay_pixel_h;
                 }
-                std::vector<std::uint32_t> pixels;
-                menu_renderer->render(*menu_view, width, height, pixels, false);
+                worker_pixels.clear();
+                menu_renderer->render(*menu_view, width, height, worker_pixels, false);
                 std::lock_guard lock(overlay.mutex);
                 if (menu_open) { // the menu may have been closed while this was drawn
-                    overlay.pixels = std::move(pixels);
+                    std::swap(overlay.pixels, worker_pixels);
                     overlay.width = width;
                     overlay.aspect = 0.0f;
                     overlay.height = height;
@@ -482,8 +483,8 @@ struct Frontend::Impl {
                     width = overlay_pixel_w;
                     height = overlay_pixel_h;
                 }
-                std::vector<std::uint32_t> pixels;
-                if (visible) dialogs->render(view, width, height, pixels);
+                worker_pixels.clear();
+                if (visible) dialogs->render(view, width, height, worker_pixels);
                 std::lock_guard lock(overlay.mutex);
                 // The worker may finish after a menu opened or the dialog changed.
                 if (menu_open || visible != dialog_visible) continue;
@@ -491,7 +492,7 @@ struct Frontend::Impl {
                     if (overlay_owner == OverlayOwner::dialog) publish_quest_and_game_locked();
                     continue;
                 }
-                overlay.pixels = std::move(pixels);
+                std::swap(overlay.pixels, worker_pixels);
                 overlay.width = width;
                 overlay.aspect = 0.0f;
                 overlay.height = height;

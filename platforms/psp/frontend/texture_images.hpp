@@ -69,6 +69,7 @@ private:
     struct Job {
         std::string id;
         std::vector<std::filesystem::path> files;
+        std::uint64_t epoch = 0;
     };
     struct Slot {
         State state = State::Loading;
@@ -83,6 +84,7 @@ private:
     std::unordered_map<std::string, Slot> slots_;
     std::list<std::string> ready_order_;
     std::size_t ready_bytes_ = 0, ready_budget_;
+    std::uint64_t clear_epoch_ = 0;
     bool prefer_bc7_ = false;
     std::atomic<std::uint64_t> generation_{0};
     Counters counters_;

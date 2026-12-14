@@ -175,9 +175,9 @@ template <typename Ready> bool demux_until(Runtime &rt, MpegState &state, Ready 
             return ready();
         }
         const std::uint32_t read = mem.load32(buffer + ring::kRead) % packets;
-        std::memcpy(pack.data(), mem.raw_pointer(data + read * static_cast<std::uint32_t>(media::kPackSize),
-                                                 media::kPackSize),
-                    media::kPackSize);
+        const std::uint32_t pack_addr = data + read * static_cast<std::uint32_t>(media::kPackSize);
+        if (!mem.contains(pack_addr, media::kPackSize)) return false;
+        mem.copy_out(pack_addr, pack);
         state.demuxer.push_pack(pack);
         ++state.packs_demuxed;
         mem.store32(buffer + ring::kRead, (read + 1u) % packets);

@@ -27,15 +27,22 @@ namespace mhf::psp::hle {
 
 namespace {
 
+struct CloseHandleDeleter {
+    void operator()(HANDLE h) const noexcept {
+        if (h != nullptr) CloseHandle(h);
+    }
+};
+using UniqueHandle = std::unique_ptr<void, CloseHandleDeleter>;
+
 struct Target {
     std::string name;
-    HANDLE handle{};
+    UniqueHandle handle;
     std::vector<std::uint64_t> samples;
 };
 
 std::mutex g_mutex;
 std::vector<Target> g_targets;
-bool g_started = false;
+std::jthread g_sampler;
 
 std::string symbol_name(HANDLE process, std::uint64_t address, std::unordered_map<std::uint64_t, std::string> &cache) {
     const auto found = cache.find(address);
@@ -89,24 +96,24 @@ void report(HANDLE process, std::unordered_map<std::uint64_t, std::string> &cach
     }
 }
 
-void sampler_main() {
+void sampler_main(std::stop_token stop) {
     const HANDLE process = GetCurrentProcess();
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
     SymInitialize(process, nullptr, TRUE);
     std::unordered_map<std::uint64_t, std::string> cache;
     auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    for (;;) {
+    while (!stop.stop_requested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         {
             std::lock_guard lock(g_mutex);
             for (Target &t : g_targets) {
                 // Nothing may allocate or lock between Suspend and Resume: the thread could hold the heap lock.
                 std::uint64_t address = 0;
-                if (SuspendThread(t.handle) == static_cast<DWORD>(-1)) continue;
+                if (SuspendThread(t.handle.get()) == static_cast<DWORD>(-1)) continue;
                 CONTEXT context{};
                 context.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(t.handle, &context)) address = context.Rip;
-                ResumeThread(t.handle);
+                if (GetThreadContext(t.handle.get(), &context)) address = context.Rip;
+                ResumeThread(t.handle.get());
                 if (address != 0) t.samples.push_back(address);
             }
         }
@@ -128,10 +135,11 @@ void profiler_register_thread(const char *name) {
         return;
     }
     std::lock_guard lock(g_mutex);
-    g_targets.push_back(Target{name, handle, {}});
-    if (!g_started) {
-        g_started = true;
-        std::thread(sampler_main).detach();
+    g_targets.push_back(Target{name, UniqueHandle(handle), {}});
+    if (!g_sampler.joinable()) {
+        g_sampler = std::jthread([](std::stop_token stop) {
+            sampler_main(stop);
+        });
     }
 }
 

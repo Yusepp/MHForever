@@ -219,7 +219,7 @@ Loader::State Loader::get(const std::string &id, const std::vector<fs::path> &fi
     const auto it = slots_.find(id);
     if (it == slots_.end()) {
         slots_.emplace(id, Slot{});
-        queue_.push_back(Job{id, files});
+        queue_.push_back(Job{id, files, clear_epoch_});
         wake_.notify_one();
         return State::Loading;
     }
@@ -228,26 +228,34 @@ Loader::State Loader::get(const std::string &id, const std::vector<fs::path> &fi
 }
 
 void Loader::forget(const std::string &id) {
-    std::lock_guard lock(mutex_);
-    const auto it = slots_.find(id);
-    if (it == slots_.end() || it->second.state == State::Loading) return;
-    if (it->second.state == State::Ready) {
-        ready_bytes_ -= std::min(ready_bytes_, it->second.image->bytes());
-        ready_order_.erase(it->second.order);
+    std::shared_ptr<const Image> dropped;
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = slots_.find(id);
+        if (it == slots_.end() || it->second.state == State::Loading) return;
+        if (it->second.state == State::Ready) {
+            ready_bytes_ -= std::min(ready_bytes_, it->second.image->bytes());
+            ready_order_.erase(it->second.order);
+            dropped = std::move(it->second.image);
+        }
+        if (it->second.state != State::Failed) slots_.erase(it); // a failure is remembered: no retries
     }
-    if (it->second.state != State::Failed) slots_.erase(it); // a failure is remembered: no retries
 }
 
 void Loader::clear() {
-    std::lock_guard lock(mutex_);
-    for (const Job &job : queue_) slots_.erase(job.id);
-    queue_.clear();
-    for (auto it = slots_.begin(); it != slots_.end();) {
-        if (it->second.state == State::Ready) it = slots_.erase(it);
-        else ++it;
+    std::vector<std::shared_ptr<const Image>> dropped;
+    {
+        std::lock_guard lock(mutex_);
+        ++clear_epoch_;
+        queue_.clear();
+        dropped.reserve(slots_.size());
+        for (auto &[id, slot] : slots_) {
+            if (slot.image) dropped.push_back(std::move(slot.image));
+        }
+        slots_.clear();
+        ready_order_.clear();
+        ready_bytes_ = 0;
     }
-    ready_order_.clear();
-    ready_bytes_ = 0;
 }
 
 Loader::Counters Loader::counters() const {
@@ -271,9 +279,11 @@ void Loader::run() {
         const bool ok = decode_levels(job.files, *image, error, prefer_bc7_);
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
         if (!ok) std::fprintf(stderr, "[textures] %s\n", error.c_str());
+        std::vector<std::shared_ptr<const Image>> evicted;
         {
             std::lock_guard lock(mutex_);
             counters_.decode_us += static_cast<std::uint64_t>(us);
+            if (job.epoch != clear_epoch_) continue; // cleared while decoding
             const auto it = slots_.find(job.id);
             if (it == slots_.end()) continue; // cleared meanwhile
             if (!ok) {
@@ -291,6 +301,7 @@ void Loader::run() {
                 while (ready_bytes_ > ready_budget_ && ready_order_.size() > 1) {
                     const auto oldest = slots_.find(ready_order_.front());
                     ready_bytes_ -= std::min(ready_bytes_, oldest->second.image->bytes());
+                    evicted.push_back(std::move(oldest->second.image));
                     ready_order_.pop_front();
                     slots_.erase(oldest);
                 }

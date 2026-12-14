@@ -74,8 +74,11 @@ void enqueue_pcm(Runtime &rt, AudioChannel &c, std::uint32_t buffer, std::uint32
                  std::uint32_t right_volume) {
     if (buffer == 0 || c.samples == 0) return;
     const bool mono = (c.format & 0x10u) != 0;
-    const auto lv = static_cast<std::int32_t>(left_volume);
-    const auto rv = static_cast<std::int32_t>(right_volume);
+    const auto lv = static_cast<std::int64_t>(left_volume);
+    const auto rv = static_cast<std::int64_t>(right_volume);
+    auto scale_pcm = [](std::int64_t sample, std::int64_t vol) noexcept {
+        return static_cast<std::int16_t>(std::clamp<std::int64_t>((sample * vol) >> 15, -32768, 32767));
+    };
     auto &mem = rt.memory();
     const std::uint32_t bytes = c.samples * (mono ? 2u : 4u);
     if (const std::uint8_t *raw = mem.raw_pointer(buffer, bytes)) {
@@ -83,29 +86,25 @@ void enqueue_pcm(Runtime &rt, AudioChannel &c, std::uint32_t buffer, std::uint32
             for (std::uint32_t i = 0; i < c.samples; ++i) {
                 std::int16_t s = 0;
                 std::memcpy(&s, raw + i * 2u, 2);
-                const std::int32_t v = s;
-                c.push_frame(static_cast<std::int16_t>((v * lv) >> 15),
-                             static_cast<std::int16_t>((v * rv) >> 15));
+                c.push_frame(scale_pcm(s, lv), scale_pcm(s, rv));
             }
         } else {
             for (std::uint32_t i = 0; i < c.samples; ++i) {
                 std::int16_t lr[2]{};
                 std::memcpy(lr, raw + i * 4u, 4);
-                c.push_frame(static_cast<std::int16_t>((static_cast<std::int32_t>(lr[0]) * lv) >> 15),
-                             static_cast<std::int16_t>((static_cast<std::int32_t>(lr[1]) * rv) >> 15));
+                c.push_frame(scale_pcm(lr[0], lv), scale_pcm(lr[1], rv));
             }
         }
     } else {
         for (std::uint32_t i = 0; i < c.samples; ++i) {
-            std::int32_t l, r;
+            std::int64_t l, r;
             if (mono) {
                 l = r = static_cast<std::int16_t>(mem.load16(buffer + i * 2u));
             } else {
                 l = static_cast<std::int16_t>(mem.load16(buffer + i * 4u));
                 r = static_cast<std::int16_t>(mem.load16(buffer + i * 4u + 2u));
             }
-            c.push_frame(static_cast<std::int16_t>((l * lv) >> 15),
-                         static_cast<std::int16_t>((r * rv) >> 15));
+            c.push_frame(scale_pcm(l, lv), scale_pcm(r, rv));
         }
     }
     c.trim_to(kMaxQueuedFrames * 2u);
@@ -129,6 +128,9 @@ void AudioChReserve(Runtime &, Context &ctx) {
     c.reserved = true;
     c.samples = arg(ctx, 1);
     c.format = arg(ctx, 2);
+    c.head = 0;
+    c.count = 0;
+    c.primed = false;
     c.busy_until = 0;
     ret(ctx, static_cast<std::uint32_t>(ch));
 }
@@ -235,13 +237,18 @@ std::size_t mix_audio(Runtime &, std::int16_t *out, std::size_t frames) {
         out[i * 2 + 1] = static_cast<std::int16_t>(std::clamp(right, -32768, 32767));
     }
     // Debugging: MHF_AUDIO_DUMP=<file> records the mixed output as raw 16-bit stereo at 44.1 kHz.
-    static std::FILE *dump = [] {
+    struct CloseFile {
+        void operator()(std::FILE *f) const noexcept {
+            if (f != nullptr) std::fclose(f);
+        }
+    };
+    static std::unique_ptr<std::FILE, CloseFile> dump = [] {
         const char *path = std::getenv("MHF_AUDIO_DUMP");
-        return path != nullptr ? std::fopen(path, "wb") : nullptr;
+        return std::unique_ptr<std::FILE, CloseFile>(path != nullptr ? std::fopen(path, "wb") : nullptr);
     }();
-    if (dump != nullptr) {
-        std::fwrite(out, sizeof(std::int16_t), frames * 2, dump);
-        std::fflush(dump);
+    if (dump) {
+        std::fwrite(out, sizeof(std::int16_t), frames * 2, dump.get());
+        std::fflush(dump.get());
     }
     return frames;
 }

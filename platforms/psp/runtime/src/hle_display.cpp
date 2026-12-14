@@ -118,10 +118,12 @@ void DisplaySetFrameBuf(Runtime &rt, Context &ctx) {
                      static_cast<double>(assemble - last_assemble) / per_frame * 1000.0 / 1000.0);
         last_transform = transform;
         last_assemble = assemble;
+        const std::uint64_t ge_us = p.ge_us.exchange(0, std::memory_order_relaxed);
         std::fprintf(stderr, "[perf] %.1f fps, display lists %.0f%% of the time (%.1f ms per frame)\n",
-                     static_cast<double>(p.frames) / seconds, 100.0 * static_cast<double>(p.ge_us) / (seconds * 1e6),
-                     p.frames ? static_cast<double>(p.ge_us) / 1000.0 / static_cast<double>(p.frames) : 0.0);
-        p = PerfCounters{0, 0, now};
+                     static_cast<double>(p.frames) / seconds, 100.0 * static_cast<double>(ge_us) / (seconds * 1e6),
+                     p.frames ? static_cast<double>(ge_us) / 1000.0 / static_cast<double>(p.frames) : 0.0);
+        p.frames = 0;
+        p.last_report = now;
     }
     d.framebuffer = arg(ctx, 0);
     if (arg(ctx, 1) != 0) d.stride = arg(ctx, 1);

@@ -521,13 +521,16 @@ void Matcher::pair_nearest_instances(
             instance_newer_pos_[b] = eye_position(newer[static_cast<std::size_t>(instance_newer_[b])]);
         }
         candidates_.clear();
+        const bool limit_dist = thresholds.max_own_motion > 0.0f;
+        const float max_d2 = limit_dist ? (thresholds.max_own_motion * 2.0f) * (thresholds.max_own_motion * 2.0f) : 0.0f;
         for (std::size_t a = 0; a < instance_older_.size(); ++a) {
             const auto &pred = instance_predicted_[a];
             for (std::size_t b = 0; b < instance_newer_.size(); ++b) {
                 const auto &q = instance_newer_pos_[b];
                 const float dx = pred[0] - q[0], dy = pred[1] - q[1], dz = pred[2] - q[2];
-                candidates_.push_back({dx * dx + dy * dy + dz * dz,
-                    static_cast<std::int32_t>(a), static_cast<std::int32_t>(b)});
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (limit_dist && d2 > max_d2) continue;
+                candidates_.push_back({d2, static_cast<std::int32_t>(a), static_cast<std::int32_t>(b)});
             }
         }
         // Ties keep drawing order, so instances that stand still pair as before.
@@ -775,25 +778,33 @@ RigidMotion rigid_motion(const Matrix &m) noexcept {
     const float trace = column[0][0] + column[1][1] + column[2][2];
     float w = 0.0f, x = 0.0f, y = 0.0f, z = 0.0f;
     if (trace > 0.0f) {
-        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        const float rad = trace + 1.0f;
+        if (rad <= 1e-12f) return motion;
+        const float s = std::sqrt(rad) * 2.0f;
         w = 0.25f * s;
         x = (column[1][2] - column[2][1]) / s;
         y = (column[2][0] - column[0][2]) / s;
         z = (column[0][1] - column[1][0]) / s;
     } else if (column[0][0] > column[1][1] && column[0][0] > column[2][2]) {
-        const float s = std::sqrt(1.0f + column[0][0] - column[1][1] - column[2][2]) * 2.0f;
+        const float rad = 1.0f + column[0][0] - column[1][1] - column[2][2];
+        if (rad <= 1e-12f) return motion;
+        const float s = std::sqrt(rad) * 2.0f;
         w = (column[1][2] - column[2][1]) / s;
         x = 0.25f * s;
         y = (column[1][0] + column[0][1]) / s;
         z = (column[2][0] + column[0][2]) / s;
     } else if (column[1][1] > column[2][2]) {
-        const float s = std::sqrt(1.0f + column[1][1] - column[0][0] - column[2][2]) * 2.0f;
+        const float rad = 1.0f + column[1][1] - column[0][0] - column[2][2];
+        if (rad <= 1e-12f) return motion;
+        const float s = std::sqrt(rad) * 2.0f;
         w = (column[2][0] - column[0][2]) / s;
         x = (column[1][0] + column[0][1]) / s;
         y = 0.25f * s;
         z = (column[2][1] + column[1][2]) / s;
     } else {
-        const float s = std::sqrt(1.0f + column[2][2] - column[0][0] - column[1][1]) * 2.0f;
+        const float rad = 1.0f + column[2][2] - column[0][0] - column[1][1];
+        if (rad <= 1e-12f) return motion;
+        const float s = std::sqrt(rad) * 2.0f;
         w = (column[0][1] - column[1][0]) / s;
         x = (column[2][0] + column[0][2]) / s;
         y = (column[2][1] + column[1][2]) / s;

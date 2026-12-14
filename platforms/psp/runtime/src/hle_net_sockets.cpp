@@ -142,6 +142,7 @@ void PdpSend(Runtime &rt, Context &ctx) {
         if (!nonblocking && timeout != 0 && elapsed >= timeout) return ret(ctx, se::kTimeout);
         const auto remaining = nonblocking || timeout == 0 ? 0u : timeout - static_cast<std::uint32_t>(elapsed);
         const std::uint32_t result = wait_for(rt, remaining, nonblocking, [&] {
+            if (!s.sockets) return se::kDisconnected;
             return s.sockets->pdp_send(id, target, port, data.data(), static_cast<std::uint32_t>(data.size()));
         }, "sceNetAdhocPdpSend", id);
         s.note_datagram('s', result, static_cast<std::uint32_t>(data.size()));
@@ -171,6 +172,7 @@ void PdpRecv(Runtime &rt, Context &ctx) {
     ad::Mac source{};
     std::uint16_t port = 0;
     const std::uint32_t result = wait_for(rt, timeout, nonblocking, [&] {
+        if (!s.sockets) return se::kDisconnected;
         length = static_cast<std::uint32_t>(buffer.size());
         return s.sockets->pdp_recv(id, source, port, buffer.data(), length);
     }, "sceNetAdhocPdpRecv", id);
@@ -232,7 +234,10 @@ void PtpConnect(Runtime &rt, Context &ctx) {
     const int id = sarg(ctx, 0);
     std::uint32_t error = 0;
     if (unavailable(s, error)) return ret(ctx, error);
-    const std::uint32_t result = wait_for(rt, arg(ctx, 1), arg(ctx, 2) != 0, [&] { return s.sockets->ptp_connect(id); }, "sceNetAdhocPtpConnect", id);
+    const std::uint32_t result = wait_for(rt, arg(ctx, 1), arg(ctx, 2) != 0, [&] {
+        if (!s.sockets) return se::kDisconnected;
+        return s.sockets->ptp_connect(id);
+    }, "sceNetAdhocPtpConnect", id);
     NET_TRACE("sceNetAdhocPtpConnect(%d) = %08X", id, result);
     ret(ctx, result);
 }
@@ -247,6 +252,7 @@ void PtpAccept(Runtime &rt, Context &ctx) {
     std::uint16_t port = 0;
     std::int64_t accepted = 0;
     const std::uint32_t result = wait_for(rt, arg(ctx, 3), arg(ctx, 4) != 0, [&] {
+        if (!s.sockets) return se::kDisconnected;
         accepted = s.sockets->ptp_accept(id, peer, port);
         return accepted > 0 ? 0u : static_cast<std::uint32_t>(accepted);
     }, "sceNetAdhocPtpAccept", id);
@@ -267,11 +273,12 @@ void PtpSend(Runtime &rt, Context &ctx) {
     if (data_address == 0 || length_address == 0) return ret(ctx, se::kInvalidArg);
     const std::int32_t wanted = static_cast<std::int32_t>(rt.memory().load32(length_address));
     if (wanted <= 0) return ret(ctx, se::kInvalidArg);
-    std::vector<std::uint8_t> data(static_cast<std::size_t>(wanted));
+    std::vector<std::uint8_t> data(std::min<std::size_t>(static_cast<std::size_t>(wanted), 64u * 1024u));
     rt.memory().copy_out(data_address, data);
     std::uint32_t length = static_cast<std::uint32_t>(data.size());
     NET_TRACE("sceNetAdhocPtpSend(%d, %d bytes) entered, timeout %u us, %s", id, wanted, arg(ctx, 3), arg(ctx, 4) != 0 ? "non-blocking" : "blocking");
     const std::uint32_t result = wait_for(rt, arg(ctx, 3), arg(ctx, 4) != 0, [&] {
+        if (!s.sockets) return se::kDisconnected;
         length = static_cast<std::uint32_t>(data.size());
         return s.sockets->ptp_send(id, data.data(), length);
     }, "sceNetAdhocPtpSend", id);
@@ -293,6 +300,7 @@ void PtpRecv(Runtime &rt, Context &ctx) {
     std::vector<std::uint8_t> buffer(std::min<std::size_t>(static_cast<std::size_t>(room), 64 * 1024));
     std::uint32_t length = 0;
     const std::uint32_t result = wait_for(rt, arg(ctx, 3), arg(ctx, 4) != 0, [&] {
+        if (!s.sockets) return se::kDisconnected;
         length = static_cast<std::uint32_t>(buffer.size());
         return s.sockets->ptp_recv(id, buffer.data(), length);
     }, "sceNetAdhocPtpRecv", id);
@@ -311,7 +319,10 @@ void PtpFlush(Runtime &rt, Context &ctx) {
     const int id = sarg(ctx, 0);
     std::uint32_t error = 0;
     if (unavailable(s, error)) return ret(ctx, error);
-    ret(ctx, wait_for(rt, arg(ctx, 1), arg(ctx, 2) != 0, [&] { return s.sockets->ptp_flush(id); }, "sceNetAdhocPtpFlush", id));
+    ret(ctx, wait_for(rt, arg(ctx, 1), arg(ctx, 2) != 0, [&] {
+        if (!s.sockets) return se::kDisconnected;
+        return s.sockets->ptp_flush(id);
+    }, "sceNetAdhocPtpFlush", id));
 }
 
 // sceNetAdhocPtpClose(id, unknown)

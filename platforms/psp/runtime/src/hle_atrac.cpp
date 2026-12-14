@@ -268,10 +268,12 @@ private:
                 const int count = std::min<int>(frame_->nb_samples, samples_per_frame_);
                 if (count > 0 && frame_->extended_data[0] != nullptr) {
                     const auto left = reinterpret_cast<const float *>(frame_->extended_data[0]);
-                    const auto right = channels_ == 2 ? reinterpret_cast<const float *>(frame_->extended_data[1]) : left;
+                    const auto right = (channels_ == 2 && frame_->extended_data[1] != nullptr)
+                                           ? reinterpret_cast<const float *>(frame_->extended_data[1])
+                                           : left;
                     for (int i = 0; i < count; ++i) {
                         out[static_cast<std::size_t>(i) * 2u] = to_pcm(left[i]);
-                        if (channels_ == 2) out[static_cast<std::size_t>(i) * 2u + 1u] = to_pcm(right[i]);
+                        out[static_cast<std::size_t>(i) * 2u + 1u] = to_pcm(right[i]);
                     }
                 }
                 ok = true;

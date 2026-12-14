@@ -35,7 +35,17 @@ void precise_sleep(std::uint64_t us) {
 #if defined(_WIN32)
     static const bool raised = [] { return timeBeginPeriod(1) == 0; }();
     (void)raised;
-    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    struct TimerHandle {
+        HANDLE handle = nullptr;
+        TimerHandle() : handle(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)) {}
+        ~TimerHandle() {
+            if (handle != nullptr) CloseHandle(handle);
+        }
+        TimerHandle(const TimerHandle &) = delete;
+        TimerHandle &operator=(const TimerHandle &) = delete;
+    };
+    thread_local TimerHandle timer_owner;
+    const HANDLE timer = timer_owner.handle;
     const std::uint64_t spin_us = timer != nullptr ? 300 : 1500;
     if (us > spin_us) {
         LARGE_INTEGER due;
@@ -357,7 +367,11 @@ std::vector<int> wake_order(const std::deque<int> &waiters, std::uint32_t attr, 
     std::vector<int> order(waiters.begin(), waiters.end());
     if ((attr & kAttrPriorityOrder) != 0) {
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            return lookup(a)->priority < lookup(b)->priority;
+            const auto *ta = lookup(a);
+            const auto *tb = lookup(b);
+            const int pa = ta != nullptr ? ta->priority : std::numeric_limits<int>::max();
+            const int pb = tb != nullptr ? tb->priority : std::numeric_limits<int>::max();
+            return pa < pb;
         });
     }
     return order;
@@ -537,7 +551,7 @@ std::uint32_t Kernel::call_from_interrupt(std::uint32_t function, std::initializ
 void Kernel::service_from_thread() {
     if (in_interrupt_ || current_ == nullptr) return;
     if (host_poll) host_poll();
-    for (auto &poll : pollers) poll();
+    for (std::size_t i = 0; i < pollers.size(); ++i) pollers[i]();
     service_interrupts();
     preempt_if_needed();
 }
@@ -548,7 +562,8 @@ void Kernel::service_interrupts() {
     const std::uint64_t vblank = now / 16683u;
     if (vblank != last_vblank_) {
         last_vblank_ = vblank;
-        for (const auto &[sub, h] : vblank_handlers) {
+        const auto snapshot = vblank_handlers;
+        for (const auto &[sub, h] : snapshot) {
             if (h.enabled && h.handler != 0) {
                 call_from_interrupt(h.handler, {static_cast<std::uint32_t>(sub), h.argument});
             }
@@ -608,7 +623,7 @@ int Kernel::run_scheduler() {
         if (host_poll) {
             host_poll();
         }
-        for (auto &poll : pollers) poll();
+        for (std::size_t i = 0; i < pollers.size(); ++i) pollers[i]();
         service_interrupts();
         if (exit_code_) {
             break;

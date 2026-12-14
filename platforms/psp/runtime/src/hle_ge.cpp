@@ -118,7 +118,7 @@ struct GeState {
             raised.push_back({list.callback, finish, value, list.pc});
         }, list.tags ? std::span<const gpu::DrawCommandTag>(*list.tags) : std::span<const gpu::DrawCommandTag>{});
         if (backend && list.tags && result.ended) backend->world_list_completed(list.queued_flip);
-        hle::perf().ge_us += rt->now_us() - started;
+        hle::perf().ge_us.fetch_add(rt->now_us() - started, std::memory_order_relaxed);
         lock.lock();
         auto &stored = lists[id];
         stored.pc = result.pc;
@@ -387,9 +387,13 @@ void GeDrawSync(Runtime &rt, Context &ctx) {
 }
 
 void GeListDeQueue(Runtime &rt, Context &ctx) {
+    const int id = sarg(ctx, 0);
+    if (id <= 0) {
+        ret(ctx, 0);
+        return;
+    }
     auto &s = ge(rt);
     std::lock_guard lock(s.mutex);
-    const int id = sarg(ctx, 0);
     // Only a list that has not started can be removed.
     for (std::size_t i = 1; i < s.queue.size(); ++i) {
         if (s.queue[i] == id) {

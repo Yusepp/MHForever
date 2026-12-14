@@ -79,9 +79,9 @@ struct SavedataPlan {
 
 // Frame-time accounting, reported by sceDisplaySetFrameBuf every few seconds ("[perf]" lines).
 struct PerfCounters {
-    std::uint64_t ge_us{};        // host time spent running display lists since the last report
-    std::uint64_t frames{};       // frames presented since the last report
-    std::uint64_t last_report{};  // host time of the last report
+    std::atomic<std::uint64_t> ge_us{}; // host time spent running display lists since the last report
+    std::uint64_t frames{};             // frames presented since the last report
+    std::uint64_t last_report{};        // host time of the last report
 };
 PerfCounters &perf();
 

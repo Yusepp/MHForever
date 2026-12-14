@@ -214,10 +214,12 @@ Ge::ListResult Ge::run_commands(std::uint32_t pc, std::uint32_t stall, const Lis
             continue;
         case kBJump: continue; // taken only when the last bounding box was invisible; we draw everything
         case kCall:
-            call_stack_.push_back(pc);
-            call_stack_.push_back(offset_);
-            if (!command_tags_.empty()) call_tags_.push_back(draw_tag_at(here));
-            pc = relative(data & 0x00FFFFFCu);
+            if (call_stack_.size() < 128u) { // cap at 64 nested calls to guard cyclic lists
+                call_stack_.push_back(pc);
+                call_stack_.push_back(offset_);
+                if (!command_tags_.empty()) call_tags_.push_back(draw_tag_at(here));
+                pc = relative(data & 0x00FFFFFCu);
+            }
             continue;
         case kRet:
             if (call_stack_.size() >= 2) {
@@ -1310,8 +1312,8 @@ Ge::TextureInfo Ge::texture_info() const {
     t.address = (regs_[kTexAddr0] & 0xFFFFF0u) | ((regs_[kTexBufWidth0] & 0x0F0000u) << 8u);
     t.stride = regs_[kTexBufWidth0] & 0x7FFu;
     t.format = regs_[kTexFormat] & 0xFu;
-    t.width = 1u << (regs_[kTexSize0] & 0xFu);
-    t.height = 1u << ((regs_[kTexSize0] >> 8u) & 0xFu);
+    t.width = 1u << std::min<std::uint32_t>(regs_[kTexSize0] & 0xFu, 9u);
+    t.height = 1u << std::min<std::uint32_t>((regs_[kTexSize0] >> 8u) & 0xFu, 9u);
     t.swizzled = (regs_[kTexMode] & 1u) != 0;
     static constexpr std::uint32_t bits_for[11] = {16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8};
     const std::uint32_t bits = bits_for[std::min<std::uint32_t>(t.format, 10u)];

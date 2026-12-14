@@ -446,7 +446,7 @@ void IoLseek32Async(Runtime &rt, Context &ctx) {
     ret(ctx, 0);
 }
 
-void finish_async(Runtime &rt, Context &ctx, bool poll) {
+void finish_async(Runtime &rt, Context &ctx, bool poll, std::uint32_t out) {
     const int fd = sarg(ctx, 0);
     OpenFile *f = file(rt, fd);
     if (f == nullptr) {
@@ -457,17 +457,18 @@ void finish_async(Runtime &rt, Context &ctx, bool poll) {
         ret(ctx, poll ? 1u : 0x80010000u | 0x2Fu); // nothing pending
         return;
     }
-    const std::uint32_t out = arg(ctx, 1);
-    rt.memory().store32(out, static_cast<std::uint32_t>(f->async_result));
-    rt.memory().store32(out + 4, static_cast<std::uint32_t>(static_cast<std::uint64_t>(f->async_result) >> 32u));
+    if (out != 0u) {
+        rt.memory().store32(out, static_cast<std::uint32_t>(f->async_result));
+        rt.memory().store32(out + 4, static_cast<std::uint32_t>(static_cast<std::uint64_t>(f->async_result) >> 32u));
+    }
     f->async_pending = false;
     if (f->psp_path == "\x01close") state(rt).files.erase(fd);
     ret(ctx, 0);
 }
 
-void IoWaitAsync(Runtime &rt, Context &ctx) { finish_async(rt, ctx, false); }
-void IoPollAsync(Runtime &rt, Context &ctx) { finish_async(rt, ctx, true); }
-void IoGetAsyncStat(Runtime &rt, Context &ctx) { finish_async(rt, ctx, arg(ctx, 1) != 0); }
+void IoWaitAsync(Runtime &rt, Context &ctx) { finish_async(rt, ctx, false, arg(ctx, 1)); }
+void IoPollAsync(Runtime &rt, Context &ctx) { finish_async(rt, ctx, true, arg(ctx, 1)); }
+void IoGetAsyncStat(Runtime &rt, Context &ctx) { finish_async(rt, ctx, arg(ctx, 1) != 0, arg(ctx, 2)); }
 
 std::vector<std::uint8_t> make_disc_stat(const IsoImage::Entry &e) {
     std::vector<std::uint8_t> out(0x58, 0);
