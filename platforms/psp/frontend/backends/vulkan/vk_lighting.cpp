@@ -1770,6 +1770,17 @@ bool LightingPipeline::upload_static_texture(VkCommandBuffer cmd, const Context 
     return true;
 }
 
+bool LightingPipeline::active_mist_enabled(const LightingFrameInput &in) const noexcept {
+    if (active_zone_ >= 0 && static_cast<std::size_t>(active_zone_) < zones_.size()) {
+        return zones_[active_zone_].mist.enabled;
+    }
+    if (active_biome_ == BiomeKind::Swamp) {
+        const float live_fog = in.has_psp_fog ? in.psp_fog_intensity : 0.0f;
+        return live_fog > 0.08f || in.translucent_fog_signal > 0.15f;
+    }
+    return false;
+}
+
 bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                                 VkImage scene_color, VkImageView scene_color_view, std::uint32_t scene_color_slot,
                                 std::uint32_t scene_depth_slot, std::uint32_t scene_w, std::uint32_t scene_h,
@@ -2294,24 +2305,29 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         exposure_reset_ = false;
         exposure_last_frame_ = in.frame_index;
     }
-    // RT shadow & GI temporal resolves only depend on rt_shadows/rt_gi (already finished): overlap them with Wave 1!
-    if (run_temporal_shadow) run_resolve(temporal_shadow_pipe_, shadow_hist_, kPassTemporalShadow);
-    if (run_temporal_gi) run_resolve(temporal_gi_pipe_, gi_hist_, kPassTemporalGi);
-    if (run_temporal_shadow) shadow_hist_.advance();
-    if (run_temporal_gi) gi_hist_.advance();
-
-    // Barrier 1: transition Wave 1 outputs -> SHADER_READ_ONLY (and mist_tex_ -> GENERAL for Wave 2).
+    // Barrier 1: transition Wave 1 outputs AND deferred RT trace outputs -> SHADER_READ_ONLY (plus mist -> GENERAL).
+    // Because rt_shadows.trace() defers its post-barrier here, its BVH traversal overlaps Wave 1 on GPU CUs!
     if (run_ssgi)       queue_to_read(ssgi_source_tex_.image);
     if (need_gtao_pass) queue_to_read(gtao_tex_.image);
     if (need_bloom_src) queue_to_read(bloom_tex_.image);
     if (run_exposure)   queue_to_read(exposure_tex_.image);
+    if (in.rt_shadow_defer_img != VK_NULL_HANDLE) queue_to_read(in.rt_shadow_defer_img);
+    if (in.rt_gi_defer_img != VK_NULL_HANDLE)     queue_to_read(in.rt_gi_defer_img);
     if (run_mist)       queue_to_general(mist_tex_.image);
     flush_barriers();
 
-    // Stage 2 (Wave 2): SSGI bounce + AO temporal (or denoise) + Bloom blur + Ground Mist overlap on GPU CUs.
+    // Stage 2 (Wave 2): SSGI bounce + AO/RT shadow/RT GI temporal resolves + Bloom blur + Ground Mist overlap on GPU CUs.
     const bool run_denoise = need_gtao_pass || want_bloom || run_ssgi || run_temporal_shadow || run_temporal_gi;
     if (run_denoise) ctx.checkpoint(cmd, Context::Pass::Denoise);
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, false);
+    if (run_temporal_shadow) {
+        run_resolve(temporal_shadow_pipe_, shadow_hist_, kPassTemporalShadow);
+        shadow_hist_.advance();
+    }
+    if (run_temporal_gi) {
+        run_resolve(temporal_gi_pipe_, gi_hist_, kPassTemporalGi);
+        gi_hist_.advance();
+    }
     if (run_ssgi) {
         run_timed_gather(LightingGpuTiming::Ssgi, ssgi_pipe_, ssgi_set_, ssgi_tex_.width, ssgi_tex_.height, kPassSsgi);
         queue_to_read(ssgi_tex_.image);

@@ -62,7 +62,7 @@ void main() {
     vec3 radiance;
     float dist = kGiMaxDepth;
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, probe, 0.0, dir, g.grid.z);
+    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, probe, 0.0, dir, g.grid.z);
     while (rayQueryProceedEXT(rq)) {}
     float t_hit = -1.0;
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {

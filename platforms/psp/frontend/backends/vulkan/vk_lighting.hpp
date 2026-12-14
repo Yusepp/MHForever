@@ -233,6 +233,8 @@ struct LightingFrameInput {
     bool temporal_shadows = false;
     bool rt_gi_rays = false;       // it holds per-pixel GI rays, which the temporal filter accumulates
     std::uint32_t rt_gi_w = 0, rt_gi_h = 0;
+    VkImage rt_shadow_defer_img = VK_NULL_HANDLE; // GENERAL -> SHADER_READ_ONLY_OPTIMAL deferred into Barrier 1
+    VkImage rt_gi_defer_img = VK_NULL_HANDLE;
     FogActor fog_actors[FroxelFog::kMaxActors]{};
     std::uint32_t fog_actor_count = 0u;
     static constexpr std::size_t kMaxFireVolumes = 16;
@@ -322,6 +324,11 @@ public:
         reset_froxel_history();
     }
     [[nodiscard]] bool active_is_cave() const noexcept { return active_is_cave_; }
+    [[nodiscard]] bool active_mist_enabled(const LightingFrameInput &in) const noexcept;
+    [[nodiscard]] VkImageView ensure_fallback_mat_view(VkCommandBuffer cmd) {
+        ensure_fallback_mat(cmd);
+        return fallback_mat_tex_.view;
+    }
     [[nodiscard]] bool active_is_ice_cave() const noexcept { return active_biome_ == BiomeKind::IceCave; }
     [[nodiscard]] bool active_is_snowy_peak() const noexcept { return active_biome_ == BiomeKind::SnowyPeak; }
     [[nodiscard]] bool active_weather_is_rain() const noexcept { return active_weather_is_rain_; }

@@ -105,6 +105,13 @@ public:
     [[nodiscard]] bool ready() const noexcept { return pipe_ != VK_NULL_HANDLE; }
     [[nodiscard]] bool valid() const noexcept { return tlas_valid_[last_slot_] && out_.bindless_slot != 0u; }
     [[nodiscard]] std::uint32_t shadow_slot() const noexcept { return valid() ? out_.bindless_slot : 0u; }
+    [[nodiscard]] VkImage shadow_image() const noexcept { return valid() ? out_.image : VK_NULL_HANDLE; }
+    [[nodiscard]] VkImage gi_image() const noexcept { return (valid() && gi_written_) ? gi_out_.image : VK_NULL_HANDLE; }
+    [[nodiscard]] bool has_pending_gi() const noexcept { return gi_params_for_trace_ != 0u; }
+    void mark_post_barrier_done() noexcept {
+        if (out_.image != VK_NULL_HANDLE) out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (gi_written_ && gi_out_.image != VK_NULL_HANDLE) gi_out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
 
     void invalidate() noexcept {
         for (int i = 0; i < kRingSlots; ++i) tlas_valid_[i] = false;
@@ -160,7 +167,9 @@ public:
                std::uint32_t depth_slot, const float view_mat[16], const LightingFrameInput &in,
                const float sun_dir_world[3], bool is_cave, bool want_godrays,
                VkDeviceAddress lights_bda, std::uint32_t light_count,
-               void *params_cpu, VkDeviceAddress params_bda);
+               void *params_cpu, VkDeviceAddress params_bda,
+               VkImageView mat_view = VK_NULL_HANDLE, bool mat_valid = false,
+               bool defer_post_barrier = false);
 
 private:
     struct BlasSlot {
@@ -237,6 +246,7 @@ private:
     VkDeviceAddress tlas_static_vtx_[kRingSlots]{}; // vertices of the static BLAS each TLAS holds (0 = none)
     VkDeviceAddress tlas_dyn_vtx_[kRingSlots]{};    // vertices of the dynamic BLAS each TLAS holds (0 = none)
     bool rt_desc_dirty_[kRingSlots]{true, true};
+    VkImageView rt_mat_view_[kRingSlots]{};
     int last_slot_ = 0;
 
     // Probe GI grid (rt_gi_common.glsl). Device-local, shared by both slots: each update orders after the last.

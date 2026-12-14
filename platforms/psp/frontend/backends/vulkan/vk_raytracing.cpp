@@ -77,8 +77,8 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     vkGetPhysicalDeviceProperties2(ctx.physical_device, &props);
     scratch_alignment_ = as_props.minAccelerationStructureScratchOffsetAlignment;
 
-    // Set 1: binding 0 = TLAS, binding 1 = RGBA8 shadow output, binding 2 = RGBA8 probe GI output.
-    VkDescriptorSetLayoutBinding bindings[3]{};
+    // Set 1: binding 0 = TLAS, binding 1 = RGBA8 shadow output, binding 2 = RGBA8 probe GI output, binding 3 = R8_UINT mat_id.
+    VkDescriptorSetLayoutBinding bindings[4]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     bindings[0].descriptorCount = 1;
@@ -89,16 +89,21 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     bindings[2] = bindings[1];
     bindings[2].binding = 2;
+    bindings[3].binding = 3;
+    bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    bindings[3].descriptorCount = 1;
+    bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
-    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bindings};
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bindings};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &rt_set_layout_) != VK_SUCCESS) return false;
 
-    VkDescriptorPoolSize psizes[2]{
+    VkDescriptorPoolSize psizes[3]{
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, static_cast<std::uint32_t>(kRingSlots)},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<std::uint32_t>(2 * kRingSlots)},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, static_cast<std::uint32_t>(kRingSlots)},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
-                                    static_cast<std::uint32_t>(kRingSlots), 2, psizes};
+                                    static_cast<std::uint32_t>(kRingSlots), 3, psizes};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &rt_pool_) != VK_SUCCESS) return false;
 
     VkDescriptorSetLayout layouts[kRingSlots];
@@ -469,11 +474,12 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
         }
     }
 
-    // 2. Dynamic character BLAS (hunter + monsters + small rigid weapons/props): per-frame-in-flight slot `fs`!
+    // 2. Dynamic character BLAS (hunter + monsters + small rigid weapons/props): per-frame-in-flight slot `fs`.
+    // 100% of rt_shadows rays (sun, point, AO, godrays) traverse dyn_blas_, so FAST_TRACE beats FAST_BUILD.
     bool have_dyn = false;
     if (dyn_verts.size() >= 3u) {
         have_dyn = build_blas(cmd, ctx, dyn_blas_[fs], scratch_buf_[fs], dyn_verts,
-                              VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
+                              VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
                               1u * 1024u * 1024u, 2u * 1024u * 1024u);
     }
 
@@ -587,7 +593,7 @@ void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_[fs]};
     VkDescriptorImageInfo dii{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo gii{VK_NULL_HANDLE, gi_out_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[3]{};
+    VkWriteDescriptorSet writes[4]{};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].pNext = &asw;
     writes[0].dstSet = rt_sets_[fs];
@@ -603,7 +609,18 @@ void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
     writes[2] = writes[1];
     writes[2].dstBinding = 2;
     writes[2].pImageInfo = &gii;
-    vkUpdateDescriptorSets(ctx.device, 3, writes, 0, nullptr);
+    VkDescriptorImageInfo mii{VK_NULL_HANDLE, rt_mat_view_[fs], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    std::uint32_t wcount = 3u;
+    if (rt_mat_view_[fs] != VK_NULL_HANDLE) {
+        writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[3].dstSet = rt_sets_[fs];
+        writes[3].dstBinding = 3;
+        writes[3].descriptorCount = 1;
+        writes[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[3].pImageInfo = &mii;
+        wcount = 4u;
+    }
+    vkUpdateDescriptorSets(ctx.device, wcount, writes, 0, nullptr);
     rt_desc_dirty_[fs] = false;
 }
 
@@ -810,7 +827,8 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
                              std::uint32_t depth_slot, const float view_mat[16], const LightingFrameInput &in,
                              const float sun_dir_world[3], bool is_cave, bool want_godrays,
                              VkDeviceAddress lights_bda, std::uint32_t light_count,
-                             void *params_cpu, VkDeviceAddress params_bda) {
+                             void *params_cpu, VkDeviceAddress params_bda,
+                             VkImageView mat_view, bool mat_valid, bool defer_post_barrier) {
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
     if (!ready() || !tlas_valid_[fs] || tlas_[fs] == VK_NULL_HANDLE || depth_slot == 0u || !params_cpu || params_bda == 0) {
         return false;
@@ -819,6 +837,10 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     const std::uint32_t hh = std::max(full_h / 2u, 1u);
     if (!ensure_output(ctx, desc, hw, hh)) return false;
 
+    if (mat_view != VK_NULL_HANDLE && rt_mat_view_[fs] != mat_view) {
+        rt_mat_view_[fs] = mat_view;
+        rt_desc_dirty_[fs] = true;
+    }
     refresh_rt_set(ctx, fs);
 
     const bool have_gi = gi_params_for_trace_ != 0u;
@@ -873,7 +895,7 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
                (tlas_albedo_[fs] != 0u ? 8u : 0u) | (have_gi && gi_debug_view() == 1 ? 16u : 0u) |
                (gi_written_ ? 32u : 0u) | (have_gi && gi_debug_view() == 2 ? 64u : 0u) |
                (have_gi && gi_debug_view() == 3 ? 128u : 0u) | (gi_written_ && gi_rays_ ? 256u : 0u) |
-               (gi_debug_view() == 5 ? 1024u : 0u);
+               (gi_debug_view() == 5 ? 1024u : 0u) | (mat_valid && rt_mat_view_[fs] != VK_NULL_HANDLE ? 2048u : 0u);
     rp.albedo_bda = tlas_albedo_[fs];
     rp.gi_bda = gi_params_for_trace_;
     gi_params_for_trace_ = 0u;
@@ -885,7 +907,7 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params_bda), &params_bda);
     vkCmdDispatch(cmd, (hw + 7u) / 8u, (hh + 7u) / 8u, 1u);
 
-    {
+    if (!defer_post_barrier) {
         std::array<VkImageMemoryBarrier2, 2> bars{};
         std::uint32_t count = 0;
         auto push = [&](Image &img) {

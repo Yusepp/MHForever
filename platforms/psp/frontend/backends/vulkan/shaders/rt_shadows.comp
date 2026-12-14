@@ -22,6 +22,7 @@ layout(set = 1, binding = 0) uniform accelerationStructureEXT u_tlas;
 layout(set = 1, binding = 1, rgba8) uniform writeonly image2D u_rt_shadow_out;
 // Probe GI (flags bit5): rgb = weighted GI factor / 2.5, a = probe luminance / 2.5 (0.4 = unchanged).
 layout(set = 1, binding = 2, rgba8) uniform writeonly image2D u_rt_gi_out;
+layout(set = 1, binding = 3) uniform utexture2D u_mat_id;
 
 #include "rt_gi_trace.glsl"
 
@@ -130,7 +131,7 @@ vec3 gi_pixel_ray(RtShadowParams p, RtGiParams g, ivec2 gid, vec3 pos, vec3 n, v
 
     vec3 origin = pos + n * 6.0;
     rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.0, dir, g.grid.x * kGiPixelRay);
+    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, dir, g.grid.x * kGiPixelRay);
     while (rayQueryProceedEXT(rq)) {}
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return probe_irr;
     float th = rayQueryGetIntersectionTEXT(rq, true);
@@ -264,31 +265,44 @@ void main() {
         imageStore(u_rt_shadow_out, gid, vec4(c, 1.0));
         return;
     }
+    bool skip_ao_gi = false;
+    if ((p.flags & 2048u) != 0u) {
+        ivec2 m_max = textureSize(u_mat_id, 0) - ivec2(1);
+        uint mat_id = texelFetch(u_mat_id, clamp(ip, ivec2(0), m_max), 0).r & 0xFu;
+        // Water, shallow water, fire, lava, weather sheets, haze-ignore, and poison water discard AO and RT GI
+        // in lighting_composite.comp; skip tracing those rays here for zero visual difference.
+        skip_ao_gi = (mat_id == 1u || mat_id == 2u || (mat_id >= 8u && mat_id <= 11u) || mat_id == 15u);
+    }
+
     if ((p.flags & 112u) != 0u) {
-        RtGiParams g = p.gi.p;
-        float conf;
-        vec3 irr = gi_sample(g, P_world, N_world, normalize(p.inv_view[3].xyz - P_world), conf);
-        // Interleave individual texels so every gap has four adjacent candidates this frame.
-        // MHF_VK_DEBUG_RTGI=5 traces both phases for a full-coverage reference.
-        bool ray_px = (p.flags & 1024u) != 0u || ((uint(gid.x + gid.y) + p.out_slots.w) & 1u) == 0u;
-        // Keep the full contact sample. The resolve estimates its reliability against
-        // neighbouring rays and the probe-only samples on the opposite parity.
-        float weight = conf * g.grid.w;
-        vec3 reference = gi_reference(g, N_world);
-        vec3 probe = mix(vec3(1.0), gi_ratio(irr, reference), weight);
-        vec3 factor = probe;
-        if ((p.flags & 256u) != 0u && conf > 0.0 && ray_px) {
-            vec3 hit = gi_pixel_ray(p, g, gid, P_world, N_world, irr);
-            factor = mix(vec3(1.0), gi_ratio(hit, reference), weight);
+        if (skip_ao_gi && (p.flags & 80u) == 0u) {
+            imageStore(u_rt_gi_out, gid, vec4(0.4));
+        } else {
+            RtGiParams g = p.gi.p;
+            float conf;
+            vec3 irr = gi_sample(g, P_world, N_world, normalize(p.inv_view[3].xyz - P_world), conf);
+            // Interleave individual texels so every gap has four adjacent candidates this frame.
+            // MHF_VK_DEBUG_RTGI=5 traces both phases for a full-coverage reference.
+            bool ray_px = (p.flags & 1024u) != 0u || ((uint(gid.x + gid.y) + p.out_slots.w) & 1u) == 0u;
+            // Keep the full contact sample. The resolve estimates its reliability against
+            // neighbouring rays and the probe-only samples on the opposite parity.
+            float weight = conf * g.grid.w;
+            vec3 reference = gi_reference(g, N_world);
+            vec3 probe = mix(vec3(1.0), gi_ratio(irr, reference), weight);
+            vec3 factor = probe;
+            if ((p.flags & 256u) != 0u && conf > 0.0 && ray_px) {
+                vec3 hit = gi_pixel_ray(p, g, gid, P_world, N_world, irr);
+                factor = mix(vec3(1.0), gi_ratio(hit, reference), weight);
+            }
+            // MHF_VK_DEBUG_RTGI=1: the probe irradiance (Reinhard, gamma 2); =2: what the composite multiplies the
+            // ambient by (grey 0.5 = unchanged). Magenta = no probe covers the pixel.
+            if ((p.flags & 80u) != 0u) {
+                vec3 dbg = (p.flags & 16u) != 0u ? sqrt(irr / (1.0 + irr)) : factor * 0.4;
+                imageStore(u_rt_shadow_out, gid, vec4(conf > 0.0 ? dbg : vec3(0.9, 0.1, 0.8), 1.0));
+                return;
+            }
+            imageStore(u_rt_gi_out, gid, vec4(factor, dot(probe, vec3(0.2126, 0.7152, 0.0722))) * 0.4);
         }
-        // MHF_VK_DEBUG_RTGI=1: the probe irradiance (Reinhard, gamma 2); =2: what the composite multiplies the
-        // ambient by (grey 0.5 = unchanged). Magenta = no probe covers the pixel.
-        if ((p.flags & 80u) != 0u) {
-            vec3 dbg = (p.flags & 16u) != 0u ? sqrt(irr / (1.0 + irr)) : factor * 0.4;
-            imageStore(u_rt_shadow_out, gid, vec4(conf > 0.0 ? dbg : vec3(0.9, 0.1, 0.8), 1.0));
-            return;
-        }
-        imageStore(u_rt_gi_out, gid, vec4(factor, dot(probe, vec3(0.2126, 0.7152, 0.0722))) * 0.4);
     }
 
     vec3 base_origin = P_world + N_world * 6.0;
@@ -366,7 +380,7 @@ void main() {
 
     // 3. B Channel: 2-spp short-range (140 cm) RT Ambient Occlusion (halo-free 3D grounding everywhere!).
     float rtao = 1.0;
-    {
+    if (!skip_ao_gi) {
         vec3 nup = (abs(N_world.y) > 0.96) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
         vec3 nT = normalize(cross(nup, N_world));
         vec3 nB = cross(N_world, nT);
