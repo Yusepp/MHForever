@@ -3,6 +3,8 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "material_audit.glsl"
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 0, binding = 1) uniform sampler u_samplers[];
@@ -406,6 +408,7 @@ void main() {
                 }
             }
         }
+        c.rgb = audit_color(c.rgb, p.pbr_slots.w);
     }
     if (kSpecHdr != 0u) {
         o_color = vec4(clamp(c.rgb, vec3(0.0), vec3(6.0)), clamp(c.a, 0.0, 1.0));
@@ -434,11 +437,18 @@ void main() {
     if (out_mat == 0u || out_mat == 5u)
         a4 = skinned ? 14u : (a4 == 14u ? 13u : a4);
     o_mat_id = (out_mat & 0xFu) | (a4 << 4u);
-    // Reactive mask for the upscaler (alpha_bits 24..31, set by reactive_bits): how much this surface's look changes
+    // Reactive mask for the upscaler (alpha_bits 24..31, set by the draw setup): how much this surface's look changes
     // without moving (fire, sparks, smoke, water), by its coverage: colour for additive effects, alpha otherwise.
     if (kSpecHdr != 0u && kSpecClear == 0u) {
         uint rb = pc.params.items[pc.draw_idx].alpha_bits >> 24u;
         float cover = (rb & 0x80u) != 0u ? max(max(c.r, c.g), c.b) : c.a;
-        o_obj_motion.w = min(float(rb & 0x7Fu) / 127.0 * clamp(cover, 0.0, 1.0), 0.9);
+        // Depth-writing leaf cutouts have valid motion. Reduce trust only at
+        // fractional coverage, keeping opaque interiors and particle masks intact.
+        if (mat_id == 7u && rb == 0u && kSpecAlphaTest != 0u) {
+            float a = clamp(c.a, 0.0, 1.0);
+            o_obj_motion.w = 0.5 * a * (1.0 - a);
+        } else {
+            o_obj_motion.w = min(float(rb & 0x7Fu) / 127.0 * clamp(cover, 0.0, 1.0), 0.9);
+        }
     }
 }

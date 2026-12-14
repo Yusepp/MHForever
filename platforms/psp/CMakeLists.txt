@@ -177,6 +177,11 @@ if(MHF_BUILD_TESTS)
                                                          ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends/vulkan)
     mhf_target_warnings(test_lighting_zone)
     add_test(NAME psp_lighting_zone COMMAND test_lighting_zone)
+    add_executable(test_material_audit tests/test_material_audit.cpp)
+    target_include_directories(test_material_audit PRIVATE ${PROJECT_SOURCE_DIR}/tests/support
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends/vulkan)
+    mhf_target_warnings(test_material_audit)
+    add_test(NAME psp_material_audit COMMAND test_material_audit)
 
     add_executable(test_grading tests/test_grading.cpp frontend/backends/vulkan/vk_grading.cpp)
     target_include_directories(test_grading PRIVATE ${PROJECT_SOURCE_DIR}/tests/support

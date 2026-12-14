@@ -138,6 +138,8 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     }
 
     // --- Forest & Hills: Stream/river water, foliage canopies, and sky/flare cards ---
+    // Forest and Hills 8 and 10 draw this haze across the view just before the HUD.
+    add(0x36f94511u, 0xaa3ac24au, -1, MC::HazeIgnore);
     //   0x09de2e1b, 0x8199e3ba = Base Camp / river scrolling water (dv=+0.004/frame)
     //   0xa1d5b88d, 0xa9884b11 = Area 10 shallow stream & animated pool water
     //   0x89f831a6, 0x29145457 = Area 11 waterfall pool & river water
@@ -147,7 +149,7 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     for (std::uint32_t h : {0x1d5ec56au, 0x3b4db72du, 0xf4e1336au, 0x6b72aef2u, 0x7603cd6au,
                             0xa662b4f0u, 0xfbf5a331u, 0x2d7b5cccu, 0x6bac55bau, 0xdfe024ecu,
                             0xe422c5d5u, 0xd9188898u, 0xeadc99acu, 0x3616db33u, 0x00074bdcu,
-                            0x38446f90u}) {
+                            0x38446f90u, 0xfe870389u}) {
         add_data(h, MC::Foliage);
     }
     for (std::uint32_t h : {0x31d56309u, 0x7f4bc010u, 0xbee06581u, 0xc6d1373eu, 0x712622deu, 0xc372fb49u}) {
