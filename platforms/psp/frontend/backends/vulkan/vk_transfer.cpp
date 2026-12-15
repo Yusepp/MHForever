@@ -37,6 +37,35 @@ bool PackStreamer::init(const Context &ctx, Retirer &retirer, const std::string 
     const unsigned hw = std::thread::hardware_concurrency();
     const unsigned decode_threads = std::clamp(hw / 2u, 2u, 6u);
     loader_ = std::make_unique<textures::Loader>(decode_threads, 128u << 20, ctx.caps.bc_compression);
+
+    // Pre-index optional PBR companion files (*_n, *_r, *_e) once at startup so gameplay never performs
+    // synchronous std::filesystem::exists() syscalls on the GE thread while holding render_access_mutex_.
+    pbr_index_.clear();
+    for (const textures::Pack *p : {pack_.get(), builtin_pack_.get()}) {
+        if (!p) continue;
+        const auto root = p->ini().parent_path();
+        if (root.empty()) continue;
+        std::error_code ec;
+        for (std::filesystem::recursive_directory_iterator it(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec),
+             end;
+             !ec && it != end; it.increment(ec)) {
+            if (!it->is_regular_file(ec) || ec) continue;
+            const auto &path = it->path();
+            const std::string ext = path.extension().string();
+            const bool is_ktx2 = (ext == ".ktx2");
+            if (!is_ktx2 && ext != ".png") continue;
+            const std::string stem = path.stem().string();
+            if (stem.size() < 2u || stem[stem.size() - 2u] != '_') continue;
+            const char tag = stem.back();
+            if (tag != 'n' && tag != 'r' && tag != 'e') continue;
+            const std::string key = textures::utf8(path.parent_path() / stem);
+            // Prefer .ktx2 over .png when both exist, matching kExts order.
+            if (is_ktx2 || !pbr_index_.contains(key)) {
+                pbr_index_.insert_or_assign(key, textures::utf8(path));
+            }
+        }
+    }
     return true;
 }
 
@@ -57,6 +86,7 @@ void PackStreamer::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     pack_.reset();
     builtin_pack_.reset();
     slot_map_.clear();
+    pbr_index_.clear();
     for (auto &[id, entry] : uploaded_) {
         entry.image.destroy_now(ctx, &desc);
         for (auto &comp : entry.pbr) comp.image.destroy_now(ctx, &desc);
@@ -167,9 +197,8 @@ void PackStreamer::probe_and_stream_pbr(const Context &ctx, BindlessDescriptors 
                                         const std::string &base_id, const std::filesystem::path &base_file,
                                         const std::function<VkCommandBuffer()> &begin_upload_cmd,
                                         PackGpuImage &entry) {
-    if (!loader_) return;
+    if (!loader_ || pbr_index_.empty()) return;
     static constexpr const char *kSuffixes[3] = {"_n", "_r", "_e"};
-    static constexpr const char *kExts[2] = {".ktx2", ".png"};
     constexpr std::uint32_t kMaxUploadsPerFrame = 4u;
 
     for (int i = 0; i < 3; ++i) {
@@ -178,15 +207,10 @@ void PackStreamer::probe_and_stream_pbr(const Context &ctx, BindlessDescriptors 
         if (!comp.probed) {
             comp.probed = true;
             if (!base_file.empty()) {
-                const auto dir = base_file.parent_path();
-                const auto stem = base_file.stem().string();
-                std::error_code ec;
-                for (const char *ext : kExts) {
-                    const auto cand = dir / (stem + kSuffixes[i] + ext);
-                    if (std::filesystem::exists(cand, ec) && !ec) {
-                        comp.file_path = textures::utf8(cand);
-                        break;
-                    }
+                const std::string key =
+                    textures::utf8(base_file.parent_path() / (base_file.stem().string() + kSuffixes[i]));
+                if (const auto pit = pbr_index_.find(key); pit != pbr_index_.end()) {
+                    comp.file_path = pit->second;
                 }
             }
         }

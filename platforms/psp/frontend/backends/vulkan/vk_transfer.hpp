@@ -91,6 +91,7 @@ private:
 
     std::unordered_map<std::string, PackGpuImage> uploaded_;
     std::unordered_map<std::uint32_t, PackGpuImage *> slot_map_;
+    std::unordered_map<std::string, std::string> pbr_index_; // "<dir>/<stem>_n|_r|_e" -> companion file path
     std::size_t total_vram_bytes_ = 0;
 };
 
