@@ -333,17 +333,30 @@ void main() {
                    + vec3(0.84, 0.95, 1.00) * (coat_spec + crys_glint)
                    + vec3(0.68, 0.88, 0.98) * frost_spec;
         }
-        // Step 4: Subtle molten glow enhancement for Lava (9) that preserves MHFU's painted lava/crust art
-        // without replacing it with coarse procedural Voronoi cells or blowing out to flat white.
+        // Step 4: Organic Molten Magma enhancement for Lava (9) — 100% faithful to MHFU's painted lava flow
+        // and crust art (zero Voronoi pattern replacement), adding physical temperature depth, slow convective
+        // thermal breathing, and rich crimson -> molten orange -> golden-amber incandescence on the texture's
+        // own bright streaks.
         if (kSpecProcMat != 0u && kSpecTextured != 0u && ((p.pbr_slots.w & 0x400u) != 0u) && mat_id == 9u) {
             float t_anim = p.env_and_flags.w;
-            float orig_molten = smoothstep(0.18, 0.72, c.r - c.b * 0.65);
-            float flow_noise = fbm2(v_uv * 2.5 + vec2(t_anim * 0.04, -t_anim * 0.03));
-            float pulse = 0.94 + 0.08 * sin(t_anim * 1.4 + flow_noise * 4.5);
-            float hdr_boost = mix(1.0, (kSpecHdr != 0u) ? 1.42 : 1.10, orig_molten * orig_molten);
-            // Warm incandescent lift strictly on the texture's own molten veins; dark basalt crust stays untouched.
-            vec3 molten_tint = vec3(1.04, 0.96, 0.86);
-            c.rgb *= mix(vec3(1.0), molten_tint * (hdr_boost * pulse), orig_molten);
+            float orig_molten = smoothstep(0.14, 0.72, c.r - c.b * 0.65);
+            // Derive physical heat directly from MHFU's own painted bright/warm veins (high R+G = hottest core).
+            float tex_heat = smoothstep(0.18, 0.86, c.r * 0.52 + c.g * 1.20);
+            // Slow 2-octave convective flow modulation (never overwrites the painted shape, only breathes within it).
+            float flow1 = fbm2(v_uv * 3.6 + vec2(t_anim * 0.035, -t_anim * 0.025));
+            float flow2 = fbm2(v_uv * 7.2 - vec2(t_anim * 0.020, t_anim * 0.030));
+            float conv = flow1 * 0.65 + flow2 * 0.35;
+            float heat = clamp(tex_heat * (0.76 + 0.44 * conv) + (conv - 0.48) * 0.16 * orig_molten, 0.0, 1.0);
+            float pulse = 0.94 + 0.08 * sin(t_anim * 1.35 + flow1 * 5.2);
+
+            // Cool basalt-crimson troughs -> deep molten orange -> warm golden-amber core (never flat white).
+            vec3 cooled = c.rgb * mix(0.62, 1.02, smoothstep(0.0, 0.42, heat));
+            vec3 molten_mid = mix(vec3(1.18, 0.24, 0.03), vec3(1.48, 0.62, 0.10), smoothstep(0.32, 0.78, heat));
+            vec3 hot_core = vec3(1.70, 0.96, 0.28);
+            vec3 magma = mix(cooled, molten_mid, smoothstep(0.28, 0.72, heat) * 0.72);
+            magma = mix(magma, hot_core, smoothstep(0.72, 0.98, heat) * 0.55);
+            if (kSpecHdr == 0u) magma = min(magma, vec3(1.12));
+            c.rgb = mix(c.rgb, magma * pulse, orig_molten);
         }
         // The footstep splash / water ring occupies one tile in the shared effect atlas:
         // crisp sunlit spray highlight & slightly fuller droplet presence (SDR-safe).

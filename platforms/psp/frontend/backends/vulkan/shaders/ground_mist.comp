@@ -264,12 +264,12 @@ void main() {
                     }
                 }
             }
-            // Compress dense banks smoothly below 38% opacity. Scale premultiplied
+            // Compress dense banks smoothly below 42% opacity. Scale premultiplied
             // radiance with coverage so the cap cannot leave a bright white sheet.
             float opacity = 1.0 - g_trans;
-            if (opacity > 0.25) {
-                float excess = opacity - 0.25;
-                float coverage = 0.25 + 0.13 * excess / (0.13 + excess);
+            if (opacity > 0.28) {
+                float excess = opacity - 0.28;
+                float coverage = 0.28 + 0.14 * excess / (0.14 + excess);
                 g_scatter *= coverage / opacity;
                 g_trans = 1.0 - coverage;
             }

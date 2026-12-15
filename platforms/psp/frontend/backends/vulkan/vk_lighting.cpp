@@ -68,9 +68,9 @@ constexpr BiomePreset kBiomePresets[] = {
     // Swamp (Swamp & Old Swamp) — subtle distant mist without double-fogging over PSP's native Swamp fog.
     {{0.68f, 0.74f, 0.84f}, 0.66f, {0.42f, 0.50f, 0.58f}, 0.00020f, {0.78f, 0.86f, 0.94f}, 0.16f,
      0.80f, 0.22f, 0.10f, 0.12f, {0.28f, 0.36f, 0.44f}, 0.08f, 0.14f, 46.0f, 0.46f, 0.26f, 0.05f},
-    // Volcano (Volcano, Old Volcano & Battleground)
-    {{0.80f, 0.66f, 0.62f}, 0.64f, {0.60f, 0.34f, 0.22f}, 0.00048f, {1.00f, 0.60f, 0.28f}, 0.28f,
-     0.70f, 0.38f, 0.19f, 0.14f, {1.00f, 0.36f, 0.10f}, 0.18f, 0.16f, 30.0f, 0.48f, 0.40f, 0.08f},
+    // Volcano (Volcano, Old Volcano & Battleground) — warm magma bounce, rich smoky ember haze & deep charcoal shadows.
+    {{0.86f, 0.60f, 0.50f}, 0.64f, {0.62f, 0.32f, 0.18f}, 0.00050f, {1.00f, 0.54f, 0.20f}, 0.34f,
+     0.68f, 0.42f, 0.20f, 0.15f, {1.00f, 0.38f, 0.10f}, 0.24f, 0.16f, 30.0f, 0.48f, 0.42f, 0.09f},
     // Tower (Ancient Tower 1/2/3)
     {{0.78f, 0.76f, 0.86f}, 0.64f, {0.88f, 0.86f, 0.82f}, 0.00044f, {1.00f, 0.92f, 0.72f}, 0.36f,
      0.78f, 0.28f, 0.18f, 0.16f, {0.78f, 0.70f, 0.56f}, 0.11f, 0.15f, 32.0f, 0.56f, 0.24f, 0.07f},
@@ -1347,7 +1347,7 @@ void LightingPipeline::resolve_active_weather(const LightingFrameInput &in, Weat
         break;
     case BiomeKind::Volcano:
         out_kind = WeatherKind::Embers;
-        out_intensity = 0.58f;
+        out_intensity = 0.68f;
         break;
     default:
         break;
