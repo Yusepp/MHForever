@@ -466,12 +466,12 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
         }
     }
 
-    // 2. Dynamic character BLAS (hunter + monsters + small rigid weapons/props): per-frame-in-flight slot `fs`.
-    // 100% of rt_shadows rays (sun, point, AO, godrays) traverse dyn_blas_, so FAST_TRACE beats FAST_BUILD.
+    // 2. Dynamic character BLAS (hunter + monsters + small rigid weapons/props): rebuilt every native frame,
+    // so FAST_BUILD avoids ~0.35ms/frame BVH build spikes on dense character scenes (static BLAS uses FAST_TRACE).
     bool have_dyn = false;
     if (dyn_verts.size() >= 3u) {
         have_dyn = build_blas(cmd, ctx, dyn_blas_[fs], scratch_buf_[fs], dyn_verts,
-                              VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                              VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
                               1u * 1024u * 1024u, 2u * 1024u * 1024u);
     }
 
