@@ -1770,6 +1770,170 @@ bool LightingPipeline::active_mist_enabled(const LightingFrameInput &in) const n
     return false;
 }
 
+void LightingPipeline::dispatch_snow_heightfield(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
+                                                 const LightingFrameInput &in, LightingComputeParams *slots,
+                                                 VkDeviceAddress params_bda, LightingComputeParams &comp_params) {
+    // Interactive Deformable Snow Heightfield (512x512 R16F, 24m x 24m, stepped once per 30 Hz game frame):
+    // Active in snow biomes (PokkeVillage / SnowyPeak) when PBR Materials are enabled.
+    const bool snow_biome = (active_biome_ == BiomeKind::PokkeVillage || active_biome_ == BiomeKind::SnowyPeak);
+    if (snow_biome && snow_deform_pipe_ != VK_NULL_HANDLE &&
+        in.fog_camera.wake_actor_count > 0u && ensure_snow_targets(ctx, desc)) {
+        const auto &hunter = in.fog_camera.wake_actors[0];
+        const bool area_changed = (!snow_valid_ || in.fog_camera.ground_area != snow_area_);
+        const bool new_game_frame = (in.frame_index != snow_last_frame_);
+        if (area_changed || new_game_frame) {
+            constexpr float kCellCm = kSnowWorldSize / static_cast<float>(kSnowGridSize);
+            const float want_ox = std::floor((hunter.x - kSnowWorldSize * 0.5f) / kCellCm) * kCellCm;
+            const float want_oz = std::floor((hunter.z - kSnowWorldSize * 0.5f) / kCellCm) * kCellCm;
+            std::int32_t shift_tx = 0, shift_tz = 0;
+            bool do_reset = area_changed;
+            if (!do_reset) {
+                shift_tx = static_cast<std::int32_t>(std::lround((want_ox - snow_origin_x_) / kCellCm));
+                shift_tz = static_cast<std::int32_t>(std::lround((want_oz - snow_origin_z_) / kCellCm));
+                if (std::abs(shift_tx) >= static_cast<std::int32_t>(kSnowGridSize) ||
+                    std::abs(shift_tz) >= static_cast<std::int32_t>(kSnowGridSize)) {
+                    do_reset = true;
+                }
+            }
+            if (do_reset) {
+                snow_area_ = in.fog_camera.ground_area;
+                snow_stride_accum_ = 0.0f;
+                for (auto &pa : snow_prev_actors_) pa.valid = false;
+            }
+            snow_origin_x_ = want_ox;
+            snow_origin_z_ = want_oz;
+
+            SnowDeformParams sp{};
+            sp.grid_info[0] = snow_origin_x_;
+            sp.grid_info[1] = snow_origin_z_;
+            sp.grid_info[2] = kSnowWorldSize;
+            sp.grid_info[3] = 0.9992f; // ~40s gentle wind-fill healing at 30 Hz
+            sp.shift_and_flags[0] = shift_tx;
+            sp.shift_and_flags[1] = shift_tz;
+            sp.shift_and_flags[2] = static_cast<std::int32_t>(snow_tex_[static_cast<std::size_t>(snow_idx_)].bindless_slot);
+            sp.shift_and_flags[3] = do_reset ? 1 : 0;
+            sp.counts[1] = kSnowGridSize;
+
+            std::uint32_t n_stamps = 0u;
+            auto push_stamp = [&](float wx, float wz, float rad, float depth, float dx, float dz, float len, bool boot) {
+                if (n_stamps >= 16u) return;
+                sp.stamp_pos_rad[n_stamps][0] = wx;
+                sp.stamp_pos_rad[n_stamps][1] = wz;
+                sp.stamp_pos_rad[n_stamps][2] = rad;
+                sp.stamp_pos_rad[n_stamps][3] = depth;
+                sp.stamp_dir_kind[n_stamps][0] = dx;
+                sp.stamp_dir_kind[n_stamps][1] = dz;
+                sp.stamp_dir_kind[n_stamps][2] = len;
+                sp.stamp_dir_kind[n_stamps][3] = boot ? 1.0f : 0.0f;
+                ++n_stamps;
+            };
+
+            // Explicit heavy ground impacts (weapon slams, melee hits, monster landings).
+            const std::uint32_t n_imp = std::min<std::uint32_t>(
+                in.fog_camera.snow_impact_count, static_cast<std::uint32_t>(SceneCamera::kMaxSnowImpacts));
+            for (std::uint32_t k = 0u; k < n_imp; ++k) {
+                const auto &imp = in.fog_camera.snow_impacts[k];
+                push_stamp(imp.x, imp.z, std::clamp(imp.radius, 24.0f, 110.0f),
+                           std::clamp(imp.depth, 0.5f, 1.0f), 0.0f, 1.0f, imp.radius, false);
+            }
+
+            const std::uint32_t n_act = std::min<std::uint32_t>(in.fog_camera.wake_actor_count,
+                                                                static_cast<std::uint32_t>(SceneCamera::kMaxWakeActors));
+            for (std::uint32_t i = 0u; i < n_act; ++i) {
+                const auto &wa = in.fog_camera.wake_actors[i];
+                auto &pa = snow_prev_actors_[i];
+                if (!pa.valid) {
+                    pa = {wa.x, wa.z, true};
+                    if (i == 0u) {
+                        // Stamp standing pair of boots right under hunter on entry.
+                        push_stamp(wa.x - 14.0f, wa.z, 13.5f, 0.90f, 0.0f, 1.0f, 28.0f, true);
+                        push_stamp(wa.x + 14.0f, wa.z, 13.5f, 0.90f, 0.0f, 1.0f, 28.0f, true);
+                    }
+                    continue;
+                }
+                const float ddx = wa.x - pa.x;
+                const float ddz = wa.z - pa.z;
+                const float dist = std::sqrt(ddx * ddx + ddz * ddz);
+                if (dist > 450.0f) {
+                    pa = {wa.x, wa.z, true};
+                    continue;
+                }
+                if (i == 0u) {
+                    const bool is_rolling = in.fog_camera.hunter_rolling || (dist >= 19.5f);
+                    if (is_rolling && dist >= 4.0f) {
+                        // Evade roll / superman dive: carve a wide, deep plowed body-roll snow trough!
+                        const float mx = 0.5f * (pa.x + wa.x);
+                        const float mz = 0.5f * (pa.z + wa.z);
+                        push_stamp(mx, mz, 38.0f, 0.98f, 0.0f, 1.0f, 38.0f, false);
+                        push_stamp(wa.x, wa.z, 40.0f, 1.00f, 0.0f, 1.0f, 40.0f, false);
+                        snow_stride_accum_ = 0.0f;
+                        pa = {wa.x, wa.z, true};
+                    } else if (dist >= 4.0f) {
+                        // Hunter walking/running: alternating left/right oriented boot prints + continuous trail.
+                        const float fx = ddx / dist;
+                        const float fz = ddz / dist;
+                        const float rx = -fz;
+                        const float rz = fx;
+                        snow_stride_accum_ += dist;
+                        if (snow_stride_accum_ >= 44.0f) {
+                            snow_stride_accum_ = std::fmod(snow_stride_accum_, 44.0f);
+                            snow_boot_left_ = !snow_boot_left_;
+                            const float side = snow_boot_left_ ? -14.0f : 14.0f;
+                            push_stamp(wa.x + rx * side, wa.z + rz * side, 14.5f, 0.96f, fx, fz, 30.0f, true);
+                        } else {
+                            push_stamp(wa.x, wa.z, 21.0f, 0.66f, fx, fz, 22.0f, false);
+                        }
+                        pa = {wa.x, wa.z, true};
+                    }
+                } else if (dist >= 6.0f) {
+                    // Small & large monsters: snow tracks / plowed boss trenches scaled by actor radius.
+                    const float mrad = std::clamp(wa.radius * 0.45f, 18.0f, 92.0f);
+                    const float mdep = (wa.radius >= 120.0f) ? 1.00f : 0.88f;
+                    const float mx = 0.5f * (pa.x + wa.x);
+                    const float mz = 0.5f * (pa.z + wa.z);
+                    push_stamp(mx, mz, mrad, mdep * 0.92f, 0.0f, 1.0f, mrad, false);
+                    push_stamp(wa.x, wa.z, mrad, mdep, 0.0f, 1.0f, mrad, false);
+                    pa = {wa.x, wa.z, true};
+                }
+            }
+            sp.counts[0] = n_stamps;
+
+            const int dst = 1 - snow_idx_;
+            Context::cmd_transition_image(
+                cmd, snow_tex_[static_cast<std::size_t>(dst)].image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+            static_assert(sizeof(SnowDeformParams) <= 2u * sizeof(LightingComputeParams));
+            std::memcpy(&slots[14], &sp, sizeof(sp));
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, snow_deform_pipe_);
+            const std::array<VkDescriptorSet, 2> ssets = {desc.set(), snow_sets_[static_cast<std::size_t>(dst)]};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, ssets.data(), 0, nullptr);
+            const VkDeviceAddress saddr = params_bda + 14u * sizeof(LightingComputeParams);
+            vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(saddr), &saddr);
+            vkCmdDispatch(cmd, (kSnowGridSize + 7u) / 8u, (kSnowGridSize + 7u) / 8u, 1u);
+            Context::cmd_transition_image(
+                cmd, snow_tex_[static_cast<std::size_t>(dst)].image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+            snow_idx_ = dst;
+            snow_valid_ = true;
+            snow_last_frame_ = in.frame_index;
+        }
+        if (snow_valid_) {
+            comp_params.lights_pad = snow_tex_[static_cast<std::size_t>(snow_idx_)].bindless_slot;
+            comp_params.snow_grid_info[0] = snow_origin_x_;
+            comp_params.snow_grid_info[1] = snow_origin_z_;
+            comp_params.snow_grid_info[2] = kSnowWorldSize;
+            comp_params.snow_grid_info[3] = 1.0f;
+        }
+    }
+
+}
+
 bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                                 VkImage scene_color, VkImageView scene_color_view, std::uint32_t scene_color_slot,
                                 std::uint32_t scene_depth_slot, std::uint32_t scene_w, std::uint32_t scene_h,
@@ -2368,157 +2532,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, true);
 
-    // Interactive Deformable Snow Heightfield (512x512 R16F, 24m x 24m, stepped once per 30 Hz game frame):
-    // Active in snow biomes (PokkeVillage / SnowyPeak) when PBR Materials are enabled.
-    const bool snow_biome = (active_biome_ == BiomeKind::PokkeVillage || active_biome_ == BiomeKind::SnowyPeak);
-    if (want_pbr && snow_biome && snow_deform_pipe_ != VK_NULL_HANDLE &&
-        in.fog_camera.wake_actor_count > 0u && ensure_snow_targets(ctx, desc)) {
-        const auto &hunter = in.fog_camera.wake_actors[0];
-        const bool area_changed = (!snow_valid_ || in.fog_camera.ground_area != snow_area_);
-        const bool new_game_frame = (in.frame_index != snow_last_frame_);
-        if (area_changed || new_game_frame) {
-            constexpr float kCellCm = kSnowWorldSize / static_cast<float>(kSnowGridSize);
-            const float want_ox = std::floor((hunter.x - kSnowWorldSize * 0.5f) / kCellCm) * kCellCm;
-            const float want_oz = std::floor((hunter.z - kSnowWorldSize * 0.5f) / kCellCm) * kCellCm;
-            std::int32_t shift_tx = 0, shift_tz = 0;
-            bool do_reset = area_changed;
-            if (!do_reset) {
-                shift_tx = static_cast<std::int32_t>(std::lround((want_ox - snow_origin_x_) / kCellCm));
-                shift_tz = static_cast<std::int32_t>(std::lround((want_oz - snow_origin_z_) / kCellCm));
-                if (std::abs(shift_tx) >= static_cast<std::int32_t>(kSnowGridSize) ||
-                    std::abs(shift_tz) >= static_cast<std::int32_t>(kSnowGridSize)) {
-                    do_reset = true;
-                }
-            }
-            if (do_reset) {
-                snow_area_ = in.fog_camera.ground_area;
-                snow_stride_accum_ = 0.0f;
-                for (auto &pa : snow_prev_actors_) pa.valid = false;
-            }
-            snow_origin_x_ = want_ox;
-            snow_origin_z_ = want_oz;
-
-            SnowDeformParams sp{};
-            sp.grid_info[0] = snow_origin_x_;
-            sp.grid_info[1] = snow_origin_z_;
-            sp.grid_info[2] = kSnowWorldSize;
-            sp.grid_info[3] = 0.9992f; // ~40s gentle wind-fill healing at 30 Hz
-            sp.shift_and_flags[0] = shift_tx;
-            sp.shift_and_flags[1] = shift_tz;
-            sp.shift_and_flags[2] = static_cast<std::int32_t>(snow_tex_[static_cast<std::size_t>(snow_idx_)].bindless_slot);
-            sp.shift_and_flags[3] = do_reset ? 1 : 0;
-            sp.counts[1] = kSnowGridSize;
-
-            std::uint32_t n_stamps = 0u;
-            auto push_stamp = [&](float wx, float wz, float rad, float depth, float dx, float dz, float len, bool boot) {
-                if (n_stamps >= 16u) return;
-                sp.stamp_pos_rad[n_stamps][0] = wx;
-                sp.stamp_pos_rad[n_stamps][1] = wz;
-                sp.stamp_pos_rad[n_stamps][2] = rad;
-                sp.stamp_pos_rad[n_stamps][3] = depth;
-                sp.stamp_dir_kind[n_stamps][0] = dx;
-                sp.stamp_dir_kind[n_stamps][1] = dz;
-                sp.stamp_dir_kind[n_stamps][2] = len;
-                sp.stamp_dir_kind[n_stamps][3] = boot ? 1.0f : 0.0f;
-                ++n_stamps;
-            };
-
-            // Explicit heavy ground impacts (weapon slams, melee hits, monster landings).
-            const std::uint32_t n_imp = std::min<std::uint32_t>(
-                in.fog_camera.snow_impact_count, static_cast<std::uint32_t>(SceneCamera::kMaxSnowImpacts));
-            for (std::uint32_t k = 0u; k < n_imp; ++k) {
-                const auto &imp = in.fog_camera.snow_impacts[k];
-                push_stamp(imp.x, imp.z, std::clamp(imp.radius, 24.0f, 110.0f),
-                           std::clamp(imp.depth, 0.5f, 1.0f), 0.0f, 1.0f, imp.radius, false);
-            }
-
-            const std::uint32_t n_act = std::min<std::uint32_t>(in.fog_camera.wake_actor_count,
-                                                                static_cast<std::uint32_t>(SceneCamera::kMaxWakeActors));
-            for (std::uint32_t i = 0u; i < n_act; ++i) {
-                const auto &wa = in.fog_camera.wake_actors[i];
-                auto &pa = snow_prev_actors_[i];
-                if (!pa.valid) {
-                    pa = {wa.x, wa.z, true};
-                    if (i == 0u) {
-                        // Stamp standing pair of boots right under hunter on entry.
-                        push_stamp(wa.x - 14.0f, wa.z, 13.5f, 0.90f, 0.0f, 1.0f, 28.0f, true);
-                        push_stamp(wa.x + 14.0f, wa.z, 13.5f, 0.90f, 0.0f, 1.0f, 28.0f, true);
-                    }
-                    continue;
-                }
-                const float ddx = wa.x - pa.x;
-                const float ddz = wa.z - pa.z;
-                const float dist = std::sqrt(ddx * ddx + ddz * ddz);
-                if (dist > 450.0f) {
-                    pa = {wa.x, wa.z, true};
-                    continue;
-                }
-                if (i == 0u) {
-                    const bool is_rolling = in.fog_camera.hunter_rolling || (dist >= 19.5f);
-                    if (is_rolling && dist >= 4.0f) {
-                        // Evade roll / superman dive: carve a wide, deep plowed body-roll snow trough!
-                        const float mx = 0.5f * (pa.x + wa.x);
-                        const float mz = 0.5f * (pa.z + wa.z);
-                        push_stamp(mx, mz, 38.0f, 0.98f, 0.0f, 1.0f, 38.0f, false);
-                        push_stamp(wa.x, wa.z, 40.0f, 1.00f, 0.0f, 1.0f, 40.0f, false);
-                        snow_stride_accum_ = 0.0f;
-                        pa = {wa.x, wa.z, true};
-                    } else if (dist >= 4.0f) {
-                        // Hunter walking/running: alternating left/right oriented boot prints + continuous trail.
-                        const float fx = ddx / dist;
-                        const float fz = ddz / dist;
-                        const float rx = -fz;
-                        const float rz = fx;
-                        snow_stride_accum_ += dist;
-                        if (snow_stride_accum_ >= 44.0f) {
-                            snow_stride_accum_ = std::fmod(snow_stride_accum_, 44.0f);
-                            snow_boot_left_ = !snow_boot_left_;
-                            const float side = snow_boot_left_ ? -14.0f : 14.0f;
-                            push_stamp(wa.x + rx * side, wa.z + rz * side, 14.5f, 0.96f, fx, fz, 30.0f, true);
-                        } else {
-                            push_stamp(wa.x, wa.z, 21.0f, 0.66f, fx, fz, 22.0f, false);
-                        }
-                        pa = {wa.x, wa.z, true};
-                    }
-                } else if (dist >= 6.0f) {
-                    // Small & large monsters: snow tracks / plowed boss trenches scaled by actor radius.
-                    const float mrad = std::clamp(wa.radius * 0.45f, 18.0f, 92.0f);
-                    const float mdep = (wa.radius >= 120.0f) ? 1.00f : 0.88f;
-                    const float mx = 0.5f * (pa.x + wa.x);
-                    const float mz = 0.5f * (pa.z + wa.z);
-                    push_stamp(mx, mz, mrad, mdep * 0.92f, 0.0f, 1.0f, mrad, false);
-                    push_stamp(wa.x, wa.z, mrad, mdep, 0.0f, 1.0f, mrad, false);
-                    pa = {wa.x, wa.z, true};
-                }
-            }
-            sp.counts[0] = n_stamps;
-
-            const int dst = 1 - snow_idx_;
-            queue_to_general(snow_tex_[static_cast<std::size_t>(dst)].image);
-            flush_barriers();
-
-            static_assert(sizeof(SnowDeformParams) <= 2u * sizeof(LightingComputeParams));
-            std::memcpy(&slots[14], &sp, sizeof(sp));
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, snow_deform_pipe_);
-            const std::array<VkDescriptorSet, 2> ssets = {bindless_set, snow_sets_[static_cast<std::size_t>(dst)]};
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, ssets.data(), 0, nullptr);
-            const VkDeviceAddress saddr = params_bda + 14u * sizeof(LightingComputeParams);
-            vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(saddr), &saddr);
-            vkCmdDispatch(cmd, (kSnowGridSize + 7u) / 8u, (kSnowGridSize + 7u) / 8u, 1u);
-            queue_to_read(snow_tex_[static_cast<std::size_t>(dst)].image);
-
-            snow_idx_ = dst;
-            snow_valid_ = true;
-            snow_last_frame_ = in.frame_index;
-        }
-        if (snow_valid_) {
-            slots[kPassComposite].lights_pad = snow_tex_[static_cast<std::size_t>(snow_idx_)].bindless_slot;
-            slots[kPassComposite].snow_grid_info[0] = snow_origin_x_;
-            slots[kPassComposite].snow_grid_info[1] = snow_origin_z_;
-            slots[kPassComposite].snow_grid_info[2] = kSnowWorldSize;
-            slots[kPassComposite].snow_grid_info[3] = 1.0f;
-        }
-    }
+    if (want_pbr) dispatch_snow_heightfield(cmd, ctx, desc, in, slots, params_bda, slots[kPassComposite]);
 
     WeatherKind active_weather = WeatherKind::None;
     float weather_intensity = 0.0f;

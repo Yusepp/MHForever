@@ -381,6 +381,9 @@ private:
                   std::uint32_t w, std::uint32_t h, void *params_cpu_ptr, VkDeviceAddress params_bda);
     VkDescriptorSet get_or_bind_scene_set(const Context &ctx, VkImageView scene_color_view);
     VkDescriptorSet get_or_bind_mat_set(const Context &ctx, VkImageView mat_id_view);
+    void dispatch_snow_heightfield(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
+                                   const LightingFrameInput &in, LightingComputeParams *slots,
+                                   VkDeviceAddress params_bda, LightingComputeParams &comp_params);
     void ensure_fallback_mat(VkCommandBuffer cmd);
     void fill_biome_params(LightingComputeParams &p, const LightingFrameInput &in) noexcept;
 
