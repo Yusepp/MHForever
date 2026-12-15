@@ -63,9 +63,18 @@ struct Context {
     QueueFamilyIndices families;
     VkQueue graphics_queue = VK_NULL_HANDLE;
     mutable std::mutex graphics_queue_mutex;
+    VkQueue compute_queue = VK_NULL_HANDLE;
+    mutable std::mutex compute_queue_mutex;
 
     VkSemaphore graphics_timeline = VK_NULL_HANDLE;
     std::uint64_t graphics_timeline_value = 0;
+    VkSemaphore compute_timeline = VK_NULL_HANDLE;
+    std::uint64_t compute_timeline_value = 0;
+
+    [[nodiscard]] bool has_async_compute() const noexcept {
+        return families.has_dedicated_compute() && compute_queue != VK_NULL_HANDLE &&
+               compute_timeline != VK_NULL_HANDLE;
+    }
 
     Capabilities caps;
 
