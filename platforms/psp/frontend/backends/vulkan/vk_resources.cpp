@@ -148,7 +148,17 @@ bool Buffer::create(const Context &ctx, const char *name, VkDeviceSize bytes, Vk
     info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     info.size = bytes;
     info.usage = usage;
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    const std::uint32_t shared_qfs[2] = {ctx.families.graphics, ctx.families.compute};
+    constexpr VkBufferUsageFlags kAsyncShared =
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    if (ctx.has_async_compute() && (usage & kAsyncShared) != 0u) {
+        info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        info.queueFamilyIndexCount = 2u;
+        info.pQueueFamilyIndices = shared_qfs;
+    } else {
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
     VmaAllocationInfo allocated{};
     if (vmaCreateBuffer(ctx.allocator, &info, &memory, &buffer, &alloc, &allocated) != VK_SUCCESS) {
         buffer = VK_NULL_HANDLE;
