@@ -563,6 +563,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     }
     std::swap(slice.cmd, blits.cmd);
     slice.recording = false;
+    if (!flush_pre_and_async_submits(slice)) return false;
     // The render batch signals rendered (what the native slot waits for before reuse); the blits wait for it as well,
     // so the timeline's values are signalled in order.
     const std::uint64_t rendered = ctx_.graphics_timeline_value + 1u;
@@ -579,11 +580,19 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     waits[count] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, rendered,
                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    VkSemaphoreSubmitInfo render_wait{};
+    std::uint32_t render_wait_count = 0u;
+    if (const std::uint64_t compute_wait = std::exchange(slice.pending_compute_wait, 0u); compute_wait != 0u) {
+        render_wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, compute_wait,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        render_wait_count = 1u;
+    }
     const VkSemaphoreSubmitInfo rendered_signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline,
                                                 rendered, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     const VkCommandBufferSubmitInfo render_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, render_cmd, 0};
     const VkCommandBufferSubmitInfo blit_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, blits.cmd, 0};
-    const VkSubmitInfo2 render_si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &render_info, 1,
+    const VkSubmitInfo2 render_si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, render_wait_count,
+                                  render_wait_count ? &render_wait : nullptr, 1, &render_info, 1,
                                   &rendered_signal};
     const VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, count + 1u, waits.data(), 1, &blit_info,
                            count + 1u, signals.data()};
