@@ -80,6 +80,31 @@ struct Context {
     [[nodiscard]] std::uint64_t query_timeline(VkSemaphore sem) const;
     void save_pipeline_cache() const;
 
+    struct ScopedShaderModule {
+        VkDevice dev = VK_NULL_HANDLE;
+        VkShaderModule mod = VK_NULL_HANDLE;
+        ScopedShaderModule() = default;
+        ScopedShaderModule(VkDevice d, VkShaderModule m) noexcept : dev(d), mod(m) {}
+        ~ScopedShaderModule() {
+            if (mod != VK_NULL_HANDLE && dev != VK_NULL_HANDLE) vkDestroyShaderModule(dev, mod, nullptr);
+        }
+        ScopedShaderModule(const ScopedShaderModule &) = delete;
+        ScopedShaderModule &operator=(const ScopedShaderModule &) = delete;
+        ScopedShaderModule(ScopedShaderModule &&o) noexcept : dev(o.dev), mod(o.mod) { o.mod = VK_NULL_HANDLE; }
+        ScopedShaderModule &operator=(ScopedShaderModule &&o) noexcept {
+            if (this != &o) {
+                if (mod != VK_NULL_HANDLE && dev != VK_NULL_HANDLE) vkDestroyShaderModule(dev, mod, nullptr);
+                dev = o.dev;
+                mod = o.mod;
+                o.mod = VK_NULL_HANDLE;
+            }
+            return *this;
+        }
+        [[nodiscard]] explicit operator bool() const noexcept { return mod != VK_NULL_HANDLE; }
+        [[nodiscard]] VkShaderModule get() const noexcept { return mod; }
+        operator VkShaderModule() const noexcept { return mod; }
+    };
+
     template <std::size_t N>
     [[nodiscard]] VkShaderModule create_shader_module(const std::array<std::uint32_t, N> &words) const noexcept {
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
@@ -87,6 +112,11 @@ struct Context {
         VkShaderModule mod = VK_NULL_HANDLE;
         if (vkCreateShaderModule(device, &ci, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
         return mod;
+    }
+
+    template <std::size_t N>
+    [[nodiscard]] ScopedShaderModule create_scoped_shader_module(const std::array<std::uint32_t, N> &words) const noexcept {
+        return ScopedShaderModule{device, create_shader_module(words)};
     }
 
     // Synchronization2 helper for clean, explicit image layout transitions.

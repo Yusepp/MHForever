@@ -97,17 +97,13 @@ bool Pipelines::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, 
     ge_vert = ctx.create_shader_module(shaders::kGeDrawVertSpv);
     ge_frag = ctx.create_shader_module(shaders::kGeDrawFragSpv);
     ge_water_frag = ctx.create_shader_module(shaders::kGeDrawWaterFragSpv);
-    VkShaderModule blur_vs = ctx.create_shader_module(shaders::kBlurVertSpv);
-    VkShaderModule blur_fs = ctx.create_shader_module(shaders::kBlurFragSpv);
+    auto blur_vs = ctx.create_scoped_shader_module(shaders::kBlurVertSpv);
+    auto blur_fs = ctx.create_scoped_shader_module(shaders::kBlurFragSpv);
     if (!ge_vert || !ge_frag || !ge_water_frag || !blur_vs || !blur_fs) {
-        if (blur_vs) vkDestroyShaderModule(ctx.device, blur_vs, nullptr);
-        if (blur_fs) vkDestroyShaderModule(ctx.device, blur_fs, nullptr);
         shutdown(ctx);
         return false;
     }
     blur_pipe = create_fullscreen_pipe(ctx, blur_layout, blur_vs, blur_fs, color_format, false);
-    vkDestroyShaderModule(ctx.device, blur_vs, nullptr);
-    vkDestroyShaderModule(ctx.device, blur_fs, nullptr);
     if (!blur_pipe || !rebuild_swapchain_pipelines(ctx, swap_fmt)) {
         shutdown(ctx);
         return false;
@@ -119,20 +115,14 @@ bool Pipelines::rebuild_swapchain_pipelines(const Context &ctx, VkFormat swap_fm
     if (present_pipe) { vkDestroyPipeline(ctx.device, present_pipe, nullptr); present_pipe = VK_NULL_HANDLE; }
     if (overlay_pipe) { vkDestroyPipeline(ctx.device, overlay_pipe, nullptr); overlay_pipe = VK_NULL_HANDLE; }
 
-    VkShaderModule p_vs = ctx.create_shader_module(shaders::kPresentVertSpv);
-    VkShaderModule p_fs = ctx.create_shader_module(shaders::kPresentFragSpv);
-    VkShaderModule o_fs = ctx.create_shader_module(shaders::kOverlayFragSpv);
+    auto p_vs = ctx.create_scoped_shader_module(shaders::kPresentVertSpv);
+    auto p_fs = ctx.create_scoped_shader_module(shaders::kPresentFragSpv);
+    auto o_fs = ctx.create_scoped_shader_module(shaders::kOverlayFragSpv);
     if (!p_vs || !p_fs || !o_fs) {
-        if (p_vs) vkDestroyShaderModule(ctx.device, p_vs, nullptr);
-        if (p_fs) vkDestroyShaderModule(ctx.device, p_fs, nullptr);
-        if (o_fs) vkDestroyShaderModule(ctx.device, o_fs, nullptr);
         return false;
     }
     present_pipe = create_fullscreen_pipe(ctx, present_layout, p_vs, p_fs, swap_fmt, false);
     overlay_pipe = create_fullscreen_pipe(ctx, present_layout, p_vs, o_fs, swap_fmt, true);
-    vkDestroyShaderModule(ctx.device, p_vs, nullptr);
-    vkDestroyShaderModule(ctx.device, p_fs, nullptr);
-    vkDestroyShaderModule(ctx.device, o_fs, nullptr);
     return present_pipe != VK_NULL_HANDLE && overlay_pipe != VK_NULL_HANDLE;
 }
 

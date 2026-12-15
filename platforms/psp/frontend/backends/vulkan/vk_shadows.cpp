@@ -9,16 +9,6 @@ namespace mhf::psp::vk {
 
 namespace {
 
-VkShaderModule make_module(VkDevice dev, const std::uint32_t *words, std::size_t count) {
-    VkShaderModuleCreateInfo ci{};
-    ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    ci.codeSize = count * sizeof(std::uint32_t);
-    ci.pCode = words;
-    VkShaderModule mod = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(dev, &ci, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
-    return mod;
-}
-
 void mul_mat4_col(const float a[16], const float b[16], float out[16]) noexcept {
     for (int col = 0; col < 4; ++col) {
         for (int row = 0; row < 4; ++row) {
@@ -61,11 +51,9 @@ bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layou
         return false;
     }
 
-    VkShaderModule vs = make_module(ctx.device, shaders::kSunShadowVertSpv.data(), shaders::kSunShadowVertSpv.size());
-    VkShaderModule fs = make_module(ctx.device, shaders::kSunShadowFragSpv.data(), shaders::kSunShadowFragSpv.size());
+    auto vs = ctx.create_scoped_shader_module(shaders::kSunShadowVertSpv);
+    auto fs = ctx.create_scoped_shader_module(shaders::kSunShadowFragSpv);
     if (!vs || !fs) {
-        if (vs) vkDestroyShaderModule(ctx.device, vs, nullptr);
-        if (fs) vkDestroyShaderModule(ctx.device, fs, nullptr);
         shutdown(ctx, desc);
         return false;
     }
@@ -121,8 +109,6 @@ bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layou
     gpcis[1].stageCount = 1; // opaque depth-only: vertex stage only, keeps full Early-Z / Hi-Z rate
     VkPipeline pipes[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
     const VkResult res = vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 2, gpcis, nullptr, pipes);
-    vkDestroyShaderModule(ctx.device, vs, nullptr);
-    vkDestroyShaderModule(ctx.device, fs, nullptr);
     pipe_ = pipes[0];
     opaque_pipe_ = pipes[1];
     if (res != VK_SUCCESS) {

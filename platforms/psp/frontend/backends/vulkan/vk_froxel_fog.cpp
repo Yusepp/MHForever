@@ -243,7 +243,7 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     }
 
     auto make_pipe = [&](const auto &spv, VkPipelineLayout layout) -> VkPipeline {
-        VkShaderModule mod = ctx.create_shader_module(spv);
+        auto mod = ctx.create_scoped_shader_module(spv);
         if (!mod) return VK_NULL_HANDLE;
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -252,7 +252,6 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
         cpci.layout = layout;
         VkPipeline p = VK_NULL_HANDLE;
         vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &p);
-        vkDestroyShaderModule(ctx.device, mod, nullptr);
         return p;
     };
     inject_pipe_    = make_pipe(shaders::kFroxelInjectCompSpv,    inject_pipe_layout_);

@@ -9,7 +9,7 @@ bool GpuInterpolator::init(const Context &ctx) {
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &pcr};
     if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &layout_) != VK_SUCCESS) return false;
 
-    VkShaderModule mod = ctx.create_shader_module(shaders::kPlaceV2CompSpv);
+    auto mod = ctx.create_scoped_shader_module(shaders::kPlaceV2CompSpv);
     if (!mod) {
         shutdown(ctx);
         return false;
@@ -20,7 +20,6 @@ bool GpuInterpolator::init(const Context &ctx) {
     cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     cpci.layout = layout_;
     const VkResult r = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &pipe_);
-    vkDestroyShaderModule(ctx.device, mod, nullptr);
     if (r != VK_SUCCESS) {
         shutdown(ctx);
         return false;
@@ -30,7 +29,7 @@ bool GpuInterpolator::init(const Context &ctx) {
         VkPushConstantRange plane_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(WaterPlanePush)};
         VkPipelineLayoutCreateInfo plane_plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1,
                                               &plane_pcr};
-        VkShaderModule plane_mod = ctx.create_shader_module(shaders::kWaterPlaneCompSpv);
+        auto plane_mod = ctx.create_scoped_shader_module(shaders::kWaterPlaneCompSpv);
         // The water mirror is optional: without it the water keeps its screen-space reflection.
         if (plane_mod && vkCreatePipelineLayout(ctx.device, &plane_plci, nullptr, &plane_layout_) == VK_SUCCESS) {
             VkComputePipelineCreateInfo plane_cpci = cpci;
@@ -39,7 +38,6 @@ bool GpuInterpolator::init(const Context &ctx) {
             if (vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &plane_cpci, nullptr, &plane_pipe_) != VK_SUCCESS)
                 plane_pipe_ = VK_NULL_HANDLE;
         }
-        if (plane_mod) vkDestroyShaderModule(ctx.device, plane_mod, nullptr);
     }
 
     // Double-buffered 1x clip-space output vertex capacity (one per frame-in-flight) so consecutive native frames

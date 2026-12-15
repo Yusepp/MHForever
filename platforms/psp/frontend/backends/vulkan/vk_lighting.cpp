@@ -206,7 +206,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     if (vkCreatePipelineLayout(ctx.device, &cplci, nullptr, &comp_pipe_layout_) != VK_SUCCESS) return false;
 
     auto make_pipe_layout = [&](const auto &spv, VkPipelineLayout layout, const VkSpecializationInfo *spec) -> VkPipeline {
-        VkShaderModule mod = ctx.create_shader_module(spv);
+        auto mod = ctx.create_scoped_shader_module(spv);
         if (!mod) return VK_NULL_HANDLE;
         VkComputePipelineCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -214,7 +214,6 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
         ci.layout = layout;
         VkPipeline pipe = VK_NULL_HANDLE;
         vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &ci, nullptr, &pipe);
-        vkDestroyShaderModule(ctx.device, mod, nullptr);
         return pipe;
     };
     auto make_pipe = [&](const auto &spv) -> VkPipeline { return make_pipe_layout(spv, pipe_layout_, nullptr); };
@@ -281,9 +280,9 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
         VkPushConstantRange wpcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkDeviceAddress)};
         VkPipelineLayoutCreateInfo wplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bindless_layout, 1, &wpcr};
         if (vkCreatePipelineLayout(ctx.device, &wplci, nullptr, &weather_layout_) == VK_SUCCESS) {
-            VkShaderModule vs = ctx.create_shader_module(shaders::kWeatherVertSpv);
-            VkShaderModule fs = ctx.create_shader_module(shaders::kWeatherFragSpv);
-            if (vs != VK_NULL_HANDLE && fs != VK_NULL_HANDLE) {
+            auto vs = ctx.create_scoped_shader_module(shaders::kWeatherVertSpv);
+            auto fs = ctx.create_scoped_shader_module(shaders::kWeatherFragSpv);
+            if (vs && fs) {
                 VkPipelineShaderStageCreateInfo stages[2]{};
                 stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
                 stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr};
@@ -335,13 +334,10 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &weather_pipe_);
                 make_reactive(gpci, weather_reactive_pipe_);
             }
-            if (vs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, vs, nullptr);
-            if (fs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, fs, nullptr);
-
             // Step 5B: 120 Hz Analytic Ballistic Combat Hit VFX pipeline (reuses weather_layout_).
-            VkShaderModule cvs = ctx.create_shader_module(shaders::kCombatVfxVertSpv);
-            VkShaderModule cfs = ctx.create_shader_module(shaders::kCombatVfxFragSpv);
-            if (cvs != VK_NULL_HANDLE && cfs != VK_NULL_HANDLE) {
+            auto cvs = ctx.create_scoped_shader_module(shaders::kCombatVfxVertSpv);
+            auto cfs = ctx.create_scoped_shader_module(shaders::kCombatVfxFragSpv);
+            if (cvs && cfs) {
                 VkPipelineShaderStageCreateInfo stages[2]{};
                 stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, cvs, "main", nullptr};
                 stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, cfs, "main", nullptr};
@@ -393,13 +389,10 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &combat_vfx_pipe_);
                 make_reactive(gpci, combat_vfx_reactive_pipe_);
             }
-            if (cvs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cvs, nullptr);
-            if (cfs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cfs, nullptr);
-
             // True 3D World-Space Volumetric Raymarched Fire pipeline (back-face culled cube, premultiplied alpha).
-            VkShaderModule fvs = ctx.create_shader_module(shaders::kVolFireVertSpv);
-            VkShaderModule ffs = ctx.create_shader_module(shaders::kVolFireFragSpv);
-            if (fvs != VK_NULL_HANDLE && ffs != VK_NULL_HANDLE) {
+            auto fvs = ctx.create_scoped_shader_module(shaders::kVolFireVertSpv);
+            auto ffs = ctx.create_scoped_shader_module(shaders::kVolFireFragSpv);
+            if (fvs && ffs) {
                 VkPipelineShaderStageCreateInfo stages[2]{};
                 stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, fvs, "main", nullptr};
                 stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ffs, "main", nullptr};
@@ -453,9 +446,9 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &vol_fire_pipe_);
 
                 // Upsampling composite of the half-res fire over the full-res target (old direct-draw blend).
-                VkShaderModule cvs_full = ctx.create_shader_module(shaders::kVolFireCompositeVertSpv);
-                VkShaderModule cfs_full = ctx.create_shader_module(shaders::kVolFireCompositeFragSpv);
-                if (cvs_full != VK_NULL_HANDLE && cfs_full != VK_NULL_HANDLE) {
+                auto cvs_full = ctx.create_scoped_shader_module(shaders::kVolFireCompositeVertSpv);
+                auto cfs_full = ctx.create_scoped_shader_module(shaders::kVolFireCompositeFragSpv);
+                if (cvs_full && cfs_full) {
                     stages[0].module = cvs_full;
                     stages[1].module = cfs_full;
                     rs.cullMode = VK_CULL_MODE_NONE;
@@ -467,11 +460,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                     vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &vol_fire_composite_pipe_);
                     make_reactive(gpci, vol_fire_composite_reactive_pipe_);
                 }
-                if (cvs_full != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cvs_full, nullptr);
-                if (cfs_full != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, cfs_full, nullptr);
             }
-            if (fvs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, fvs, nullptr);
-            if (ffs != VK_NULL_HANDLE) vkDestroyShaderModule(ctx.device, ffs, nullptr);
         }
     }
 

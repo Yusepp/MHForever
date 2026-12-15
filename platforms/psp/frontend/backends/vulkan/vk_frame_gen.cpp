@@ -71,15 +71,14 @@ bool VkBackend::init_frame_gen() {
     const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FrameGenPush)};
     const VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, sets, 1, &pcr};
     if (vkCreatePipelineLayout(ctx_.device, &plci, nullptr, &fg_pipe_layout_) != VK_SUCCESS) return fail();
-    VkShaderModule mod = ctx_.create_shader_module(vk::shaders::kFrameGenCompSpv);
-    if (mod == VK_NULL_HANDLE) return fail();
+    auto mod = ctx_.create_scoped_shader_module(vk::shaders::kFrameGenCompSpv);
+    if (!mod) return fail();
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod,
                   "main", nullptr};
     cpci.layout = fg_pipe_layout_;
     const VkResult pr = vkCreateComputePipelines(ctx_.device, ctx_.pipeline_cache, 1, &cpci, nullptr, &fg_pipe_);
-    vkDestroyShaderModule(ctx_.device, mod, nullptr);
     if (pr != VK_SUCCESS) return fail();
     // Two sets used in turn: a resize rewrites the one the frames in flight no longer use.
     const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u * kFgImages};

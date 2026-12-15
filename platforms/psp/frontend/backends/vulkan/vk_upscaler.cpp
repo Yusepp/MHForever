@@ -287,8 +287,8 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
         shutdown(ctx);
         return false;
     }
-    VkShaderModule mod = ctx.create_shader_module(shaders::kMotionVectorsCompSpv);
-    if (mod == VK_NULL_HANDLE) {
+    auto mod = ctx.create_scoped_shader_module(shaders::kMotionVectorsCompSpv);
+    if (!mod) {
         shutdown(ctx);
         return false;
     }
@@ -298,7 +298,6 @@ bool VkUpscaler::init(const Context &ctx, VkDescriptorSetLayout bindless_layout)
                   VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     cpci.layout = mv_pipe_layout_;
     const VkResult pr = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &mv_pipe_);
-    vkDestroyShaderModule(ctx.device, mod, nullptr);
     if (pr != VK_SUCCESS) {
         shutdown(ctx);
         return false;

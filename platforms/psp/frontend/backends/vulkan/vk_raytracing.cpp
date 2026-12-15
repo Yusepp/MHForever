@@ -125,7 +125,7 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     const bool use_wave32 = f13.subgroupSizeControl && p13.minSubgroupSize <= 32u && p13.maxSubgroupSize >= 32u &&
                             (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
 
-    VkShaderModule mod = ctx.create_shader_module(shaders::kRtShadowsCompSpv);
+    auto mod = ctx.create_scoped_shader_module(shaders::kRtShadowsCompSpv);
     if (!mod) return false;
 
     VkComputePipelineCreateInfo cpci{};
@@ -134,26 +134,23 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                   VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     cpci.layout = pipe_layout_;
     const VkResult res = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &pipe_);
-    vkDestroyShaderModule(ctx.device, mod, nullptr);
     if (res != VK_SUCCESS) return false;
 
     // Probe GI is optional: without its pipeline the shadows still work.
-    if (VkShaderModule gi_mod = ctx.create_shader_module(shaders::kRtGiProbesCompSpv)) {
+    if (auto gi_mod = ctx.create_scoped_shader_module(shaders::kRtGiProbesCompSpv)) {
         cpci.stage.module = gi_mod;
         if (vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &gi_pipe_) != VK_SUCCESS) {
             gi_pipe_ = VK_NULL_HANDLE;
         }
-        vkDestroyShaderModule(ctx.device, gi_mod, nullptr);
         cpci.stage.pNext = nullptr;
     }
     if (gi_pipe_ != VK_NULL_HANDLE) {
-        if (VkShaderModule red_mod = ctx.create_shader_module(shaders::kRtGiReduceCompSpv)) {
+        if (auto red_mod = ctx.create_scoped_shader_module(shaders::kRtGiReduceCompSpv)) {
             cpci.stage.module = red_mod;
             if (vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &gi_reduce_pipe_) !=
                 VK_SUCCESS) {
                 gi_reduce_pipe_ = VK_NULL_HANDLE;
             }
-            vkDestroyShaderModule(ctx.device, red_mod, nullptr);
         }
         // The probes and the composite's reference come as a pair.
         if (gi_reduce_pipe_ == VK_NULL_HANDLE) {
