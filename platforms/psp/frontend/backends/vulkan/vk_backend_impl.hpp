@@ -963,6 +963,7 @@ private:
     bool setup_is_rt_caster_ = false;
     bool setup_is_rt_static_ = false; // non-skinned depth-writing 3D: the static (GI) BVH
     bool setup_rt_world_identity_ = false;
+    bool setup_skip_batch_verts_ = false;
 
     vk::Image blur_a_;
     vk::Image blur_b_;
@@ -1253,6 +1254,12 @@ private:
     DrawKey state_key_{};
     DrawSetup setup_{};
     std::vector<GpuVertex> batch_;
+    std::uint32_t batch_skipped_verts_ = 0u;
+    [[nodiscard]] bool batch_empty() const noexcept { return batch_.empty() && batch_skipped_verts_ == 0u; }
+    void clear_batch() noexcept {
+        batch_.clear();
+        batch_skipped_verts_ = 0u;
+    }
     std::vector<std::uint32_t> decode_buf_;
 
     // Retained scenes: the one being captured, the active one and the pending one.

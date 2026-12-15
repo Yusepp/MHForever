@@ -1090,6 +1090,12 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
     setup_rt_world_identity_ = setup_is_rt_static_ && setup_rt_world_identity_;
     setup_is_shadow_caster_ = !want_rt && sun_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectSunShadows) &&
                               !active_lighting().active_is_cave() && opaque_3d;
+    const bool moonlit_haze_candidate =
+        setup_.soft_billboard && !setup_.is_additive_vfx &&
+        (RS(kAlphaBlendEnable) & 1u) != 0 && (RS(kZWriteDisable) & 1u) != 0 && lit_moonlit_;
+    setup_skip_batch_verts_ =
+        !clear && !setup_.through && is_shown_target(setup_.target) && !setup_.self_sampled &&
+        !moonlit_haze_candidate && native_presents_guest_scenes();
 }
 
 bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h,
@@ -1435,15 +1441,15 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
 
 void VkBackend::draw_batch() {
     if (graphics_failed_) {
-        batch_.clear();
+        clear_batch();
         return;
     }
-    if (batch_.empty()) return;
+    if (batch_empty()) return;
     if (prof_.enabled) ++prof_.batches;
     ScopedTimer prof_scope(prof_.enabled, prof_.batch_ns);
     auto rt_it = targets_.find(setup_.target);
     if (rt_it == targets_.end()) {
-        batch_.clear();
+        clear_batch();
         return;
     }
     RenderTarget &rt = rt_it->second;
@@ -1499,7 +1505,7 @@ void VkBackend::draw_batch() {
                                       setup_.through && batch_.size() >= 24u;
     if (!clear && (mat_cls == MaterialClass::WeatherSheet || is_untex_rain_streak) &&
         want_vk_effect(LiveSettings::kVkEffectWeather)) {
-        batch_.clear();
+        clear_batch();
         cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
         cur_shadow_batch_start_ = static_cast<std::uint32_t>(cur_shadow_verts_.size());
         cur_rt_static_batch_start_ = static_cast<std::uint32_t>(cur_rt_static_verts_.size());
@@ -1664,7 +1670,7 @@ void VkBackend::draw_batch() {
         auto vslice = f.vertices.allocate(vbytes, 16);
         if (!vslice.ptr) {
             if (prof_.enabled) ++prof_.dropped_vertex_batches;
-            batch_.clear();
+            clear_batch();
             return;
         }
         std::memcpy(vslice.ptr, batch_.data(), vbytes);
@@ -1673,7 +1679,7 @@ void VkBackend::draw_batch() {
         VkDeviceAddress params_addr = 0;
         if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, recording_frame().pass_hdr,
                                 0.0f, 0.0f, 0.0f, params_addr, main_pass_state_, water_params_addr)) {
-            batch_.clear();
+            clear_batch();
             return;
         }
 
@@ -1851,7 +1857,7 @@ void VkBackend::draw_batch() {
     batch_skin_min_[0] = batch_skin_min_[1] = batch_skin_min_[2] = 1e20f;
     batch_skin_max_[0] = batch_skin_max_[1] = batch_skin_max_[2] = -1e20f;
     batch_skin_cnt_ = 0u;
-    batch_.clear();
+    clear_batch();
 }
 
 // Ends the static RT chunk of the draw just emitted (called when the next draw starts and at the end of the frame,
@@ -1861,7 +1867,7 @@ void VkBackend::close_rt_static_batch() {
     if (cur_rt_static_verts_.size() > cur_rt_static_batch_start_) {
         const std::uint32_t v_off = cur_rt_static_batch_start_;
         const std::uint32_t v_cnt = static_cast<std::uint32_t>(cur_rt_static_verts_.size()) - v_off;
-        if (setup_is_rt_caster_ && !setup_rt_world_identity_ && v_cnt >= 3u) {
+        if (setup_is_rt_caster_ && !setup_rt_world_identity_ && v_cnt >= 3u && !native_presents_guest_scenes()) {
             float minx = cur_rt_static_verts_[v_off].x, maxx = minx;
             float miny = cur_rt_static_verts_[v_off].y, maxy = miny;
             float minz = cur_rt_static_verts_[v_off].z, maxz = minz;
@@ -1938,7 +1944,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     if (next_eligible != cur_draw_eligible_) {
         draw_batch();
         cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
-    } else if (batch_.empty()) {
+    } else if (batch_empty()) {
         cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
     }
     cur_draw_index_ = static_cast<std::uint32_t>(cur_snap_.summaries.size());
@@ -2028,35 +2034,46 @@ std::uint32_t VkBackend::rt_hit_albedo(const gpu::Vertex &a, const gpu::Vertex &
 
 void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
     apply_state(ge);
-    if (stall_trace_until_.time_since_epoch().count() != 0 && batch_.empty()) {
+    if (stall_trace_until_.time_since_epoch().count() != 0 && batch_empty()) {
         stall_batch_list_ = ge.list_segment_address();
         stall_batch_command_ = ge.command_address();
     }
+    // When native rendering replaces guest 3D draws and raw_verts already captured this batch, skip packing
+    // unused GpuVertex + oct-normal data on the GE thread while holding render_access_mutex_.
+    const bool skip_batch_verts =
+        setup_skip_batch_verts_ && cur_draw_eligible_ && cur_snap_.raw_verts.size() > cur_raw_batch_start_;
+    const bool collect_rt_dyn =
+        setup_is_rt_caster_ && setup_.is_skinned && !native_presents_guest_scenes();
     const auto shadow_begin = cur_shadow_verts_.size();
     auto push_v = [&](const gpu::Vertex &v) {
-        GpuVertex g{};
-        g.x = v.x;
-        g.y = v.y;
-        g.z = v.z;
-        g.inv_w = setup_.through ? 1.0f : v.w;
-        g.u = setup_.through ? v.u / setup_.tex_width : v.u;
-        g.v = setup_.through ? v.v / setup_.tex_height : v.v;
-        g.color[0] = static_cast<std::uint8_t>(std::clamp(v.r, 0.0f, 255.0f));
-        g.color[1] = static_cast<std::uint8_t>(std::clamp(v.g, 0.0f, 255.0f));
-        g.color[2] = static_cast<std::uint8_t>(std::clamp(v.b, 0.0f, 255.0f));
-        g.color[3] = static_cast<std::uint8_t>(std::clamp(v.a, 0.0f, 255.0f));
-        g.spec[0] = static_cast<std::uint8_t>(std::clamp(v.sr, 0.0f, 255.0f));
-        g.spec[1] = static_cast<std::uint8_t>(std::clamp(v.sg, 0.0f, 255.0f));
-        g.spec[2] = static_cast<std::uint8_t>(std::clamp(v.sb, 0.0f, 255.0f));
-        g.spec[3] = 255u;
-        g.fog = v.fog;
-        g.normal_oct = 0u;
-        if (!setup_.through && v.has_normal) {
-            const auto &vm = ge.view_matrix().m;
-            const float vnx = vm[0] * v.normal[0] + vm[3] * v.normal[1] + vm[6] * v.normal[2];
-            const float vny = vm[1] * v.normal[0] + vm[4] * v.normal[1] + vm[7] * v.normal[2];
-            const float vnz = vm[2] * v.normal[0] + vm[5] * v.normal[1] + vm[8] * v.normal[2];
-            g.normal_oct = pack_oct_normal(vnx, vny, vnz);
+        if (!skip_batch_verts) {
+            GpuVertex g{};
+            g.x = v.x;
+            g.y = v.y;
+            g.z = v.z;
+            g.inv_w = setup_.through ? 1.0f : v.w;
+            g.u = setup_.through ? v.u / setup_.tex_width : v.u;
+            g.v = setup_.through ? v.v / setup_.tex_height : v.v;
+            g.color[0] = static_cast<std::uint8_t>(std::clamp(v.r, 0.0f, 255.0f));
+            g.color[1] = static_cast<std::uint8_t>(std::clamp(v.g, 0.0f, 255.0f));
+            g.color[2] = static_cast<std::uint8_t>(std::clamp(v.b, 0.0f, 255.0f));
+            g.color[3] = static_cast<std::uint8_t>(std::clamp(v.a, 0.0f, 255.0f));
+            g.spec[0] = static_cast<std::uint8_t>(std::clamp(v.sr, 0.0f, 255.0f));
+            g.spec[1] = static_cast<std::uint8_t>(std::clamp(v.sg, 0.0f, 255.0f));
+            g.spec[2] = static_cast<std::uint8_t>(std::clamp(v.sb, 0.0f, 255.0f));
+            g.spec[3] = 255u;
+            g.fog = v.fog;
+            g.normal_oct = 0u;
+            if (!setup_.through && v.has_normal) {
+                const auto &vm = ge.view_matrix().m;
+                const float vnx = vm[0] * v.normal[0] + vm[3] * v.normal[1] + vm[6] * v.normal[2];
+                const float vny = vm[1] * v.normal[0] + vm[4] * v.normal[1] + vm[7] * v.normal[2];
+                const float vnz = vm[2] * v.normal[0] + vm[5] * v.normal[1] + vm[8] * v.normal[2];
+                g.normal_oct = pack_oct_normal(vnx, vny, vnz);
+            }
+            batch_.push_back(g);
+        } else {
+            ++batch_skipped_verts_;
         }
         if (setup_.is_additive_vfx && v.has_world) {
             batch_world_sum_[0] += v.world[0];
@@ -2101,10 +2118,9 @@ void VkBackend::triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Ver
         if (setup_is_shadow_caster_ && v.has_world && cur_shadow_verts_.size() < 180000u) {
             cur_shadow_verts_.push_back({v.world[0], v.world[1], v.world[2], v.u, v.v});
         }
-        if (setup_is_rt_caster_ && setup_.is_skinned && v.has_world && cur_rt_dyn_verts_.size() < 150000u) {
+        if (collect_rt_dyn && v.has_world && cur_rt_dyn_verts_.size() < 150000u) {
             cur_rt_dyn_verts_.push_back({v.world[0], v.world[1], v.world[2]});
         }
-        batch_.push_back(g);
     };
     push_v(a);
     push_v(b);
