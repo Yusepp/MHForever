@@ -363,9 +363,34 @@ void VkBackend::trim_game_texture_cache(bool force_test) {
                                                                           native_texture_timeline_[1])));
 }
 
-void VkBackend::ensure_recording(std::source_location from) {
+void VkBackend::emit_cross_submit_barrier() {
     FrameSlice &f = recording_frame();
-    if (f.recording) return;
+    if (!f.recording || !std::exchange(f.cross_submit_pending, false)) return;
+    // Native and guest frames share images across submissions (render targets, temporal history, FG outputs).
+    // Scope to actual producer/consumer stages rather than ALL_COMMANDS so the GPU avoids a full-pipeline drain.
+    VkPipelineStageFlags2 dst_stages =
+        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    if (ctx_.caps.ray_query) dst_stages |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    const VkMemoryBarrier2 cross_submit{
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        dst_stages, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &cross_submit, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(f.cmd, &dep);
+}
+
+void VkBackend::ensure_recording(bool defer_cross_submit, std::source_location from) {
+    FrameSlice &f = recording_frame();
+    if (f.recording) {
+        if (!defer_cross_submit && f.cross_submit_pending) emit_cross_submit_barrier();
+        return;
+    }
     const auto t0 = (prof_.enabled || pace_trace_) ? std::chrono::steady_clock::now()
                                                    : std::chrono::steady_clock::time_point{};
     // Native frames wait for their own slot only, unless they fall back to the shared effect resources.
@@ -395,25 +420,8 @@ void VkBackend::ensure_recording(std::source_location from) {
         return;
     }
     f.recording = true;
-    {
-        // Native and guest frames share images across submissions (render targets, temporal history, FG outputs).
-        // Scope to actual producer/consumer stages rather than ALL_COMMANDS so the GPU avoids a full-pipeline drain.
-        VkPipelineStageFlags2 dst_stages =
-            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-        if (ctx_.caps.ray_query) dst_stages |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-        const VkMemoryBarrier2 cross_submit{
-            VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
-            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            dst_stages, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
-        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &cross_submit, 0, nullptr, 0, nullptr};
-        vkCmdPipelineBarrier2(f.cmd, &dep);
-    }
+    f.cross_submit_pending = true;
+    if (!defer_cross_submit) emit_cross_submit_barrier();
     if (guest_gpu_queries_ && !recording_native_) {
         const auto slot = static_cast<std::uint32_t>(frame_slot_ & 1);
         if (guest_query_done_[slot]) {

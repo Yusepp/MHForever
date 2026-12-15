@@ -725,7 +725,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     } anim_phase_scope(active_anim_phase_, active_visual_time_sec_, active_render_seq_, active_native_sample_,
                        phase, pacer_.render_seq_id(), native);
 
-    ensure_recording();
+    // Defer the cross-submit barrier past place_v2, water_plane and update_bvh so frame N+1's geometry
+    // placement and dynamic BVH build overlap frame N's post-processing, SMAA and swapchain blit.
+    ensure_recording(/*defer_cross_submit=*/true);
     end_render_pass();
 
     const bool time_gpu = recording_on_native_worker_ && native_gpu_queries_;
@@ -1177,6 +1179,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
                               blend_older_.rt_static_batches, blend_older_.rt_static_albedo, dyn_ref,
                               interp_view.data(), static_to_trace.data(), check_static);
+        emit_cross_submit_barrier();
         // Dispatch probe GI immediately after update_bvh() so it overlaps 3D forward + water rasterization.
         const bool apply_gi = want_vk_effect(LiveSettings::kVkEffectRtGi);
         if (rt_shadows.ready() && (apply_gi || vk::RayTracedShadows::gi_debug_view() != 0)) {
@@ -1211,6 +1214,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         sun_shadows.invalidate();
         if (isolated_sun) native_shadows_.sun_scene = 0u;
     } else {
+        emit_cross_submit_barrier();
         // The sun shadow map follows every native view.
         rt_shadows.invalidate();
         render_sun_shadow_pass(interp_view, interp_light_in, blend_older_.shadow_verts, blend_older_.shadow_batches,

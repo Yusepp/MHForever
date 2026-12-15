@@ -150,6 +150,7 @@ struct FrameSlice {
     bool overlay_staging_used = false;
     int placement_output = -1;
     bool recording = false;
+    bool cross_submit_pending = false;
     bool in_render_pass = false;
     bool pass_hdr = false;
     std::uint32_t target_addr = UINT32_MAX;
@@ -268,7 +269,9 @@ private:
     void collect_retired(std::uint64_t completed);
     void trim_game_texture_cache(bool force_test = false);
 
-    void ensure_recording(std::source_location from = std::source_location::current());
+    void ensure_recording(bool defer_cross_submit = false,
+                          std::source_location from = std::source_location::current());
+    void emit_cross_submit_barrier();
     [[nodiscard]] FrameSlice &recording_frame() noexcept {
         return recording_native_ ? native_frames_[native_slot_] : frames_[frame_slot_];
     }
