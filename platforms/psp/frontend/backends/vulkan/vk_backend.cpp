@@ -87,8 +87,8 @@ bool VkBackend::init() {
                          game_texture_cache_limit_);
         }
     }
-    if (!native_frames_[0].init(ctx_, kNativeVertexRingBytes, kNativeParamsRingBytes, kNativeStagingRingBytes) ||
-        !native_frames_[1].init(ctx_, kNativeVertexRingBytes, kNativeParamsRingBytes, kNativeStagingRingBytes)) {
+    if (!native_frames_[0].init(ctx_, kNativeVertexRingBytes, kNativeParamsRingBytes, kNativeStagingRingBytes, true) ||
+        !native_frames_[1].init(ctx_, kNativeVertexRingBytes, kNativeParamsRingBytes, kNativeStagingRingBytes, true)) {
         for (auto &frame : native_frames_) frame.destroy(ctx_);
         std::fprintf(stderr, "[vk] native display frame allocation failed, using shared frame resources\n");
     } else if (active_lighting().ready()) {
@@ -397,6 +397,7 @@ void VkBackend::ensure_recording(bool defer_cross_submit, std::source_location f
     const auto wait_value = recording_native_ && !native_shares_guest_slot()
                                 ? f.timeline_value : std::max(guest_slot_signal(), f.timeline_value);
     ctx_.wait_timeline(ctx_.graphics_timeline, wait_value);
+    if (f.async_timeline_value != 0u) ctx_.wait_timeline(ctx_.compute_timeline, f.async_timeline_value);
     if (pace_trace_) {
         const auto after = std::chrono::steady_clock::now();
         const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(after - t0).count();
@@ -2958,6 +2959,49 @@ bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal,
     return true;
 }
 
+bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
+    if (!std::exchange(f.has_pre_cmd, false)) {
+        f.has_async_cmd = false;
+        return true;
+    }
+    const bool run_async = std::exchange(f.has_async_cmd, false);
+    const std::uint64_t t_bvh = ctx_.graphics_timeline_value + 1u;
+    VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.pre_cmd, 0};
+    VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, t_bvh,
+                              VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                              0};
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 1, &ssi};
+    {
+        std::lock_guard lock(ctx_.graphics_queue_mutex);
+        const VkResult pr = vkQueueSubmit2(ctx_.graphics_queue, 1, &si, VK_NULL_HANDLE);
+        if (pr != VK_SUCCESS) {
+            fail_graphics("pre-3d graphics submit", pr);
+            return false;
+        }
+        ctx_.graphics_timeline_value = t_bvh;
+    }
+    if (run_async) {
+        const std::uint64_t t_gi = ctx_.compute_timeline_value + 1u;
+        VkSemaphoreSubmitInfo wait_bvh{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, t_bvh,
+                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        VkCommandBufferSubmitInfo acbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_cmd, 0};
+        VkSemaphoreSubmitInfo sig_gi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, t_gi,
+                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        VkSubmitInfo2 asi{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &wait_bvh, 1, &acbsi, 1, &sig_gi};
+        std::lock_guard lock(ctx_.compute_queue_mutex);
+        const VkResult ar = vkQueueSubmit2(ctx_.compute_queue, 1, &asi, VK_NULL_HANDLE);
+        if (ar != VK_SUCCESS) {
+            fail_graphics("async compute submit", ar);
+            return false;
+        }
+        ctx_.compute_timeline_value = t_gi;
+        f.async_timeline_value = t_gi;
+        f.pending_compute_wait = t_gi;
+    }
+    return true;
+}
+
 void VkBackend::submit_recorded_without_present() {
     if (graphics_failed_ || !recording_frame().recording) return;
     end_render_pass();
@@ -2965,12 +3009,21 @@ void VkBackend::submit_recorded_without_present() {
     vkEndCommandBuffer(recording_cmd());
     recording_frame().recording = false;
 
+    FrameSlice &f = recording_frame();
+    if (!flush_pre_and_async_submits(f)) return;
     const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
-
+    VkSemaphoreSubmitInfo wait_info{};
+    std::uint32_t wait_count = 0u;
+    if (const std::uint64_t compute_wait = std::exchange(f.pending_compute_wait, 0u); compute_wait != 0u) {
+        wait_info = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, compute_wait,
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        wait_count = 1u;
+    }
     VkCommandBufferSubmitInfo cmd_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, recording_cmd(), 0};
     VkSemaphoreSubmitInfo sig_info{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, sig,
                                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
-    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cmd_info, 1, &sig_info};
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, wait_count, wait_count ? &wait_info : nullptr,
+                     1, &cmd_info, 1, &sig_info};
     {
         std::lock_guard lock(ctx_.graphics_queue_mutex);
         if (!submit_graphics(si, sig)) return;

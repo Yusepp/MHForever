@@ -141,8 +141,15 @@ enum NativeGpuTimestamp : std::uint32_t {
 struct FrameSlice {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBuffer pre_cmd = VK_NULL_HANDLE;
+    VkCommandPool async_pool = VK_NULL_HANDLE;
+    VkCommandBuffer async_cmd = VK_NULL_HANDLE;
     VkSemaphore image_available = VK_NULL_HANDLE;
     std::uint64_t timeline_value = 0;
+    std::uint64_t async_timeline_value = 0;
+    std::uint64_t pending_compute_wait = 0;
+    bool has_pre_cmd = false;
+    bool has_async_cmd = false;
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
     vk::MappedRingBuffer staging;
@@ -160,7 +167,8 @@ struct FrameSlice {
     FrameSlice &operator=(const FrameSlice &) = delete;
 
     bool init(const vk::Context &ctx, std::size_t vertex_bytes = kGuestVertexRingBytes,
-              std::size_t params_bytes = kGuestParamsRingBytes, std::size_t staging_bytes = kGuestStagingRingBytes) {
+              std::size_t params_bytes = kGuestParamsRingBytes, std::size_t staging_bytes = kGuestStagingRingBytes,
+              bool with_async_compute = false) {
         auto fail = [&]() {
             destroy(ctx);
             return false;
@@ -168,9 +176,21 @@ struct FrameSlice {
         const VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                                VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.families.graphics};
         if (vkCreateCommandPool(ctx.device, &pool_info, nullptr, &pool) != VK_SUCCESS) return fail();
+        const bool enable_async = with_async_compute && ctx.has_async_compute();
+        std::array<VkCommandBuffer, 2> cmds{};
         const VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
-                                                pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (vkAllocateCommandBuffers(ctx.device, &alloc, &cmd) != VK_SUCCESS) return fail();
+                                                pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, enable_async ? 2u : 1u};
+        if (vkAllocateCommandBuffers(ctx.device, &alloc, cmds.data()) != VK_SUCCESS) return fail();
+        cmd = cmds[0];
+        pre_cmd = enable_async ? cmds[1] : VK_NULL_HANDLE;
+        if (enable_async) {
+            const VkCommandPoolCreateInfo async_pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                                          VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.families.compute};
+            if (vkCreateCommandPool(ctx.device, &async_pool_info, nullptr, &async_pool) != VK_SUCCESS) return fail();
+            const VkCommandBufferAllocateInfo async_alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
+                                                          async_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1u};
+            if (vkAllocateCommandBuffers(ctx.device, &async_alloc, &async_cmd) != VK_SUCCESS) return fail();
+        }
         const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
         if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return fail();
         if (!vertices.create(ctx, "frame vertex ring", vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
@@ -183,11 +203,18 @@ struct FrameSlice {
     VkResult begin(const vk::Context &ctx) {
         const auto result = vkResetCommandPool(ctx.device, pool, 0);
         if (result != VK_SUCCESS) return result;
+        if (async_pool != VK_NULL_HANDLE) {
+            const auto ar = vkResetCommandPool(ctx.device, async_pool, 0);
+            if (ar != VK_SUCCESS) return ar;
+        }
         vertices.reset();
         params.reset();
         staging.reset();
         overlay_staging_used = false;
         placement_output = -1;
+        pending_compute_wait = 0;
+        has_pre_cmd = false;
+        has_async_cmd = false;
         in_render_pass = false;
         pass_hdr = false;
         target_addr = UINT32_MAX;
@@ -202,12 +229,20 @@ struct FrameSlice {
         staging.destroy(ctx);
         overlay_staging.destroy_now(ctx);
         if (image_available) vkDestroySemaphore(ctx.device, image_available, nullptr);
+        if (async_pool) vkDestroyCommandPool(ctx.device, async_pool, nullptr);
         if (pool) vkDestroyCommandPool(ctx.device, pool, nullptr);
         // The rings stay in place (slices point at them); everything else returns to its initial value.
         pool = VK_NULL_HANDLE;
         cmd = VK_NULL_HANDLE;
+        pre_cmd = VK_NULL_HANDLE;
+        async_pool = VK_NULL_HANDLE;
+        async_cmd = VK_NULL_HANDLE;
         image_available = VK_NULL_HANDLE;
         timeline_value = 0;
+        async_timeline_value = 0;
+        pending_compute_wait = 0;
+        has_pre_cmd = false;
+        has_async_cmd = false;
         placement_output = -1;
         recording = false;
         in_render_pass = false;
@@ -272,6 +307,7 @@ private:
     void ensure_recording(bool defer_cross_submit = false,
                           std::source_location from = std::source_location::current());
     void emit_cross_submit_barrier();
+    bool flush_pre_and_async_submits(FrameSlice &f);
     [[nodiscard]] FrameSlice &recording_frame() noexcept {
         return recording_native_ ? native_frames_[native_slot_] : frames_[frame_slot_];
     }

@@ -240,13 +240,18 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
     end_guest_gpu_timing();
     vkEndCommandBuffer(recording_cmd());
     recording_frame().recording = false;
+    if (!flush_pre_and_async_submits(f)) return false;
 
     const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
 
-    std::array<VkSemaphoreSubmitInfo, 2> waits{{{
+    std::array<VkSemaphoreSubmitInfo, 3> waits{{{
         VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, f.image_available, 0,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0}}};
     std::uint32_t wait_count = 1u;
+    if (const std::uint64_t compute_wait = std::exchange(f.pending_compute_wait, 0u); compute_wait != 0u) {
+        waits[wait_count++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, compute_wait,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+    }
     if (test_gpu_stall_ms_ > 0 && !test_gpu_gate_ && quest_presents_ >= 90u) {
         VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
                                        VK_SEMAPHORE_TYPE_TIMELINE, 0};

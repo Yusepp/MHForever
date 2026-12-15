@@ -5,13 +5,22 @@
 namespace mhf::psp::vkimpl {
 
 bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
+    // If the active frame slice is already recording, its slot was already waited on in ensure_recording().
+    if ((recording_native_ ? native_frames_[native_slot_] : frames_[frame_slot_]).recording) return true;
     // A native frame being recorded presents under the rule it was admitted by: its own slot, not the frame before.
     auto needed = optional || recording_native_ ? native_wait_signal() : guest_slot_signal();
     if (placement_slot >= 0) needed = std::max(needed, placement_output_until_[placement_slot]);
     if (needed == 0u || ctx_.graphics_timeline == VK_NULL_HANDLE) return true;
     std::uint64_t completed = 0u;
     if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS) return false;
-    const bool ready = completed >= needed;
+    bool ready = completed >= needed;
+    if (ready && optional && !recording_native_ && ctx_.has_async_compute()) {
+        const auto &nf = native_frames_[native_next_slot()];
+        if (nf.async_timeline_value != 0u &&
+            ctx_.query_timeline(ctx_.compute_timeline) < nf.async_timeline_value) {
+            ready = false;
+        }
+    }
     // Which submission a not-ready native frame waits on: shared slots (guest or effects) or its own frames.
     if (pace_trace_ && optional && !ready) {
         if (native_shares_guest_slot() && completed < guest_slot_signal()) ++pace_wait_shared_;
@@ -1179,10 +1188,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
                               blend_older_.rt_static_batches, blend_older_.rt_static_albedo, dyn_ref,
                               interp_view.data(), static_to_trace.data(), check_static);
-        emit_cross_submit_barrier();
-        // Dispatch probe GI immediately after update_bvh() so it overlaps 3D forward + water rasterization.
+        // Dispatch probe GI on the hardware async compute queue when available so it overlaps 100% of 3D forward +
+        // water rasterization + soft depth; Submit 2 waits on compute_timeline at COMPUTE_SHADER_BIT only!
         const bool apply_gi = want_vk_effect(LiveSettings::kVkEffectRtGi);
-        if (rt_shadows.ready() && (apply_gi || vk::RayTracedShadows::gi_debug_view() != 0)) {
+        const bool run_gi = rt_shadows.ready() && (apply_gi || vk::RayTracedShadows::gi_debug_view() != 0);
+        bool gi_dispatched_async = false;
+        if (run_gi) {
             auto gislice = recording_frame().params.allocate(sizeof(vk::RtGiParams), 16);
             if (gislice.ptr) {
                 std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> gi_vlights{};
@@ -1204,12 +1215,41 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 // never recreates out_/gi_out_ mid-command-buffer!
                 const std::uint32_t gi_w = use_fsr ? pw : std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
                 const std::uint32_t gi_h = use_fsr ? ph : std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
-                ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Probes);
-                rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(),
-                                     active_rt_slot(), gi_w, gi_h, interp_view.data(), light,
-                                     gislice.ptr, gislice.address);
+
+                if (ctx_.has_async_compute() && f.pre_cmd != VK_NULL_HANDLE && f.async_cmd != VK_NULL_HANDLE) {
+                    // Record Submit 1 (place_v2 + water_plane + update_bvh) and Async Compute (update_gi), then submit
+                    // pre_cmd -> async_cmd -> cmd back-to-back at frame submit time so there is ZERO idle bubble on
+                    // the graphics queue while CPU records 3D draws.
+                    const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                                      VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                    if (vkBeginCommandBuffer(f.async_cmd, &bi) == VK_SUCCESS) {
+                        const bool gi_ok = rt_shadows.update_gi(
+                            f.async_cmd, ctx_, descriptors_, descriptors_.set(), active_rt_slot(), gi_w, gi_h,
+                            interp_view.data(), light, gislice.ptr, gislice.address);
+                        if (vkEndCommandBuffer(f.async_cmd) == VK_SUCCESS && gi_ok &&
+                            vkEndCommandBuffer(f.cmd) == VK_SUCCESS) {
+                            std::swap(f.cmd, f.pre_cmd);
+                            if (vkBeginCommandBuffer(f.cmd, &bi) != VK_SUCCESS) {
+                                fail_graphics("vkBeginCommandBuffer(post-async-gi)", VK_ERROR_UNKNOWN);
+                                return false;
+                            }
+                            f.recording = true;
+                            f.has_pre_cmd = true;
+                            f.has_async_cmd = true;
+                            gi_dispatched_async = true;
+                        }
+                    }
+                }
+                if (!gi_dispatched_async) {
+                    emit_cross_submit_barrier();
+                    ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Probes);
+                    rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(),
+                                         active_rt_slot(), gi_w, gi_h, interp_view.data(), light,
+                                         gislice.ptr, gislice.address);
+                }
             }
         }
+        emit_cross_submit_barrier();
         if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
         sun_shadows.invalidate();
         if (isolated_sun) native_shadows_.sun_scene = 0u;

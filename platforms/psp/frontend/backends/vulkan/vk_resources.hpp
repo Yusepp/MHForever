@@ -29,7 +29,9 @@ class BindlessDescriptors;
 // is unused once the timeline reaches it. Guest and native recordings never overlap: the guest one is submitted
 // before a native one starts (VkBackend::render_native_camera), and each submit signals the next value.
 [[nodiscard]] inline std::uint64_t after_recording(const Context &ctx) noexcept {
-    return ctx.graphics_timeline_value + 1u;
+    // When hardware async compute is enabled, a native frame splits into pre_cmd (+1) -> async_cmd -> main cmd (+2),
+    // so waiting for +2 guarantees both the async compute work and the main frame have completed before destruction.
+    return ctx.graphics_timeline_value + (ctx.has_async_compute() ? 2u : 1u);
 }
 
 // Retained scenes (the current, older and newer snapshots) record bindless slots again in later submissions, across
