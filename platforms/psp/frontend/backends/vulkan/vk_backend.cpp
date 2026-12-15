@@ -1545,8 +1545,11 @@ void VkBackend::draw_batch() {
                                    setup_.target != main_backdrop_target_ &&
                                    !main_3d_finished_ && (!setup_.through || clear);
     const bool use_main_hdr = separate_3d_color && want_enhanced_3d_hdr();
+    const bool skip_guest_gpu_draw =
+        is_shown_target(setup_.target) && !setup_.self_sampled && native_presents_guest_scenes();
+    if (skip_guest_gpu_draw) guest_unlit_ = true;
     VkDeviceAddress water_params_addr = 0u;
-    if (is_water_surf && want_modern_water && !main_3d_finished_) {
+    if (!skip_guest_gpu_draw && is_water_surf && want_modern_water && !main_3d_finished_) {
         if (!main_water_snapped_) {
             main_water_snapped_ = snapshot_water_bg(rt, use_main_hdr);
         }
@@ -1577,7 +1580,8 @@ void VkBackend::draw_batch() {
     const bool replace_2d_fire = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                  mat_cls == MaterialClass::Fire && setup_.is_additive_vfx &&
                                  want_vk_effect(LiveSettings::kVkEffectPbrMaterials);
-    if (!replace_2d_fire) {
+    const bool skip_gpu_draw = replace_2d_fire || skip_guest_gpu_draw;
+    if (!skip_gpu_draw) {
         if (stall_trace_until_.time_since_epoch().count() != 0 && stall_trace_target_ == UINT32_MAX &&
             !recording_frame().recording && std::chrono::steady_clock::now() < stall_trace_until_ && !gpu_frame_slot_ready()) {
             stall_trace_target_ = setup_.target;
@@ -1646,7 +1650,7 @@ void VkBackend::draw_batch() {
         }
     }
 
-    if (!replace_2d_fire) {
+    if (!skip_gpu_draw) {
         FrameSlice &f = recording_frame();
         const std::size_t vbytes = batch_.size() * sizeof(GpuVertex);
         auto vslice = f.vertices.allocate(vbytes, 16);
@@ -3167,6 +3171,10 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     bool have_gpu_frame = (it != targets_.end() && it->second.color.image != VK_NULL_HANDLE && it->second.last_draw + 4 >= frame_number_);
     if (have_gpu_frame) {
         RenderTarget &rt = it->second;
+        if (frame_had_3d_ && !lit_3d_this_frame_ && native_presents_guest_scenes()) {
+            lit_3d_this_frame_ = true;
+            guest_unlit_ = true;
+        }
         if (frame_had_3d_ && !lit_3d_this_frame_) {
             const bool had_hdr = main_hdr_started_;
             end_render_pass();
@@ -3180,7 +3188,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
         end_render_pass();
         copy_shown_to_vram(&rt);
-        if (rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        if (!guest_unlit_ && rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             ensure_recording();
             transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
