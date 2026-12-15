@@ -457,6 +457,17 @@ bool VkBackend::activate_native_scene() {
 void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) {
     if (!native_camera_window_ || now >= native_camera_window_->expires || now < present_retry_ ||
         !gpu_frame_slot_ready(true)) return;
+    // Check present backpressure BEFORE recording & raytracing a full native frame so Gamescope/compositor
+    // backlog never causes us to render a full frame only for show_to_swapchain() to discard it on VK_TIMEOUT.
+    if (!fg_render_ahead()) {
+        const auto wait = wait_present_backlog();
+        if (wait == VK_TIMEOUT) {
+            if (pace_trace_) ++pace_present_retries_;
+            present_retry_ = now + std::chrono::microseconds(500);
+            return;
+        }
+        if (wait == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
+    }
     const auto cpu_start = std::chrono::steady_clock::now();
     if (native_frames_[0].cmd != VK_NULL_HANDLE) native_slot_ = native_next_slot();
     if (recording_on_native_worker_ && native_gpu_sample_seq_[native_slot_] != 0u) {
