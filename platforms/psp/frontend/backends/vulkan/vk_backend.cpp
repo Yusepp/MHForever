@@ -2947,6 +2947,7 @@ bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal,
     }
     ctx_.graphics_timeline_value = signal;
     if (before) signal = before_signal;
+    last_render_timeline_ = signal;
     if (recording_native_ || active_native_sample_) {
         submitted_native_textures_[native_slot_] = blend_older_.texture_slots;
         native_texture_timeline_[native_slot_] = signal;
@@ -2989,10 +2990,11 @@ bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
         std::uint32_t async_wait_count = 0u;
         async_waits[async_wait_count++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.bvh_timeline, t_bvh,
                                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-        if (ctx_.graphics_timeline_value > 0u) {
-            // Order probe GI writes after the previous frame's lighting_composite reads of the shared GI probe buffers.
+        if (last_render_timeline_ > 0u) {
+            // Order probe GI writes after the previous frame's lighting_composite reads of the shared GI probe buffers
+            // without stalling behind a frame-gen swapchain blit batch that waits on acquired images.
             async_waits[async_wait_count++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                                               ctx_.graphics_timeline, ctx_.graphics_timeline_value,
+                                               ctx_.graphics_timeline, last_render_timeline_,
                                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         }
         VkCommandBufferSubmitInfo acbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_cmd, 0};

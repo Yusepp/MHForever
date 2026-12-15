@@ -898,6 +898,7 @@ private:
     std::uint64_t pace_stall_skips_ = 0;
     std::uint64_t pace_tagged_draws_ = 0;
     std::uint64_t submit_sequence_ = 0;
+    std::uint64_t last_render_timeline_ = 0; // last render-batch graphics_timeline value (excludes frame-gen blit waits)
     std::array<unsigned, static_cast<std::size_t>(SampleKind::Count)> pace_samples_{};
     unsigned pace_acquire_retries_{}, pace_present_retries_{};
     std::size_t pace_raw_bytes_{}, pace_flat_bytes_{};
