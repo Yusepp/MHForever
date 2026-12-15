@@ -74,8 +74,9 @@ layout(push_constant) uniform LightingPush {
 
 #include "fog_medium.glsl"
 
-float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info, out float void_frac) {
+float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info, out float void_frac, out float h_spread) {
     void_frac = 0.0;
+    h_spread = 0.0;
     if (hf_info.w < 1.5) return basin_y;
     int n = int(hf_info.w);
     vec2 cell = (wxz - hf_info.xy) / hf_info.z - vec2(0.5);
@@ -91,6 +92,13 @@ float sample_ground_height(vec2 wxz, float basin_y, vec4 hf_info, out float void
     float h01 = texelFetch(u_ground_height, c01, 0).r;
     float h11 = texelFetch(u_ground_height, c11, 0).r;
     void_frac = 0.25 * (float(h00 < -9200.0) + float(h10 < -9200.0) + float(h01 < -9200.0) + float(h11 < -9200.0));
+    float h_min = 1e9;
+    float h_max = -1e9;
+    if (h00 > -8000.0) { h_min = min(h_min, h00); h_max = max(h_max, h00); }
+    if (h10 > -8000.0) { h_min = min(h_min, h10); h_max = max(h_max, h10); }
+    if (h01 > -8000.0) { h_min = min(h_min, h01); h_max = max(h_max, h01); }
+    if (h11 > -8000.0) { h_min = min(h_min, h11); h_max = max(h_max, h11); }
+    if (h_max >= h_min) h_spread = h_max - h_min;
     float w00 = (h00 > -8000.0) ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
     float w10 = (h10 > -8000.0) ? f.x * (1.0 - f.y) : 0.0;
     float w01 = (h01 > -8000.0) ? (1.0 - f.x) * f.y : 0.0;
@@ -153,6 +161,7 @@ void main() {
             float floor_y = basin_y;
             float cliff_fade = 1.0;
             float void_frac = 0.0;
+            float h_spread = 0.0;
             if (p.ground_hf_info.w > 1.5) {
                 float limit = min(max_t, 4800.0);
                 float t0 = limit;
@@ -160,19 +169,21 @@ void main() {
                     float hit = (basin_y - cam_w.y) / ray_w.y;
                     if (hit > 0.0) t0 = min(hit, limit);
                 }
-                floor_y = sample_ground_height(cam_w.xz + ray_w.xz * t0, basin_y, p.ground_hf_info, void_frac);
+                floor_y = sample_ground_height(cam_w.xz + ray_w.xz * t0, basin_y, p.ground_hf_info, void_frac, h_spread);
                 if (abs(ray_w.y) > 1e-6) {
                     float t1 = (floor_y - cam_w.y) / ray_w.y;
                     if (t1 > 0.0 && t1 < limit)
-                        floor_y = sample_ground_height(cam_w.xz + ray_w.xz * t1, basin_y, p.ground_hf_info, void_frac);
+                        floor_y = sample_ground_height(cam_w.xz + ray_w.xz * t1, basin_y, p.ground_hf_info, void_frac, h_spread);
                 }
-                // Pool naturally in low basins & gentle slopes; fade off dry high cliffs (> 1.4m..2.9m above basin).
-                cliff_fade = 1.0 - smoothstep(140.0, 290.0, floor_y - basin_y);
+                // Pool naturally in low basins & gentle slopes; fade off steep cliff walls (high cell spread)
+                // and elevated rock domes so mist never draws contour rings on vertical cliff faces.
+                cliff_fade = (1.0 - smoothstep(85.0, 185.0, floor_y - basin_y))
+                           * (1.0 - smoothstep(55.0, 130.0, h_spread));
             }
             // Keep the hunter and nearby terrain readable without thinning distant banks.
             dens_scale *= cliff_fade * mix(0.55, 1.0, smoothstep(250.0, 850.0, max_t));
-            // Mist lies on land: none past the map's edge (cells probed without ground) or over lakes and pools.
-            dens_scale *= 1.0 - void_frac;
+            // Mist lies on land: none past the map's edge / cliff-void borders or over lakes and pools.
+            dens_scale *= 1.0 - smoothstep(0.0, 0.25, void_frac);
             uint mist_mat = texelFetch(u_mat_id, clamp(ip, ivec2(0), textureSize(u_mat_id, 0) - ivec2(1)), 0).r & 0xFu;
             if (!is_sky && (mist_mat == 1u || mist_mat == 2u)) dens_scale = 0.0;
 
@@ -253,12 +264,12 @@ void main() {
                     }
                 }
             }
-            // Compress dense banks smoothly below 44% opacity. Scale premultiplied
+            // Compress dense banks smoothly below 38% opacity. Scale premultiplied
             // radiance with coverage so the cap cannot leave a bright white sheet.
             float opacity = 1.0 - g_trans;
-            if (opacity > 0.30) {
-                float excess = opacity - 0.30;
-                float coverage = 0.30 + 0.14 * excess / (0.14 + excess);
+            if (opacity > 0.25) {
+                float excess = opacity - 0.25;
+                float coverage = 0.25 + 0.13 * excess / (0.13 + excess);
                 g_scatter *= coverage / opacity;
                 g_trans = 1.0 - coverage;
             }

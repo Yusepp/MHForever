@@ -333,26 +333,17 @@ void main() {
                    + vec3(0.84, 0.95, 1.00) * (coat_spec + crys_glint)
                    + vec3(0.68, 0.88, 0.98) * frost_spec;
         }
-        // Step 4: In-Place Procedural Lava (9) Upgrade (Volcano magma rivers/pools);
-        // Fire (8) is rendered by true 3D volumetric raymarching in vol_fire.vert/frag.
+        // Step 4: Subtle molten glow enhancement for Lava (9) that preserves MHFU's painted lava/crust art
+        // without replacing it with coarse procedural Voronoi cells or blowing out to flat white.
         if (kSpecProcMat != 0u && kSpecTextured != 0u && ((p.pbr_slots.w & 0x400u) != 0u) && mat_id == 9u) {
             float t_anim = p.env_and_flags.w;
-            {
-                // Lava (Volcano magma rivers/pools): convective domain-warped Voronoi crust cracks over
-                // incandescent blackbody veins, preserving MHFU's cooled basalt crust & rock banks.
-                vec2 q = vec2(fbm2(v_uv * 3.2 + vec2(t_anim * 0.07, -t_anim * 0.05)),
-                              fbm2(v_uv * 3.2 + vec2(5.2, 1.3) - vec2(t_anim * 0.05, t_anim * 0.06)));
-                vec2 warped = v_uv * 4.5 + (q - 0.5) * 1.15;
-                float crack_d = voronoi_crack_dist(warped, t_anim);
-                float vein = 1.0 - smoothstep(0.02, 0.26, crack_d);
-                float orig_molten = smoothstep(0.10, 0.62, c.r - c.b * 0.65);
-                float pulse = 0.90 + 0.18 * sin(t_anim * 1.6 + q.x * 6.283);
-                float heat = clamp((orig_molten * 0.75 + vein * (0.55 + 0.45 * orig_molten)) * pulse, 0.0, 1.45);
-                vec3 lava_bb = blackbody_hdr(heat, kSpecHdr != 0u);
-                vec3 crust = c.rgb * mix(0.45, 0.92, 1.0 - vein * 0.5);
-                float glow_mix = clamp(vein * 0.65 + orig_molten * 0.50, 0.0, 1.0);
-                c.rgb = mix(crust, lava_bb, glow_mix * (0.35 + 0.65 * orig_molten));
-            }
+            float orig_molten = smoothstep(0.18, 0.72, c.r - c.b * 0.65);
+            float flow_noise = fbm2(v_uv * 2.5 + vec2(t_anim * 0.04, -t_anim * 0.03));
+            float pulse = 0.94 + 0.08 * sin(t_anim * 1.4 + flow_noise * 4.5);
+            float hdr_boost = mix(1.0, (kSpecHdr != 0u) ? 1.42 : 1.10, orig_molten * orig_molten);
+            // Warm incandescent lift strictly on the texture's own molten veins; dark basalt crust stays untouched.
+            vec3 molten_tint = vec3(1.04, 0.96, 0.86);
+            c.rgb *= mix(vec3(1.0), molten_tint * (hdr_boost * pulse), orig_molten);
         }
         // The footstep splash / water ring occupies one tile in the shared effect atlas:
         // crisp sunlit spray highlight & slightly fuller droplet presence (SDR-safe).

@@ -149,12 +149,11 @@ float fog_mist_surge(float fog_int, uint surge_override) {
 void fog_mist_colours(vec3 fog_rgb, vec3 scatter_rgb, vec3 tint, float surge,
                       out vec3 mist_shadow, out vec3 mist_crest, out vec3 scat_lin) {
     vec3 fog_lin = srgb_to_linear_hdr(fog_rgb) * tint;
-    // Grey-white mist: half way from the (often blue) fog colour to its own grey.
-    fog_lin = mix(fog_lin, vec3(dot(fog_lin, vec3(0.2126, 0.7152, 0.0722))), 0.5);
+    // Soft grey-white mist: lean slightly whiter/cleaner while staying grounded in the area's fog colour.
+    fog_lin = mix(fog_lin, vec3(dot(fog_lin, vec3(0.2126, 0.7152, 0.0722))), 0.65);
     scat_lin = srgb_to_linear_hdr(scatter_rgb) * tint;
-    // Close to the fog colour: in rain the fog is already pale, and anything brighter reads as snow.
-    mist_shadow = fog_lin * 0.70;
-    mist_crest  = mix(fog_lin * 1.05, fog_lin * 1.15, surge);
+    mist_shadow = fog_lin * 0.78;
+    mist_crest  = mix(fog_lin * 1.12, fog_lin * 1.22, surge);
 }
 
 // Density at relative height lf (0 bottom .. 1 top): the fluid density inside the simulated box, noise
