@@ -141,15 +141,35 @@ bool GpuInterpolator::dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDevi
         vkCmdFillBuffer(cmd, plane_history_.buffer, 0, 16u, 0u);
         plane_history_clear_ = false;
     }
-    // place_v2's output, the host-written ranges and mirror params, and the last dispatch's history, to this pass.
-    VkMemoryBarrier2 before{}; before.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-    before.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
-    before.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    before.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    before.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    VkDependencyInfo dep{}; dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep.memoryBarrierCount = 1;
-    dep.pMemoryBarriers = &before;
+    // Scope input synchronization to place_v2's vertex output and the 16-byte plane history buffer so
+    // water_plane.comp never waits on unrelated compute passes (e.g. RT GI or the previous frame's post-3D).
+    VkBufferMemoryBarrier2 before[2]{};
+    before[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    before[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    before[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    before[0].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    before[0].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    before[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    before[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    before[0].buffer = out_buf_[slot & 1].buffer;
+    before[0].offset = 0;
+    before[0].size = VK_WHOLE_SIZE;
+
+    before[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    before[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    before[1].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    before[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    before[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    before[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    before[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    before[1].buffer = plane_history_.buffer;
+    before[1].offset = 0;
+    before[1].size = VK_WHOLE_SIZE;
+
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.bufferMemoryBarrierCount = 2u;
+    dep.pBufferMemoryBarriers = before;
     vkCmdPipelineBarrier2(cmd, &dep);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plane_pipe_);
@@ -158,13 +178,17 @@ bool GpuInterpolator::dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDevi
     vkCmdPushConstants(cmd, plane_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, 1u, 1u, 1u);
 
-    VkMemoryBarrier2 after{}; after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    VkMemoryBarrier2 after{};
+    after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
     after.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     after.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     after.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     after.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-    dep.pMemoryBarriers = &after;
-    vkCmdPipelineBarrier2(cmd, &dep);
+    VkDependencyInfo after_dep{};
+    after_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    after_dep.memoryBarrierCount = 1u;
+    after_dep.pMemoryBarriers = &after;
+    vkCmdPipelineBarrier2(cmd, &after_dep);
     return true;
 }
 

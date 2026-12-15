@@ -1040,6 +1040,53 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     interp_light_in.view_rot[3] = m[1]; interp_light_in.view_rot[4] = m[5]; interp_light_in.view_rot[5] = m[9];
     interp_light_in.view_rot[6] = m[2]; interp_light_in.view_rot[7] = m[6]; interp_light_in.view_rot[8] = m[10];
     interp_light_in.has_view_rot = true;
+    // Dispatch water_plane.comp right after place_v2 (before RT BVH/GI) so its compute barrier never stalls
+    // async probe GI or mid-frame 3D rasterization on water scenes.
+    const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
+                                   !active_lighting().active_is_snowy_peak();
+    VkDeviceAddress planar_mirror_addr = 0;
+    if (want_modern_water) {
+        planar_ranges_.clear();
+        for (const auto &rb : blend_older_.batches) {
+            if (!rb.use_gpu_raw || rb.v_count == 0 || rb.setup.through || rb.setup.target != blend_older_.shown_addr)
+                continue;
+            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (cls != MaterialClass::Water && cls != MaterialClass::ShallowWater) continue;
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) continue;
+            planar_ranges_.push_back(rb.v_offset);
+            planar_ranges_.push_back(rb.v_count);
+        }
+        if (!planar_ranges_.empty()) {
+            const float *v = interp_view.data();
+            const float ux = v[4], uy = -v[5], uz = v[6]; // world up in the +Y-down view space of ge_draw_water.frag
+            const float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
+            if (ul >= 1e-4f) {
+                const float *pr = interp_light_in.proj;
+                vk::MirrorParams mirror{};
+                mirror.proj[0] = 1.0f / std::max(std::fabs(pr[0]), 1e-4f);
+                mirror.proj[1] = 1.0f / std::max(std::fabs(pr[5]), 1e-4f);
+                mirror.proj[2] = pr[10];
+                mirror.proj[3] = pr[14];
+                mirror.depth[0] = std::fabs(interp_light_in.vz_scale);
+                mirror.depth[1] = interp_light_in.vz_center;
+                mirror.plane[0] = ux / ul;
+                mirror.plane[1] = uy / ul;
+                mirror.plane[2] = uz / ul;
+                auto msl = recording_frame().params.allocate(sizeof(mirror), 16);
+                auto rsl = recording_frame().params.allocate(planar_ranges_.size() * sizeof(std::uint32_t), 16);
+                if (msl.ptr && rsl.ptr) {
+                    std::memcpy(msl.ptr, &mirror, sizeof(mirror));
+                    std::memcpy(rsl.ptr, planar_ranges_.data(), planar_ranges_.size() * sizeof(std::uint32_t));
+                    if (interpolator_.dispatch_water_plane(recording_cmd(), placement_slot, rsl.address,
+                                                           static_cast<std::uint32_t>(planar_ranges_.size() / 2u),
+                                                           msl.address, static_cast<float>(blend_older_.width),
+                                                           static_cast<float>(blend_older_.height))) {
+                        planar_mirror_addr = msl.address;
+                    }
+                }
+            }
+        }
+    }
     mark_pass(kGpuShadowBegin);
     if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
         // Build per-draw interpolated Dynamic BLAS from CPU-cached `interp_dyn_xforms_` (ZERO WC GPU reads!)
@@ -1301,8 +1348,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     bool interp_depth_snapped = false;
     bool interp_water_snapped = false;
     vk::RingRef interp_water_params{};
-    const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
-                                   !active_lighting().active_is_snowy_peak();
 
     std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> interp_vlights{};
     std::uint32_t interp_vl_count = 0u;
@@ -1463,48 +1508,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // water snapshot. The water samples it where the screen-space trace cannot see, e.g. treetops off the top of the
     // screen when the camera looks down. The plane is the median height of the scene's open water.
     bool planar_ready = false;
-    VkDeviceAddress planar_mirror_addr = 0;
     const auto render_planar_reflection = [&] {
         ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
-        // The plane's height comes from the placed water triangles on the GPU (water_plane.comp): what the screen
-        // shows, whatever space each draw's vertices were captured in.
-        planar_ranges_.clear();
-        for (const auto &rb : blend_older_.batches) {
-            if (!rb.use_gpu_raw || rb.v_count == 0 || rb.setup.through || rb.setup.target != blend_older_.shown_addr)
-                continue;
-            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
-            if (cls != MaterialClass::Water && cls != MaterialClass::ShallowWater) continue;
-            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) continue;
-            planar_ranges_.push_back(rb.v_offset);
-            planar_ranges_.push_back(rb.v_count);
-        }
-        if (planar_ranges_.empty()) return;
-        const float *v = interp_view.data();
-        const float ux = v[4], uy = -v[5], uz = v[6]; // world up in the +Y-down view space of ge_draw_water.frag
-        const float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
-        if (ul < 1e-4f) return;
-        const float *pr = interp_light_in.proj;
-        vk::MirrorParams mirror{};
-        mirror.proj[0] = 1.0f / std::max(std::fabs(pr[0]), 1e-4f);
-        mirror.proj[1] = 1.0f / std::max(std::fabs(pr[5]), 1e-4f);
-        mirror.proj[2] = pr[10];
-        mirror.proj[3] = pr[14];
-        mirror.depth[0] = std::fabs(interp_light_in.vz_scale);
-        mirror.depth[1] = interp_light_in.vz_center;
-        mirror.plane[0] = ux / ul;
-        mirror.plane[1] = uy / ul;
-        mirror.plane[2] = uz / ul;
-        auto msl = recording_frame().params.allocate(sizeof(mirror), 16);
-        auto rsl = recording_frame().params.allocate(planar_ranges_.size() * sizeof(std::uint32_t), 16);
-        if (!msl.ptr || !rsl.ptr) return;
-        std::memcpy(msl.ptr, &mirror, sizeof(mirror));
-        std::memcpy(rsl.ptr, planar_ranges_.data(), planar_ranges_.size() * sizeof(std::uint32_t));
-        if (!interpolator_.dispatch_water_plane(recording_cmd(), placement_slot, rsl.address,
-                                                static_cast<std::uint32_t>(planar_ranges_.size() / 2u), msl.address,
-                                                static_cast<float>(blend_older_.width),
-                                                static_cast<float>(blend_older_.height)))
-            return;
-        planar_mirror_addr = msl.address;
+        if (planar_mirror_addr == 0) return;
 
         const auto &bg = images.water_bg_color;
         const std::uint32_t rw = bg.width, rh = bg.height;
@@ -1572,7 +1578,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
                 cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
                 continue;
-            draw_recorded_batch(rb, false, false, 0, true, msl.address);
+            draw_recorded_batch(rb, false, false, 0, true, planar_mirror_addr);
         }
         vkCmdEndRendering(recording_cmd());
         transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
