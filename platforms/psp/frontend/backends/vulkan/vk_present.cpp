@@ -347,12 +347,13 @@ VkBackend::PresentCompletion VkBackend::queue_present(const PresentJob &job) {
         started = std::chrono::steady_clock::now();
         result = vkQueuePresentKHR(ctx_.graphics_queue, &info);
         returned = std::chrono::steady_clock::now();
+        PresentCompletion completion{
+            result, returned, std::chrono::duration_cast<std::chrono::microseconds>(returned - started),
+            native_lock_trace_ ? std::chrono::duration_cast<std::chrono::microseconds>(started - requested)
+                               : std::chrono::microseconds::zero()};
+        if (job.timing.enabled && job.id != 0u) read_scanout_reports(job, completion);
+        return completion;
     }
-    PresentCompletion completion{result, returned, std::chrono::duration_cast<std::chrono::microseconds>(returned - started),
-                                 native_lock_trace_ ? std::chrono::duration_cast<std::chrono::microseconds>(started - requested)
-                                                    : std::chrono::microseconds::zero()};
-    if (job.timing.enabled && job.id != 0u) read_scanout_reports(job, completion);
-    return completion;
 }
 
 void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &completion) {

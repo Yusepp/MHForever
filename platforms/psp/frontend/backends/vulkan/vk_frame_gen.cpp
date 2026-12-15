@@ -457,14 +457,19 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     std::array<std::uint32_t, kFgBundle> images{};
     std::array<VkSemaphore, kFgBundle> acquired{};
     std::uint32_t count = 0;
-    for (; count < frames; ++count) {
-        const VkSemaphore sem = blits.image_available[count];
-        const VkResult acq =
-            vkAcquireNextImageKHR(ctx_.device, swapchain_.handle, 0u, sem, VK_NULL_HANDLE, &images[count]);
-        if (acq == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
-        else if (acq == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
-        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) break;
-        acquired[count] = sem;
+    {
+        // VkSwapchainKHR is externally synchronized: serialize vkAcquireNextImageKHR against present_worker_'s
+        // vkQueuePresentKHR and presentation-timing queries on the same swapchain.
+        std::lock_guard lock(ctx_.graphics_queue_mutex);
+        for (; count < frames; ++count) {
+            const VkSemaphore sem = blits.image_available[count];
+            const VkResult acq =
+                vkAcquireNextImageKHR(ctx_.device, swapchain_.handle, 0u, sem, VK_NULL_HANDLE, &images[count]);
+            if (acq == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
+            else if (acq == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
+            if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) break;
+            acquired[count] = sem;
+        }
     }
     if (count == 0u) {
         if (pace_trace_) ++pace_acquire_retries_;
