@@ -314,6 +314,7 @@ private:
     bool ensure_obj_motion_target(std::uint32_t pw, std::uint32_t ph);
 
     RenderTarget &ensure_target(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t min_h);
+    void resolve_texture(const gpu::Ge &ge);
     void apply_state(const gpu::Ge &ge);
     void draw_batch();
     void close_rt_static_batch();

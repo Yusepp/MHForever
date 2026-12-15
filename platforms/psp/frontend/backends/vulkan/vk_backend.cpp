@@ -695,6 +695,260 @@ bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t
     return true;
 }
 
+void VkBackend::resolve_texture(const gpu::Ge &ge) {
+    const auto info = ge.texture_info();
+    setup_.tex_width = static_cast<float>(std::max(info.width, 1u));
+    setup_.tex_height = static_cast<float>(std::max(info.height, 1u));
+
+    // Check if texture lives inside an existing RenderTarget (render-to-texture).
+    const std::uint32_t tex_vram = info.address & 0x1FFFFFFFu;
+    bool rtt_hit = false;
+    if (tex_vram >= 0x04000000u && tex_vram < 0x04800000u) {
+        const std::uint32_t off = tex_vram & 0x001FFFFFu;
+        for (auto &[rt_addr, rt] : targets_) {
+            const std::uint32_t bpp = rt.bytes_per_pixel();
+            const std::uint32_t rt_bytes = rt.stride * rt.height * bpp;
+            if (off >= rt_addr && off < rt_addr + rt_bytes) {
+                cur_snap_.unblendable = true;
+                            trace_stalled_target_use("texture", rt_addr, setup_.target);
+                const std::uint32_t rel_px = (off - rt_addr) / bpp;
+                const std::uint32_t oy = rel_px / rt.stride;
+                const std::uint32_t ox = rel_px % rt.stride;
+                setup_.uv_xform[0] = static_cast<float>(info.width) / static_cast<float>(rt.width);
+                setup_.uv_xform[1] = static_cast<float>(info.height) / static_cast<float>(rt.height);
+                setup_.uv_xform[2] = static_cast<float>(ox) / static_cast<float>(rt.width);
+                setup_.uv_xform[3] = static_cast<float>(oy) / static_cast<float>(rt.height);
+
+                if (rt_addr == setup_.target) {
+                    // Self-sampling: copy active target into copy_tex_ to avoid read/write hazard.
+                    ensure_recording();
+                    end_render_pass();
+                    if (copy_tex_.image == VK_NULL_HANDLE || copy_tex_.width != rt.color.width || copy_tex_.height != rt.color.height) {
+                        retire_image(copy_tex_);
+                        copy_tex_.create(ctx_, &descriptors_, "target copy", rt.color.width, rt.color.height, VK_FORMAT_R8G8B8A8_UNORM,
+                                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                         VK_IMAGE_ASPECT_COLOR_BIT);
+                    }
+                    if (copy_tex_.image != VK_NULL_HANDLE) {
+                        transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                        transition_resource(copy_tex_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                        VkImageCopy cp{};
+                        cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        cp.extent = {rt.color.width, rt.color.height, 1};
+                        vkCmdCopyImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       copy_tex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+                        transition_resource(copy_tex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                        setup_.tex_slot = copy_tex_.bindless_slot;
+                        setup_.self_sampled = true;
+                    }
+                } else {
+                    ensure_recording();
+                    end_render_pass();
+                    transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    setup_.tex_slot = rt.color.bindless_slot;
+                }
+                rtt_hit = true;
+                break;
+            }
+        }
+    }
+
+    if (!rtt_hit && info.width > 0 && info.height > 0) {
+        // Fast per-frame parameter cache: avoids re-hashing the same monster/terrain texture bytes
+        // hundreds of times per frame across skinned multi-part draw calls!
+        const bool indexed = info.format >= 4u && info.format <= 7u;
+        std::uint64_t param_key = static_cast<std::uint64_t>(info.address) * 1315423911ull ^
+                                  (static_cast<std::uint64_t>(info.format) << 40u) ^
+                                  (static_cast<std::uint64_t>(info.width) << 20u) ^
+                                  static_cast<std::uint64_t>(info.height) ^
+                                  (static_cast<std::uint64_t>(info.stride) << 48u) ^
+                                  (info.swizzled ? 0x8000000000000000ull : 0u);
+        if (indexed) {
+            param_key ^= (static_cast<std::uint64_t>(ge.reg(kClutFormat)) * 0x9E3779B97F4A7C15ull) ^
+                         (ge.clut_generation() * 0xBF58476D1CE4E5B9ull);
+        }
+        if (const auto fit = frame_tex_cache_.find(param_key); fit != frame_tex_cache_.end()) {
+            if (prof_.enabled) ++prof_.tex_hits;
+            setup_.tex_slot = fit->second.tex_slot;
+            setup_.pbr_slots = fit->second.pbr_slots;
+            setup_.texture_mips = fit->second.texture_mips;
+            setup_.linear_override = fit->second.linear_override;
+            setup_.is_killcam = fit->second.is_killcam;
+            setup_.material_id = fit->second.material_id;
+            setup_.poison_water = fit->second.poison_water;
+            setup_.tex_mean = fit->second.tex_mean;
+            setup_.tex_data_hash = fit->second.tex_data_hash;
+            setup_.tex_clut_hash = fit->second.tex_clut_hash;
+            std::copy_n(fit->second.uv_xform, 4, setup_.uv_xform);
+        } else {
+            if (prof_.enabled) ++prof_.tex_misses;
+            // Compute content hash ONCE per unique texture per frame.
+            const std::uint64_t h = ge.texture_hash();
+            auto build_facts = [&]() {
+                textures::TextureFacts facts{};
+                facts.address = info.address;
+                facts.buffer_width = info.stride;
+                facts.format = info.format;
+                facts.width = info.width;
+                facts.height = info.height;
+                facts.dimension = static_cast<std::uint16_t>(ge.reg(kTexSize0) & 0xFFFFu);
+                facts.clut_format_word = (kClutFormat << 24u) | (ge.reg(kClutFormat) & 0xFFFFFFu);
+                facts.clut = ge.clut_bytes();
+                facts.clut_last_bytes = ge.clut_last_bytes();
+                facts.clut_max_bytes = ge.clut_max_bytes();
+                return facts;
+            };
+            if (!setup_.through && live_->enhanced_lighting.load(std::memory_order_relaxed)) {
+                const bool blended = (ge.reg(kAlphaBlendEnable) & 1u) != 0;
+                setup_.material_id = static_cast<std::uint8_t>(lighting_.note_texture(
+                    h, build_facts(),
+                    [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
+                    blended, &setup_.tex_data_hash, &setup_.tex_clut_hash));
+                // Poison water is shallow water to everything but the water shader.
+                if (setup_.material_id == static_cast<std::uint8_t>(MaterialClass::PoisonWater)) {
+                    setup_.material_id = static_cast<std::uint8_t>(MaterialClass::ShallowWater);
+                    setup_.poison_water = true;
+                }
+            }
+
+            // The average colour of the game's own texture is the albedo a ray hitting this draw sees.
+            if (!setup_.through && rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
+                auto mit = tex_mean_cache_.find(h);
+                if (mit == tex_mean_cache_.end()) {
+                    float rgb[3]{};
+                    std::uint32_t packed = 0u;
+                    if (vk::texture_mean_rgb(build_facts(), [&ge](std::uint32_t addr, std::uint32_t sz) {
+                            return ge.guest_bytes(addr, sz);
+                        }, rgb)) {
+                        packed = 0xFF000000u;
+                        for (int c = 0; c < 3; ++c)
+                            packed |= static_cast<std::uint32_t>(std::lround(std::clamp(rgb[c], 0.0f, 1.0f) *
+                                                                             255.0f)) << (8 * c);
+                    }
+                    if (tex_mean_cache_.size() > 16384u) tex_mean_cache_.clear();
+                    mit = tex_mean_cache_.emplace(h, packed).first;
+                }
+                setup_.tex_mean = mit->second;
+            }
+
+            // Phase 3: check texture pack (cached by content hash so XXHash never runs on repeated draws).
+            std::uint32_t pack_slot = 0;
+            // The cache pressure probe must exercise guest uploads even when a pack is configured.
+            const bool want_pack = game_texture_cache_limit_ == kMaxCachedTextures &&
+                                   pack_streamer_.active() && live_->texture_pack.load(std::memory_order_relaxed);
+            if (want_pack) {
+                auto pit = pack_cache_.find(h);
+                const bool need_query = (pit == pack_cache_.end()) ||
+                                        (pit->second.pending && pit->second.last_try_frame != frame_number_);
+                if (need_query) {
+                    if (prof_.enabled) ++prof_.pack_queries;
+                    const textures::TextureFacts facts = build_facts();
+                    textures::Filter pfilter = textures::Filter::Auto;
+                    bool has_mips = false;
+                    bool pending = false;
+                    vk::PackPbrSlots pbr_slots{};
+                    const std::uint32_t slot = pack_streamer_.lookup_or_queue(
+                        ctx_, descriptors_, facts,
+                        [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
+                        [this]() -> VkCommandBuffer {
+                            ensure_recording();
+                            end_render_pass();
+                            return recording_cmd();
+                        },
+                        frame_number_, has_mips, pfilter, pending, &pbr_slots);
+                    PackCacheEntry entry{};
+                    entry.slot = slot;
+                    entry.pbr_slots = pbr_slots;
+                    entry.has_mips = has_mips;
+                    entry.linear_override = (pfilter == textures::Filter::Linear);
+                    entry.pending = pending;
+                    entry.last_try_frame = frame_number_;
+                    if (pack_cache_.size() >= kMaxPackCacheEntries) {
+                        pack_cache_.clear();
+                    }
+                    pit = pack_cache_.insert_or_assign(h, entry).first;
+                }
+                if (pit != pack_cache_.end() && pit->second.slot != 0) {
+                    pack_slot = pit->second.slot;
+                    if (!need_query) pack_streamer_.touch(pack_slot, frame_number_, &pit->second.pbr_slots);
+                    setup_.tex_slot = pack_slot;
+                    setup_.pbr_slots = pit->second.pbr_slots;
+                    setup_.texture_mips = pit->second.has_mips;
+                    setup_.linear_override = pit->second.linear_override;
+                }
+            }
+            if (pack_slot == 0) {
+                std::uint32_t kc_slot = 0;
+                std::uint32_t kc_ox = 0, kc_oy = 0;
+                const bool kc_candidate = setup_.through && info.format <= 3u &&
+                                          ((info.stride >= 480u && info.width >= 32u && info.height >= 16u) ||
+                                           (info.width >= 480u && info.height >= 256u));
+                if (kc_candidate) {
+                    kc_slot = match_killcam_hires(info.address, info.stride, info.width, info.height, info.format,
+                                                  info.swizzled, nullptr, kc_ox, kc_oy);
+                }
+                if (kc_slot != 0) {
+                    setup_.tex_slot = kc_slot;
+                    setup_.uv_xform[0] = static_cast<float>(info.width) / 480.0f;
+                    setup_.uv_xform[1] = static_cast<float>(info.height) / 272.0f;
+                    setup_.uv_xform[2] = static_cast<float>(kc_ox) / 480.0f;
+                    setup_.uv_xform[3] = static_cast<float>(kc_oy) / 272.0f;
+                    setup_.linear_override = true;
+                    setup_.is_killcam = true;
+                } else {
+                    auto it = textures_.find(h);
+                    if (it == textures_.end()) {
+                        trim_game_texture_cache();
+                        decode_buf_.resize(static_cast<std::size_t>(info.width) * info.height);
+                        ge.decode_texture(decode_buf_.data());
+                        if (kc_candidate) {
+                            kc_slot = match_killcam_hires(info.address, info.stride, info.width, info.height, info.format,
+                                                          info.swizzled, decode_buf_.data(), kc_ox, kc_oy);
+                        }
+                        if (kc_slot != 0) {
+                            setup_.tex_slot = kc_slot;
+                            setup_.uv_xform[0] = static_cast<float>(info.width) / 480.0f;
+                            setup_.uv_xform[1] = static_cast<float>(info.height) / 272.0f;
+                            setup_.uv_xform[2] = static_cast<float>(kc_ox) / 480.0f;
+                            setup_.uv_xform[3] = static_cast<float>(kc_oy) / 272.0f;
+                            setup_.linear_override = true;
+                            setup_.is_killcam = true;
+                        } else {
+                            CachedTexture ct{};
+                            ct.last_used = frame_number_;
+                            if (upload_texture_2d(ct.image, info.width, info.height, decode_buf_.data())) {
+                                it = textures_.emplace(h, std::move(ct)).first;
+                                setup_.tex_slot = it->second.image.bindless_slot;
+                            }
+                        }
+                    } else {
+                        it->second.last_used = frame_number_;
+                        setup_.tex_slot = it->second.image.bindless_slot;
+                    }
+                }
+            }
+            FrameTexBinding bind{};
+            bind.tex_slot = setup_.tex_slot;
+            bind.pbr_slots = setup_.pbr_slots;
+            bind.texture_mips = setup_.texture_mips;
+            bind.linear_override = setup_.linear_override;
+            bind.is_killcam = setup_.is_killcam;
+            bind.material_id = setup_.material_id;
+            bind.poison_water = setup_.poison_water;
+            bind.tex_mean = setup_.tex_mean;
+            bind.tex_data_hash = setup_.tex_data_hash;
+            bind.tex_clut_hash = setup_.tex_clut_hash;
+            std::copy_n(setup_.uv_xform, 4, bind.uv_xform);
+            if (bind.tex_slot != 0) frame_tex_cache_.emplace(param_key, bind);
+        }
+    }
+}
+
 void VkBackend::apply_state(const gpu::Ge &ge) {
     if (graphics_failed_) return;
     const std::uint64_t sgen = ge.state_generation();
@@ -803,259 +1057,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
         }
     }
 
-    if (textured) {
-        const auto info = ge.texture_info();
-        setup_.tex_width = static_cast<float>(std::max(info.width, 1u));
-        setup_.tex_height = static_cast<float>(std::max(info.height, 1u));
-
-        // Check if texture lives inside an existing RenderTarget (render-to-texture).
-        const std::uint32_t tex_vram = info.address & 0x1FFFFFFFu;
-        bool rtt_hit = false;
-        if (tex_vram >= 0x04000000u && tex_vram < 0x04800000u) {
-            const std::uint32_t off = tex_vram & 0x001FFFFFu;
-            for (auto &[rt_addr, rt] : targets_) {
-                const std::uint32_t bpp = rt.bytes_per_pixel();
-                const std::uint32_t rt_bytes = rt.stride * rt.height * bpp;
-                if (off >= rt_addr && off < rt_addr + rt_bytes) {
-                    cur_snap_.unblendable = true;
-                                trace_stalled_target_use("texture", rt_addr, setup_.target);
-                    const std::uint32_t rel_px = (off - rt_addr) / bpp;
-                    const std::uint32_t oy = rel_px / rt.stride;
-                    const std::uint32_t ox = rel_px % rt.stride;
-                    setup_.uv_xform[0] = static_cast<float>(info.width) / static_cast<float>(rt.width);
-                    setup_.uv_xform[1] = static_cast<float>(info.height) / static_cast<float>(rt.height);
-                    setup_.uv_xform[2] = static_cast<float>(ox) / static_cast<float>(rt.width);
-                    setup_.uv_xform[3] = static_cast<float>(oy) / static_cast<float>(rt.height);
-
-                    if (rt_addr == setup_.target) {
-                        // Self-sampling: copy active target into copy_tex_ to avoid read/write hazard.
-                        ensure_recording();
-                        end_render_pass();
-                        if (copy_tex_.image == VK_NULL_HANDLE || copy_tex_.width != rt.color.width || copy_tex_.height != rt.color.height) {
-                            retire_image(copy_tex_);
-                            copy_tex_.create(ctx_, &descriptors_, "target copy", rt.color.width, rt.color.height, VK_FORMAT_R8G8B8A8_UNORM,
-                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                             VK_IMAGE_ASPECT_COLOR_BIT);
-                        }
-                        if (copy_tex_.image != VK_NULL_HANDLE) {
-                            transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-                            transition_resource(copy_tex_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                            VkImageCopy cp{};
-                            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                            cp.extent = {rt.color.width, rt.color.height, 1};
-                            vkCmdCopyImage(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                           copy_tex_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-                            transition_resource(copy_tex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                            setup_.tex_slot = copy_tex_.bindless_slot;
-                            setup_.self_sampled = true;
-                        }
-                    } else {
-                        ensure_recording();
-                        end_render_pass();
-                        transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                        setup_.tex_slot = rt.color.bindless_slot;
-                    }
-                    rtt_hit = true;
-                    break;
-                }
-            }
-        }
-
-        if (!rtt_hit && info.width > 0 && info.height > 0) {
-            // Fast per-frame parameter cache: avoids re-hashing the same monster/terrain texture bytes
-            // hundreds of times per frame across skinned multi-part draw calls!
-            const bool indexed = info.format >= 4u && info.format <= 7u;
-            std::uint64_t param_key = static_cast<std::uint64_t>(info.address) * 1315423911ull ^
-                                      (static_cast<std::uint64_t>(info.format) << 40u) ^
-                                      (static_cast<std::uint64_t>(info.width) << 20u) ^
-                                      static_cast<std::uint64_t>(info.height) ^
-                                      (static_cast<std::uint64_t>(info.stride) << 48u) ^
-                                      (info.swizzled ? 0x8000000000000000ull : 0u);
-            if (indexed) {
-                param_key ^= (static_cast<std::uint64_t>(ge.reg(kClutFormat)) * 0x9E3779B97F4A7C15ull) ^
-                             (ge.clut_generation() * 0xBF58476D1CE4E5B9ull);
-            }
-            if (const auto fit = frame_tex_cache_.find(param_key); fit != frame_tex_cache_.end()) {
-                if (prof_.enabled) ++prof_.tex_hits;
-                setup_.tex_slot = fit->second.tex_slot;
-                setup_.pbr_slots = fit->second.pbr_slots;
-                setup_.texture_mips = fit->second.texture_mips;
-                setup_.linear_override = fit->second.linear_override;
-                setup_.is_killcam = fit->second.is_killcam;
-                setup_.material_id = fit->second.material_id;
-                setup_.poison_water = fit->second.poison_water;
-                setup_.tex_mean = fit->second.tex_mean;
-                setup_.tex_data_hash = fit->second.tex_data_hash;
-                setup_.tex_clut_hash = fit->second.tex_clut_hash;
-                std::copy_n(fit->second.uv_xform, 4, setup_.uv_xform);
-            } else {
-                if (prof_.enabled) ++prof_.tex_misses;
-                // Compute content hash ONCE per unique texture per frame.
-                const std::uint64_t h = ge.texture_hash();
-                auto build_facts = [&]() {
-                    textures::TextureFacts facts{};
-                    facts.address = info.address;
-                    facts.buffer_width = info.stride;
-                    facts.format = info.format;
-                    facts.width = info.width;
-                    facts.height = info.height;
-                    facts.dimension = static_cast<std::uint16_t>(ge.reg(kTexSize0) & 0xFFFFu);
-                    facts.clut_format_word = (kClutFormat << 24u) | (ge.reg(kClutFormat) & 0xFFFFFFu);
-                    facts.clut = ge.clut_bytes();
-                    facts.clut_last_bytes = ge.clut_last_bytes();
-                    facts.clut_max_bytes = ge.clut_max_bytes();
-                    return facts;
-                };
-                if (!setup_.through && live_->enhanced_lighting.load(std::memory_order_relaxed)) {
-                    const bool blended = (ge.reg(kAlphaBlendEnable) & 1u) != 0;
-                    setup_.material_id = static_cast<std::uint8_t>(lighting_.note_texture(
-                        h, build_facts(),
-                        [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
-                        blended, &setup_.tex_data_hash, &setup_.tex_clut_hash));
-                    // Poison water is shallow water to everything but the water shader.
-                    if (setup_.material_id == static_cast<std::uint8_t>(MaterialClass::PoisonWater)) {
-                        setup_.material_id = static_cast<std::uint8_t>(MaterialClass::ShallowWater);
-                        setup_.poison_water = true;
-                    }
-                }
-
-                // The average colour of the game's own texture is the albedo a ray hitting this draw sees.
-                if (!setup_.through && rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
-                    auto mit = tex_mean_cache_.find(h);
-                    if (mit == tex_mean_cache_.end()) {
-                        float rgb[3]{};
-                        std::uint32_t packed = 0u;
-                        if (vk::texture_mean_rgb(build_facts(), [&ge](std::uint32_t addr, std::uint32_t sz) {
-                                return ge.guest_bytes(addr, sz);
-                            }, rgb)) {
-                            packed = 0xFF000000u;
-                            for (int c = 0; c < 3; ++c)
-                                packed |= static_cast<std::uint32_t>(std::lround(std::clamp(rgb[c], 0.0f, 1.0f) *
-                                                                                 255.0f)) << (8 * c);
-                        }
-                        if (tex_mean_cache_.size() > 16384u) tex_mean_cache_.clear();
-                        mit = tex_mean_cache_.emplace(h, packed).first;
-                    }
-                    setup_.tex_mean = mit->second;
-                }
-
-                // Phase 3: check texture pack (cached by content hash so XXHash never runs on repeated draws).
-                std::uint32_t pack_slot = 0;
-                // The cache pressure probe must exercise guest uploads even when a pack is configured.
-                const bool want_pack = game_texture_cache_limit_ == kMaxCachedTextures &&
-                                       pack_streamer_.active() && live_->texture_pack.load(std::memory_order_relaxed);
-                if (want_pack) {
-                    auto pit = pack_cache_.find(h);
-                    const bool need_query = (pit == pack_cache_.end()) ||
-                                            (pit->second.pending && pit->second.last_try_frame != frame_number_);
-                    if (need_query) {
-                        if (prof_.enabled) ++prof_.pack_queries;
-                        const textures::TextureFacts facts = build_facts();
-                        textures::Filter pfilter = textures::Filter::Auto;
-                        bool has_mips = false;
-                        bool pending = false;
-                        vk::PackPbrSlots pbr_slots{};
-                        const std::uint32_t slot = pack_streamer_.lookup_or_queue(
-                            ctx_, descriptors_, facts,
-                            [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
-                            [this]() -> VkCommandBuffer {
-                                ensure_recording();
-                                end_render_pass();
-                                return recording_cmd();
-                            },
-                            frame_number_, has_mips, pfilter, pending, &pbr_slots);
-                        PackCacheEntry entry{};
-                        entry.slot = slot;
-                        entry.pbr_slots = pbr_slots;
-                        entry.has_mips = has_mips;
-                        entry.linear_override = (pfilter == textures::Filter::Linear);
-                        entry.pending = pending;
-                        entry.last_try_frame = frame_number_;
-                        if (pack_cache_.size() >= kMaxPackCacheEntries) {
-                            pack_cache_.clear();
-                        }
-                        pit = pack_cache_.insert_or_assign(h, entry).first;
-                    }
-                    if (pit != pack_cache_.end() && pit->second.slot != 0) {
-                        pack_slot = pit->second.slot;
-                        if (!need_query) pack_streamer_.touch(pack_slot, frame_number_, &pit->second.pbr_slots);
-                        setup_.tex_slot = pack_slot;
-                        setup_.pbr_slots = pit->second.pbr_slots;
-                        setup_.texture_mips = pit->second.has_mips;
-                        setup_.linear_override = pit->second.linear_override;
-                    }
-                }
-                if (pack_slot == 0) {
-                    std::uint32_t kc_slot = 0;
-                    std::uint32_t kc_ox = 0, kc_oy = 0;
-                    const bool kc_candidate = setup_.through && info.format <= 3u &&
-                                              ((info.stride >= 480u && info.width >= 32u && info.height >= 16u) ||
-                                               (info.width >= 480u && info.height >= 256u));
-                    if (kc_candidate) {
-                        kc_slot = match_killcam_hires(info.address, info.stride, info.width, info.height, info.format,
-                                                      info.swizzled, nullptr, kc_ox, kc_oy);
-                    }
-                    if (kc_slot != 0) {
-                        setup_.tex_slot = kc_slot;
-                        setup_.uv_xform[0] = static_cast<float>(info.width) / 480.0f;
-                        setup_.uv_xform[1] = static_cast<float>(info.height) / 272.0f;
-                        setup_.uv_xform[2] = static_cast<float>(kc_ox) / 480.0f;
-                        setup_.uv_xform[3] = static_cast<float>(kc_oy) / 272.0f;
-                        setup_.linear_override = true;
-                        setup_.is_killcam = true;
-                    } else {
-                        auto it = textures_.find(h);
-                        if (it == textures_.end()) {
-                            trim_game_texture_cache();
-                            decode_buf_.resize(static_cast<std::size_t>(info.width) * info.height);
-                            ge.decode_texture(decode_buf_.data());
-                            if (kc_candidate) {
-                                kc_slot = match_killcam_hires(info.address, info.stride, info.width, info.height, info.format,
-                                                              info.swizzled, decode_buf_.data(), kc_ox, kc_oy);
-                            }
-                            if (kc_slot != 0) {
-                                setup_.tex_slot = kc_slot;
-                                setup_.uv_xform[0] = static_cast<float>(info.width) / 480.0f;
-                                setup_.uv_xform[1] = static_cast<float>(info.height) / 272.0f;
-                                setup_.uv_xform[2] = static_cast<float>(kc_ox) / 480.0f;
-                                setup_.uv_xform[3] = static_cast<float>(kc_oy) / 272.0f;
-                                setup_.linear_override = true;
-                                setup_.is_killcam = true;
-                            } else {
-                                CachedTexture ct{};
-                                ct.last_used = frame_number_;
-                                if (upload_texture_2d(ct.image, info.width, info.height, decode_buf_.data())) {
-                                    it = textures_.emplace(h, std::move(ct)).first;
-                                    setup_.tex_slot = it->second.image.bindless_slot;
-                                }
-                            }
-                        } else {
-                            it->second.last_used = frame_number_;
-                            setup_.tex_slot = it->second.image.bindless_slot;
-                        }
-                    }
-                }
-                FrameTexBinding bind{};
-                bind.tex_slot = setup_.tex_slot;
-                bind.pbr_slots = setup_.pbr_slots;
-                bind.texture_mips = setup_.texture_mips;
-                bind.linear_override = setup_.linear_override;
-                bind.is_killcam = setup_.is_killcam;
-                bind.material_id = setup_.material_id;
-                bind.poison_water = setup_.poison_water;
-                bind.tex_mean = setup_.tex_mean;
-                bind.tex_data_hash = setup_.tex_data_hash;
-                bind.tex_clut_hash = setup_.tex_clut_hash;
-                std::copy_n(setup_.uv_xform, 4, bind.uv_xform);
-                if (bind.tex_slot != 0) frame_tex_cache_.emplace(param_key, bind);
-            }
-        }
-    }
+    if (textured) resolve_texture(ge);
     const auto RS = [&](std::uint32_t reg) { return key_reg(setup_.key, reg); };
     setup_.soft_billboard = soft_billboard;
     {
