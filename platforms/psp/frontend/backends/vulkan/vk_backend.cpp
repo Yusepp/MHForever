@@ -1529,7 +1529,10 @@ void VkBackend::draw_batch() {
             }
         }
     }
-    if (is_soft_particle && !main_depth_snapped_) {
+    const bool skip_guest_gpu_draw =
+        is_shown_target(setup_.target) && !setup_.self_sampled && native_presents_guest_scenes();
+    if (skip_guest_gpu_draw) guest_unlit_ = true;
+    if (!skip_guest_gpu_draw && is_soft_particle && !main_depth_snapped_) {
         snapshot_soft_depth(rt);
         main_depth_snapped_ = true;
     }
@@ -1545,9 +1548,6 @@ void VkBackend::draw_batch() {
                                    setup_.target != main_backdrop_target_ &&
                                    !main_3d_finished_ && (!setup_.through || clear);
     const bool use_main_hdr = separate_3d_color && want_enhanced_3d_hdr();
-    const bool skip_guest_gpu_draw =
-        is_shown_target(setup_.target) && !setup_.self_sampled && native_presents_guest_scenes();
-    if (skip_guest_gpu_draw) guest_unlit_ = true;
     VkDeviceAddress water_params_addr = 0u;
     if (!skip_guest_gpu_draw && is_water_surf && want_modern_water && !main_3d_finished_) {
         if (!main_water_snapped_) {
