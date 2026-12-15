@@ -1,16 +1,39 @@
 #version 460
-// SMAA 1x pass 1: luma edge detection (color -> edges).
+// SMAA 1x pass 1: luma edge detection (color -> edges) using direct integer texelFetch.
+// Preserves the 3-tap early-out on ~85% of non-edge pixels without sampler/UV coordinate overhead or LDS barriers.
 #define SMAA_OUT_FORMAT rg8
 #include "smaa_common.glsl"
 
 void main() {
-    ivec2 ip;
-    vec2 texcoord;
-    if (!smaa_begin(ip, texcoord)) return;
     const SmaaParams p = pc.buf.p;
-    vec4 offset[3];
-    SMAAEdgeDetectionVS(texcoord, offset);
-    const vec2 edges = SMAALumaEdgeDetectionPS(
-        texcoord, offset, u_textures[p.slots.x]);
+    const ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(uvec2(ip), p.size.xy))) return;
+    const ivec2 max_ip = ivec2(p.size.xy) - ivec2(1);
+    const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+
+    const float L = dot(texelFetch(u_textures[p.slots.x], ip, 0).rgb, luma_w);
+    const float Lleft = dot(texelFetch(u_textures[p.slots.x], max(ip - ivec2(1, 0), ivec2(0)), 0).rgb, luma_w);
+    const float Ltop = dot(texelFetch(u_textures[p.slots.x], max(ip - ivec2(0, 1), ivec2(0)), 0).rgb, luma_w);
+
+    vec4 delta;
+    delta.xy = abs(L - vec2(Lleft, Ltop));
+    vec2 edges = step(vec2(SMAA_THRESHOLD), delta.xy);
+    if (dot(edges, vec2(1.0)) == 0.0) {
+        imageStore(u_out, ip, vec4(0.0));
+        return;
+    }
+
+    const float Lright = dot(texelFetch(u_textures[p.slots.x], min(ip + ivec2(1, 0), max_ip), 0).rgb, luma_w);
+    const float Lbottom = dot(texelFetch(u_textures[p.slots.x], min(ip + ivec2(0, 1), max_ip), 0).rgb, luma_w);
+    delta.zw = abs(L - vec2(Lright, Lbottom));
+    vec2 maxDelta = max(delta.xy, delta.zw);
+
+    const float Lleftleft = dot(texelFetch(u_textures[p.slots.x], max(ip - ivec2(2, 0), ivec2(0)), 0).rgb, luma_w);
+    const float Ltoptop = dot(texelFetch(u_textures[p.slots.x], max(ip - ivec2(0, 2), ivec2(0)), 0).rgb, luma_w);
+    delta.zw = abs(vec2(Lleft, Ltop) - vec2(Lleftleft, Ltoptop));
+    maxDelta = max(maxDelta.xy, delta.zw);
+    const float finalDelta = max(maxDelta.x, maxDelta.y);
+
+    edges *= step(finalDelta, SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR * delta.xy);
     imageStore(u_out, ip, vec4(edges, 0.0, 0.0));
 }

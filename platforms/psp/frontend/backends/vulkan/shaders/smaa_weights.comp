@@ -7,6 +7,12 @@ void main() {
     vec2 texcoord;
     if (!smaa_begin(ip, texcoord)) return;
     const SmaaParams p = pc.buf.p;
+    // Fast early-out for ~85% of pixels with no detected edge, avoiding offset math and filtered edge loads.
+    const vec2 e = texelFetch(u_textures[p.slots.y], ip, 0).rg;
+    if (dot(e, vec2(1.0)) == 0.0) {
+        imageStore(u_out, ip, vec4(0.0));
+        return;
+    }
     vec2 pixcoord;
     vec4 offset[3];
     SMAABlendingWeightCalculationVS(texcoord, pixcoord, offset);

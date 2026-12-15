@@ -1,5 +1,7 @@
 #version 460
 // SMAA 1x pass 3: neighborhood blending (color + weights -> scene color).
+// Uses integer texelFetch for weights and a single texelFetch for both RGB and alpha on non-blended pixels (~80% of
+// the frame), eliminating the redundant full-res center-pixel alpha read while staying bit-exact to SMAA.hlsl.
 #include "smaa_common.glsl"
 
 void main() {
@@ -7,10 +9,27 @@ void main() {
     vec2 texcoord;
     if (!smaa_begin(ip, texcoord)) return;
     const SmaaParams p = pc.buf.p;
-    vec4 offset;
-    SMAANeighborhoodBlendingVS(texcoord, offset);
-    const vec3 rgb = SMAANeighborhoodBlendingPS(texcoord, offset, u_textures[p.slots.x], u_textures[p.slots.z]).rgb;
+    const ivec2 max_ip = ivec2(p.size.xy) - ivec2(1);
+
+    vec4 a;
+    a.x = texelFetch(u_textures[p.slots.z], min(ip + ivec2(1, 0), max_ip), 0).a; // Right
+    a.y = texelFetch(u_textures[p.slots.z], min(ip + ivec2(0, 1), max_ip), 0).g; // Bottom
+    a.wz = texelFetch(u_textures[p.slots.z], ip, 0).xz;                          // Center (Top / Left)
+
+    if (dot(a, vec4(1.0)) < 1e-5) {
+        imageStore(u_out, ip, texelFetch(u_textures[p.slots.x], ip, 0));
+        return;
+    }
+
+    const bool h = max(a.x, a.z) > max(a.y, a.w);
+    const vec4 blendingOffset = h ? vec4(a.x, 0.0, a.z, 0.0) : vec4(0.0, a.y, 0.0, a.w);
+    vec2 blendingWeight = h ? a.xz : a.yw;
+    blendingWeight /= dot(blendingWeight, vec2(1.0));
+
+    const vec4 blendingCoord = fma(blendingOffset, vec4(g_smaa_rt_metrics.xy, -g_smaa_rt_metrics.xy), texcoord.xyxy);
+    vec3 rgb = blendingWeight.x * textureLod(SMAA_LINEAR(u_textures[p.slots.x]), blendingCoord.xy, 0.0).rgb;
+    rgb += blendingWeight.y * textureLod(SMAA_LINEAR(u_textures[p.slots.x]), blendingCoord.zw, 0.0).rgb;
     // Alpha carries renderer data rather than coverage, so it stays the pixel's own value.
-    const float a = texelFetch(sampler2D(u_textures[p.slots.x], u_samplers[p.samplers.z]), ip, 0).a;
-    imageStore(u_out, ip, vec4(rgb, a));
+    const float alpha = texelFetch(u_textures[p.slots.x], ip, 0).a;
+    imageStore(u_out, ip, vec4(rgb, alpha));
 }
