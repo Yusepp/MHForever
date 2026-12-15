@@ -11,6 +11,11 @@ const char *VkBackend::sample_kind_name(SampleKind kind) {
 }
 
 VkResult VkBackend::wait_present_backlog() {
+    // MAILBOX replaces superseded frames and IMMEDIATE flips without a FIFO queue; only FIFO modes build a backlog.
+    if (swapchain_.present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
+        swapchain_.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+        return VK_SUCCESS;
+    }
     // Done when at most two presents are queued beyond the one on screen; never blocks.
 #ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
     if (!swapchain_dirty_ && swapchain_.handle != VK_NULL_HANDLE &&
@@ -744,6 +749,11 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
         return std::nullopt;
     }
     const auto now = std::chrono::steady_clock::now();
+    // When the worker and GPU/present watchers are active, wake_native_worker() signals completions immediately;
+    // a 4 ms fallback avoids ~3,000/s spurious polls and render_access_mutex_ contention while staying bounded.
+    const auto event_poll = (native_render_worker_.joinable() && gpu_watch_.joinable())
+                                ? std::chrono::milliseconds(4)
+                                : std::chrono::microseconds(500);
     if (test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0) {
         const auto stall_end = last_present_wall_ + std::chrono::milliseconds(test_render_stall_ms_);
         if (now < stall_end) {
@@ -762,7 +772,7 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
         if (submitted_image_->queued_to_worker) {
             reason("present_return");
             std::lock_guard lock(present_worker_mutex_);
-            return !present_completions_.empty() ? now : now + std::chrono::microseconds(500);
+            return !present_completions_.empty() ? now : now + event_poll;
         }
         if (submitted_image_->ready && fg_display_paced()) {
             // Held back by the FIFO backlog: the next refresh frees it.
@@ -776,7 +786,7 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
                        : pacer_.present_deadline(now);
         }
         reason("present_gpu");
-        return now + std::chrono::microseconds(500);
+        return now + event_poll;
     }
     if (pending_present_) {
         const auto slot_ready = gpu_frame_slot_ready() ? now : now + std::chrono::microseconds(500);
@@ -793,13 +803,13 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
         const bool ready = gpu_frame_slot_ready(true) &&
                            (can_render || native_render_worker_.joinable() ||
                             pick_ready_raw_slot(active_slot, -1) >= 0);
-        reason(ready || present_retry_ > now + std::chrono::microseconds(500) ? "present_retry" : "gpu_reuse");
-        return std::max(ready ? now : now + std::chrono::microseconds(500), present_retry_);
+        reason(ready || present_retry_ > now + event_poll ? "present_retry" : "gpu_reuse");
+        return std::max(ready ? now : now + event_poll, present_retry_);
     }
     if (native_camera_window_) {
         const auto &window = *native_camera_window_;
         if (now < window.expires) {
-            const auto slot_ready = gpu_frame_slot_ready(true) ? now : now + std::chrono::microseconds(500);
+            const auto slot_ready = gpu_frame_slot_ready(true) ? now : now + event_poll;
             reason(slot_ready == now || present_retry_ > slot_ready ? "present_retry" : "gpu_reuse");
             const auto start = native_render_start_due(now);
             if (start > slot_ready && start > present_retry_) reason("render_start");
