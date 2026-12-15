@@ -68,12 +68,14 @@ struct Context {
 
     VkSemaphore graphics_timeline = VK_NULL_HANDLE;
     std::uint64_t graphics_timeline_value = 0;
+    VkSemaphore bvh_timeline = VK_NULL_HANDLE;
+    std::uint64_t bvh_timeline_value = 0;
     VkSemaphore compute_timeline = VK_NULL_HANDLE;
     std::uint64_t compute_timeline_value = 0;
 
     [[nodiscard]] bool has_async_compute() const noexcept {
         return families.has_dedicated_compute() && compute_queue != VK_NULL_HANDLE &&
-               compute_timeline != VK_NULL_HANDLE;
+               bvh_timeline != VK_NULL_HANDLE && compute_timeline != VK_NULL_HANDLE;
     }
 
     Capabilities caps;

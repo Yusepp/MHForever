@@ -2965,9 +2965,11 @@ bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
         return true;
     }
     const bool run_async = std::exchange(f.has_async_cmd, false);
-    const std::uint64_t t_bvh = ctx_.graphics_timeline_value + 1u;
+    // Signal dedicated bvh_timeline (NEVER graphics_timeline) so pre_cmd never prematurely advances
+    // graphics_timeline past an in-flight frame-gen blit or retired-resource fence.
+    const std::uint64_t t_bvh = ctx_.bvh_timeline_value + 1u;
     VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.pre_cmd, 0};
-    VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, t_bvh,
+    VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.bvh_timeline, t_bvh,
                               VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                               0};
@@ -2979,16 +2981,25 @@ bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
             fail_graphics("pre-3d graphics submit", pr);
             return false;
         }
-        ctx_.graphics_timeline_value = t_bvh;
+        ctx_.bvh_timeline_value = t_bvh;
     }
     if (run_async) {
         const std::uint64_t t_gi = ctx_.compute_timeline_value + 1u;
-        VkSemaphoreSubmitInfo wait_bvh{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, t_bvh,
-                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        std::array<VkSemaphoreSubmitInfo, 2> async_waits{};
+        std::uint32_t async_wait_count = 0u;
+        async_waits[async_wait_count++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.bvh_timeline, t_bvh,
+                                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        if (ctx_.graphics_timeline_value > 0u) {
+            // Order probe GI writes after the previous frame's lighting_composite reads of the shared GI probe buffers.
+            async_waits[async_wait_count++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                                               ctx_.graphics_timeline, ctx_.graphics_timeline_value,
+                                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        }
         VkCommandBufferSubmitInfo acbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_cmd, 0};
         VkSemaphoreSubmitInfo sig_gi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, t_gi,
                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-        VkSubmitInfo2 asi{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &wait_bvh, 1, &acbsi, 1, &sig_gi};
+        VkSubmitInfo2 asi{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, async_wait_count, async_waits.data(), 1, &acbsi,
+                          1, &sig_gi};
         std::lock_guard lock(ctx_.compute_queue_mutex);
         const VkResult ar = vkQueueSubmit2(ctx_.compute_queue, 1, &asi, VK_NULL_HANDLE);
         if (ar != VK_SUCCESS) {
