@@ -136,11 +136,24 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
                                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
+    // Letterboxed viewport (or widescreen when active). Compute before vkCmdBeginRendering so fullscreen blits
+    // skip the redundant full-swapchain LOAD_OP_CLEAR.
+    const float win_w = static_cast<float>(swapchain_.extent.width);
+    const float win_h = static_cast<float>(swapchain_.extent.height);
+    const float wide = live_->wide_aspect.load(std::memory_order_relaxed);
+    const float target_aspect = wide > 0.0f ? wide : (480.0f / 272.0f);
+    float draw_w = win_w, draw_h = win_h;
+    if (win_w / win_h > target_aspect) draw_w = win_h * target_aspect;
+    else draw_h = win_w / target_aspect;
+    const float vx = (win_w - draw_w) * 0.5f;
+    const float vy = (win_h - draw_h) * 0.5f;
+    const bool fills_swapchain = (vx <= 0.5f && vy <= 0.5f && draw_w >= win_w - 1.0f && draw_h >= win_h - 1.0f);
+
     VkRenderingAttachmentInfo att{};
     att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     att.imageView = swapchain_.views[img_idx];
     att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.loadOp = fills_swapchain ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
     att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
 
@@ -152,17 +165,6 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
     ri.pColorAttachments = &att;
 
     vkCmdBeginRendering(cmd, &ri);
-
-    // Letterboxed viewport (or widescreen when active).
-    const float win_w = static_cast<float>(swapchain_.extent.width);
-    const float win_h = static_cast<float>(swapchain_.extent.height);
-    const float wide = live_->wide_aspect.load(std::memory_order_relaxed);
-    const float target_aspect = wide > 0.0f ? wide : (480.0f / 272.0f);
-    float draw_w = win_w, draw_h = win_h;
-    if (win_w / win_h > target_aspect) draw_w = win_h * target_aspect;
-    else draw_h = win_w / target_aspect;
-    const float vx = (win_w - draw_w) * 0.5f;
-    const float vy = (win_h - draw_h) * 0.5f;
 
     VkViewport vp{vx, vy, draw_w, draw_h, 0.0f, 1.0f};
     VkRect2D sc{{static_cast<std::int32_t>(vx), static_cast<std::int32_t>(vy)},
