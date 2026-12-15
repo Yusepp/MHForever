@@ -148,8 +148,7 @@ public:
     // `full_w` x `full_h` is the frame trace() will run at (its output must exist before the slot's set is used).
     bool update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, VkDescriptorSet bindless_set,
                    int frame_slot, std::uint32_t full_w, std::uint32_t full_h, const float view_mat[16],
-                   const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda,
-                   VkImageView mat_view = VK_NULL_HANDLE);
+                   const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda);
     // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies, 3 probe states,
     // 4 the resolved factor, 5 the resolved factor with contact rays at every half-resolution texel.
     [[nodiscard]] static int gi_debug_view() noexcept;
@@ -169,7 +168,6 @@ public:
                const float sun_dir_world[3], bool is_cave, bool want_godrays,
                VkDeviceAddress lights_bda, std::uint32_t light_count,
                void *params_cpu, VkDeviceAddress params_bda,
-               VkImageView mat_view = VK_NULL_HANDLE, bool mat_valid = false,
                bool defer_post_barrier = false);
 
 private:
@@ -247,7 +245,6 @@ private:
     VkDeviceAddress tlas_static_vtx_[kRingSlots]{}; // vertices of the static BLAS each TLAS holds (0 = none)
     VkDeviceAddress tlas_dyn_vtx_[kRingSlots]{};    // vertices of the dynamic BLAS each TLAS holds (0 = none)
     bool rt_desc_dirty_[kRingSlots]{true, true};
-    VkImageView rt_mat_view_[kRingSlots]{};
     int last_slot_ = 0;
 
     // Probe GI grid (rt_gi_common.glsl). Device-local, shared by both slots: each update orders after the last.

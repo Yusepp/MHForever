@@ -398,8 +398,6 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                 if (rtslice.ptr) {
                     float sun_dir[3]{};
                     active_lighting().resolve_sun_dir_world(fin, sun_dir);
-                    const VkImageView rt_mat_view =
-                        mat_view != VK_NULL_HANDLE ? mat_view : active_lighting().ensure_fallback_mat_view(recording_cmd());
                     // Probe GI (vkRtGi, needs RT): its debug views also run the probes with the toggle off.
                     // On native frames, render_native_scene() already dispatched update_gi() right after update_bvh()
                     // to overlap with 3D rasterization; only run it here if not yet dispatched.
@@ -423,7 +421,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                             ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Probes);
                             rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(),
                                                  active_rt_slot(), w, h, view_mat->data(), light, gislice.ptr,
-                                                 gislice.address, rt_mat_view);
+                                                 gislice.address);
                             lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtGi, true);
                         }
                     }
@@ -438,7 +436,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                           rt.depth.bindless_slot, view_mat->data(), fin, sun_dir,
                                           active_lighting().active_is_cave(), want_rt_godrays,
                                           lights_bda, light_cnt, rtslice.ptr, rtslice.address,
-                                          rt_mat_view, mat_view != VK_NULL_HANDLE, /*defer_post_barrier=*/true)) {
+                                          /*defer_post_barrier=*/true)) {
                         rt_slot = rt_shadows.shadow_slot();
                         fin.rt_gi_slot = rt_shadows.gi_slot();
                         fin.rt_gi_rays = rt_shadows.gi_rays();
@@ -1152,14 +1150,14 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                              want_vk_effect(LiveSettings::kVkEffectTemporalFilter);
                 light.lights = gi_vl_count > 0u ? gi_vlights.data() : nullptr;
                 light.light_count = gi_vl_count;
-                const VkImageView gi_mat_view =
-                    (pass_hdr && images.mat_id.view != VK_NULL_HANDLE)
-                        ? images.mat_id.view
-                        : active_lighting().ensure_fallback_mat_view(recording_cmd());
+                // Must match trace()'s visible viewport (vis_w x vis_h), NOT padded pw x ph, so ensure_output()
+                // never recreates out_/gi_out_ mid-command-buffer!
+                const std::uint32_t gi_w = use_fsr ? pw : std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
+                const std::uint32_t gi_h = use_fsr ? ph : std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
                 ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Probes);
                 rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(),
-                                     active_rt_slot(), pw, ph, interp_view.data(), light,
-                                     gislice.ptr, gislice.address, gi_mat_view);
+                                     active_rt_slot(), gi_w, gi_h, interp_view.data(), light,
+                                     gislice.ptr, gislice.address);
             }
         }
         if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
