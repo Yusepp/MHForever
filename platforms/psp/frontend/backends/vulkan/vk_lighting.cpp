@@ -128,16 +128,24 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &storage_layout_) != VK_SUCCESS) return false;
 
+    std::array<VkDescriptorSetLayoutBinding, 2> db{b, b};
+    db[1].binding = 1;
+    VkDescriptorSetLayoutCreateInfo dual_dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, db.data()};
+    if (vkCreateDescriptorSetLayout(ctx.device, &dual_dslci, nullptr, &dual_storage_layout_) != VK_SUCCESS) return false;
+
     constexpr std::uint32_t kTotalSets = 23u + static_cast<std::uint32_t>(kSceneSetCount);
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets};
-    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kTotalSets, 1, &ps};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets + 2u};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kTotalSets + 1u, 1, &ps};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &storage_pool_) != VK_SUCCESS) return false;
 
-    std::array<VkDescriptorSetLayout, kTotalSets> dsls{};
+    std::array<VkDescriptorSetLayout, kTotalSets + 1u> dsls{};
     dsls.fill(storage_layout_);
-    std::array<VkDescriptorSet, kTotalSets> sets{};
-    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, storage_pool_, kTotalSets, dsls.data()};
+    dsls[kTotalSets] = dual_storage_layout_;
+    std::array<VkDescriptorSet, kTotalSets + 1u> sets{};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, storage_pool_,
+                                     kTotalSets + 1u, dsls.data()};
     if (vkAllocateDescriptorSets(ctx.device, &dsai, sets.data()) != VK_SUCCESS) return false;
+    bloom_ssgi_set_ = sets[kTotalSets];
     gtao_set_ = sets[0];
     gtao_blur_set_ = sets[1];
     // sets[2] is spare (was the 2D volumetric fog).
@@ -166,6 +174,10 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, pipe_sets.data(), 1, &pcr};
     if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) return false;
+
+    std::array<VkDescriptorSetLayout, 2> dual_pipe_sets = {bindless_layout, dual_storage_layout_};
+    VkPipelineLayoutCreateInfo dplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, dual_pipe_sets.data(), 1, &pcr};
+    if (vkCreatePipelineLayout(ctx.device, &dplci, nullptr, &dual_pipe_layout_) != VK_SUCCESS) return false;
 
     // Initialize True 3D Froxel Volumetric Fog (160x90x64 RGBA16F) and Set 3 (R8_UINT MaterialClass).
     if (!froxel_.init(ctx, bindless_layout)) return false;
@@ -225,6 +237,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     temporal_shadow_pipe_ = make_pipe(shaders::kTemporalResolveShadowCompSpv);
     temporal_gi_pipe_ = make_pipe(shaders::kTemporalResolveGiCompSpv);
     bloom_pipe_ = make_pipe(shaders::kBloomExtractCompSpv);
+    bloom_ssgi_pipe_ = make_pipe_layout(shaders::kBloomSsgiExtractCompSpv, dual_pipe_layout_, nullptr);
     ssgi_pipe_ = make_pipe(shaders::kSsgiBounceCompSpv);
     ssgi_source_pipe_ = make_pipe(shaders::kSsgiSourceCompSpv);
     glow_blur_pipe_ = make_pipe(shaders::kGlowBlurCompSpv);
@@ -562,6 +575,7 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(temporal_shadow_pipe_);
     kill_pipe(temporal_gi_pipe_);
     kill_pipe(bloom_pipe_);
+    kill_pipe(bloom_ssgi_pipe_);
     kill_pipe(ssgi_pipe_);
     kill_pipe(ssgi_source_pipe_);
     kill_pipe(mist_pipe_);
@@ -593,6 +607,10 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         comp_pipe_layout_ = VK_NULL_HANDLE;
     }
     froxel_.shutdown(ctx);
+    if (dual_pipe_layout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(ctx.device, dual_pipe_layout_, nullptr);
+        dual_pipe_layout_ = VK_NULL_HANDLE;
+    }
     if (pipe_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx.device, pipe_layout_, nullptr);
         pipe_layout_ = VK_NULL_HANDLE;
@@ -611,6 +629,10 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     if (mat_set_layout_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(ctx.device, mat_set_layout_, nullptr);
         mat_set_layout_ = VK_NULL_HANDLE;
+    }
+    if (dual_storage_layout_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(ctx.device, dual_storage_layout_, nullptr);
+        dual_storage_layout_ = VK_NULL_HANDLE;
     }
     if (storage_layout_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(ctx.device, storage_layout_, nullptr);
@@ -893,16 +915,33 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
         return t.bindless_slot != 0;
     };
 
-    return make_target(gtao_tex_, "lighting gtao", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_set_) &&
-           make_target(gtao_blur_tex_, "lighting gtao blur", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_blur_set_) &&
-           make_target(bloom_tex_, "lighting bloom", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_set_) &&
-           make_target(bloom_blur_tex_, "lighting bloom blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT,
-                       bloom_blur_set_) &&
-           make_target(ssgi_tex_, "lighting ssgi", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_set_) &&
-           make_target(ssgi_blur_tex_, "lighting ssgi blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_blur_set_) &&
-           make_target(ssgi_source_tex_, "lighting ssgi source", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT,
-                       ssgi_source_set_) &&
-           make_target(exposure_tex_, "lighting exposure", 1u, 1u, VK_FORMAT_R16_SFLOAT, exposure_set_);
+    const bool ok = make_target(gtao_tex_, "lighting gtao", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_set_) &&
+                    make_target(gtao_blur_tex_, "lighting gtao blur", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, gtao_blur_set_) &&
+                    make_target(bloom_tex_, "lighting bloom", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, bloom_set_) &&
+                    make_target(bloom_blur_tex_, "lighting bloom blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                bloom_blur_set_) &&
+                    make_target(ssgi_tex_, "lighting ssgi", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_set_) &&
+                    make_target(ssgi_blur_tex_, "lighting ssgi blur", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT, ssgi_blur_set_) &&
+                    make_target(ssgi_source_tex_, "lighting ssgi source", qw, qh, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                ssgi_source_set_) &&
+                    make_target(exposure_tex_, "lighting exposure", 1u, 1u, VK_FORMAT_R16_SFLOAT, exposure_set_);
+    if (ok && bloom_ssgi_set_ != VK_NULL_HANDLE) {
+        VkDescriptorImageInfo imgs[2] = {
+            {VK_NULL_HANDLE, bloom_tex_.view, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, ssgi_source_tex_.view, VK_IMAGE_LAYOUT_GENERAL},
+        };
+        VkWriteDescriptorSet writes[2]{};
+        for (std::uint32_t i = 0; i < 2u; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = bloom_ssgi_set_;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[i].pImageInfo = &imgs[i];
+        }
+        vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
+    }
+    return ok;
 }
 
 bool LightingPipeline::ensure_mist_target(const Context &ctx, BindlessDescriptors &desc,
@@ -2440,12 +2479,23 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
     const bool run_gather = need_gtao_pass || need_bloom_src || run_ssgi;
     if (run_gather) timing.mark(cmd, LightingGpuTiming::Gather, false);
-    if (run_ssgi)
-        run_pass(ssgi_source_pipe_, ssgi_source_set_, ssgi_source_tex_.width, ssgi_source_tex_.height, kPassSsgiSource);
     if (need_gtao_pass)
         run_timed_gather(LightingGpuTiming::Gtao, gtao_pipe_, gtao_set_, gtao_tex_.width, gtao_tex_.height, kPassGtao);
-    if (need_bloom_src)
-        run_timed_gather(LightingGpuTiming::BloomExtract, bloom_pipe_, bloom_set_, bloom_tex_.width, bloom_tex_.height, kPassBloom);
+    if (need_bloom_src && run_ssgi && bloom_ssgi_pipe_ != VK_NULL_HANDLE) {
+        // Fused quarter-res HDR downsample: single full-res HDR read writes both bloom_tex_ and ssgi_source_tex_.
+        timing.mark(cmd, LightingGpuTiming::BloomExtract, false);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bloom_ssgi_pipe_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dual_pipe_layout_, 1, 1, &bloom_ssgi_set_, 0, nullptr);
+        const VkDeviceAddress addr = params_bda + kPassBloom * sizeof(LightingComputeParams);
+        vkCmdPushConstants(cmd, dual_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(addr), &addr);
+        vkCmdDispatch(cmd, (bloom_tex_.width + 7u) / 8u, (bloom_tex_.height + 7u) / 8u, 1u);
+        timing.mark(cmd, LightingGpuTiming::BloomExtract, true);
+    } else {
+        if (run_ssgi)
+            run_pass(ssgi_source_pipe_, ssgi_source_set_, ssgi_source_tex_.width, ssgi_source_tex_.height, kPassSsgiSource);
+        if (need_bloom_src)
+            run_timed_gather(LightingGpuTiming::BloomExtract, bloom_pipe_, bloom_set_, bloom_tex_.width, bloom_tex_.height, kPassBloom);
+    }
     if (run_exposure) {
         timing.mark(cmd, LightingGpuTiming::Exposure, false);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, exposure_pipe_);

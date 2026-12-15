@@ -395,10 +395,12 @@ private:
     static constexpr std::size_t kSceneSetCount = 16;
 
     VkDescriptorSetLayout storage_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dual_storage_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool storage_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet gtao_set_ = VK_NULL_HANDLE;
     VkDescriptorSet gtao_blur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet bloom_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet bloom_ssgi_set_ = VK_NULL_HANDLE;
     VkDescriptorSet bloom_blur_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ssgi_blur_set_ = VK_NULL_HANDLE;
@@ -414,6 +416,7 @@ private:
     std::size_t scene_set_cursor_ = 0;
 
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout dual_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout comp_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout weather_layout_ = VK_NULL_HANDLE;
     FroxelFog froxel_;
@@ -428,6 +431,7 @@ private:
     VkPipeline temporal_shadow_pipe_ = VK_NULL_HANDLE;
     VkPipeline temporal_gi_pipe_ = VK_NULL_HANDLE;
     VkPipeline bloom_pipe_ = VK_NULL_HANDLE;
+    VkPipeline bloom_ssgi_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_pipe_ = VK_NULL_HANDLE;
     VkPipeline ssgi_source_pipe_ = VK_NULL_HANDLE;
     VkPipeline mist_pipe_ = VK_NULL_HANDLE; // composite layout
