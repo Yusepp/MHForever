@@ -24,8 +24,12 @@ void VkBackend::prepare_native_draws(const InterpSnapshot &scene, std::vector<Pr
         draw.old_start = i < starts.size() ? starts[i] : 0u;
         draw.max_deform_bits = shared_deform_bits;
         if (!summaries[i].skinned && summaries[i].perspective) {
-            interpolation::Matrix inverse;
-            draw.world_invertible = interpolation::affine_inverse(summaries[i].world, inverse);
+            // Exact invertibility test matching interpolation::affine_inverse() without computing the full adjugate.
+            const auto &m = summaries[i].world;
+            const float det = m[0] * (m[5] * m[10] - m[9] * m[6]) +
+                              m[4] * (m[9] * m[2] - m[1] * m[10]) +
+                              m[8] * (m[1] * m[6] - m[5] * m[2]);
+            draw.world_invertible = std::fabs(det) > 1e-12f;
         }
     }
     if (trace)
