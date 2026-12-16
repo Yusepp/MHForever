@@ -2,6 +2,8 @@
 
 #include "vk_backend_impl.hpp"
 
+#include "base/resolution.hpp"
+
 namespace mhf::psp::vkimpl {
 
 bool VkBackend::gpu_frame_slot_ready(bool optional, int placement_slot) const {
@@ -811,25 +813,25 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     live_->perf.upscaling.store(use_fsr, std::memory_order_relaxed);
     std::uint32_t disp_w = 0, disp_h = 0;
     std::uint32_t fsr_render_w = 0, fsr_render_h = 0;
-    // Native 3D renders directly to visible pixels without PSP 512-stride or 1088-row padding.
-    std::uint32_t pw = std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
-    std::uint32_t ph = std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
-    if (pw == swapchain_.extent.width && ph > swapchain_.extent.height &&
-        (ph - swapchain_.extent.height) <= 16u) {
-        ph = swapchain_.extent.height;
-    }
+    // Native 3D renders directly to exact PC display resolutions (adapting width on widescreen/ultrawide)
+    // with zero PSP 512-stride or 1088-row padding.
+    const float wide = live_->wide_aspect.load(std::memory_order_relaxed);
+    const Resolution nat_res = native_resolution(scale_, wide);
+    std::uint32_t pw = static_cast<std::uint32_t>(nat_res.width);
+    std::uint32_t ph = static_cast<std::uint32_t>(nat_res.height);
     if (use_fsr) {
         const float sw = static_cast<float>(swapchain_.extent.width);
         const float sh = static_cast<float>(swapchain_.extent.height);
         const float psp_aspect = 480.0f / 272.0f;
-        if (sw / sh > psp_aspect) {
+        const float target_aspect = wide > psp_aspect ? wide : psp_aspect;
+        if (sw / sh > target_aspect) {
             disp_h = swapchain_.extent.height;
             disp_w = std::min(swapchain_.extent.width,
-                              (static_cast<std::uint32_t>(std::lround(sh * psp_aspect)) + 1u) & ~1u);
+                              (static_cast<std::uint32_t>(std::lround(sh * target_aspect)) + 1u) & ~1u);
         } else {
             disp_w = swapchain_.extent.width;
             disp_h = std::min(swapchain_.extent.height,
-                              (static_cast<std::uint32_t>(std::lround(sw / psp_aspect)) + 1u) & ~1u);
+                              (static_cast<std::uint32_t>(std::lround(sw / target_aspect)) + 1u) & ~1u);
         }
         auto [rw, rh] = upscaler_.render_resolution(disp_w, disp_h);
         fsr_render_w = rw;

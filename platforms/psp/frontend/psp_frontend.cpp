@@ -1571,7 +1571,8 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
 
     overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
     for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(resolution_name(n));
-    scale.detail = std::to_string(480 * impl.render_scale) + " x " + std::to_string(272 * impl.render_scale);
+    const Resolution res = native_resolution(impl.render_scale, impl.live.wide_aspect.load(std::memory_order_relaxed));
+    scale.detail = std::to_string(res.width) + " x " + std::to_string(res.height);
     overlay::MenuItem fg = menu_item(Kind::Choice, kFrameGen, "Frame generation");
     int fg_index = 0;
     for (std::size_t i = 0; i < std::size(kFrameGenChoices); ++i) {

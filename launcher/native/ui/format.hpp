@@ -8,6 +8,8 @@
 #include <ctime>
 #include <string>
 
+#include "base/resolution.hpp"
+
 namespace mhf::launcher::ui {
 
 // A private room's code as players read it: XXXX-XXXX.
@@ -55,9 +57,10 @@ namespace mhf::launcher::ui {
     return std::to_string(tm.tm_mday) + " " + kMonths[tm.tm_mon] + " " + std::to_string(tm.tm_year + 1900);
 }
 
-// Internal resolutions: whole multiples of the PSP's 480 x 272.
+// Internal resolutions: native PC display tiers (adapting width on widescreen/ultrawide).
 [[nodiscard]] inline std::string resolution(int scale) {
-    return std::to_string(480 * scale) + " × " + std::to_string(272 * scale);
+    const mhf::Resolution r = mhf::native_resolution(scale);
+    return std::to_string(r.width) + " × " + std::to_string(r.height);
 }
 
 } // namespace mhf::launcher::ui
