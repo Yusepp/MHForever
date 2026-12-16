@@ -71,9 +71,8 @@ struct Context {
     VkSemaphore compute_timeline = VK_NULL_HANDLE;
     std::uint64_t compute_timeline_value = 0;
 
-    [[nodiscard]] bool has_async_compute() const noexcept {
-        return families.has_dedicated_compute() && compute_queue != VK_NULL_HANDLE &&
-               compute_timeline != VK_NULL_HANDLE;
+    [[nodiscard]] std::mutex &compute_mutex() const noexcept {
+        return compute_queue == graphics_queue ? graphics_queue_mutex : compute_queue_mutex;
     }
 
     Capabilities caps;

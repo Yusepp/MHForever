@@ -148,8 +148,7 @@ struct FrameSlice {
     std::uint64_t timeline_value = 0;
     std::uint64_t async_timeline_value = 0;
     std::uint64_t pending_compute_wait = 0;
-    bool has_pre_cmd = false;
-    bool has_async_cmd = false;
+    bool has_async_rt = false;
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
     vk::MappedRingBuffer staging;
@@ -167,8 +166,7 @@ struct FrameSlice {
     FrameSlice &operator=(const FrameSlice &) = delete;
 
     bool init(const vk::Context &ctx, std::size_t vertex_bytes = kGuestVertexRingBytes,
-              std::size_t params_bytes = kGuestParamsRingBytes, std::size_t staging_bytes = kGuestStagingRingBytes,
-              bool with_async_compute = false) {
+              std::size_t params_bytes = kGuestParamsRingBytes, std::size_t staging_bytes = kGuestStagingRingBytes) {
         auto fail = [&]() {
             destroy(ctx);
             return false;
@@ -176,21 +174,18 @@ struct FrameSlice {
         const VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                                VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.families.graphics};
         if (vkCreateCommandPool(ctx.device, &pool_info, nullptr, &pool) != VK_SUCCESS) return fail();
-        const bool enable_async = with_async_compute && ctx.has_async_compute();
         std::array<VkCommandBuffer, 2> cmds{};
         const VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
-                                                pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, enable_async ? 2u : 1u};
+                                                pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2u};
         if (vkAllocateCommandBuffers(ctx.device, &alloc, cmds.data()) != VK_SUCCESS) return fail();
         cmd = cmds[0];
-        pre_cmd = enable_async ? cmds[1] : VK_NULL_HANDLE;
-        if (enable_async) {
-            const VkCommandPoolCreateInfo async_pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-                                                          VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.families.compute};
-            if (vkCreateCommandPool(ctx.device, &async_pool_info, nullptr, &async_pool) != VK_SUCCESS) return fail();
-            const VkCommandBufferAllocateInfo async_alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
-                                                          async_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1u};
-            if (vkAllocateCommandBuffers(ctx.device, &async_alloc, &async_cmd) != VK_SUCCESS) return fail();
-        }
+        pre_cmd = cmds[1];
+        const VkCommandPoolCreateInfo async_pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                                      VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.families.compute};
+        if (vkCreateCommandPool(ctx.device, &async_pool_info, nullptr, &async_pool) != VK_SUCCESS) return fail();
+        const VkCommandBufferAllocateInfo async_alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
+                                                      async_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1u};
+        if (vkAllocateCommandBuffers(ctx.device, &async_alloc, &async_cmd) != VK_SUCCESS) return fail();
         const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
         if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return fail();
         if (!vertices.create(ctx, "frame vertex ring", vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
@@ -213,8 +208,7 @@ struct FrameSlice {
         overlay_staging_used = false;
         placement_output = -1;
         pending_compute_wait = 0;
-        has_pre_cmd = false;
-        has_async_cmd = false;
+        has_async_rt = false;
         in_render_pass = false;
         pass_hdr = false;
         target_addr = UINT32_MAX;
@@ -241,8 +235,7 @@ struct FrameSlice {
         timeline_value = 0;
         async_timeline_value = 0;
         pending_compute_wait = 0;
-        has_pre_cmd = false;
-        has_async_cmd = false;
+        has_async_rt = false;
         placement_output = -1;
         recording = false;
         in_render_pass = false;

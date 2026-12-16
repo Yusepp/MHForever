@@ -152,7 +152,7 @@ bool Buffer::create(const Context &ctx, const char *name, VkDeviceSize bytes, Vk
     constexpr VkBufferUsageFlags kAsyncShared =
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
-    if (ctx.has_async_compute() && (usage & kAsyncShared) != 0u) {
+    if (ctx.families.has_dedicated_compute() && (usage & kAsyncShared) != 0u) {
         info.sharingMode = VK_SHARING_MODE_CONCURRENT;
         info.queueFamilyIndexCount = 2u;
         info.pQueueFamilyIndices = shared_qfs;

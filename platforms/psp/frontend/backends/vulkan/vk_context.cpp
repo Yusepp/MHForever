@@ -524,10 +524,8 @@ bool Context::init(SDL_Window *win) {
     caps.depth_clamp = avail_f2.features.depthClamp == VK_TRUE;
     caps.int64_buffer_atomics = f2.features.shaderInt64 == VK_TRUE && f12.shaderBufferInt64Atomics == VK_TRUE;
 
-    const bool want_async_compute = families.has_dedicated_compute() && [] {
-        const char *env = std::getenv("MHF_VK_ASYNC_COMPUTE");
-        return env == nullptr || env[0] != '0';
-    }();
+    const bool dedicated_compute = families.has_dedicated_compute();
+    if (!dedicated_compute) families.compute = families.graphics;
     const float prio = 1.0f;
     std::array<VkDeviceQueueCreateInfo, 2> qcis{};
     std::uint32_t qci_count = 1u;
@@ -535,7 +533,7 @@ bool Context::init(SDL_Window *win) {
     qcis[0].queueFamilyIndex = families.graphics;
     qcis[0].queueCount = 1;
     qcis[0].pQueuePriorities = &prio;
-    if (want_async_compute) {
+    if (dedicated_compute) {
         qcis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qcis[1].queueFamilyIndex = families.compute;
         qcis[1].queueCount = 1;
@@ -560,8 +558,10 @@ bool Context::init(SDL_Window *win) {
     caps.checkpoints = caps.checkpoints && vkCmdSetCheckpointNV && vkGetQueueCheckpointDataNV;
 
     vkGetDeviceQueue(device, families.graphics, 0, &graphics_queue);
-    if (want_async_compute) {
+    if (dedicated_compute) {
         vkGetDeviceQueue(device, families.compute, 0, &compute_queue);
+    } else {
+        compute_queue = graphics_queue;
     }
 
     // Initialize VMA with volk dynamic pointers + BDA (+ optional memory budget).
@@ -583,19 +583,14 @@ bool Context::init(SDL_Window *win) {
         return false;
     }
 
-    // Timeline semaphores for graphics and optional hardware async compute queues.
+    // Timeline semaphores for graphics and async compute queues.
     VkSemaphoreTypeCreateInfo stci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &stci, 0};
-    if (vkCreateSemaphore(device, &sci, nullptr, &graphics_timeline) != VK_SUCCESS) {
-        std::fprintf(stderr, "[vk] failed to create timeline semaphore\n");
+    if (vkCreateSemaphore(device, &sci, nullptr, &graphics_timeline) != VK_SUCCESS ||
+        vkCreateSemaphore(device, &sci, nullptr, &compute_timeline) != VK_SUCCESS) {
+        std::fprintf(stderr, "[vk] failed to create timeline semaphores\n");
         shutdown();
         return false;
-    }
-    if (compute_queue != VK_NULL_HANDLE) {
-        if (vkCreateSemaphore(device, &sci, nullptr, &compute_timeline) != VK_SUCCESS) {
-            std::fprintf(stderr, "[vk] failed to create async compute timeline semaphore; falling back to graphics queue\n");
-            compute_queue = VK_NULL_HANDLE;
-        }
     }
 
     // Load persistent pipeline cache if present.
@@ -625,7 +620,7 @@ bool Context::init(SDL_Window *win) {
                  caps.extended_dynamic_state3 ? "yes" : "no",
                  caps.bc_compression ? "yes" : "no",
                  caps.ray_query ? "yes" : "no",
-                 has_async_compute() ? "yes" : "no",
+                 families.has_dedicated_compute() ? "dedicated" : "shared",
                  caps.memory_budget ? "yes" : "no",
                  caps.present_fifo_latest_ready ? "yes" : "no",
                  caps.present_wait ? "yes" : "no");
