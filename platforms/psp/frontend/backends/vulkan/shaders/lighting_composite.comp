@@ -425,7 +425,7 @@ void main() {
             // Convert +Y-down view space back to PSP +Y-up view space with normal-offset bias.
             float sh_ndotl = clamp(dot(N, L), 0.0, 1.0);
             vec3 N_psp = vec3(N.x, -N.y, N.z);
-            vec3 P_psp = vec3(P.x, -P.y, P.z) + N_psp * 6.5;
+            vec3 P_psp = vec3(P.x, -P.y, P.z) + N_psp * 4.5;
             vec4 sc = p.shadow_from_view * vec4(P_psp, 1.0);
             vec2 suv = sc.xy * 0.5 + 0.5;
             float edge = max(abs(sc.x), abs(sc.y));
@@ -437,15 +437,15 @@ void main() {
             if (far_w < 1.0) {
                 if ((p.ext_slots.w & 1024u) != 0u) {
                     // Contact-hardening soft shadow (PCSS): sharp where the caster touches the receiver, wider with the
-                    // caster's height above it. The map is orthographic (vk_shadows.cpp): 1.42 units per texel, depth
+                    // caster's height above it. The map is orthographic (vk_shadows.cpp): 1.025 units per texel, depth
                     // over 4800 units, so the penumbra is linear in the blocker-receiver depth gap.
                     const float kTexel = 1.0 / 2048.0;
                     const float kDepthUnits = 4800.0;
-                    const float kUnitsPerTexel = 2900.0 / 2048.0;
+                    const float kUnitsPerTexel = 2100.0 / 2048.0;
                     float ang = ign(vec2(ip)) * 6.2831853;
                     float ca = cos(ang), sa = sin(ang);
                     mat2 rot = mat2(ca, sa, -sa, ca);
-                    float bias = 0.0018 + (1.0 - sh_ndotl) * 0.0024;
+                    float bias = 0.0010 + (1.0 - sh_ndotl) * 0.0016;
                     float z_recv = sc.z - bias;
                     float k_sun = clamp(p.mist_motion.w, 0.3, 3.0);
                     const vec2 kPoisson8[8] = vec2[8](
@@ -484,7 +484,7 @@ void main() {
                     // Soft & far sun shadows off: 4 IGN-rotated hardware-PCF taps over a fixed 1.75 texels.
                     float ang = ign(vec2(ip)) * 6.2831853;
                     mat2 rot = mat2(cos(ang), sin(ang), -sin(ang), cos(ang));
-                    float z_recv = sc.z - (0.0018 + (1.0 - sh_ndotl) * 0.0024);
+                    float z_recv = sc.z - (0.0010 + (1.0 - sh_ndotl) * 0.0016);
                     float lit = 0.0;
                     for (int s = 0; s < 4; ++s) {
                         lit += texture(sampler2DShadow(u_textures[p.shadow_info.x], u_samplers[kShadowCompareSampler]),
@@ -495,13 +495,13 @@ void main() {
             }
             float far_lit = 1.0;
             if (far_w > 0.0 && far_slot != 0u) {
-                // Cascade 1: 4x the texel, so 4x the normal offset and a wider bias; 4 hardware-PCF taps over
-                // 1.5 far texels (6 near ones) scaled by the biome's sun size.
-                vec4 sf = p.shadow_from_view * vec4(P_psp + N_psp * 19.5, 1.0);
+                // Cascade 1: 5x the texel, so wider normal offset and bias; 4 hardware-PCF taps over
+                // 1.5 far texels scaled by the biome's sun size.
+                vec4 sf = p.shadow_from_view * vec4(P_psp + N_psp * 18.0, 1.0);
                 vec3 c1 = far_cascade_clip(sf.xyz);
                 float edge1 = max(abs(c1.x), abs(c1.y));
                 if (edge1 < 0.99 && c1.z > 0.0 && c1.z < 1.0) {
-                    float bias1 = 0.0015 + (1.0 - sh_ndotl) * 0.0038;
+                    float bias1 = 0.0010 + (1.0 - sh_ndotl) * 0.0026;
                     float ang1 = ign(vec2(ip)) * 6.2831853;
                     mat2 rot1 = mat2(cos(ang1), sin(ang1), -sin(ang1), cos(ang1));
                     float rad1 = 1.5 * clamp(p.mist_motion.w, 0.6, 2.2) / 2048.0;

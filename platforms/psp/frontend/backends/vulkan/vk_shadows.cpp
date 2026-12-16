@@ -36,7 +36,7 @@ void invert_rigid_col(const float v[16], float out[16]) noexcept {
 } // namespace
 
 bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, BindlessDescriptors &desc) {
-    // 2048x2048 D16_UNORM shadow maps (depth_ and far_) are lazy-allocated on first render() so RT-shadow users
+    // 2048x2048 D32_SFLOAT shadow maps (depth_ and far_) are lazy-allocated on first render() so RT-shadow users
     // pay 0 MB VRAM for unused shadow maps.
     // Depth-only graphics pipeline (push constant = 8-byte BDA to ShadowDrawParams, then the cascade index).
     VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16u};
@@ -88,7 +88,7 @@ bool SunShadowMap::init(const Context &ctx, VkDescriptorSetLayout bindless_layou
     VkPipelineRenderingCreateInfo rci{};
     rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rci.colorAttachmentCount = 0;
-    rci.depthAttachmentFormat = VK_FORMAT_D16_UNORM;
+    rci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
 
     VkGraphicsPipelineCreateInfo gpci{};
     gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -137,9 +137,9 @@ void SunShadowMap::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     far_valid_ = false;
 }
 
-void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set,
-                               const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
-                               VkDeviceAddress params_bda, std::size_t max_batches) const {
+void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set, std::uint32_t cascade,
+                                const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
+                                VkDeviceAddress params_bda, std::size_t max_batches) const {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &bindless_set, 0, nullptr);
     VkViewport vp{0.0f, 0.0f, static_cast<float>(kMapSize), static_cast<float>(kMapSize), 0.0f, 1.0f};
     VkRect2D sc{{0, 0}, {kMapSize, kMapSize}};
@@ -147,11 +147,30 @@ void SunShadowMap::record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_se
     vkCmdSetScissor(cmd, 0, 1, &sc);
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb_handle, &vb_offset);
 
+    // Light-space ortho bounds in cascade-0 NDC units (cascade 1 is 1/kFarXy wider).
+    const float bound_xy = (cascade == 0u) ? 1.0f : (1.0f / kFarXy);
+    // 60 cm world-space safety margin accounts for native 120-240 Hz blended actor motion.
+    constexpr float kCullPad = 60.0f;
+
     VkPipeline bound = VK_NULL_HANDLE;
     const std::size_t n = std::min(batches.size(), max_batches);
     for (std::size_t i = 0; i < n; ++i) {
         const ShadowBatch &b = batches[i];
         if (b.v_count == 0u) continue;
+        if (b.has_aabb) {
+            const float cx = 0.5f * (b.aabb_min[0] + b.aabb_max[0]);
+            const float cy = 0.5f * (b.aabb_min[1] + b.aabb_max[1]);
+            const float cz = 0.5f * (b.aabb_min[2] + b.aabb_max[2]);
+            const float ex = 0.5f * (b.aabb_max[0] - b.aabb_min[0]) + kCullPad;
+            const float ey = 0.5f * (b.aabb_max[1] - b.aabb_min[1]) + kCullPad;
+            const float ez = 0.5f * (b.aabb_max[2] - b.aabb_min[2]) + kCullPad;
+            const float lx = shadow_vp_[0] * cx + shadow_vp_[4] * cy + shadow_vp_[8] * cz + shadow_vp_[12];
+            const float rx = std::fabs(shadow_vp_[0]) * ex + std::fabs(shadow_vp_[4]) * ey + std::fabs(shadow_vp_[8]) * ez;
+            if (lx + rx < -bound_xy || lx - rx > bound_xy) continue;
+            const float ly = shadow_vp_[1] * cx + shadow_vp_[5] * cy + shadow_vp_[9] * cz + shadow_vp_[13];
+            const float ry = std::fabs(shadow_vp_[1]) * ex + std::fabs(shadow_vp_[5]) * ey + std::fabs(shadow_vp_[9]) * ez;
+            if (ly + ry < -bound_xy || ly - ry > bound_xy) continue;
+        }
         const bool alpha_cutout = (b.alpha_bits & 7u) != 1u && b.textured != 0u && b.tex_slot != 0u;
         const VkPipeline want = alpha_cutout ? pipe_ : opaque_pipe_;
         if (want != bound) {
@@ -195,7 +214,7 @@ void SunShadowMap::render_cascade(VkCommandBuffer cmd, VkDescriptorSet bindless_
 
     vkCmdBeginRendering(cmd, &ri);
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 8u, 4u, &cascade);
-    record_draws(cmd, bindless_set, batches, vb_handle, vb_offset, params_bda, max_batches);
+    record_draws(cmd, bindless_set, cascade, batches, vb_handle, vb_offset, params_bda, max_batches);
 
     vkCmdEndRendering(cmd);
 
@@ -218,14 +237,14 @@ bool SunShadowMap::render(VkCommandBuffer cmd, const Context &ctx, BindlessDescr
         return false;
     }
     if (depth_.empty() &&
-        !depth_.create(ctx, &desc, "sun shadow map", kMapSize, kMapSize, VK_FORMAT_D16_UNORM,
+        !depth_.create(ctx, &desc, "sun shadow map", kMapSize, kMapSize, VK_FORMAT_D32_SFLOAT,
                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                        VK_IMAGE_ASPECT_DEPTH_BIT)) {
         valid_ = false;
         return false;
     }
     if (far && far_.empty() &&
-        !far_.create(ctx, &desc, "sun shadow map far", kMapSize, kMapSize, VK_FORMAT_D16_UNORM,
+        !far_.create(ctx, &desc, "sun shadow map far", kMapSize, kMapSize, VK_FORMAT_D32_SFLOAT,
                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      VK_IMAGE_ASPECT_DEPTH_BIT)) {
         far = false;
@@ -267,15 +286,15 @@ bool SunShadowMap::render(VkCommandBuffer cmd, const Context &ctx, BindlessDescr
     const float cam_z = -(view_mat[8] * tx + view_mat[9] * ty + view_mat[10] * tz);
     // Camera forward in world space = -row 2 of view rotation.
     const float fwd_x = -view_mat[2], fwd_y = -view_mat[6], fwd_z = -view_mat[10];
-    float cx = cam_x + fwd_x * 480.0f;
-    float cy = cam_y + fwd_y * 480.0f;
-    float cz = cam_z + fwd_z * 480.0f;
+    float cx = cam_x + fwd_x * 380.0f;
+    float cy = cam_y + fwd_y * 380.0f;
+    float cz = cam_z + fwd_z * 380.0f;
 
-    const float half_xy = 1450.0f; // 29m x 29m crisp shadow coverage around hunter & monster
+    const float half_xy = 1050.0f; // 21m x 21m (~1.0 cm/texel) crisp shadow coverage around hunter & monster
     const float half_z  = 2400.0f; // 48m depth range along sun ray
 
     // Texel-snap center along right & up axes to prevent shadow crawling when moving!
-    // Snap to the far cascade's texel, 4 near texels, so both cascades share the centre and stay stable.
+    // Snap to the far cascade's texel (5 near texels) so both cascades share the centre and stay stable.
     const float texel_world = (2.0f * half_xy) / (kFarXy * static_cast<float>(kMapSize));
     const float c_r = std::floor((cx * rx + cy * ry + cz * rz) / texel_world) * texel_world;
     const float c_u = std::floor((cx * ux + cy * uy + cz * uz) / texel_world) * texel_world;

@@ -295,8 +295,11 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
                                        const std::vector<vk::ShadowBatch> &batches,
                                        const NativeRenderSample *native) {
     auto &sun_shadows = active_sun_shadows();
-    if (!sun_shadows.ready() || !want_vk_effect(LiveSettings::kVkEffectSunShadows) || active_lighting().active_is_cave() ||
-        verts.empty() || batches.empty()) {
+    // CSM and Hardware Ray-Traced shadows are strictly mutually exclusive: when RT shadows are active,
+    // skip CSM completely so zero GPU time is spent rendering unused shadow maps.
+    const bool rt_shadows_active = active_rt_shadows().ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
+    if (rt_shadows_active || !sun_shadows.ready() || !want_vk_effect(LiveSettings::kVkEffectSunShadows) ||
+        active_lighting().active_is_cave() || verts.empty() || batches.empty()) {
         sun_shadows.invalidate();
         return;
     }

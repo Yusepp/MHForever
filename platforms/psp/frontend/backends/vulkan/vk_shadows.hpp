@@ -1,9 +1,8 @@
 #pragma once
 
-// Vulkan 1.3+ Projected Orthographic Sun Shadow Map (2048x2048 D16_UNORM, depth-only).
-// Rendered once per 30 Hz game frame from world-space opaque/alpha-tested 3D geometry,
-// texel-snapped around the camera focus to eliminate shimmering, and sampled via
-// 4-tap IGN-rotated PCF directly inside lighting_composite.comp (zero extra full-res passes).
+// Vulkan 1.3+ 2-Cascade Projected Orthographic Sun Shadow Map (2048x2048 D32_SFLOAT, depth-only).
+// Cascade 0 covers 21m x 21m (~1.0 cm/texel) around hunter & monster; Cascade 1 covers 105m x 105m.
+// Texel-snapped around the camera focus with per-cascade light-space AABB culling and 12-tap PCSS.
 
 #include "vk_context.hpp"
 #include "vk_descriptors.hpp"
@@ -29,6 +28,9 @@ struct ShadowBatch {
     std::uint32_t alpha_bits = 1u;
     std::uint32_t textured = 0u;
     float uv_xform[4]{1.0f, 1.0f, 0.0f, 0.0f};
+    float aabb_min[3]{1e20f, 1e20f, 1e20f};
+    float aabb_max[3]{-1e20f, -1e20f, -1e20f};
+    bool has_aabb = false;
 };
 
 struct alignas(16) ShadowDrawParams {
@@ -41,10 +43,10 @@ static_assert(sizeof(ShadowDrawParams) == 96);
 class SunShadowMap {
 public:
     static constexpr std::uint32_t kMapSize = 2048u;
-    // Cascade 1 (far map): same size, centre and light basis as cascade 0, 4x the footprint (116 m) and 2.5x the
+    // Cascade 1 (far map): same size, centre and light basis as cascade 0, 5x the footprint (105 m) and 2.5x the
     // depth range, so its clip coordinates are cascade 0's scaled: xy * kFarXy, (z - 0.5) * kFarZ + 0.5.
     // sun_shadow_common.glsl far_cascade_clip() mirrors both.
-    static constexpr float kFarXy = 0.25f;
+    static constexpr float kFarXy = 0.20f;
     static constexpr float kFarZ = 0.4f;
 
     SunShadowMap() = default;
@@ -78,16 +80,16 @@ private:
     void render_cascade(VkCommandBuffer cmd, VkDescriptorSet bindless_set, Image &img, std::uint32_t cascade,
                         const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
                         VkDeviceAddress params_bda, std::size_t max_batches);
-    void record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set, const std::vector<ShadowBatch> &batches,
-                      VkBuffer vb_handle, VkDeviceSize vb_offset,
+    void record_draws(VkCommandBuffer cmd, VkDescriptorSet bindless_set, std::uint32_t cascade,
+                      const std::vector<ShadowBatch> &batches, VkBuffer vb_handle, VkDeviceSize vb_offset,
                       VkDeviceAddress params_bda, std::size_t max_batches) const;
 
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;        // alpha-tested cutouts (has fragment shader with discard)
     VkPipeline opaque_pipe_ = VK_NULL_HANDLE; // opaque depth-only (vertex-only, preserves Early-Z / Hi-Z)
 
-    Image depth_; // 2048x2048 D16 sun shadow map, cascade 0 (29 m)
-    Image far_;   // 2048x2048 D16 cascade 1 (116 m)
+    Image depth_; // 2048x2048 D32_SFLOAT sun shadow map, cascade 0 (21 m)
+    Image far_;   // 2048x2048 D32_SFLOAT cascade 1 (105 m)
 
     float shadow_vp_[16]{};
     bool valid_ = false;
