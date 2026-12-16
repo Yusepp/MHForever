@@ -218,10 +218,11 @@ std::uint32_t BindlessDescriptors::allocate_texture(const Context &ctx, VkImageV
     return slot;
 }
 
-void BindlessDescriptors::update_texture(const Context &ctx, std::uint32_t slot, VkImageView view) {
+void BindlessDescriptors::update_texture(const Context &ctx, std::uint32_t slot, VkImageView view,
+                                         VkImageLayout layout) {
     VkDescriptorImageInfo info{};
     info.imageView = view;
-    info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    info.imageLayout = layout;
 
     VkWriteDescriptorSet write{};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;

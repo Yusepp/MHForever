@@ -37,7 +37,8 @@ public:
     // Allocates a bindless texture slot and writes `view` into it (safe to call mid-frame via UPDATE_AFTER_BIND).
     [[nodiscard]] std::uint32_t allocate_texture(const Context &ctx, VkImageView view);
     // Updates an already-allocated slot with a new view.
-    void update_texture(const Context &ctx, std::uint32_t slot, VkImageView view);
+    void update_texture(const Context &ctx, std::uint32_t slot, VkImageView view,
+                        VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     // Schedules a slot for reuse once the graphics timeline reaches `retire_value`.
     void free_texture(std::uint32_t slot, std::uint64_t retire_value);
     void collect_retired(std::uint64_t completed_timeline);

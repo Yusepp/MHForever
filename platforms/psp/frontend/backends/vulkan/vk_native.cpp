@@ -349,7 +349,10 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
 bool VkBackend::activate_native_scene() {
     // The active scene's endpoint is where the pending one starts: keep drawing it while the pairing job finishes
     // (staging usually precedes activation by about a millisecond), up to a few milliseconds.
+    // Once the next window starts, deferring activation would spread a held endpoint over an
+    // entire xN bundle. Collect the pending pair below before sampling the new window instead.
     if (recording_on_native_worker_ && native_pair_job_.valid() && native_camera_window_ &&
+        (native_fg_ < 2 || std::chrono::steady_clock::now() < native_scene_pending_->window.start) &&
         std::chrono::steady_clock::now() < native_camera_window_->expires &&
         std::chrono::steady_clock::now() - native_pair_launched_ < std::chrono::milliseconds(3) &&
         !native_pair_job_.is_ready()) {
@@ -539,7 +542,19 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     const auto delay = native_queue_delay_[0].count() && native_queue_delay_[1].count()
                            ? std::min(slower - native_queue_delay_[first], std::chrono::microseconds(8000))
                            : std::chrono::microseconds::zero();
-    const auto sample_time = std::clamp(now - delay, window.start, window.end);
+    auto sample_time = std::clamp(now - delay, window.start, window.end);
+    // With two real frames in flight, a late CPU start often precedes a short one. The present
+    // worker spaces both bundles alike. Absorb part of the lateness within the current camera
+    // window, without predicting past now or carrying a stall into the next scene.
+    if (native_fg_ >= 2 && fg_ready_.full() && fg_last_sample_ns_ && !window.endpoint_only) {
+        const auto period = static_cast<std::int64_t>(fg_ready_.mean());
+        const auto late = steady_ns(sample_time) - fg_last_sample_ns_ - period;
+        if (late > 0 && late < period) {
+            const auto trim = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::nanoseconds(late * 3 / 4));
+            sample_time = std::max(window.start, sample_time - trim);
+        }
+    }
     native_frame_timing_ = {0, steady_ns(now), steady_ns(sample_time)};
     {
         // The real frame rate and the refresh, for the frame generation menu (a long gap is a pause, not a rate).

@@ -157,24 +157,40 @@ void splat(ivec2 ip, uint frame) {
     if (z >= kSky) return; // the sky is drawn from the fill and resolve, not splatted over nearer surfaces
     vec2 v = unpackHalf2x16(lo.x);
     vec2 uv = (vec2(ip) + 0.5) / vec2(field_size());
+    // A can predict a second silhouette on a turn. If B sees background behind that
+    // prediction, the foreground moved elsewhere. A nearer occluder can legitimately hide it.
+    if (frame == 1u) {
+        vec2 predicted = uv - v;
+        if (all(greaterThanEqual(predicted, vec2(0.0))) && all(lessThan(predicted, vec2(1.0)))) {
+            ivec2 q = ivec2(predicted * vec2(field_size()));
+            float observed = uintBitsToFloat(imageLoad(u_lo[pc.cur], q).y);
+            if (observed > z * 1.04 + 4.0) return;
+        }
+    }
     vec2 uv_t = frame == 0u ? uv + (1.0 - g_t) * v : uv - g_t * v;
     vec2 pos = uv_t * vec2(field_size()) - 0.5;
-    // Positive floats order like their bits, so the smallest key is the nearest surface, carrying its motion.
-    uint64_t key = (uint64_t(lo.y) << 32) | uint64_t(lo.x);
+    // Prefer B's measured motion over A's extrapolation within the same depth tolerance
+    // as resolve. Keep A for genuinely nearer surfaces that moved out of sight in B.
+    float priority = frame == 0u ? z : z * 1.04 + 4.0;
+    uint depth_key = (floatBitsToUint(priority) & ~1u) | frame;
+    uint64_t key = (uint64_t(depth_key) << 32) | uint64_t(lo.x);
     ivec2 base = ivec2(floor(pos));
     // The 2x2 footprint around the landing point, so stretched surfaces leave no cracks.
     for (int k = 0; k < 4; ++k) {
         ivec2 q = base + ivec2(k & 1, k >> 1);
         if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(field_size())))) continue;
         uint i = key_index(q);
-        if (key < pc.keys.v[i]) atomicMin(pc.keys.v[i], key); // a plain read skips most atomics in still areas
+        atomicMin(pc.keys.v[i], key);
     }
 }
 
 vec4 load_key(ivec2 fp) {
     uint64_t key = pc.keys.v[key_index(fp)];
     if (key == kNoKey) return vec4(0.0);
-    return vec4(unpackHalf2x16(uint(key)), uintBitsToFloat(uint(key >> 32)), 1.0);
+    uint depth_key = uint(key >> 32);
+    float z = uintBitsToFloat(depth_key & ~1u);
+    if ((depth_key & 1u) != 0u) z = (z - 4.0) / 1.04;
+    return vec4(unpackHalf2x16(uint(key)), z, 1.0);
 }
 
 // Gaps: what moved away revealed the background, so take the motion of the farthest surface nearby.

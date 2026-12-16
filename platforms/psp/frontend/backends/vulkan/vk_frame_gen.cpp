@@ -183,7 +183,11 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     std::array<VkDescriptorImageInfo, kFgImages> ii{};
     std::size_t n = 0;
     const auto info = [&](const vk::Image &r) { ii[n++] = {VK_NULL_HANDLE, r.view, VK_IMAGE_LAYOUT_GENERAL}; };
-    for (auto &h : fg_hist_) info(h.pre);
+    // Resolve samples pre through set 0 while the same views remain storage images in set 1.
+    for (auto &h : fg_hist_) {
+        descriptors_.update_texture(ctx_, h.pre.bindless_slot, h.pre.view, VK_IMAGE_LAYOUT_GENERAL);
+        info(h.pre);
+    }
     for (auto &h : fg_hist_) info(h.final);
     for (auto &h : fg_hist_) info(h.linz);
     for (auto &h : fg_hist_) info(h.mv);
@@ -219,7 +223,8 @@ void VkBackend::fg_storage_layout() {
                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                               VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
     const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb, 0, nullptr, 0, nullptr};
     vkCmdPipelineBarrier2(recording_cmd(), &dep);
 }
@@ -252,7 +257,8 @@ void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint3
     // Each mode reads what the one before it wrote (images and the key buffer).
     const VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
     const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb, 0, nullptr, 0, nullptr};
     vkCmdPipelineBarrier2(cmd, &dep);
 }
@@ -330,10 +336,6 @@ void VkBackend::fg_generate(const float *phases, std::uint32_t outs) {
     fg_dispatch(kFgClear, outs, 0u, 0u);
     fg_dispatch(kFgSplat, 2u * outs, 0u, 0u);
     fg_dispatch(kFgFill, outs, 0u, 0u);
-    // Hardware bilinear sampling of h.pre[0..1] in kFgResolve requires SHADER_READ_ONLY_OPTIMAL.
-    for (auto &h : fg_hist_)
-        transition_resource(h.pre, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     fg_dispatch(kFgResolve, outs, 0u, 0u);
 }
 

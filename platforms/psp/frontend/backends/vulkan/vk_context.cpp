@@ -119,6 +119,10 @@ bool Context::init(SDL_Window *win) {
     }
     caps.surface_capabilities2 = has_extension(avail_exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 
+    // Gamescope may enable swapchain maintenance on the device when it wraps vkCreateDevice.
+    if (caps.surface_capabilities2 && has_extension(avail_exts, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME))
+        extensions.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+
     const bool want_validation = [] {
         const char *v = std::getenv("MHF_VK_VALIDATION");
         return v != nullptr && v[0] != '0';
