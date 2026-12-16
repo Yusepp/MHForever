@@ -10,6 +10,7 @@
 #include <fstream>
 
 #include "basisu_transcoder.h"
+#include "texture_bc7_cache.hpp"
 #include "texture_pack.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -47,7 +48,9 @@ bool read_file(const fs::path &path, std::vector<std::uint8_t> &data, std::strin
     return true;
 }
 
-bool decode_ktx2(const std::vector<std::uint8_t> &data, Image &image, std::string &error, bool prefer_bc7) {
+bool decode_ktx2(const std::vector<std::uint8_t> &data, Image &image, std::string &error, bool prefer_bc7,
+                 bool &built_mip_chain) {
+    built_mip_chain = false;
     static std::once_flag once;
     std::call_once(once, [] { basist::basisu_transcoder_init(); });
     basist::ktx2_transcoder tr;
@@ -69,14 +72,28 @@ bool decode_ktx2(const std::vector<std::uint8_t> &data, Image &image, std::strin
         return false;
     }
     const std::uint32_t levels = std::max(1u, tr.get_levels());
-    // Only transcode to BC7 when the KTX2 already contains a mipmap chain (or is 1x1).
-    // GPUs cannot blit-generate mipmaps into block-compressed BC7 images, so single-level
-    // KTX2 textures must decode to RGBA8 to get full GPU-generated mipmaps (preventing
-    // minification shimmering/aliasing on HD grass, ground, and foliage).
-    const bool use_bc7 = prefer_bc7 && (levels > 1u || (w <= 1u && h <= 1u)) &&
-                         basist::basis_is_format_supported(
-                             basist::transcoder_texture_format::cTFBC7_RGBA,
-                             tr.is_uastc() ? basist::basis_tex_format::cUASTC_LDR_4x4 : basist::basis_tex_format::cETC1S);
+    const bool bc7_supported = prefer_bc7 &&
+                               basist::basis_is_format_supported(
+                                   basist::transcoder_texture_format::cTFBC7_RGBA,
+                                   tr.is_uastc() ? basist::basis_tex_format::cUASTC_LDR_4x4 : basist::basis_tex_format::cETC1S);
+
+    // Single-level KTX2 with BC7 enabled: transcode mip 0 natively to BC7 (zero re-encoding loss)
+    // and build alpha-weighted BC7 Mode 6 mip levels 1..N so the GPU uploads a full BC7 mip chain.
+    if (bc7_supported && levels == 1u && w >= 4u && h >= 4u) {
+        const std::uint32_t total_blocks = ((w + 3u) / 4u) * ((h + 3u) / 4u);
+        std::vector<std::uint8_t> level0_bc7(std::size_t(total_blocks) * 16u);
+        std::vector<std::uint8_t> level0_rgba(std::size_t(w) * h * 4u);
+        if (tr.transcode_image_level(0, 0, 0, level0_bc7.data(), total_blocks,
+                                     basist::transcoder_texture_format::cTFBC7_RGBA, 0) &&
+            tr.transcode_image_level(0, 0, 0, level0_rgba.data(), w * h,
+                                     basist::transcoder_texture_format::cTFRGBA32, 0, w, h) &&
+            build_bc7_mip_chain(level0_rgba.data(), w, h, image, &level0_bc7)) {
+            built_mip_chain = true;
+            return true;
+        }
+    }
+
+    const bool use_bc7 = bc7_supported && (levels > 1u || (w <= 1u && h <= 1u));
     image.width = w;
     image.height = h;
     image.format = use_bc7 ? Image::Format::Bc7 : Image::Format::Rgba8;
@@ -153,15 +170,30 @@ bool decode_image(const fs::path &path, Image &image, std::string &error, bool p
         error = ext.empty() ? "an image without a type" : ext.substr(1) + " images are not supported (PNG and KTX2 are)";
         return false;
     }
+    if (prefer_bc7 && try_load_bc7_cache(path, image)) return true;
+
     std::vector<std::uint8_t> data;
     if (!read_file(path, data, error)) return false;
     // By content, not by name: a mislabelled file still decodes.
     static constexpr std::uint8_t kKtx2[12] = {0xAB, 'K', 'T', 'X', ' ', '2', '0', 0xBB, '\r', '\n', 0x1A, '\n'};
     static constexpr std::uint8_t kPng[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
     if (data.size() >= sizeof kKtx2 && std::memcmp(data.data(), kKtx2, sizeof kKtx2) == 0) {
-        return decode_ktx2(data, image, error, prefer_bc7);
+        bool built_mip_chain = false;
+        if (!decode_ktx2(data, image, error, prefer_bc7, built_mip_chain)) return false;
+        if (built_mip_chain) save_bc7_cache(path, image);
+        return true;
     }
-    if (data.size() >= sizeof kPng && std::memcmp(data.data(), kPng, sizeof kPng) == 0) return decode_png(data, image, error);
+    if (data.size() >= sizeof kPng && std::memcmp(data.data(), kPng, sizeof kPng) == 0) {
+        if (!decode_png(data, image, error)) return false;
+        if (prefer_bc7 && image.width >= 4u && image.height >= 4u) {
+            Image bc7_img;
+            if (build_bc7_mip_chain(image.levels[0].data(), image.width, image.height, bc7_img)) {
+                image = std::move(bc7_img);
+                save_bc7_cache(path, image);
+            }
+        }
+        return true;
+    }
     error = "neither a PNG nor a KTX2 file";
     return false;
 }
@@ -171,7 +203,8 @@ bool decode_levels(const std::vector<fs::path> &files, Image &image, std::string
         error = "no image";
         return false;
     }
-    if (!decode_image(files.front(), image, error, prefer_bc7)) {
+    const bool single_file_bc7 = prefer_bc7 && files.size() == 1u;
+    if (!decode_image(files.front(), image, error, single_file_bc7)) {
         error = utf8(files.front().filename()) + ": " + error;
         return false;
     }
@@ -179,7 +212,7 @@ bool decode_levels(const std::vector<fs::path> &files, Image &image, std::string
     for (std::size_t i = 1; i < files.size() && i < 32u && image.levels.size() == i; ++i) {
         Image level;
         std::string ignored;
-        if (!decode_image(files[i], level, ignored, prefer_bc7)) break;
+        if (!decode_image(files[i], level, ignored, false)) break;
         if (level.format != image.format) break;
         if (level.width != std::max(1u, image.width >> i) || level.height != std::max(1u, image.height >> i)) break;
         image.levels.push_back(std::move(level.levels.front()));
