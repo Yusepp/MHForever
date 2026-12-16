@@ -1922,6 +1922,47 @@ void VkBackend::draw_batch() {
 // never on a batch flush, whose place depends on what reached the screen): the zone cache keys chunks by their
 // vertices, so one draw's whole mesh, unclipped, must be the same chunk every frame it is drawn.
 void VkBackend::close_rt_static_batch() {
+    if (cur_static_cache_key_ != 0u) {
+        const std::uint64_t key = cur_static_cache_key_;
+        cur_static_cache_key_ = 0u;
+        if (setup_skip_batch_verts_ && !setup_.is_skinned && !setup_.is_additive_vfx && cur_draw_eligible_ &&
+            cur_snap_.raw_verts.size() > cur_static_raw_start_) {
+            const std::size_t n = cur_snap_.raw_verts.size() - cur_static_raw_start_;
+            if (n >= 3u && n <= kMaxStaticCacheVerts / 4u) {
+                if (static_draw_cache_verts_ + n > kMaxStaticCacheVerts) {
+                    static_draw_cache_.clear();
+                    static_draw_cache_verts_ = 0u;
+                }
+                StaticDrawEntry entry{};
+                entry.verts.assign(cur_snap_.raw_verts.begin() + static_cast<std::ptrdiff_t>(cur_static_raw_start_),
+                                   cur_snap_.raw_verts.end());
+                for (const auto &rv : entry.verts) {
+                    entry.world_sum[0] += rv.world_pos[0];
+                    entry.world_sum[1] += rv.world_pos[1];
+                    entry.world_sum[2] += rv.world_pos[2];
+                    entry.aabb_min[0] = std::min(entry.aabb_min[0], rv.world_pos[0]);
+                    entry.aabb_min[1] = std::min(entry.aabb_min[1], rv.world_pos[1]);
+                    entry.aabb_min[2] = std::min(entry.aabb_min[2], rv.world_pos[2]);
+                    entry.aabb_max[0] = std::max(entry.aabb_max[0], rv.world_pos[0]);
+                    entry.aabb_max[1] = std::max(entry.aabb_max[1], rv.world_pos[1]);
+                    entry.aabb_max[2] = std::max(entry.aabb_max[2], rv.world_pos[2]);
+                }
+                entry.world_points = static_cast<std::uint32_t>(n);
+                entry.has_aabb = true;
+                if (cur_rt_static_albedo_.size() > cur_static_rt_albedo_start_) {
+                    entry.rt_albedo.assign(
+                        cur_rt_static_albedo_.begin() + static_cast<std::ptrdiff_t>(cur_static_rt_albedo_start_),
+                        cur_rt_static_albedo_.end());
+                    entry.rt_tex_mean = setup_.tex_mean;
+                    entry.rt_material_id = setup_.material_id;
+                }
+                if (auto [it, inserted] = static_draw_cache_.emplace(key, std::move(entry)); inserted) {
+                    static_draw_cache_verts_ += n;
+                }
+                ++static_cache_misses_;
+            }
+        }
+    }
     if (cur_rt_static_verts_.size() > cur_rt_static_batch_start_) {
         const std::uint32_t v_off = cur_rt_static_batch_start_;
         const std::uint32_t v_cnt = static_cast<std::uint32_t>(cur_rt_static_verts_.size()) - v_off;
@@ -2019,10 +2060,125 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     cur_snap_.draw_bones.push_back(bp);
     cur_snap_.draw_skin_start.push_back(static_cast<std::uint32_t>(cur_snap_.skin_verts.size()));
     cur_draw_eligible_ = next_eligible;
+    cur_static_cache_key_ = draw.static_cache_key;
+    cur_static_raw_start_ = cur_snap_.raw_verts.size();
+    cur_static_rt_albedo_start_ = cur_rt_static_albedo_.size();
 }
 
-void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
-    if (!cur_draw_eligible_ || cur_snap_.summaries.empty()) return;
+bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw, std::uint64_t key) {
+    if (graphics_failed_ || draw.through || draw.clear || !native_presents_guest_scenes() ||
+        !is_shown_target(draw.target) || (draw.texture_address != 0u && draw.texture_address == draw.target)) {
+        return false;
+    }
+    if (draw.projection[11] == 0.0f && draw.projection[15] == 1.0f) return false; // orthographic
+    // Flush any pending previous draw capture first so static_draw_cache_ cannot rehash/clear while `entry` is live.
+    close_rt_static_batch();
+    const auto it = static_draw_cache_.find(key);
+    if (it == static_draw_cache_.end() || it->second.verts.empty()) return false;
+    const StaticDrawEntry &entry = it->second;
+
+    draw_started(draw);
+    apply_state(ge);
+    if (!cur_draw_eligible_ || !setup_skip_batch_verts_ || cur_snap_.summaries.empty()) return true;
+
+    const std::size_t n = entry.verts.size();
+    const std::size_t raw_base = cur_snap_.raw_verts.size();
+    cur_snap_.raw_verts.resize(raw_base + n);
+    std::memcpy(cur_snap_.raw_verts.data() + raw_base, entry.verts.data(), n * sizeof(vk::RawGpuVertex));
+
+    const bool fog_on = (ge.reg(kFogEnable) & 1u) != 0u;
+    const float fog1 = fog_on ? gpu::float24(ge.reg(0xCDu)) : 0.0f;
+    const float fog2 = fog_on ? gpu::float24(ge.reg(0xCEu)) : 0.0f;
+    const auto &vm = ge.view_matrix().m;
+    const std::uint32_t draw_idx = cur_draw_index_;
+    vk::RawGpuVertex *dst = cur_snap_.raw_verts.data() + raw_base;
+    if (fog_on) {
+        for (std::size_t i = 0u; i < n; ++i) {
+            dst[i].draw_idx = draw_idx;
+            const float vz = vm[2] * dst[i].world_pos[0] + vm[5] * dst[i].world_pos[1] +
+                             vm[8] * dst[i].world_pos[2] + vm[11];
+            dst[i].fog = std::clamp((vz + fog1) * fog2, 0.0f, 1.0f);
+        }
+    } else {
+        for (std::size_t i = 0u; i < n; ++i) {
+            dst[i].draw_idx = draw_idx;
+            dst[i].fog = 1.0f;
+        }
+    }
+
+    auto &sum = cur_snap_.summaries.back();
+    sum.world_sum[0] += entry.world_sum[0];
+    sum.world_sum[1] += entry.world_sum[1];
+    sum.world_sum[2] += entry.world_sum[2];
+    sum.world_points += entry.world_points;
+    if (setup_is_static_terrain_ && entry.has_aabb) {
+        cur_batch_aabb_.expand(entry.aabb_min[0], entry.aabb_min[1], entry.aabb_min[2]);
+        cur_batch_aabb_.expand(entry.aabb_max[0], entry.aabb_max[1], entry.aabb_max[2]);
+    }
+    cur_snap_.draw_raw_count.back() += static_cast<std::uint32_t>(n);
+    batch_skipped_verts_ += static_cast<std::uint32_t>(n);
+
+    if (setup_is_rt_caster_ && !cur_snap_.draw_rt_flags.empty()) {
+        cur_snap_.draw_rt_flags.back() |=
+            static_cast<std::uint8_t>(1u | ((setup_.is_skinned || !setup_rt_world_identity_) ? 2u : 0u));
+    }
+    if (setup_is_rt_static_ && cur_rt_static_verts_.size() < 150000u) {
+        const std::size_t max_add = std::min<std::size_t>(n, (150000u - cur_rt_static_verts_.size() + 2u) / 3u * 3u);
+        const std::size_t tri_add = max_add / 3u;
+        if (tri_add > 0u) {
+            const std::size_t v_add = tri_add * 3u;
+            const std::size_t rt_base = cur_rt_static_verts_.size();
+            cur_rt_static_verts_.resize(rt_base + v_add);
+            for (std::size_t i = 0u; i < v_add; ++i) {
+                cur_rt_static_verts_[rt_base + i] = {entry.verts[i].world_pos[0], entry.verts[i].world_pos[1],
+                                                     entry.verts[i].world_pos[2]};
+            }
+            if (entry.rt_albedo.size() >= tri_add && entry.rt_tex_mean == setup_.tex_mean &&
+                entry.rt_material_id == setup_.material_id) {
+                cur_rt_static_albedo_.insert(cur_rt_static_albedo_.end(), entry.rt_albedo.begin(),
+                                             entry.rt_albedo.begin() + static_cast<std::ptrdiff_t>(tri_add));
+            } else {
+                const std::size_t abase = cur_rt_static_albedo_.size();
+                cur_rt_static_albedo_.resize(abase + tri_add);
+                for (std::size_t t = 0u; t < tri_add; ++t) {
+                    const auto unpack_v = [](std::uint32_t rgba) {
+                        gpu::Vertex v{};
+                        v.r = static_cast<float>(rgba & 0xFFu);
+                        v.g = static_cast<float>((rgba >> 8u) & 0xFFu);
+                        v.b = static_cast<float>((rgba >> 16u) & 0xFFu);
+                        return v;
+                    };
+                    cur_rt_static_albedo_[abase + t] = rt_hit_albedo(unpack_v(entry.verts[t * 3u].color_rgba),
+                                                                     unpack_v(entry.verts[t * 3u + 1u].color_rgba),
+                                                                     unpack_v(entry.verts[t * 3u + 2u].color_rgba));
+                }
+            }
+        }
+    }
+    if (setup_is_shadow_caster_ && cur_shadow_verts_.size() < 180000u) {
+        const std::size_t shadow_begin = cur_shadow_verts_.size();
+        const std::size_t max_add = std::min<std::size_t>(n, 180000u - shadow_begin);
+        if (max_add > 0u) {
+            cur_shadow_verts_.resize(shadow_begin + max_add);
+            for (std::size_t i = 0u; i < max_add; ++i) {
+                const auto &rv = entry.verts[i];
+                cur_shadow_verts_[shadow_begin + i] = {rv.world_pos[0], rv.world_pos[1], rv.world_pos[2], rv.uv[0],
+                                                       rv.uv[1]};
+            }
+            const std::size_t shadow_end = cur_shadow_verts_.size();
+            if (cur_draw_index_ < cur_snap_.summaries.size()) {
+                const std::uint32_t raw_start = (max_add == n) ? static_cast<std::uint32_t>(raw_base) : UINT32_MAX;
+                cur_shadow_sources_.push_back({static_cast<std::uint32_t>(shadow_begin),
+                                               static_cast<std::uint32_t>(shadow_end), draw_idx, raw_start});
+            }
+        }
+    }
+    ++static_cache_hits_;
+    return true;
+}
+
+bool VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
+    if (!cur_draw_eligible_ || cur_snap_.summaries.empty()) return false;
     apply_state(ge);
     if (setup_is_rt_caster_ && !cur_snap_.draw_rt_flags.empty()) {
         cur_snap_.draw_rt_flags.back() |=
@@ -2104,6 +2260,76 @@ void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
     push_raw(b);
     push_raw(c);
     cur_snap_.draw_raw_count.back() += 3u;
+
+    // Fast native-only 3D path: consume the unclipped world-space triangle directly so Ge skips
+    // redundant view/proj/clip/to_screen/triangle() on all ~72K native 3D vertices per tick!
+    if (!setup_skip_batch_verts_) return false;
+    batch_skipped_verts_ += 3u;
+    const auto shadow_begin = cur_shadow_verts_.size();
+    const auto accum_meta = [&](const gpu::Vertex &v) {
+        if (setup_.is_additive_vfx && v.has_world) {
+            batch_world_sum_[0] += v.world[0];
+            batch_world_sum_[1] += v.world[1];
+            batch_world_sum_[2] += v.world[2];
+            float wx = v.world[0], wy = v.world[1], wz = v.world[2];
+            if (cur_light_in_.fog_camera.valid) {
+                const auto &vm = ge.view_matrix().m;
+                const float ex = vm[0] * wx + vm[3] * wy + vm[6] * wz + vm[9];
+                const float ey = vm[1] * wx + vm[4] * wy + vm[7] * wz + vm[10];
+                const float ez = vm[2] * wx + vm[5] * wy + vm[8] * wz + vm[11];
+                const auto &m = cur_light_in_.fog_camera.world_to_eye;
+                const float dx = ex - m[12], dy = ey - m[13], dz = ez - m[14];
+                wx = m[0] * dx + m[1] * dy + m[2] * dz;
+                wy = m[4] * dx + m[5] * dy + m[6] * dz;
+                wz = m[8] * dx + m[9] * dy + m[10] * dz;
+            }
+            batch_world_min_[0] = std::min(batch_world_min_[0], wx);
+            batch_world_min_[1] = std::min(batch_world_min_[1], wy);
+            batch_world_min_[2] = std::min(batch_world_min_[2], wz);
+            batch_world_max_[0] = std::max(batch_world_max_[0], wx);
+            batch_world_max_[1] = std::max(batch_world_max_[1], wy);
+            batch_world_max_[2] = std::max(batch_world_max_[2], wz);
+            batch_col_sum_[0] += std::clamp(v.r, 0.0f, 255.0f);
+            batch_col_sum_[1] += std::clamp(v.g, 0.0f, 255.0f);
+            batch_col_sum_[2] += std::clamp(v.b, 0.0f, 255.0f);
+            ++batch_world_cnt_;
+        }
+        if (setup_.is_skinned && v.has_world) {
+            if (v.world[0] < batch_skin_min_[0]) batch_skin_min_[0] = v.world[0];
+            if (v.world[1] < batch_skin_min_[1]) batch_skin_min_[1] = v.world[1];
+            if (v.world[2] < batch_skin_min_[2]) batch_skin_min_[2] = v.world[2];
+            if (v.world[0] > batch_skin_max_[0]) batch_skin_max_[0] = v.world[0];
+            if (v.world[1] > batch_skin_max_[1]) batch_skin_max_[1] = v.world[1];
+            if (v.world[2] > batch_skin_max_[2]) batch_skin_max_[2] = v.world[2];
+            ++batch_skin_cnt_;
+        }
+        if (setup_is_shadow_caster_ && v.has_world && cur_shadow_verts_.size() < 180000u) {
+            cur_shadow_verts_.push_back({v.world[0], v.world[1], v.world[2], v.u, v.v});
+        }
+    };
+    accum_meta(a);
+    accum_meta(b);
+    accum_meta(c);
+    const auto shadow_end = cur_shadow_verts_.size();
+    if (shadow_end > shadow_begin && cur_draw_index_ < cur_snap_.summaries.size()) {
+        const std::uint32_t raw_start = (shadow_end - shadow_begin == 3u)
+                                            ? static_cast<std::uint32_t>(cur_snap_.raw_verts.size() - 3u)
+                                            : UINT32_MAX;
+        const auto draw = static_cast<std::uint32_t>(cur_draw_index_);
+        if (!cur_shadow_sources_.empty()) {
+            auto &last = cur_shadow_sources_.back();
+            const bool adjacent_raw = last.raw_start == UINT32_MAX
+                                          ? raw_start == UINT32_MAX
+                                          : last.raw_start + (last.end - last.begin) == raw_start;
+            if (last.draw == draw && last.end == shadow_begin && adjacent_raw) {
+                last.end = static_cast<std::uint32_t>(shadow_end);
+                return true;
+            }
+        }
+        cur_shadow_sources_.push_back({static_cast<std::uint32_t>(shadow_begin),
+                                       static_cast<std::uint32_t>(shadow_end), draw, raw_start});
+    }
+    return true;
 }
 
 // The colour a ray sees where it hits this triangle (RGBA8, sRGB): the texture's average colour times the hue of the
@@ -3611,7 +3837,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             const double inv_f = 1.0 / static_cast<double>(prof_.frames);
             const double ms = 1e-6 * inv_f;
             std::fprintf(stderr,
-                "[vk][prof] gameFPS=%.1f draws=%.0f batches=%.0f rawV=%.0f flatV=%.0f texHit=%.0f texMiss=%.0f packQ=%.0f | "
+                "[vk][prof] gameFPS=%.1f draws=%.0f batches=%.0f rawV=%.0f flatV=%.0f texHit=%.0f texMiss=%.0f packQ=%.0f staticHit=%llu staticMiss=%llu | "
                 "apply=%.2fms batch=%.2fms drawStart=%.2fms match=%.2fms upRaw=%.2fms interp=%.2fms(%.1fx) light=%.2fms waitGPU=%.2fms acq=%.2fms pres=%.2fms waterFrames=%u/%u waterBatches=%u reflectReplay=%u reflectSkinned=%u\n",
                 sec > 0.0 ? static_cast<double>(prof_.frames) / sec : 0.0,
                 static_cast<double>(prof_.draws) * inv_f,
@@ -3621,6 +3847,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                 static_cast<double>(prof_.tex_hits) * inv_f,
                 static_cast<double>(prof_.tex_misses) * inv_f,
                 static_cast<double>(prof_.pack_queries) * inv_f,
+                static_cast<unsigned long long>(static_cache_hits_),
+                static_cast<unsigned long long>(static_cache_misses_),
                 static_cast<double>(prof_.apply_ns) * ms,
                 static_cast<double>(prof_.batch_ns) * ms,
                 static_cast<double>(prof_.draw_start_ns) * ms,

@@ -305,6 +305,11 @@ void Ge::execute(std::uint32_t word, std::uint32_t pc) {
                 cmd == kMaterialAmbient || cmd == kMaterialAlpha) {
                 vp_dirty_ = true;
             }
+            if ((cmd >= kLightingEnable && cmd <= kLightEnable0 + 3u) ||
+                (cmd >= kReverseNormal && cmd < kLightColor0 + 12u)) {
+                light_dirty_ = true;
+                light_hash_dirty_ = true;
+            }
         }
         return;
     }
@@ -619,7 +624,7 @@ void Ge::light(const float wp[3], const float wn[3], Vertex &out, const DecodedV
     out.sb = std::min(sb, 255.0f);
 }
 
-Vertex Ge::transform(const DecodedVertex &in) const {
+Vertex Ge::transform(const DecodedVertex &in, bool need_clip) const {
     const std::uint32_t vt = regs_[kVertexType];
     Vertex out;
     const bool through = (vt & (1u << 23u)) != 0;
@@ -667,7 +672,7 @@ Vertex Ge::transform(const DecodedVertex &in) const {
         std::copy(p, p + 3, model);
         if (need_normal) std::copy(nn, nn + 3, normal);
     }
-    float world[3], view[3], wn[3] = {0.0f, 0.0f, 0.0f};
+    float world[3], wn[3] = {0.0f, 0.0f, 0.0f};
     mul43(world_, model, world);
     if (need_normal || lighting_on) mul43(world_, normal, wn, 0.0f);
     if (need_normal) {
@@ -680,11 +685,18 @@ Vertex Ge::transform(const DecodedVertex &in) const {
             out.has_normal = true;
         }
     }
-    mul43(view_, world, view);
-    const float v4[4] = {view[0], view[1], view[2], 1.0f};
-    float clip[4];
-    mul44(proj_, v4, clip);
-    out.x = clip[0]; out.y = clip[1]; out.z = clip[2]; out.w = clip[3];
+    float view_z = 0.0f;
+    if (need_clip) {
+        float view[3];
+        mul43(view_, world, view);
+        view_z = view[2];
+        const float v4[4] = {view[0], view[1], view[2], 1.0f};
+        float clip[4];
+        mul44(proj_, v4, clip);
+        out.x = clip[0]; out.y = clip[1]; out.z = clip[2]; out.w = clip[3];
+    } else if ((regs_[kFogEnable] & 1u) != 0) {
+        view_z = view_.m[2] * world[0] + view_.m[5] * world[1] + view_.m[8] * world[2] + view_.m[11];
+    }
     std::copy(world, world + 3, out.world);
     out.has_world = true;
 
@@ -715,8 +727,21 @@ Vertex Ge::transform(const DecodedVertex &in) const {
     }
     // Fog factor from view-space depth.
     if ((regs_[kFogEnable] & 1u) != 0) {
-        out.fog = std::clamp((view[2] + vp_setup_.fog1) * vp_setup_.fog2, 0.0f, 1.0f);
+        out.fog = std::clamp((view_z + vp_setup_.fog1) * vp_setup_.fog2, 0.0f, 1.0f);
     }
+    return out;
+}
+
+Vertex Ge::project_clip(const Vertex &v) const {
+    Vertex out = v;
+    float view[3], clip[4];
+    mul43(view_, v.world, view);
+    const float v4[4] = {view[0], view[1], view[2], 1.0f};
+    mul44(proj_, v4, clip);
+    out.x = clip[0];
+    out.y = clip[1];
+    out.z = clip[2];
+    out.w = clip[3];
     return out;
 }
 
@@ -731,6 +756,76 @@ Vertex Ge::to_screen(const Vertex &c) const {
 }
 
 // ---------------------------------------------------------------- primitives
+
+std::uint64_t Ge::compute_static_draw_key(std::uint32_t vaddr, std::uint32_t iaddr, std::uint32_t vt, unsigned type,
+                                          unsigned count, unsigned index_format, std::uint32_t vsize,
+                                          std::uint32_t idx_stride, const std::uint8_t *vtx_base,
+                                          const std::uint8_t *idx_ptr) {
+    if (index_format == 0u) {
+        if (vtx_base == nullptr || vsize == 0u) return 0u;
+    } else {
+        if (idx_ptr == nullptr || vsize == 0u) return 0u;
+    }
+    const bool lighting_on = (regs_[kLightingEnable] & 1u) != 0;
+    std::uint64_t lhash = 0u;
+    if (lighting_on) {
+        if (light_hash_dirty_) {
+            std::uint64_t h = XXH3_64bits(&regs_[kLightingEnable], 5u * sizeof(std::uint32_t));
+            h = XXH3_64bits_withSeed(&regs_[kReverseNormal],
+                                     (kLightColor0 + 12u - kReverseNormal) * sizeof(std::uint32_t), h);
+            light_hash_ = h;
+            light_hash_dirty_ = false;
+        }
+        lhash = light_hash_;
+    } else {
+        const std::uint32_t mat[2] = {regs_[kMaterialAmbient], regs_[kMaterialAlpha]};
+        lhash = XXH3_64bits(mat, sizeof(mat));
+    }
+    struct Meta {
+        std::uint32_t vaddr, iaddr, vt, count, type, map_mode;
+        float uv[4];
+        float world[12];
+        std::uint64_t light_hash;
+    } meta{};
+    meta.vaddr = vaddr;
+    meta.iaddr = index_format != 0u ? iaddr : 0u;
+    meta.vt = vt;
+    meta.count = count;
+    meta.type = type;
+    meta.map_mode = regs_[kTexMapMode] & 0x303u;
+    meta.uv[0] = vp_setup_.tex_scale_u;
+    meta.uv[1] = vp_setup_.tex_scale_v;
+    meta.uv[2] = vp_setup_.tex_offset_u;
+    meta.uv[3] = vp_setup_.tex_offset_v;
+    std::copy(world_.m.begin(), world_.m.end(), meta.world);
+    meta.light_hash = lhash;
+    std::uint64_t h = XXH3_64bits(&meta, sizeof(meta));
+    if ((meta.map_mode & 3u) == 1u) {
+        h = XXH3_64bits_withSeed(texgen_.m.data(), sizeof(texgen_.m), h);
+    }
+    if (index_format == 0u) {
+        h = XXH3_64bits_withSeed(vtx_base, static_cast<std::size_t>(count) * vsize, h);
+    } else {
+        h = XXH3_64bits_withSeed(idx_ptr, static_cast<std::size_t>(count) * idx_stride, h);
+        // Sample first, middle, and last indexed vertices to detect in-place dynamic VBO updates.
+        const unsigned samples[3] = {0u, count / 2u, count - 1u};
+        for (unsigned si : samples) {
+            std::uint32_t idx = 0u;
+            if (index_format == 1u) idx = idx_ptr[si];
+            else if (index_format == 2u) {
+                std::uint16_t v = 0u;
+                std::memcpy(&v, idx_ptr + si * 2u, 2u);
+                idx = v;
+            } else {
+                std::memcpy(&idx, idx_ptr + si * 4u, 4u);
+            }
+            const std::uint8_t *vp = host(vaddr + idx * vsize, vsize);
+            if (vp == nullptr) return 0u;
+            h = XXH3_64bits_withSeed(vp, vsize, h);
+        }
+    }
+    return h != 0u ? h : 1u;
+}
 
 void Ge::draw_primitive(std::uint32_t data) {
     const unsigned type = (data >> 16u) & 7u;
@@ -782,15 +877,72 @@ void Ge::draw_primitive(std::uint32_t data) {
             yielded = backend_->try_yield_vertex_decode();
         }
     }
+    const std::uint32_t target = regs_[kFramebufPtr] & 0x1FFFF0u;
+    const bool clear_mode = (regs_[kClearMode] & 1u) != 0;
+    const bool need_clip = through || backend_ == nullptr || type < 3 || type == 6 ||
+                           backend_->wants_clip_coords(target, through, clear_mode);
+    const std::uint32_t idx_stride = index_format == 1 ? 1u : index_format == 2 ? 2u : index_format == 3 ? 4u : 0u;
+    const std::uint8_t *const idx_ptr = (idx_stride != 0u && count > 0u) ? host(iaddr, count * idx_stride) : nullptr;
+    const std::uint8_t *const vtx_base = (index_format == 0u && count > 0u) ? host(vaddr, count * vsize) : nullptr;
+    auto build_draw_info = [&](std::uint64_t static_key) {
+        DrawInfo draw;
+        draw.vertex_address = vaddr;
+        draw.index_address = index_format != 0 ? iaddr : 0u;
+        draw.vertex_type = vt;
+        draw.texture_address = (regs_[kTextureMapEnable] & 1u) != 0
+                                   ? (regs_[kTexAddr0] & 0xFFFFF0u) | ((regs_[kTexBufWidth0] & 0x0F0000u) << 8u)
+                                   : 0u;
+        draw.count = count;
+        draw.layer = layer_;
+        draw.primitive = static_cast<std::uint8_t>(type);
+        draw.through = through;
+        draw.clear = clear_mode;
+        draw.actor_tag = active_draw_tag_;
+        draw.skip_interp = draw.through || draw.clear;
+        draw.target = target;
+        draw.world = world_.m;
+        draw.view = view_.m;
+        draw.projection = proj_.m;
+        draw.viewport = {vp_setup_.xscale, vp_setup_.yscale, vp_setup_.zscale,
+                         vp_setup_.xcenter, vp_setup_.ycenter, vp_setup_.zcenter,
+                         vp_setup_.offset_x, vp_setup_.offset_y};
+        draw.static_cache_key = static_key;
+        if (!through && ((vt >> 9u) & 3u) != 0) {
+            const unsigned bc = ((vt >> 14u) & 7u) + 1u;
+            draw.bone_count = static_cast<std::uint8_t>(bc);
+            for (unsigned bi = 0; bi < bc; ++bi) draw.bones[bi] = bones_[bi].m;
+        }
+        return draw;
+    };
+    std::uint64_t static_cache_key = 0u;
+    if (!need_clip && !through && !clear_mode && count >= 3u && type >= 3u && type <= 5u &&
+        ((vt >> 9u) & 3u) == 0u && morphs == 1u && (regs_[kZWriteDisable] & 1u) == 0u) {
+        static_cache_key = compute_static_draw_key(vaddr, iaddr, vt, type, count, index_format,
+                                                   vsize, idx_stride, vtx_base, idx_ptr);
+        if (static_cache_key != 0u && backend_->has_static_draw(static_cache_key)) {
+            const DrawInfo draw = build_draw_info(0u);
+            begin_backend_list();
+            if (backend_->replay_static_draw(*this, draw, static_cache_key)) {
+                if (index_format == 0u) regs_[kVaddr] = vaddr + count * vsize;
+                else regs_[kIaddr] = iaddr + count * idx_stride;
+                if (timed) {
+                    const auto t_end = std::chrono::steady_clock::now();
+                    stats_.assemble_ns += static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count());
+                }
+                return;
+            }
+        }
+    }
     if (yielded) {
         backend_->end_list_recording();
         backend_list_access_ = false;
         decode_start = std::chrono::steady_clock::now();
     }
-    if (count > 0 && !through && (regs_[kLightingEnable] & 1u) != 0) prepare_lighting(); // once per draw
-    const std::uint32_t idx_stride = index_format == 1 ? 1u : index_format == 2 ? 2u : index_format == 3 ? 4u : 0u;
-    const std::uint8_t *const idx_ptr = (idx_stride != 0u && count > 0u) ? host(iaddr, count * idx_stride) : nullptr;
-    const std::uint8_t *const vtx_base = (index_format == 0u && count > 0u) ? host(vaddr, count * vsize) : nullptr;
+    if (count > 0 && !through && (regs_[kLightingEnable] & 1u) != 0 && light_dirty_) {
+        prepare_lighting();
+        light_dirty_ = false;
+    }
     std::vector<Vertex> &verts = verts_;
     verts.resize(count);
     for (unsigned i = 0; i < count; ++i) {
@@ -815,7 +967,7 @@ void Ge::draw_primitive(std::uint32_t data) {
         const std::uint32_t src_addr = vaddr + index * vsize;
         const std::uint8_t *const vtx_ptr = vtx_base != nullptr ? vtx_base + i * vsize : nullptr;
         const auto decoded = decode_vertex(src_addr, layout, vtx_ptr);
-        verts[i] = transform(decoded);
+        verts[i] = transform(decoded, need_clip);
         verts[i].source = src_addr;
     }
     if (yielded) {
@@ -825,32 +977,7 @@ void Ge::draw_primitive(std::uint32_t data) {
     }
     const auto t_vertices = timed ? std::chrono::steady_clock::now() : t_start;
     if (backend_ != nullptr) {
-        DrawInfo draw;
-        draw.vertex_address = vaddr;
-        draw.index_address = index_format != 0 ? iaddr : 0u;
-        draw.vertex_type = vt;
-        draw.texture_address = (regs_[kTextureMapEnable] & 1u) != 0
-                                   ? (regs_[kTexAddr0] & 0xFFFFF0u) | ((regs_[kTexBufWidth0] & 0x0F0000u) << 8u)
-                                   : 0u;
-        draw.count = count;
-        draw.layer = layer_;
-        draw.primitive = static_cast<std::uint8_t>(type);
-        draw.through = through;
-        draw.clear = (regs_[kClearMode] & 1u) != 0;
-        draw.actor_tag = active_draw_tag_;
-        draw.skip_interp = draw.through || draw.clear;
-        draw.target = regs_[kFramebufPtr] & 0x1FFFF0u;
-        draw.world = world_.m;
-        draw.view = view_.m;
-        draw.projection = proj_.m;
-        draw.viewport = {vp_setup_.xscale, vp_setup_.yscale, vp_setup_.zscale,
-                         vp_setup_.xcenter, vp_setup_.ycenter, vp_setup_.zcenter,
-                         vp_setup_.offset_x, vp_setup_.offset_y};
-        if (!through && ((vt >> 9u) & 3u) != 0) {
-            const unsigned bc = ((vt >> 14u) & 7u) + 1u;
-            draw.bone_count = static_cast<std::uint8_t>(bc);
-            for (unsigned bi = 0; bi < bc; ++bi) draw.bones[bi] = bones_[bi].m;
-        }
+        const DrawInfo draw = build_draw_info(static_cache_key);
         begin_backend_list();
         backend_->draw_started(draw);
     }
@@ -913,10 +1040,13 @@ void Ge::draw_bezier_or_spline(std::uint32_t cmd, std::uint32_t) {
 // inside the GE's 4096x4096 screen coordinate space (before the screen offset), or the whole triangle is dropped.
 // Games rely on this culling: the alternative (clipping at w ~ 0) produces huge stretched triangles.
 void Ge::draw_triangle(const Vertex &a, const Vertex &b, const Vertex &c) {
-    if (backend_ != nullptr) {
-        backend_->triangle_unclipped(*this, a, b, c);
+    if (backend_ != nullptr && backend_->triangle_unclipped(*this, a, b, c)) {
+        return;
     }
-    const Vertex *const in[3] = {&a, &b, &c};
+    const Vertex pa = (a.w == 1.0f && a.x == 0.0f && a.y == 0.0f && a.z == 0.0f && a.has_world) ? project_clip(a) : a;
+    const Vertex pb = (b.w == 1.0f && b.x == 0.0f && b.y == 0.0f && b.z == 0.0f && b.has_world) ? project_clip(b) : b;
+    const Vertex pc = (c.w == 1.0f && c.x == 0.0f && c.y == 0.0f && c.z == 0.0f && c.has_world) ? project_clip(c) : c;
+    const Vertex *const in[3] = {&pa, &pb, &pc};
     const float offset_x = vp_setup_.offset_x;
     const float offset_y = vp_setup_.offset_y;
     bool any_clipped = false;

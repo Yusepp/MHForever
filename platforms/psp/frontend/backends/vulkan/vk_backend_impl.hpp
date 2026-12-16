@@ -274,7 +274,14 @@ public:
     bool init();
 
     void triangle(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override;
-    void triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override;
+    bool triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override;
+    [[nodiscard]] bool wants_clip_coords(std::uint32_t target, bool through, bool clear) const noexcept override {
+        return through || clear || !native_presents_guest_scenes() || !is_shown_target(target);
+    }
+    [[nodiscard]] bool has_static_draw(std::uint64_t key) const noexcept override {
+        return static_draw_cache_.find(key) != static_draw_cache_.end();
+    }
+    bool replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw, std::uint64_t key) override;
     void draw_started(const gpu::DrawInfo &draw) override;
     void sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b) override;
     void block_transfer(std::uint32_t src, std::uint32_t src_stride, std::uint32_t sx, std::uint32_t sy,
@@ -1021,6 +1028,27 @@ private:
     cull::Aabb cur_batch_aabb_{};
     bool setup_rt_world_identity_ = false;
     bool setup_skip_batch_verts_ = false;
+
+    // Cross-frame cache of decoded world-space vertices for static 3D terrain/prop draws (GE thread only).
+    struct StaticDrawEntry {
+        std::vector<vk::RawGpuVertex> verts;
+        std::vector<std::uint32_t> rt_albedo;
+        std::uint32_t rt_tex_mean = 0u;
+        std::uint8_t rt_material_id = 0u;
+        float world_sum[3]{};
+        std::uint32_t world_points = 0u;
+        float aabb_min[3]{1e20f, 1e20f, 1e20f};
+        float aabb_max[3]{-1e20f, -1e20f, -1e20f};
+        bool has_aabb = false;
+    };
+    static constexpr std::size_t kMaxStaticCacheVerts = 500000u;
+    std::unordered_map<std::uint64_t, StaticDrawEntry> static_draw_cache_;
+    std::size_t static_draw_cache_verts_ = 0u;
+    std::uint64_t cur_static_cache_key_ = 0u;
+    std::size_t cur_static_raw_start_ = 0u;
+    std::size_t cur_static_rt_albedo_start_ = 0u;
+    std::uint64_t static_cache_hits_ = 0u;
+    std::uint64_t static_cache_misses_ = 0u;
 
     vk::Image blur_a_;
     vk::Image blur_b_;

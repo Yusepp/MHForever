@@ -128,7 +128,8 @@ private:
     };
     [[nodiscard]] DecodedVertex decode_vertex(std::uint32_t address, const VertexLayout &layout,
                                               const std::uint8_t *pre_resolved = nullptr) const;
-    [[nodiscard]] Vertex transform(const DecodedVertex &in) const;
+    [[nodiscard]] Vertex transform(const DecodedVertex &in, bool need_clip = true) const;
+    [[nodiscard]] Vertex project_clip(const Vertex &v) const;
     void light(const float world_pos[3], const float world_normal[3], Vertex &out, const DecodedVertex &in) const;
     // Lighting's values that do not change within a draw (registers are only written between draws), worked out once
     // by draw_primitive instead of once per vertex: the same operations in the same order, so the colours are the same.
@@ -146,7 +147,15 @@ private:
         } lights[4];
     };
     void prepare_lighting();
+    [[nodiscard]] std::uint64_t compute_static_draw_key(std::uint32_t vaddr, std::uint32_t iaddr, std::uint32_t vt,
+                                                        unsigned type, unsigned count, unsigned index_format,
+                                                        std::uint32_t vsize, std::uint32_t idx_stride,
+                                                        const std::uint8_t *vtx_base,
+                                                        const std::uint8_t *idx_ptr);
     LightSetup light_setup_;
+    bool light_dirty_{true};
+    bool light_hash_dirty_{true};
+    std::uint64_t light_hash_{0};
 
     struct ViewportSetup {
         float xscale{}, yscale{}, zscale{};
