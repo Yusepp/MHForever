@@ -1956,8 +1956,9 @@ void VkBackend::close_rt_static_batch() {
                     entry.rt_tex_mean = setup_.tex_mean;
                     entry.rt_material_id = setup_.material_id;
                 }
-                static_draw_cache_verts_ += n;
-                static_draw_cache_.emplace(key, std::move(entry));
+                if (auto [it, inserted] = static_draw_cache_.emplace(key, std::move(entry)); inserted) {
+                    static_draw_cache_verts_ += n;
+                }
                 ++static_cache_misses_;
             }
         }
@@ -2070,6 +2071,8 @@ bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw,
         return false;
     }
     if (draw.projection[11] == 0.0f && draw.projection[15] == 1.0f) return false; // orthographic
+    // Flush any pending previous draw capture first so static_draw_cache_ cannot rehash/clear while `entry` is live.
+    close_rt_static_batch();
     const auto it = static_draw_cache_.find(key);
     if (it == static_draw_cache_.end() || it->second.verts.empty()) return false;
     const StaticDrawEntry &entry = it->second;
