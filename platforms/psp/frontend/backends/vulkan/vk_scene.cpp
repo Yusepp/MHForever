@@ -348,10 +348,13 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
 
     ScopedTimer prof_scope(prof_.enabled, prof_.light_ns);
 
-    const std::uint32_t w = (rt.width > 480u && rt.color.width == rt.width * static_cast<std::uint32_t>(scale_))
+    const bool has_stride_padding = (&rt != &interp_rt_);
+    const std::uint32_t w = (has_stride_padding && rt.width > 480u &&
+                             rt.color.width == rt.width * static_cast<std::uint32_t>(scale_))
                                 ? (480u * static_cast<std::uint32_t>(scale_))
                                 : rt.color.width;
-    const std::uint32_t h = (rt.height > 272u && rt.color.height == rt.height * static_cast<std::uint32_t>(scale_))
+    const std::uint32_t h = (has_stride_padding && rt.height > 272u &&
+                             rt.color.height == rt.height * static_cast<std::uint32_t>(scale_))
                                 ? (272u * static_cast<std::uint32_t>(scale_))
                                 : rt.color.height;
     if (w < 64u || h < 64u) return;
@@ -822,16 +825,18 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     if (use_fsr) {
         const float sw = static_cast<float>(swapchain_.extent.width);
         const float sh = static_cast<float>(swapchain_.extent.height);
-        const float psp_aspect = 480.0f / 272.0f;
-        const float target_aspect = wide > psp_aspect ? wide : psp_aspect;
-        if (sw / sh > target_aspect) {
+        const float target_aspect = wide > 0.0f ? wide : (16.0f / 9.0f);
+        if (sw / sh > target_aspect + 0.005f) {
             disp_h = swapchain_.extent.height;
             disp_w = std::min(swapchain_.extent.width,
                               (static_cast<std::uint32_t>(std::lround(sh * target_aspect)) + 1u) & ~1u);
-        } else {
+        } else if (sw / sh < target_aspect - 0.005f) {
             disp_w = swapchain_.extent.width;
             disp_h = std::min(swapchain_.extent.height,
                               (static_cast<std::uint32_t>(std::lround(sw / target_aspect)) + 1u) & ~1u);
+        } else {
+            disp_w = swapchain_.extent.width;
+            disp_h = swapchain_.extent.height;
         }
         auto [rw, rh] = upscaler_.render_resolution(disp_w, disp_h);
         fsr_render_w = rw;

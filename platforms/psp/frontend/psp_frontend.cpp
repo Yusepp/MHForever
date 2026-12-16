@@ -1572,7 +1572,10 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
     overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
     for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(resolution_name(n));
     const Resolution res = native_resolution(impl.render_scale, impl.live.wide_aspect.load(std::memory_order_relaxed));
-    scale.detail = std::to_string(res.width) + " x " + std::to_string(res.height);
+    const bool fsr_on = LiveSettings::normalize_upscaler(impl.live.upscaler_mode.load(std::memory_order_relaxed)) != 0;
+    scale.detail = fsr_on
+                       ? "Controlled by FSR4 (outputs to display resolution)"
+                       : (std::to_string(res.width) + " x " + std::to_string(res.height));
     overlay::MenuItem fg = menu_item(Kind::Choice, kFrameGen, "Frame generation");
     int fg_index = 0;
     for (std::size_t i = 0; i < std::size(kFrameGenChoices); ++i) {
