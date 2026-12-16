@@ -47,7 +47,7 @@ bool BindlessDescriptors::init(const Context &ctx) {
 
     {
         VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(ctx.physical_device, VK_FORMAT_D16_UNORM, &fp);
+        vkGetPhysicalDeviceFormatProperties(ctx.physical_device, VK_FORMAT_D32_SFLOAT, &fp);
         const bool linear = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0u;
         VkSamplerCreateInfo sci{};
         sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
