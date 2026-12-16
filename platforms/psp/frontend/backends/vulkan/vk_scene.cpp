@@ -805,8 +805,13 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     live_->perf.upscaling.store(use_fsr, std::memory_order_relaxed);
     std::uint32_t disp_w = 0, disp_h = 0;
     std::uint32_t fsr_render_w = 0, fsr_render_h = 0;
-    std::uint32_t pw = blend_older_.width * static_cast<std::uint32_t>(scale_);
-    std::uint32_t ph = blend_older_.height * static_cast<std::uint32_t>(scale_);
+    // Native 3D renders directly to visible pixels without PSP 512-stride or 1088-row padding.
+    std::uint32_t pw = std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
+    std::uint32_t ph = std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
+    if (pw == swapchain_.extent.width && ph > swapchain_.extent.height &&
+        (ph - swapchain_.extent.height) <= 16u) {
+        ph = swapchain_.extent.height;
+    }
     if (use_fsr) {
         const float sw = static_cast<float>(swapchain_.extent.width);
         const float sh = static_cast<float>(swapchain_.extent.height);
@@ -1220,10 +1225,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                              want_vk_effect(LiveSettings::kVkEffectTemporalFilter);
                 light.lights = gi_vl_count > 0u ? gi_vlights.data() : nullptr;
                 light.light_count = gi_vl_count;
-                // Must match trace()'s visible viewport (vis_w x vis_h), NOT padded pw x ph, so ensure_output()
-                // never recreates out_/gi_out_ mid-command-buffer!
-                gi_w = use_fsr ? pw : std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
-                gi_h = use_fsr ? ph : std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
+                // Matches trace()'s exact native viewport (pw x ph, zero PSP stride padding).
+                gi_w = pw;
+                gi_h = ph;
             }
         }
         const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -1362,21 +1366,17 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // Frame generation keeps each real native frame's picture before the HUD, its depth and motion.
     const bool fg_frame = frame_gen_active();
     bool interp_upscaled = false;
-    // Capture once per scene after upscaling but before the HUD. FSR input and output both
-    // cover the whole image, whereas a normal target may include PSP stride padding.
+    // Capture once per scene after upscaling but before the HUD (native target has zero PSP stride padding).
     const auto capture_native_killcam = [&] {
         if (killcam_native_scene_ == blend_older_.scene || !killcam_wanted()) return;
         auto &source = interp_upscaled ? fsr_out_color_ : interp_rt_.color;
-        const auto width = use_fsr ? source.width : 480u * static_cast<std::uint32_t>(scale_);
-        const auto height = use_fsr ? source.height : 272u * static_cast<std::uint32_t>(scale_);
-        if (capture_killcam_image(source, width, height, blend_older_.shown_addr)) {
+        if (capture_killcam_image(source, source.width, source.height, blend_older_.shown_addr)) {
             killcam_native_scene_ = blend_older_.scene;
             killcam_clean_native_ = true;
         }
     };
-    // If FSR dispatch fails, the input still covers the full picture without PSP stride padding.
-    const std::uint32_t vis_w = use_fsr ? pw : std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t vis_h = use_fsr ? ph : std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
+    const std::uint32_t vis_w = pw;
+    const std::uint32_t vis_h = ph;
     const auto fg_capture_pre_hud = [&] {
         if (!fg_frame || fg_pre_captured_) return;
         if (interp_upscaled)
@@ -1384,12 +1384,10 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         else
             fg_capture_pre(interp_rt_.color, interp_rt_.depth, vis_w, vis_h, vis_w, vis_h, 0.0f, 0.0f);
     };
-    VkViewport vp_full = use_fsr
-        ? VkViewport{0.0f, 0.0f,
-                     static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f,
-                     static_cast<float>(fsr_render_h) * static_cast<float>(blend_older_.height) / 272.0f,
-                     0.0f, 1.0f}
-        : VkViewport{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph), 0.0f, 1.0f};
+    VkViewport vp_full{0.0f, 0.0f,
+                       static_cast<float>(pw) * static_cast<float>(blend_older_.width) / 480.0f,
+                       static_cast<float>(ph) * static_cast<float>(blend_older_.height) / 272.0f,
+                       0.0f, 1.0f};
     vkCmdSetViewport(recording_cmd(), 0, 1, &vp_full);
     PassStateCache interp_state{};
     VkBuffer last_vb = VK_NULL_HANDLE;
@@ -1416,17 +1414,14 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const float lod_b = apply_fsr_jitter ? active_lod_bias_ : 0.0f;
         {
             ScopedTimer timer(time_draw_cpu && !reflection_replay, draw_cpu.state_ns);
-            VkExtent2D fsr_extent{};
-            if (use_fsr) {
-                fsr_extent = ri.renderArea.extent;
-                if (reflection_replay) {
-                    const auto &image = mirror_addr ? images.water_planar_color : images.water_bg_color;
-                    fsr_extent = {image.width, image.height};
-                }
+            VkExtent2D target_extent = ri.renderArea.extent;
+            if (reflection_replay) {
+                const auto &image = mirror_addr ? images.water_planar_color : images.water_bg_color;
+                target_extent = {image.width, image.height};
             }
             if (!bind_ge_draw_state(recording_cmd(), rb.setup, blend_older_.width, blend_older_.height, soft,
                                     pass_hdr, jx_ndc, jy_ndc, lod_b,
-                                    params_addr, interp_state, water_params_addr, reflection_replay, fsr_extent)) {
+                                    params_addr, interp_state, water_params_addr, reflection_replay, target_extent)) {
                 return;
             }
         }
@@ -1531,7 +1526,10 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         reflection_pass.pColorAttachments = reflection_colors.data();
         reflection_pass.pDepthAttachment = &reflection_depth;
         vkCmdBeginRendering(recording_cmd(), &reflection_pass);
-        VkViewport vp_refl{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
+        VkViewport vp_refl{0.0f, 0.0f,
+                           static_cast<float>(rw) * static_cast<float>(blend_older_.width) / 480.0f,
+                           static_cast<float>(rh) * static_cast<float>(blend_older_.height) / 272.0f,
+                           0.0f, 1.0f};
         vkCmdSetViewport(recording_cmd(), 0, 1, &vp_refl);
         interp_state.reset();
 
@@ -1731,12 +1729,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                     auto wslice = params.allocate(sizeof(vk::WaterFrameParams), 16);
                     if (wslice.ptr) {
                         vk::WaterFrameParams wp{};
-                        const float vp_w = use_fsr
-                            ? static_cast<float>(fsr_render_w)
-                            : static_cast<float>(std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_));
-                        const float vp_h = use_fsr
-                            ? static_cast<float>(fsr_render_h)
-                            : static_cast<float>(std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_));
+                        const float vp_w = static_cast<float>(pw);
+                        const float vp_h = static_cast<float>(ph);
                         const float elapsed_sec = active_visual_time_sec_;
                         active_lighting().fill_water_frame_params(wp, interp_light_in,
                                                           interp_view.data(),

@@ -1366,17 +1366,14 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     VkRect2D scissor{{0, 0}, {0, 0}};
     if (sx1 <= sx2 && sy1 <= sy2) {
         if (fsr_extent.width && fsr_extent.height) {
-            // FSR maps the visible PSP rectangle to the input image, then the HUD to the
-            // output image. Reflections instead map the entire target to a half-size viewport.
+            // Native 3D / FSR / reflection targets cover the visible 480x272 PSP rectangle with zero stride padding.
             const auto edge = [](std::uint32_t x, std::uint32_t pixels, std::uint32_t logical) {
                 return (std::min(x, logical) * pixels + logical / 2u) / logical;
             };
-            const auto w = reflection_replay ? rt_w : 480u;
-            const auto h = reflection_replay ? rt_h : 272u;
-            const auto x = edge(sx1, fsr_extent.width, w);
-            const auto y = edge(sy1, fsr_extent.height, h);
+            const auto x = edge(sx1, fsr_extent.width, 480u);
+            const auto y = edge(sy1, fsr_extent.height, 272u);
             scissor.offset = {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)};
-            scissor.extent = {edge(sx2 + 1u, fsr_extent.width, w) - x, edge(sy2 + 1u, fsr_extent.height, h) - y};
+            scissor.extent = {edge(sx2 + 1u, fsr_extent.width, 480u) - x, edge(sy2 + 1u, fsr_extent.height, 272u) - y};
         } else if (reflection_replay) {
             scissor.offset = {static_cast<std::int32_t>(sx1) * scale_ / 2, static_cast<std::int32_t>(sy1) * scale_ / 2};
             scissor.extent = {std::max(1u, (sx2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_) / 2u),
