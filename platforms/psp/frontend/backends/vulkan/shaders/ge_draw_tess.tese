@@ -109,8 +109,9 @@ void main() {
     vec4 clip = u * c0 + v * c1 + w * c2;
 
     DrawParams p = pc.params.items[draw_idx];
-    float p00 = p.zmax_pad.y;
-    float p11 = p.jitter_and_lod.w;
+    uint packed_proj = floatBitsToUint(p.zmax_pad.y);
+    float p00 = float(packed_proj & 0xFFFFu) * (1.0 / 4096.0);
+    float p11 = float(packed_proj >> 16u) * (1.0 / 4096.0);
 
     if (p00 > 1e-3 && p11 > 1e-3 && c0.w > 1.0 && c1.w > 1.0 && c2.w > 1.0 &&
         tc_has_normal[0] > 0.5 && tc_has_normal[1] > 0.5 && tc_has_normal[2] > 0.5) {

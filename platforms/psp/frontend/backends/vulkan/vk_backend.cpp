@@ -1133,6 +1133,17 @@ void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, 
     dp.target_size[0] = static_cast<float>(rt_w);
     dp.target_size[1] = static_cast<float>(rt_h);
     dp.zmax_pad[0] = static_cast<float>(maxz);
+    {
+        const float *pr = (recording_native_ && blend_older_.light_in.proj[0] != 0.0f)
+                              ? blend_older_.light_in.proj
+                              : (has_cur_view_mat_ ? cur_light_in_.proj : last_light_in_.proj);
+        const std::uint32_t p00_u = static_cast<std::uint32_t>(
+            std::clamp(std::lround(std::fabs(pr[0]) * 4096.0f), 0l, 65535l));
+        const std::uint32_t p11_u = static_cast<std::uint32_t>(
+            std::clamp(std::lround(std::fabs(pr[5]) * 4096.0f), 0l, 65535l));
+        const std::uint32_t packed_proj = p00_u | (p11_u << 16u);
+        dp.zmax_pad[1] = std::bit_cast<float>(packed_proj);
+    }
     dp.tex_idx = textured ? setup.tex_slot : 0u;
     dp.sampler_idx = vk::BindlessDescriptors::sampler_index(linear, setup.texture_mips, clamp_s, clamp_t, aniso);
 
@@ -1365,6 +1376,11 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                            mat_cls == MaterialClass::Lava))
                              ? 1u
                              : 0u;
+    pkey.tessellated = (setup.is_skinned && hdr_3d && !reflection_replay && !use_forward_water && !clear &&
+                        !setup.through && !setup.is_additive_vfx && z_write && ctx_.caps.tessellation &&
+                        want_vk_effect(LiveSettings::kVkEffectTessellation))
+                           ? 1u
+                           : 0u;
     pkey.blend_enable = blend_en ? 1u : 0u;
     pkey.color_op = static_cast<std::uint8_t>(blend_eq.colorBlendOp);
     pkey.src_factor = static_cast<std::uint8_t>(blend_eq.srcColorBlendFactor);
@@ -1737,8 +1753,7 @@ void VkBackend::draw_batch() {
         vkCmdBindVertexBuffers(cmd, 0, 1, &f.vertices.buffer, &voff);
 
         vk::DrawPush push{params_addr, 0u};
-        vkCmdPushConstants(cmd, pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(push), &push);
+        vkCmdPushConstants(cmd, pipelines_.ge_layout, pipelines_.ge_push_stages, 0, sizeof(push), &push);
         vkCmdDraw(cmd, static_cast<std::uint32_t>(batch_.size()), 1, 0, 0);
         rt.content_scene = frame_number_ + 1u;
     }

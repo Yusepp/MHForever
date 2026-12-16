@@ -88,13 +88,19 @@ bool Pipelines::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, 
 
     present_layout = make_layout(sizeof(PresentPush), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
     blur_layout = make_layout(sizeof(BlurPush), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
-    ge_layout = make_layout(sizeof(DrawPush), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+    ge_push_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+                     (ctx.caps.tessellation ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : 0u);
+    ge_layout = make_layout(sizeof(DrawPush), ge_push_stages);
     if (!present_layout || !blur_layout || !ge_layout) {
         shutdown(ctx);
         return false;
     }
 
     ge_vert = ctx.create_shader_module(shaders::kGeDrawVertSpv);
+    if (ctx.caps.tessellation) {
+        ge_tesc = ctx.create_shader_module(shaders::kGeDrawTessCtrlSpv);
+        ge_tese = ctx.create_shader_module(shaders::kGeDrawTessEvalSpv);
+    }
     ge_frag = ctx.create_shader_module(shaders::kGeDrawFragSpv);
     ge_water_frag = ctx.create_shader_module(shaders::kGeDrawWaterFragSpv);
     auto blur_vs = ctx.create_scoped_shader_module(shaders::kBlurVertSpv);
@@ -155,10 +161,20 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     VkSpecializationInfo spec{static_cast<std::uint32_t>(spec_entries.size()), spec_entries.data(),
                               sizeof(spec_data), spec_data};
 
-    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
-    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, ge_vert, "main", nullptr};
-    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-                 key.is_water ? ge_water_frag : ge_frag, "main", &spec};
+    const bool use_tess = key.tessellated != 0u && ctx.caps.tessellation &&
+                          ge_tesc != VK_NULL_HANDLE && ge_tese != VK_NULL_HANDLE;
+    std::array<VkPipelineShaderStageCreateInfo, 4> stages{};
+    std::uint32_t stage_count = 0u;
+    stages[stage_count++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                             VK_SHADER_STAGE_VERTEX_BIT, ge_vert, "main", nullptr};
+    if (use_tess) {
+        stages[stage_count++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                                 VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, ge_tesc, "main", nullptr};
+        stages[stage_count++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, ge_tese, "main", nullptr};
+    }
+    stages[stage_count++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                             VK_SHADER_STAGE_FRAGMENT_BIT, key.is_water ? ge_water_frag : ge_frag, "main", &spec};
 
     using gpu_common::GpuVertex;
     VkVertexInputBindingDescription binding{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
@@ -173,7 +189,10 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0,
                                             1, &binding, static_cast<std::uint32_t>(attrs.size()), attrs.data()};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0,
-                                              VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+                                              use_tess ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST
+                                                       : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                                              VK_FALSE};
+    VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, nullptr, 0, 3u};
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
 
     VkPipelineRasterizationStateCreateInfo rs{};
@@ -254,10 +273,11 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     VkGraphicsPipelineCreateInfo pci{};
     pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     pci.pNext = &rci;
-    pci.stageCount = static_cast<std::uint32_t>(stages.size());
+    pci.stageCount = stage_count;
     pci.pStages = stages.data();
     pci.pVertexInputState = &vi;
     pci.pInputAssemblyState = &ia;
+    pci.pTessellationState = use_tess ? &ts : nullptr;
     pci.pViewportState = &vp;
     pci.pRasterizationState = &rs;
     pci.pMultisampleState = &ms;
@@ -284,6 +304,8 @@ void Pipelines::shutdown(const Context &ctx) {
     if (overlay_pipe) { vkDestroyPipeline(ctx.device, overlay_pipe, nullptr); overlay_pipe = VK_NULL_HANDLE; }
     if (blur_pipe) { vkDestroyPipeline(ctx.device, blur_pipe, nullptr); blur_pipe = VK_NULL_HANDLE; }
     if (ge_vert) { vkDestroyShaderModule(ctx.device, ge_vert, nullptr); ge_vert = VK_NULL_HANDLE; }
+    if (ge_tesc) { vkDestroyShaderModule(ctx.device, ge_tesc, nullptr); ge_tesc = VK_NULL_HANDLE; }
+    if (ge_tese) { vkDestroyShaderModule(ctx.device, ge_tese, nullptr); ge_tese = VK_NULL_HANDLE; }
     if (ge_frag) { vkDestroyShaderModule(ctx.device, ge_frag, nullptr); ge_frag = VK_NULL_HANDLE; }
     if (ge_water_frag) { vkDestroyShaderModule(ctx.device, ge_water_frag, nullptr); ge_water_frag = VK_NULL_HANDLE; }
     if (present_layout) { vkDestroyPipelineLayout(ctx.device, present_layout, nullptr); present_layout = VK_NULL_HANDLE; }
