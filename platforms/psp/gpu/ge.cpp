@@ -647,6 +647,10 @@ Vertex Ge::transform(const DecodedVertex &in) const {
     float normal[3] = {in.normal[0], in.normal[1], in.normal[2]};
     if (((vt >> 9u) & 3u) != 0) {
         const unsigned count = ((vt >> 14u) & 7u) + 1u;
+        out.weight_count = static_cast<std::uint8_t>(count);
+        std::copy(in.pos, in.pos + 3, out.bind_pos);
+        if (need_normal) std::copy(in.normal, in.normal + 3, out.bind_normal);
+        std::copy(in.weights, in.weights + count, out.weights);
         float p[3] = {0, 0, 0}, nn[3] = {0, 0, 0};
         for (unsigned i = 0; i < count; ++i) {
             const float w = in.weights[i];
@@ -842,6 +846,11 @@ void Ge::draw_primitive(std::uint32_t data) {
         draw.viewport = {vp_setup_.xscale, vp_setup_.yscale, vp_setup_.zscale,
                          vp_setup_.xcenter, vp_setup_.ycenter, vp_setup_.zcenter,
                          vp_setup_.offset_x, vp_setup_.offset_y};
+        if (!through && ((vt >> 9u) & 3u) != 0) {
+            const unsigned bc = ((vt >> 14u) & 7u) + 1u;
+            draw.bone_count = static_cast<std::uint8_t>(bc);
+            for (unsigned bi = 0; bi < bc; ++bi) draw.bones[bi] = bones_[bi].m;
+        }
         begin_backend_list();
         backend_->draw_started(draw);
     }

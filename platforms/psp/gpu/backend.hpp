@@ -39,6 +39,8 @@ struct DrawInfo {
     std::array<float, 12> world{}, view{};
     std::array<float, 16> projection{};
     std::array<float, 8> viewport{}; // x, y, z scale; x, y, z centre; the screen offset x, y
+    std::uint8_t bone_count{};       // 0 = not skinned, 1..8 = active GE bone matrices
+    std::array<std::array<float, 12>, 8> bones{};
 };
 
 class Backend {

@@ -39,6 +39,11 @@ struct Vertex {
     float normal[3]{};
     bool has_normal{};
     std::uint32_t source{};
+    // Bind-pose skinning inputs (populated only when weight_count > 0 for GPU quaternion-SLERP skinning).
+    std::uint8_t weight_count{};
+    float bind_pos[3]{};
+    float bind_normal[3]{};
+    float weights[8]{};
 };
 
 // Called for SIGNAL and FINISH commands: (is_finish, value).
