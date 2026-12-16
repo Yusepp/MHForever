@@ -750,6 +750,10 @@ void Shell::gameplay_tab(Ui &ui, Layout &l, int parent, const Json *game, bool e
                                 25, 300, 25, 100);
                 }
             }
+            choice_row(ui, l, sec, "rumble", "Controller rumble",
+                       "Tactile vibration on weapon hits, criticals and taking damage.",
+                       {{Json(0.0), "Off"}, {Json(1.0), "Low"}, {Json(2.0), "Medium"}, {Json(3.0), "High"}},
+                       Json(2.0));
             end_section(l, sec);
         }
         {

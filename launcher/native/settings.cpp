@@ -63,6 +63,7 @@ Json make_default_settings() {
     s["analogCameraTiltSpeed"] = 100;
     s["mouseCamera"] = false;     // with the analog camera: the mouse turns and tilts it too
     s["mouseCameraSpeed"] = 100;  // its sensitivity in percent: 25..300 in steps of 25
+    s["rumble"] = 2;              // controller haptics intensity: 0=Off, 1=Low, 2=Medium, 3=High
     s["gatheringAssistance"] = false; // nearby indicators and automatic pickaxe/bug-net/bait selection
     s["infiniteGatheringTools"] = false; // temporary high-tier pickaxe, bug net, and bait without carrying them
     s["questBoxIcons"] = false; // contextual icons near base camp Blue Supply Box and Red Delivery Box
@@ -311,6 +312,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     if (partial["mouseCameraSpeed"].is_number()) { // 25, 50, ... 300
         s["mouseCameraSpeed"] = std::clamp(std::round(partial["mouseCameraSpeed"].as_number() / 25.0), 1.0, 12.0) * 25.0;
     }
+    num("rumble", 0, 3);
     if (partial["anisotropy"].is_number()) { // 1 (off), 2, 4, 8 or 16: the nearest power of two
         const double level = std::clamp(partial["anisotropy"].as_number(), 1.0, 16.0);
         s["anisotropy"] = std::exp2(std::round(std::log2(level)));

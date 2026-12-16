@@ -888,6 +888,20 @@ struct TimedCombatHit {
 std::vector<mhf::psp::SceneSnowImpact> g_pending_snow_impacts;
 std::vector<TimedCombatHit> g_pending_combat_hits;
 std::uint32_t g_combat_hit_seq = 0u;
+std::atomic<int> g_rumble_level{2}; // --rumble 0..3: 0=Off, 1=Low, 2=Medium, 3=High
+#if defined(MHF_HAS_FRONTEND)
+std::atomic<mhf::psp::Frontend *> g_haptics_frontend{nullptr};
+struct HapticsFrontendScope {
+    explicit HapticsFrontendScope(mhf::psp::Frontend &fe) noexcept {
+        g_haptics_frontend.store(&fe, std::memory_order_release);
+    }
+    ~HapticsFrontendScope() noexcept {
+        g_haptics_frontend.store(nullptr, std::memory_order_release);
+    }
+    HapticsFrontendScope(const HapticsFrontendScope &) = delete;
+    HapticsFrontendScope &operator=(const HapticsFrontendScope &) = delete;
+};
+#endif
 
 void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
     const std::uint64_t now = rt.now_us();
@@ -948,6 +962,16 @@ void on_enemy_damage_apply(Runtime &rt, Context &ctx) {
                 chit.color[2] = elem_rgb[2];
                 chit.kind = vfx_kind;
                 chit.heavy_crit = (dmg >= 55);
+#if defined(MHF_HAS_FRONTEND)
+                if (auto *fe = g_haptics_frontend.load(std::memory_order_acquire)) {
+                    const float norm = std::clamp(static_cast<float>(dmg) / 80.0f, 0.18f, 1.0f);
+                    if (chit.heavy_crit) {
+                        fe->trigger_haptic(0.55f + 0.45f * norm, 0.60f + 0.40f * norm, 0.20f, 0.55f + 0.35f * norm, 165u);
+                    } else {
+                        fe->trigger_haptic(0.22f + 0.35f * norm, 0.35f + 0.45f * norm, 0.0f, 0.20f + 0.25f * norm, 95u);
+                    }
+                }
+#endif
 
                 std::lock_guard<std::mutex> lock(g_hit_flash_mutex);
                 if (g_hit_flashes.size() >= 12u) g_hit_flashes.erase(g_hit_flashes.begin());
@@ -1552,6 +1576,19 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
             pose.heightfield.valid = true;
             pose.heightfield.heights = g_area_height_cache.published;
         }
+        // Read-only rising-edge check on Player::hit_received (0x285) for heavy taking-damage rumble.
+        static bool s_player_hit_prev = false;
+        constexpr std::uint32_t kPlayerHitReceived = 0x285u;
+        const std::uint32_t player = g_monster_tracker.player_address();
+        if (player != 0u && rt.memory().contains(player + kPlayerHitReceived, 1u)) {
+            const bool hit_now = rt.memory().load8(player + kPlayerHitReceived) != 0u;
+            if (hit_now && !s_player_hit_prev) {
+                frontend.trigger_haptic(0.85f, 0.35f, 0.70f, 0.25f, 220u);
+            }
+            s_player_hit_prev = hit_now;
+        } else {
+            s_player_hit_prev = false;
+        }
     }
     frontend.set_scene_camera(pose);
 }
@@ -1974,6 +2011,8 @@ int main(int argc, char **argv) {
         else if (a == "--mouse-camera") g_mouse_camera = true; // enhancement, off by default; works with --analog-camera
         else if (a == "--mouse-camera-speed" && i + 1 < argc)
             g_mouse_speed = static_cast<float>(std::clamp(std::stoi(argv[++i]), 25, 300)) / 100.0f; // in percent
+        else if (a == "--rumble" && i + 1 < argc)
+            g_rumble_level.store(std::clamp(std::stoi(argv[++i]), 0, 3), std::memory_order_relaxed);
         else if (a == "--gathering-indicators") g_gathering.indicators = true;
         else if (a == "--auto-gathering-tools") g_gathering.automatic_tools = true;
         else if (a == "--infinite-gathering-tools") g_gathering.infinite_tools = true;
@@ -2313,6 +2352,8 @@ int main(int argc, char **argv) {
         }
 #if defined(MHF_HAS_FRONTEND)
         mhf::psp::Frontend frontend;
+        HapticsFrontendScope haptics_scope{frontend};
+        frontend.set_rumble_level(g_rumble_level.load(std::memory_order_relaxed));
         if (!backend_name.empty()) {
             if (const auto parsed = mhf::psp::parse_graphics_backend(backend_name)) {
                 frontend.set_graphics_backend(*parsed);
@@ -2869,6 +2910,15 @@ int main(int argc, char **argv) {
                 frontend.add_game_option({"mouseCameraSpeed", "Mouse sensitivity", "Camera sensitivity to mouse movement.",
                                           true, percent(g_mouse_speed), 25, 300, 25, "mouseCamera",
                                           [](int v) { g_mouse_speed = static_cast<float>(v) / 100.0f; }, "Camera"});
+                frontend.add_game_option({"rumble", "Controller rumble",
+                                          "Tactile vibration on weapon hits, criticals and taking damage.",
+                                          false, g_rumble_level.load(std::memory_order_relaxed), 0, 3, 1, "",
+                                          [fe = &frontend](int v) {
+                                              g_rumble_level.store(v, std::memory_order_relaxed);
+                                              fe->set_rumble_level(v);
+                                              if (v > 0) fe->trigger_haptic(0.45f, 0.55f, 0.25f, 0.25f, 110u);
+                                          },
+                                          "Camera", {"Off", "Low", "Medium", "High"}});
                 // The mouse is held in the window while it moves the camera: both switches on.
                 frontend.set_mouse_look([] { return g_analog_camera.load() && g_mouse_camera.load(); });
             }

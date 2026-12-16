@@ -921,7 +921,7 @@ void Launcher::import_game_controls() {
                                                                     "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator",
                                                                     "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
                                                                     "analogCamera", "analogCameraTurnSpeed", "analogCameraTiltSpeed",
-                                                                    "mouseCamera", "mouseCameraSpeed", "packMipmaps", "anisotropy",
+                                                                    "mouseCamera", "mouseCameraSpeed", "rumble", "packMipmaps", "anisotropy",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality", "aaMode", "enhancedLighting",
                                                                     "frameGen", "fps",
                                                                     "perfOverlay", "perfOverlayLevel", "perfOverlayKernelMetrics",
@@ -1348,6 +1348,10 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
     if (s["mouseCameraSpeed"].is_number() && s["mouseCameraSpeed"].as_number() != 100) { // even off: the in-game menu
         plan.args.push_back("--mouse-camera-speed");
         plan.args.push_back(num("mouseCameraSpeed"));
+    }
+    if (s["rumble"].is_number() && s["rumble"].as_number() != 2) {
+        plan.args.push_back("--rumble");
+        plan.args.push_back(num("rumble"));
     }
     if (std::string_view(entry->game) == "mhfu") {
         if (s["gatheringAssistance"].as_bool()) {

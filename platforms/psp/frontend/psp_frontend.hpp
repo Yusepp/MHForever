@@ -125,9 +125,13 @@ public:
         int value = 0, min = 0, max = 1, step = 1;
         std::string shown_with; // the setting of a switch that must be on for this row to show ("analogCamera")
         std::function<void(int)> changed; // runs on the game's thread when the player changes it
-        std::string category; // optional section heading inside the QoL tab
+        std::string category = {}; // optional section heading inside the QoL tab
+        std::vector<std::string> choices = {}; // optional discrete choice labels (renders as Choice row, saved as integer)
     };
     void add_game_option(GameOption option);
+    // Tactile gamepad rumble intensity (0 = Off, 1 = Low, 2 = Medium, 3 = High) and pulse trigger.
+    void set_rumble_level(int level);
+    void trigger_haptic(float low, float high, float left_trigger, float right_trigger, std::uint32_t duration_ms);
     // An interactive action or choice row in the QoL tab (e.g. Item Pouch Loadouts in Village/Hall).
     struct GameAction {
         std::string label, detail;

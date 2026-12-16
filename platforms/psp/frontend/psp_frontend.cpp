@@ -8,6 +8,7 @@
 #include "graphics_levels.hpp"
 #include "perf_monitor.hpp"
 #include "base/resolution.hpp"
+#include "host/haptics.hpp"
 #include "host/keymap.hpp"
 #include "host/padmap.hpp"
 #include "host/sdl_host.hpp"
@@ -235,6 +236,12 @@ struct Frontend::Impl {
     bool songs_on{true};  // and they are on
     std::vector<Frontend::GameOption> game_options; // add_game_option: the QoL tab's options of the game
     std::vector<Frontend::GameAction> game_actions; // add_game_action: interactive rows in the QoL tab
+    std::mutex haptics_mutex;
+    host::HapticsMixer haptics;
+    std::atomic<int> rumble_level{2}; // 0=Off, 1=Low, 2=Medium, 3=High
+    bool rumble_active{};
+    bool rumble_menu_was_open{};
+    std::uint64_t last_rumble_ms{};
     std::string qol_note;                           // transient feedback line shown in the QoL tab subtitle
     std::function<bool()> mouse_look;               // set_mouse_look
     bool hud_size_changed{}; // the Display tab changed the HUD's size: the controls file keeps it
@@ -673,6 +680,23 @@ void Frontend::offer_songs(bool on, overlay::SongSpot spot) {
 
 void Frontend::add_game_option(GameOption option) { impl_->game_options.push_back(std::move(option)); }
 void Frontend::add_game_action(GameAction action) { impl_->game_actions.push_back(std::move(action)); }
+
+void Frontend::set_rumble_level(int level) {
+    const int clamped = std::clamp(level, 0, 3);
+    impl_->rumble_level.store(clamped, std::memory_order_relaxed);
+    if (clamped == 0) {
+        std::lock_guard lock(impl_->haptics_mutex);
+        impl_->haptics.clear();
+    }
+}
+
+void Frontend::trigger_haptic(float low, float high, float left_trigger, float right_trigger, std::uint32_t duration_ms) {
+    if (impl_->rumble_level.load(std::memory_order_relaxed) <= 0 || duration_ms == 0u) return;
+    const auto now_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    std::lock_guard lock(impl_->haptics_mutex);
+    impl_->haptics.trigger({low, high, left_trigger, right_trigger, duration_ms}, now_ms);
+}
 
 void Frontend::set_mouse_look(std::function<bool()> wanted) { impl_->mouse_look = std::move(wanted); }
 
@@ -1510,9 +1534,12 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
             qol.items.push_back(menu_item(Kind::Heading, 0, o.category));
             last_category = o.category;
         }
-        overlay::MenuItem row = menu_item(o.slider ? Kind::Slider : Kind::Toggle, kGameOptionBase + static_cast<int>(i), o.label, o.value);
+        const auto kind = !o.choices.empty() ? Kind::Choice : (o.slider ? Kind::Slider : Kind::Toggle);
+        overlay::MenuItem row = menu_item(kind, kGameOptionBase + static_cast<int>(i), o.label, o.value);
         row.detail = o.detail;
-        if (o.slider) {
+        if (!o.choices.empty()) {
+            row.options = o.choices;
+        } else if (o.slider) {
             row.min = o.min;
             row.max = o.max;
             row.step = o.step;
@@ -1916,7 +1943,7 @@ void save_controls(const Frontend::Impl &impl) {
         }
         for (const Frontend::GameOption &o : impl.game_options) {
             out << "option." << o.setting << "=";
-            if (o.slider) out << o.value << "\n";
+            if (o.slider || !o.choices.empty()) out << o.value << "\n";
             else out << (o.value != 0 ? "true" : "false") << "\n";
         }
         if (impl.room_known) out << "room=" << impl.room << "\n" << "server=" << impl.server << "\n"; // the launcher offers them next time
@@ -2406,10 +2433,11 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         }
         if (e.id >= kGameOptionBase && e.id < kGameOptionBase + static_cast<int>(impl.game_options.size())) {
             Frontend::GameOption &o = impl.game_options[static_cast<std::size_t>(e.id - kGameOptionBase)];
-            o.value = o.slider ? std::clamp(e.value, o.min, o.max) : (e.value != 0 ? 1 : 0);
+            if (!o.choices.empty()) o.value = std::clamp(e.value, 0, static_cast<int>(o.choices.size()) - 1);
+            else o.value = o.slider ? std::clamp(e.value, o.min, o.max) : (e.value != 0 ? 1 : 0);
             if (o.changed) o.changed(o.value);
             save_controls(impl); // the launcher keeps it for the next time
-            if (!o.slider) refresh_menu(impl); // rows shown with this switch come and go
+            if (!o.slider && o.choices.empty()) refresh_menu(impl); // rows shown with this switch come and go
             return true;
         }
         switch (e.id) {
@@ -3186,6 +3214,37 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                     shots && !impl->menu_shots_done && impl->gpu_state == 1 && runtime->now_us() > 30'000'000u) {
                     impl->menu_shots_done = true;
                     dump_menu_shots(*impl, shots);
+                }
+            }
+            {
+                const auto now_ms = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (impl->menu_open && !impl->rumble_menu_was_open) {
+                    std::lock_guard lock(impl->haptics_mutex);
+                    impl->haptics.clear();
+                }
+                impl->rumble_menu_was_open = impl->menu_open;
+                const float scale = host::rumble_level_scale(impl->rumble_level.load(std::memory_order_relaxed));
+                if (scale <= 0.0f) {
+                    if (impl->rumble_active) {
+                        impl->host.rumble(0u, 0u, 0u, 0u, 0u);
+                        impl->rumble_active = false;
+                    }
+                } else if (now_ms >= impl->last_rumble_ms + 16u || !impl->rumble_active) {
+                    host::HapticSample sample{};
+                    {
+                        std::lock_guard lock(impl->haptics_mutex);
+                        sample = impl->haptics.sample(now_ms, scale);
+                    }
+                    if (sample.active) {
+                        impl->last_rumble_ms = now_ms;
+                        impl->host.rumble(sample.low, sample.high, sample.left_trigger, sample.right_trigger, 60u);
+                        impl->rumble_active = true;
+                    } else if (impl->rumble_active) {
+                        impl->last_rumble_ms = now_ms;
+                        impl->host.rumble(0u, 0u, 0u, 0u, 0u);
+                        impl->rumble_active = false;
+                    }
                 }
             }
             const std::uint64_t now = runtime->now_us();
