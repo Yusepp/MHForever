@@ -1802,16 +1802,21 @@ void VkBackend::draw_batch() {
         sb.alpha_bits = alpha_test ? (R(kAlphaTest) & 0xFFFFFFu) : 1u;
         sb.textured = textured ? 1u : 0u;
         std::copy_n(setup_.uv_xform, 4, sb.uv_xform);
-        for (std::uint32_t vi = cur_shadow_batch_start_; vi < cur_shadow_verts_.size(); ++vi) {
-            const auto &sv = cur_shadow_verts_[vi];
-            sb.aabb_min[0] = std::min(sb.aabb_min[0], sv.x);
-            sb.aabb_min[1] = std::min(sb.aabb_min[1], sv.y);
-            sb.aabb_min[2] = std::min(sb.aabb_min[2], sv.z);
-            sb.aabb_max[0] = std::max(sb.aabb_max[0], sv.x);
-            sb.aabb_max[1] = std::max(sb.aabb_max[1], sv.y);
-            sb.aabb_max[2] = std::max(sb.aabb_max[2], sv.z);
+        // Only compute pre-blend world AABB for static identity-world terrain: skinned characters/monsters
+        // can have the camera folded into their world matrix and are placed into world space later by
+        // blend_native_shadow_casters(), so they must never be culled by their raw captured coordinates.
+        if (setup_is_static_terrain_) {
+            for (std::uint32_t vi = cur_shadow_batch_start_; vi < cur_shadow_verts_.size(); ++vi) {
+                const auto &sv = cur_shadow_verts_[vi];
+                sb.aabb_min[0] = std::min(sb.aabb_min[0], sv.x);
+                sb.aabb_min[1] = std::min(sb.aabb_min[1], sv.y);
+                sb.aabb_min[2] = std::min(sb.aabb_min[2], sv.z);
+                sb.aabb_max[0] = std::max(sb.aabb_max[0], sv.x);
+                sb.aabb_max[1] = std::max(sb.aabb_max[1], sv.y);
+                sb.aabb_max[2] = std::max(sb.aabb_max[2], sv.z);
+            }
+            sb.has_aabb = true;
         }
-        sb.has_aabb = true;
         cur_shadow_batches_.push_back(sb);
         cur_shadow_batch_start_ = static_cast<std::uint32_t>(cur_shadow_verts_.size());
     }
