@@ -2968,15 +2968,11 @@ bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
         return true;
     }
     const bool run_async = std::exchange(f.has_async_cmd, false);
-    // Signal dedicated bvh_timeline (NEVER graphics_timeline) so pre_cmd never prematurely advances
-    // graphics_timeline past an in-flight frame-gen blit or retired-resource fence.
-    const std::uint64_t t_bvh = ctx_.bvh_timeline_value + 1u;
+    // Submit pre_cmd (place_v2 + water_plane) on graphics_queue with no timeline signal; cmd follows on the same
+    // queue and orders after it via emit_cross_submit_barrier(). async_cmd (update_bvh + update_gi) is independent of
+    // pre_cmd so it launches immediately on ACE without any GFX->ACE semaphore hop.
     VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.pre_cmd, 0};
-    VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.bvh_timeline, t_bvh,
-                              VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                              0};
-    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 1, &ssi};
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
     {
         std::lock_guard lock(ctx_.graphics_queue_mutex);
         const VkResult pr = vkQueueSubmit2(ctx_.graphics_queue, 1, &si, VK_NULL_HANDLE);
@@ -2984,35 +2980,33 @@ bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
             fail_graphics("pre-3d graphics submit", pr);
             return false;
         }
-        ctx_.bvh_timeline_value = t_bvh;
     }
     if (run_async) {
-        const std::uint64_t t_gi = ctx_.compute_timeline_value + 1u;
-        std::array<VkSemaphoreSubmitInfo, 2> async_waits{};
+        const std::uint64_t t_async = ctx_.compute_timeline_value + 1u;
+        VkSemaphoreSubmitInfo async_wait{};
         std::uint32_t async_wait_count = 0u;
-        async_waits[async_wait_count++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.bvh_timeline, t_bvh,
-                                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
         if (last_render_timeline_ > 0u) {
-            // Order probe GI writes after the previous frame's lighting_composite reads of the shared GI probe buffers
-            // without stalling behind a frame-gen swapchain blit batch that waits on acquired images.
-            async_waits[async_wait_count++] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
-                                               ctx_.graphics_timeline, last_render_timeline_,
-                                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+            // Wait at COMPUTE_SHADER_BIT only so update_bvh (AS_BUILD_BIT) starts immediately on ACE while
+            // update_gi (COMPUTE_SHADER_BIT) orders after the previous frame's lighting_composite reads.
+            async_wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline,
+                          last_render_timeline_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+            async_wait_count = 1u;
         }
         VkCommandBufferSubmitInfo acbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_cmd, 0};
-        VkSemaphoreSubmitInfo sig_gi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, t_gi,
-                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-        VkSubmitInfo2 asi{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, async_wait_count, async_waits.data(), 1, &acbsi,
-                          1, &sig_gi};
+        VkSemaphoreSubmitInfo sig_async{
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, t_async,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+        VkSubmitInfo2 asi{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, async_wait_count,
+                          async_wait_count ? &async_wait : nullptr, 1, &acbsi, 1, &sig_async};
         std::lock_guard lock(ctx_.compute_queue_mutex);
         const VkResult ar = vkQueueSubmit2(ctx_.compute_queue, 1, &asi, VK_NULL_HANDLE);
         if (ar != VK_SUCCESS) {
             fail_graphics("async compute submit", ar);
             return false;
         }
-        ctx_.compute_timeline_value = t_gi;
-        f.async_timeline_value = t_gi;
-        f.pending_compute_wait = t_gi;
+        ctx_.compute_timeline_value = t_async;
+        f.async_timeline_value = t_async;
+        f.pending_compute_wait = t_async;
     }
     return true;
 }

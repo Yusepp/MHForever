@@ -1184,24 +1184,21 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                     inv_view, interpolation::multiply(cam_rt, blend_older_.rt_static_view));
             }
         }
-        ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Geometry);
-        rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
-                              blend_older_.rt_static_batches, blend_older_.rt_static_albedo, dyn_ref,
-                              interp_view.data(), static_to_trace.data(), check_static);
-        // Dispatch probe GI on the hardware async compute queue when available so it overlaps 100% of 3D forward +
-        // water rasterization + soft depth; Submit 2 waits on compute_timeline at COMPUTE_SHADER_BIT only!
+        // Run update_bvh (+ probe GI when enabled) on the hardware async compute queue so BOTH dynamic BVH build
+        // and probe GI overlap place_v2, water_plane, 3D forward rasterization, water, and soft depth.
         const bool apply_gi = want_vk_effect(LiveSettings::kVkEffectRtGi);
         const bool run_gi = rt_shadows.ready() && (apply_gi || vk::RayTracedShadows::gi_debug_view() != 0);
-        bool gi_dispatched_async = false;
+        vk::MappedRingBuffer::Slice gislice{};
+        std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> gi_vlights{};
+        vk::RtGiLight light{};
+        std::uint32_t gi_w = 0u, gi_h = 0u;
         if (run_gi) {
-            auto gislice = recording_frame().params.allocate(sizeof(vk::RtGiParams), 16);
+            gislice = recording_frame().params.allocate(sizeof(vk::RtGiParams), 16);
             if (gislice.ptr) {
-                std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> gi_vlights{};
                 const std::uint32_t gi_vl_count =
                     build_view_lights(interp_view, blend_older_.vfx_lights, gi_vlights, &blend_older_.scene_lights);
                 float sun_dir[3]{};
                 active_lighting().resolve_sun_dir_world(interp_light_in, sun_dir);
-                vk::RtGiLight light{};
                 std::copy_n(sun_dir, 3, light.sun_dir_world);
                 light.sun = !active_lighting().active_is_cave();
                 active_lighting().gi_light(light.sun_rgb, light.sky_rgb);
@@ -1213,40 +1210,47 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 light.light_count = gi_vl_count;
                 // Must match trace()'s visible viewport (vis_w x vis_h), NOT padded pw x ph, so ensure_output()
                 // never recreates out_/gi_out_ mid-command-buffer!
-                const std::uint32_t gi_w = use_fsr ? pw : std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
-                const std::uint32_t gi_h = use_fsr ? ph : std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
-
-                if (ctx_.has_async_compute() && f.pre_cmd != VK_NULL_HANDLE && f.async_cmd != VK_NULL_HANDLE) {
-                    // Record Submit 1 (place_v2 + water_plane + update_bvh) and Async Compute (update_gi), then submit
-                    // pre_cmd -> async_cmd -> cmd back-to-back at frame submit time so there is ZERO idle bubble on
-                    // the graphics queue while CPU records 3D draws.
-                    const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-                                                      VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-                    if (vkBeginCommandBuffer(f.async_cmd, &bi) == VK_SUCCESS) {
-                        const bool gi_ok = rt_shadows.update_gi(
-                            f.async_cmd, ctx_, descriptors_, descriptors_.set(), active_rt_slot(), gi_w, gi_h,
-                            interp_view.data(), light, gislice.ptr, gislice.address);
-                        if (vkEndCommandBuffer(f.async_cmd) == VK_SUCCESS && gi_ok &&
-                            vkEndCommandBuffer(f.cmd) == VK_SUCCESS) {
-                            std::swap(f.cmd, f.pre_cmd);
-                            if (vkBeginCommandBuffer(f.cmd, &bi) != VK_SUCCESS) {
-                                fail_graphics("vkBeginCommandBuffer(post-async-gi)", VK_ERROR_UNKNOWN);
-                                return false;
-                            }
-                            f.recording = true;
-                            f.has_pre_cmd = true;
-                            f.has_async_cmd = true;
-                            gi_dispatched_async = true;
-                        }
+                gi_w = use_fsr ? pw : std::min(480u, blend_older_.width) * static_cast<std::uint32_t>(scale_);
+                gi_h = use_fsr ? ph : std::min(272u, blend_older_.height) * static_cast<std::uint32_t>(scale_);
+            }
+        }
+        bool rt_dispatched_async = false;
+        if (ctx_.has_async_compute() && f.pre_cmd != VK_NULL_HANDLE && f.async_cmd != VK_NULL_HANDLE) {
+            const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                              VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            if (vkBeginCommandBuffer(f.async_cmd, &bi) == VK_SUCCESS) {
+                ctx_.checkpoint(f.async_cmd, vk::Context::Pass::Geometry);
+                rt_shadows.update_bvh(f.async_cmd, ctx_, active_rt_slot(), blend_older_.rt_static_verts,
+                                      blend_older_.rt_static_batches, blend_older_.rt_static_albedo, dyn_ref,
+                                      interp_view.data(), static_to_trace.data(), check_static);
+                if (gislice.ptr) {
+                    ctx_.checkpoint(f.async_cmd, vk::Context::Pass::Probes);
+                    rt_shadows.update_gi(f.async_cmd, ctx_, descriptors_, descriptors_.set(), active_rt_slot(), gi_w,
+                                         gi_h, interp_view.data(), light, gislice.ptr, gislice.address);
+                }
+                if (vkEndCommandBuffer(f.async_cmd) == VK_SUCCESS && vkEndCommandBuffer(f.cmd) == VK_SUCCESS) {
+                    std::swap(f.cmd, f.pre_cmd);
+                    if (vkBeginCommandBuffer(f.cmd, &bi) != VK_SUCCESS) {
+                        fail_graphics("vkBeginCommandBuffer(post-async-rt)", VK_ERROR_UNKNOWN);
+                        return false;
                     }
+                    f.recording = true;
+                    f.has_pre_cmd = true;
+                    f.has_async_cmd = true;
+                    rt_dispatched_async = true;
                 }
-                if (!gi_dispatched_async) {
-                    emit_cross_submit_barrier();
-                    ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Probes);
-                    rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(),
-                                         active_rt_slot(), gi_w, gi_h, interp_view.data(), light,
-                                         gislice.ptr, gislice.address);
-                }
+            }
+        }
+        if (!rt_dispatched_async) {
+            ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Geometry);
+            rt_shadows.update_bvh(recording_cmd(), ctx_, active_rt_slot(), blend_older_.rt_static_verts,
+                                  blend_older_.rt_static_batches, blend_older_.rt_static_albedo, dyn_ref,
+                                  interp_view.data(), static_to_trace.data(), check_static);
+            emit_cross_submit_barrier();
+            if (gislice.ptr) {
+                ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Probes);
+                rt_shadows.update_gi(recording_cmd(), ctx_, descriptors_, descriptors_.set(), active_rt_slot(), gi_w,
+                                     gi_h, interp_view.data(), light, gislice.ptr, gislice.address);
             }
         }
         emit_cross_submit_barrier();

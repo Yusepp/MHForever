@@ -592,17 +592,8 @@ bool Context::init(SDL_Window *win) {
         return false;
     }
     if (compute_queue != VK_NULL_HANDLE) {
-        if (vkCreateSemaphore(device, &sci, nullptr, &bvh_timeline) != VK_SUCCESS ||
-            vkCreateSemaphore(device, &sci, nullptr, &compute_timeline) != VK_SUCCESS) {
-            std::fprintf(stderr, "[vk] failed to create async compute timeline semaphores; falling back to graphics queue\n");
-            if (bvh_timeline != VK_NULL_HANDLE) {
-                vkDestroySemaphore(device, bvh_timeline, nullptr);
-                bvh_timeline = VK_NULL_HANDLE;
-            }
-            if (compute_timeline != VK_NULL_HANDLE) {
-                vkDestroySemaphore(device, compute_timeline, nullptr);
-                compute_timeline = VK_NULL_HANDLE;
-            }
+        if (vkCreateSemaphore(device, &sci, nullptr, &compute_timeline) != VK_SUCCESS) {
+            std::fprintf(stderr, "[vk] failed to create async compute timeline semaphore; falling back to graphics queue\n");
             compute_queue = VK_NULL_HANDLE;
         }
     }
@@ -711,10 +702,6 @@ void Context::shutdown() {
         if (compute_timeline != VK_NULL_HANDLE) {
             vkDestroySemaphore(device, compute_timeline, nullptr);
             compute_timeline = VK_NULL_HANDLE;
-        }
-        if (bvh_timeline != VK_NULL_HANDLE) {
-            vkDestroySemaphore(device, bvh_timeline, nullptr);
-            bvh_timeline = VK_NULL_HANDLE;
         }
         compute_queue = VK_NULL_HANDLE;
         if (graphics_timeline != VK_NULL_HANDLE) {
