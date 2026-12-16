@@ -134,3 +134,8 @@ The archives are assembled from programs built elsewhere; game data never goes i
 Release archives are always built by the maintainer on their own machine (for Linux: on a Linux install, a virtual
 machine or WSL), never by CI and never by a third party, because they are programs people will run. CI only builds and
 tests, and checks that the Linux archive layout still packages (it uses the core program as a stand-in for the game).
+
+CI checks version tags (`vX.Y.Z`) and merges from `feat/*` or `feature/*` into `dev`. GitHub PRs run on close if merged.
+For local merges, use `git merge --no-ff` and keep Git's default merge subject. CI looks for that subject anywhere
+in the push because a fast-forward or a custom subject can look like an ordinary commit. Other pushes to `dev`
+can show skipped jobs without starting a runner. Publishing the release does not repeat the tag checks.

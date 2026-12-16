@@ -1,27 +1,30 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - '**'
-    tags:
-      - 'v*'
   pull_request:
-  release:
-    types: [published]
-  workflow_dispatch:
+    branches: [dev]
+    types: [closed]
+  push:
+    branches: [dev]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
 
-# A newer push to the same branch makes the older run pointless: cancel it instead of queueing behind it.
-# Never cancel tag or release verification runs.
-concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'release' && !startsWith(github.ref, 'refs/tags/') }}
-
 jobs:
   content-guard:
+    # GitHub reports PR merges directly, including squash and rebase merges.
+    # For local merges, check the whole push in case more commits followed the merge.
+    # Both build jobs depend on this guard, so skipped pushes use no runners.
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged &&
+       (startsWith(github.head_ref, 'feat/') || startsWith(github.head_ref, 'feature/'))) ||
+      (github.event_name == 'push' && !github.event.deleted &&
+       (github.ref_type == 'tag' ||
+        contains(toJSON(github.event.commits.*.message), '"Merge branch ''feat/') ||
+        contains(toJSON(github.event.commits.*.message), '"Merge branch ''feature/') ||
+        contains(toJSON(github.event.commits.*.message), '"Merge feat/') ||
+        contains(toJSON(github.event.commits.*.message), '"Merge feature/')))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
