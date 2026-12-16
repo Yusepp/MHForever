@@ -37,7 +37,7 @@ void main() {
     vec4 raw = texelFetch(u_textures[p.ext_slots.y], gid, 0);
     ivec2 full_px = clamp(gid * 2, ivec2(0), full_max);
     float d = texelFetch(u_textures[p.tex_slots.y], full_px, 0).r;
-    if (d >= 0.99992 || d <= 0.00001) { // sky or nothing drawn: no history
+    if (depth_is_sky(d, p.vz_and_size)) { // sky or nothing drawn: no history
         imageStore(u_hist_out, gid, vec4(raw.r, raw.a, 1.0, 0.0));
         return;
     }

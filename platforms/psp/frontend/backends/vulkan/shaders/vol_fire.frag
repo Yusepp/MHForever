@@ -1,6 +1,7 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 
@@ -209,11 +210,10 @@ vec2 intersectBox(vec3 ro, vec3 rd) {
     return vec2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
 }
 
+#include "depth_common.glsl"
+
 float linear_eye_z(VolFireParams p, float d) {
-    float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
-    float denom = zn + p.proj_info.z;
-    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
-    return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
+    return depth_to_eye_z(d, p.vz_and_size, p.proj_info);
 }
 
 void main() {
@@ -253,7 +253,7 @@ void main() {
         // Rendered at half resolution: map the pixel center onto the full-res depth.
         ivec2 dip = clamp(ivec2(uv * vec2(dsz)), ivec2(0), dsz - ivec2(1));
         float d_scene = texelFetch(u_textures[dslot], dip, 0).r;
-        if (d_scene < 0.99992 && d_scene > 0.00001) {
+        if (!depth_is_sky(d_scene, p.vz_and_size)) {
             float scene_z = linear_eye_z(p, d_scene);
             float scene_dist_w = scene_z / max(-ray_psp.z, 0.05);
             float scene_t = scene_dist_w * rd_len;

@@ -3,6 +3,7 @@
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
 
 // Full-render-resolution camera-reprojection motion vector generator for DLSS and FSR 4.
 // Outputs un-jittered 2D UV-space velocity (prev_uv - curr_uv) into VK_FORMAT_R16G16_SFLOAT.
@@ -33,11 +34,10 @@ layout(push_constant) uniform MotionPush {
     MotionParamsBuf buf;
 } pc;
 
+#include "depth_common.glsl"
+
 float linear_eye_z(MotionParams p, float d) {
-    float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
-    float denom = zn + p.proj_info.z;
-    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
-    return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
+    return depth_to_eye_z(d, p.vz_and_size, p.proj_info);
 }
 
 void main() {
@@ -60,7 +60,7 @@ void main() {
     vec2 ndc_gl = vec2(ndc_screen.x, -ndc_screen.y);
 
     vec3 view_prev;
-    if (d >= 0.99995) {
+    if (depth_is_sky_eps(d, p.vz_and_size, 0.00005)) {
         // Sky/far plane: rotate direction only (ignore camera translation).
         vec3 dir_curr = vec3(ndc_gl.x * p.proj_info.x, ndc_gl.y * p.proj_info.y, -1.0);
         view_prev = vec3(dot(p.row0.xyz, dir_curr), dot(p.row1.xyz, dir_curr), dot(p.row2.xyz, dir_curr));

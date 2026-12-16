@@ -210,11 +210,10 @@ vec3 rt_gi_factor(LightingParams p, vec2 uv) {
     return p.rt_gi.y != 0u ? gi.rgb : gi.rgb * 2.5;
 }
 
+#include "depth_common.glsl"
+
 float linear_eye_z(LightingParams p, float d) {
-    float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
-    float denom = zn + p.proj_info.z;
-    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
-    return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
+    return depth_to_eye_z(d, p.vz_and_size, p.proj_info);
 }
 
 // SDR-calibrated hue-preserving highlight shoulder:
@@ -251,7 +250,7 @@ void main() {
 
     uint dslot = p.tex_slots.y;
     float d_here = in_bounds ? texelFetch(u_textures[dslot], ip, 0).r : 1.0;
-    bool is_sky = (!in_bounds || d_here >= 0.99992 || d_here <= 0.00001);
+    bool is_sky = (!in_bounds || depth_is_sky(d_here, p.vz_and_size));
     float z_eye = is_sky ? 0.0 : linear_eye_z(p, d_here);
 
     // 0. Cooperative LDS setup: merge independent light-cull + RT tile + GTAO/mist tile behind minimal barriers.
@@ -301,7 +300,7 @@ void main() {
         ivec2 rc = clamp(ivec2(gl_WorkGroupID.xy) * 4 - ivec2(2) + lxy, ivec2(0), rtmax);
         s_rt[lxy.y][lxy.x] = texelFetch(u_textures[p.shadow_info.z], rc, 0).rgb;
         float rd = texelFetch(u_textures[dslot], clamp(rc * 2, ivec2(0), full_max_t), 0).r;
-        s_rtd[lxy.y][lxy.x] = rd > 0.00001 && rd < 0.99992 ? linear_eye_z(p, rd) : 0.0;
+        s_rtd[lxy.y][lxy.x] = !depth_is_sky(rd, p.vz_and_size) ? linear_eye_z(p, rd) : 0.0;
         if (need_half_tile && lxy.x >= 1 && lxy.x <= 6 && lxy.y >= 1 && lxy.y <= 6) {
             s_half_d[lxy.y - 1][lxy.x - 1] = rd;
         }
@@ -354,7 +353,7 @@ void main() {
             for (int dx = 0; dx <= 1; ++dx) {
                 ivec2 lc = (base + ivec2(dx, dy)) - half_origin;
                 float ds = s_half_d[lc.y][lc.x];
-                float valid = (ds < 0.99992 && ds > 0.00001) ? 1.0 : 0.0;
+                float valid = !depth_is_sky(ds, p.vz_and_size) ? 1.0 : 0.0;
                 vec4 g = s_half_gtao[lc.y][lc.x];
                 float bw = (dx == 1 ? f.x : 1.0 - f.x) * (dy == 1 ? f.y : 1.0 - f.y);
                 float dw = exp(-abs(ds - d_here) * 3500.0) * valid;

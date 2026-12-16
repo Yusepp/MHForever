@@ -39,7 +39,7 @@ void main() {
     // The depth ssgi_bounce.comp used for this texel (the centre of its 4x4 block).
     ivec2 full_px = clamp(gid * 4 + ivec2(2), ivec2(0), full_max);
     float d = texelFetch(u_textures[p.tex_slots.y], full_px, 0).r;
-    if (d >= 0.99992 || d <= 0.00001) {
+    if (depth_is_sky(d, p.vz_and_size)) {
         imageStore(u_hist_out, gid, vec4(raw, 1.0));
         return;
     }

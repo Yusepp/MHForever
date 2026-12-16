@@ -2,6 +2,7 @@
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
 
 // Upsamples the half-res premultiplied volumetric fire over the scene (blend ONE, ONE_MINUS_SRC_ALPHA).
@@ -31,11 +32,10 @@ layout(push_constant) uniform VolFirePush {
 layout(location = 0) out vec4 o_color;
 layout(location = 1) out vec4 o_reactive;
 
+#include "depth_common.glsl"
+
 float linear_eye_z(VolFireParams p, float d) {
-    float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
-    float denom = zn + p.proj_info.z;
-    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
-    return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
+    return depth_to_eye_z(d, p.vz_and_size, p.proj_info);
 }
 
 void main() {
@@ -47,7 +47,7 @@ void main() {
     ivec2 full = textureSize(u_textures[p.slots.x], 0);
     ivec2 halfSize = ivec2(p.time_and_count.zw);
     float d = texelFetch(u_textures[p.slots.x], ivec2(uv * vec2(full)), 0).r;
-    bool sky = d >= 0.99992 || d <= 0.00001;
+    bool sky = depth_is_sky(d, p.vz_and_size);
     float z = linear_eye_z(p, d);
     vec2 pos = uv * vec2(halfSize) - 0.5;
     vec2 f = fract(pos);
@@ -58,7 +58,7 @@ void main() {
         ivec2 q = clamp(ivec2(floor(pos)) + offset, ivec2(0), halfSize - 1);
         ivec2 samplePx = ivec2((vec2(q) + 0.5) / vec2(halfSize) * vec2(full));
         float dq = texelFetch(u_textures[p.slots.x], samplePx, 0).r;
-        if (sky != (dq >= 0.99992 || dq <= 0.00001)) continue;
+        if (sky != depth_is_sky(dq, p.vz_and_size)) continue;
         vec2 weights = mix(1.0 - f, f, vec2(offset));
         float w = weights.x * weights.y;
         if (!sky) w *= max(0.0, 1.0 - abs(linear_eye_z(p, dq) - z) / max(4.0, z * 0.05));

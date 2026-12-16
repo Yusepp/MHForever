@@ -26,7 +26,7 @@ void main() {
     if (any(greaterThanEqual(q, size))) return;
     vec3 raw = texelFetch(u_textures[p.ext_slots.y], q, 0).rgb;
     float d = texelFetch(u_textures[p.tex_slots.y], q * 2, 0).r;
-    if (d >= 0.99992 || d <= 0.00001) {
+    if (depth_is_sky(d, p.vz_and_size)) {
         imageStore(u_hist_out, q, vec4(raw, 0.0));
         return;
     }

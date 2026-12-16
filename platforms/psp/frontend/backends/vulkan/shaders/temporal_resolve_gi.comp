@@ -48,7 +48,7 @@ void main() {
             vec4 raw = texelFetch(u_textures[p.ext_slots.y], q, 0) * 2.5;
             f.rgb = raw.rgb;
             n.w = raw.a;
-            if (d > 0.00001 && d < 0.99992) {
+            if (!depth_is_sky(d, p.vz_and_size)) {
                 f.w = linear_eye_z(p, d);
                 if (p.aux_slots.x != 0u) {
                     vec2 xy = texelFetch(u_textures[p.aux_slots.x], q, 0).gb * 2.0 - 1.0;

@@ -1,6 +1,7 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 
@@ -40,11 +41,10 @@ layout(location = 4) in float v_kind;
 layout(location = 0) out vec4 o_color;
 layout(location = 1) out vec4 o_reactive;
 
+#include "depth_common.glsl"
+
 float linear_eye_z(WeatherParams p, float d) {
-    float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
-    float denom = zn + p.proj_info.z;
-    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
-    return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
+    return depth_to_eye_z(d, p.vz_and_size, p.proj_info);
 }
 
 void main() {
@@ -124,7 +124,7 @@ void main() {
         ivec2 dsz = textureSize(u_textures[dslot], 0);
         ivec2 dip = clamp(ivec2(gl_FragCoord.xy), ivec2(0), dsz - ivec2(1));
         float d_scene = texelFetch(u_textures[dslot], dip, 0).r;
-        if (d_scene < 0.99992 && d_scene > 0.00001) {
+        if (!depth_is_sky(d_scene, p.vz_and_size)) {
             float scene_z = linear_eye_z(p, d_scene);
             occ = smoothstep(0.0, depth_feather, scene_z - v_eye_z);
             if (occ <= 0.005) discard;

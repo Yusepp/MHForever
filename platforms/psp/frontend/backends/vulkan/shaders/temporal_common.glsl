@@ -46,11 +46,10 @@ layout(push_constant) uniform LightingPush {
 #endif
 const float kDepthReject = TEMPORAL_DEPTH_REJECT;
 
+#include "depth_common.glsl"
+
 float linear_eye_z(LightingParams p, float d) {
-    float zn = (d * 65535.0 - p.vz_and_size.y) / max(abs(p.vz_and_size.x), 1e-3);
-    float denom = zn + p.proj_info.z;
-    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
-    return clamp(abs(p.proj_info.w / denom), 0.1, 20000.0);
+    return depth_to_eye_z(d, p.vz_and_size, p.proj_info);
 }
 
 // Defined by each resolve: one history texel as (accumulated value, length) and its eye depth; false if empty.

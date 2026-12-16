@@ -2,6 +2,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 
@@ -99,11 +100,10 @@ vec3 linear_to_srgb(vec3 c) {
     return clamp(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * a, vec3(0.0), vec3(1.0));
 }
 
+#include "depth_common.glsl"
+
 float linear_eye_z(WaterFrameParams wf, float d) {
-    float zn = (d * 65535.0 - wf.vz_and_size.y) / max(abs(wf.vz_and_size.x), 1e-3);
-    float denom = zn + wf.proj_info.z;
-    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
-    return clamp(abs(wf.proj_info.w / denom), 0.1, 20000.0);
+    return depth_to_eye_z(d, wf.vz_and_size, wf.proj_info);
 }
 
 float ign(vec2 p) {
@@ -355,7 +355,7 @@ void main() {
         abs(dot(mirror.plane.xyz, P) - mirror.plane.w) < 60.0) {
         vec2 puv = clamp(uv + (N_water.xy - U.xy) * 0.05, vec2(0.001), vec2(0.999));
         float pd = textureLod(sampler2D(u_textures[wf.planar.y], u_samplers[wf.slots.w]), puv, 0.0).r;
-        if (pd < 0.99998) {
+        if (!depth_is_sky_eps(pd, wf.vz_and_size, 0.00002)) {
             planar_hit = true;
             planar_col = srgb_to_linear(
                 textureLod(sampler2D(u_textures[wf.planar.x], u_samplers[wf.slots.w]), puv, 0.0).rgb);
@@ -369,10 +369,12 @@ void main() {
     if (!skip_ssr && poison < 0.5 && z_water < 18000.0) {
         vec2 inv_proj = wf.proj_info.xy;
         vec3 ray = refl_ray;
-        // Hoist linear_eye_z constants once outside the 32+5 raymarch loop.
+        // Hoist linear_eye_z constants once outside the 32+5 raymarch loop (works for Forward-Z and Reversed-Z).
         float inv_vz = 1.0 / max(abs(wf.vz_and_size.x), 1e-3);
-        float z_kA = 65535.0 * inv_vz;
-        float z_kB = wf.proj_info.z - wf.vz_and_size.y * inv_vz;
+        bool rev_z = depth_is_reversed(wf.vz_and_size);
+        float z_kA = rev_z ? (-65535.0 * inv_vz) : (65535.0 * inv_vz);
+        float z_kB = rev_z ? (wf.proj_info.z + (65535.0 - wf.vz_and_size.y) * inv_vz)
+                           : (wf.proj_info.z - wf.vz_and_size.y * inv_vz);
         float z_p14 = wf.proj_info.w;
         // 2-stage raymarch (32 steps total):
         //   steps 0..17: fine near/mid-field precision (hunter, thin monsters like Ioprey, piers, boats, lily pads)
@@ -391,9 +393,9 @@ void main() {
                     any(greaterThan(sample_uv, vec2(0.998)))) break;
                 ivec2 sample_ip = clamp(ivec2(sample_uv * bg_vp), ivec2(0), bg_max);
                 float sample_d = texelFetch(u_textures[bg_dep_slot], sample_ip, 0).r;
-                if (sample_d < 0.99998) {
+                if (!depth_is_sky_eps(sample_d, wf.vz_and_size, 0.00002)) {
                     float denom = sample_d * z_kA + z_kB;
-                    if (abs(denom) < 1e-5) denom = (denom >= 0.0 ? 1e-5 : -1e-5);
+                    if (abs(denom) < 1e-7) denom = (denom >= 0.0 ? 1e-7 : -1e-7);
                     float scene_z = clamp(abs(z_p14 / denom), 0.1, 20000.0);
                     float delta = eye_z - scene_z;
                     float coarse_tol = max(32.0, step_len * 2.5);
@@ -412,9 +414,9 @@ void main() {
                             bool mid_hit = false;
                             float mid_scene_z = 1e9;
                             float mid_delta = -1.0;
-                            if (mid_d < 0.99998) {
+                            if (!depth_is_sky_eps(mid_d, wf.vz_and_size, 0.00002)) {
                                 float md = mid_d * z_kA + z_kB;
-                                if (abs(md) < 1e-5) md = (md >= 0.0 ? 1e-5 : -1e-5);
+                                if (abs(md) < 1e-7) md = (md >= 0.0 ? 1e-7 : -1e-7);
                                 mid_scene_z = clamp(abs(z_p14 / md), 0.1, 20000.0);
                                 mid_delta = mid_z - mid_scene_z;
                                 mid_hit = (mid_delta > 0.0 && mid_delta < coarse_tol);
