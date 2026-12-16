@@ -3,6 +3,8 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "material_audit.glsl"
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 0, binding = 1) uniform sampler u_samplers[];
@@ -416,6 +418,7 @@ void main() {
                 c.a *= soft_fade;
             }
         }
+        c.rgb = audit_color(c.rgb, p.pbr_slots.w);
     }
     if (kSpecHdr != 0u) {
         o_color = vec4(clamp(c.rgb, vec3(0.0), vec3(6.0)), clamp(c.a, 0.0, 1.0));

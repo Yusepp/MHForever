@@ -272,7 +272,7 @@ public:
 
     // Zone & material detection: resolves PPSSPP (data, clut) key once per unique `content_hash` (cached O(1)).
     MaterialClass note_texture(std::uint64_t content_hash, const textures::TextureFacts &facts,
-                               const textures::MemoryReader &reader, bool is_blended = false,
+                               const textures::MemoryReader &reader,
                                std::uint32_t *out_data_hash = nullptr,
                                std::uint32_t *out_clut_hash = nullptr);
     void end_frame_zone_vote() noexcept;
@@ -549,7 +549,6 @@ private:
         std::int8_t poison = -1; // water only: its own colours are poison purple (-1 = not looked at yet)
     };
     std::unordered_map<std::uint64_t, CachedTexSem> content_hash_sem_;
-    std::unordered_map<std::uint64_t, std::uint8_t> logged_mat_keys_;
     // Dedicated Set 3 for R8_UINT MaterialClass surface attachment (utexture2D u_mat_id).
     static constexpr std::size_t kMatSetCount = 4;
     VkDescriptorSetLayout mat_set_layout_ = VK_NULL_HANDLE;

@@ -9,11 +9,25 @@
 
 #include "vk_backend_impl.hpp"
 
+#include <fstream>
+
 namespace mhf::psp {
 
 namespace vkimpl {
 
 bool VkBackend::init() {
+    const auto *dump = std::getenv("MHF_VK_DUMP_MAT_KEYS");
+    const auto *mode = std::getenv("MHF_VK_DEBUG_MAT");
+    material_audit_.init(dump && *dump == '1', mode ? mode : "");
+    if (material_audit_.enabled()) {
+        if (const auto *path = std::getenv("MHF_VK_MAT_CANDIDATES")) {
+            std::ifstream input(path);
+            if (!material_audit_.load(input))
+                std::fprintf(stderr, "[vk] cannot load material candidates from %s\n", path);
+        } else if (material_audit_.needs_candidates()) {
+            std::fprintf(stderr, "[vk] no MHF_VK_MAT_CANDIDATES supplied\n");
+        }
+    }
     if (const char *v = std::getenv("MHF_VK_PROFILE"); v != nullptr && v[0] == '1') {
         prof_.enabled = true;
         prof_.window_start = std::chrono::steady_clock::now();
@@ -233,6 +247,7 @@ void VkBackend::shutdown() {
         present_worker_.request_stop();
         present_worker_.join();
     }
+    material_audit_.finish();
     if (ctx_.device != VK_NULL_HANDLE) destroy_device_objects();
     ctx_.shutdown();
 }
@@ -790,6 +805,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
             setup_.texture_mips = fit->second.texture_mips;
             setup_.linear_override = fit->second.linear_override;
             setup_.is_killcam = fit->second.is_killcam;
+            setup_.pack_active = fit->second.pack_active;
             setup_.material_id = fit->second.material_id;
             setup_.poison_water = fit->second.poison_water;
             setup_.tex_mean = fit->second.tex_mean;
@@ -815,11 +831,10 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                 return facts;
             };
             if (!setup_.through && live_->enhanced_lighting.load(std::memory_order_relaxed)) {
-                const bool blended = (ge.reg(kAlphaBlendEnable) & 1u) != 0;
                 setup_.material_id = static_cast<std::uint8_t>(lighting_.note_texture(
                     h, build_facts(),
                     [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
-                    blended, &setup_.tex_data_hash, &setup_.tex_clut_hash));
+                    &setup_.tex_data_hash, &setup_.tex_clut_hash));
                 // Poison water is shallow water to everything but the water shader.
                 if (setup_.material_id == static_cast<std::uint8_t>(MaterialClass::PoisonWater)) {
                     setup_.material_id = static_cast<std::uint8_t>(MaterialClass::ShallowWater);
@@ -887,6 +902,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                 if (pit != pack_cache_.end() && pit->second.slot != 0) {
                     pack_slot = pit->second.slot;
                     if (!need_query) pack_streamer_.touch(pack_slot, frame_number_, &pit->second.pbr_slots);
+                    setup_.pack_active = true;
                     setup_.tex_slot = pack_slot;
                     setup_.pbr_slots = pit->second.pbr_slots;
                     setup_.texture_mips = pit->second.has_mips;
@@ -949,6 +965,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
             bind.texture_mips = setup_.texture_mips;
             bind.linear_override = setup_.linear_override;
             bind.is_killcam = setup_.is_killcam;
+            bind.pack_active = setup_.pack_active;
             bind.material_id = setup_.material_id;
             bind.poison_water = setup_.poison_water;
             bind.tex_mean = setup_.tex_mean;
@@ -1176,7 +1193,8 @@ void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, 
                               (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
                                LiveSettings::kVkEffectPbrMaterials) != 0u;
     dp.pbr_slots[3] = (!clear && !setup.through)
-                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u))
+                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u) |
+                             (static_cast<std::uint32_t>(setup.audit_tint) << 16))
                           : 0u;
     if (!reflection_replay && !clear && !setup.through && textured &&
         setup.material_id == static_cast<std::uint8_t>(MaterialClass::SplashAtlas) &&
@@ -1563,6 +1581,22 @@ void VkBackend::draw_batch() {
         }
     }
 
+    // Observe guest batches once, before native interpolation or reflection replay.
+    if (material_audit_.enabled() && setup_.tex_data_hash && !clear && !setup_.through) {
+        const auto location = live_->lighting_location.load(std::memory_order_relaxed);
+        const int mapped = static_cast<int>(location & 0xffffu) - 1;
+        const int zone = mapped >= 0 ? mapped : lighting_.active_zone();
+        const auto &names = live_->shadow_zone_names;
+        const char *name = zone >= 0 && static_cast<std::size_t>(zone) < names.size() ? names[zone].c_str() : "unknown";
+        const unsigned flags = (R(kAlphaBlendEnable) & 1u) | ((R(kAlphaTestEnable) & 1u) << 1) |
+                               (((R(kZWriteDisable) & 1u) ^ 1u) << 2) | (setup_.is_skinned ? 8u : 0u) |
+                               (setup_.pack_active ? 16u : 0u);
+        const auto current = setup_.poison_water ? static_cast<unsigned>(MaterialClass::PoisonWater) : setup_.material_id;
+        setup_.audit_tint = static_cast<std::uint16_t>(material_audit_.observe(
+            frame_number_, location >> 16, zone, name, setup_.tex_data_hash, setup_.tex_clut_hash,
+            static_cast<unsigned>(setup_.tex_width), static_cast<unsigned>(setup_.tex_height),
+            R(kTexFormat) & 15u, flags, current));
+    }
     const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
     const bool is_untex_rain_streak = !clear && active_lighting().active_weather_is_rain() &&
                                       !(R(kTextureMapEnable) & 1u) && (R(kAlphaBlendEnable) & 1u) &&

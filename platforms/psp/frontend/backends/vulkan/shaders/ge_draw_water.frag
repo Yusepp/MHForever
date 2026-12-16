@@ -5,6 +5,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
+#include "material_audit.glsl"
 
 // Preserve the GE water shading and add reflections: the scene where the screen-space trace hits, the area's sky
 // where it misses (a screen-space ray cannot see what is off screen, such as the sky when the camera looks down).
@@ -228,6 +229,7 @@ void main() {
         }
         float ra = clamp(orig_c.a, 0.0, 1.0);
         o_color = vec4(rock_srgb, ra);
+        o_color.rgb = audit_color(o_color.rgb, p.pbr_slots.w);
         uint ra4 = uint(ra * 15.0 + 0.5);
         // Default rock material reserves opacity code 14 for skinned meshes.
         o_mat_id = ((ra4 == 14u ? 13u : ra4) << 4u);
@@ -505,6 +507,7 @@ void main() {
         }
         float puddle_a = clamp(reflection_weight * 1.25 + ripple_crest * 0.75, 0.0, 0.88) * hole_mask;
         o_color = vec4(puddle_srgb, puddle_a);
+        o_color.rgb = audit_color(o_color.rgb, p.pbr_slots.w);
         uint pa4 = uint(puddle_a * 15.0 + 0.5);
         o_mat_id = (2u) | (pa4 << 4u);
         return;
@@ -564,6 +567,7 @@ void main() {
         out_alpha = mix(out_alpha, 0.94, wf.storm_night_mood * 0.85 * water_presence);
     }
     o_color = vec4(clamp(out_srgb, vec3(0.0), vec3(1.0)), out_alpha);
+    o_color.rgb = audit_color(o_color.rgb, p.pbr_slots.w);
 
     uint a4 = uint(clamp(out_alpha, 0.0, 1.0) * 15.0 + 0.5);
     // Poison marks itself as MaterialClass::PoisonWater (15) for the composite's haze over the pool.
