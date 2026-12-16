@@ -119,7 +119,6 @@ private:
     std::mutex io_;
     std::condition_variable wake_;
     std::vector<std::shared_ptr<Socket>> active_, pending_;
-    std::thread sender_;
     bool stopping_ = false;
     unsigned stalls_ = 0, reconnects_ = 0;
     std::atomic<int> setup_ms_{-1};
@@ -129,6 +128,7 @@ private:
     mutable std::mutex mutex_;             // the table; the sockets themselves are used by one guest thread at a time
     std::array<std::shared_ptr<Socket>, kMaxSockets> table_{};
     bool library_up_ = false;
+    std::jthread sender_;
 };
 
 } // namespace mhf::psp::adhoc

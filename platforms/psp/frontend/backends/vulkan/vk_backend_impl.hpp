@@ -1432,7 +1432,6 @@ private:
         bool done = false;
         std::jthread thread;
 
-        ~NativePairWorker() { stop(); }
         void stop() {
             if (thread.joinable()) {
                 thread.request_stop();

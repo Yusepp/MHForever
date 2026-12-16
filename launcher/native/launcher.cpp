@@ -1349,11 +1349,11 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--mouse-camera-speed");
         plan.args.push_back(num("mouseCameraSpeed"));
     }
-    if (s["rumble"].is_number() && s["rumble"].as_number() != 2) {
-        plan.args.push_back("--rumble");
-        plan.args.push_back(num("rumble"));
-    }
     if (std::string_view(entry->game) == "mhfu") {
+        if (s["rumble"].is_number() && s["rumble"].as_number() != 2) {
+            plan.args.push_back("--rumble");
+            plan.args.push_back(num("rumble"));
+        }
         if (s["gatheringAssistance"].as_bool()) {
             plan.args.push_back("--gathering-indicators");
             plan.args.push_back("--auto-gathering-tools");

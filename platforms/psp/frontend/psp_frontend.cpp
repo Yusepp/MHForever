@@ -168,7 +168,6 @@ struct Frontend::Impl {
     std::chrono::steady_clock::time_point last_network_warning{};
     std::map<std::string_view, int> relay_times;
     std::atomic<bool> relay_check_done{false};
-    std::jthread relay_check;
     std::string nickname;
     std::chrono::steady_clock::time_point hall_looked{};
     std::filesystem::file_time_type friends_time{};
@@ -525,6 +524,7 @@ struct Frontend::Impl {
     }
     Runtime *runtime{};
     std::optional<PerfMonitor> perf_monitor; // after `live`, which it uses
+    std::jthread relay_check;
 };
 
 Frontend::Frontend() : impl_(std::make_unique<Impl>()) {}

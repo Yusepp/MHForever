@@ -221,7 +221,7 @@ void Sockets::monitor(const std::shared_ptr<Socket> &s) {
     if (s->monitored) return;
     s->monitored = true;
     active_.push_back(s);
-    if (!sender_.joinable()) sender_ = std::thread(&Sockets::service, this);
+    if (!sender_.joinable()) sender_ = std::jthread(&Sockets::service, this);
     wake_.notify_one();
 }
 

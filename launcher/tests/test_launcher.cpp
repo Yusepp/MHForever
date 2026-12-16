@@ -1178,7 +1178,11 @@ int main(int argc, char **argv) {
             std::ofstream(data / "launcher.json") << R"({"games": [{"discId": "ULES00318", "isoPath": ")"
                                                   << image.generic_string() << R"("}]})";
             Launcher l(base, data);
+            Json settings;
+            settings["rumble"] = 3;
+            l.set_settings(settings);
             const auto plan = l.plan_launch(freedom->game);
+            CHECK(std::find(plan.args.begin(), plan.args.end(), "--rumble") == plan.args.end());
             CHECK(plan.error.empty());
             CHECK(std::find(plan.args.begin(), plan.args.end(), "--fps") == plan.args.end());
         }
@@ -1381,7 +1385,14 @@ int main(int argc, char **argv) {
             const auto asked = l.plan_launch("mhfu");
             CHECK(std::find(asked.args.begin(), asked.args.end(), "--language") == asked.args.end());
 
-            // The analog camera's speeds reach the game only with the camera on, and only when not 100%.
+            Json rumble;
+            rumble["rumble"] = 0;
+            l.set_settings(rumble);
+            const auto muted = l.plan_launch("mhfu");
+            const auto intensity = std::find(muted.args.begin(), muted.args.end(), "--rumble");
+            CHECK(intensity != muted.args.end() && intensity + 1 != muted.args.end() && *(intensity + 1) == "0");
+
+            // Non-default speeds reach the game even when the camera starts off.
             Json camera_speed;
             camera_speed["analogCamera"] = true;
             camera_speed["analogCameraTurnSpeed"] = 150;
