@@ -2,6 +2,7 @@
 #pragma once
 
 #include "vk_backend.hpp"
+#include "bone_slerp.hpp"
 #include "mhf/psp/trace.hpp"
 #include "frame_pacer.hpp"
 #include "vk_buffers.hpp"
@@ -613,7 +614,11 @@ private:
         std::vector<std::uint32_t> draw_raw_start;
         std::vector<std::uint32_t> draw_raw_count;
         std::vector<std::uint8_t> draw_rt_flags; // bit0 = rt_caster, bit1 = dynamic (skinned or non-identity world)
+        std::vector<bones::BonePalette> draw_bones;
+        std::vector<std::uint32_t> draw_skin_start;
         std::vector<vk::RawGpuVertex> raw_verts;
+        std::vector<vk::SkinGpuVertex> skin_verts;
+        std::uint32_t skin_verts_count = 0u; // carried into native_pair_staged_ for bounds validation
         std::vector<GpuVertex> flat_verts;
         std::vector<RecordedBatch> batches;
         vk::BindlessDescriptors::TextureSlots texture_slots{};
@@ -642,7 +647,11 @@ private:
             draw_raw_start.clear();
             draw_raw_count.clear();
             draw_rt_flags.clear();
+            draw_bones.clear();
+            draw_skin_start.clear();
             raw_verts.clear();
+            skin_verts.clear();
+            skin_verts_count = 0u;
             flat_verts.clear();
             batches.clear();
             texture_slots.reset();
@@ -662,11 +671,13 @@ private:
         }
     };
     struct SnapRawBuf {
-        vk::Buffer buffer; // host-visible vertices the placement shaders read by address
+        vk::Buffer buffer; // host-visible raw_verts (+ optional trailing skin_verts) read by address
+        VkDeviceAddress skin_address = 0;
         std::uint64_t last_gpu_timeline = 0;
     };
     bool prepare_snap_raw(SnapRawBuf &dst, std::size_t bytes, bool non_blocking);
-    bool upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts, bool non_blocking = false);
+    bool upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts,
+                         const std::vector<vk::SkinGpuVertex> &skin_verts, bool non_blocking = false);
 
     SDL_Window *window_ = nullptr;
     int scale_ = 4;
@@ -1353,8 +1364,13 @@ private:
         std::uint32_t new_start = 0; // with has_vertex_pair
         bool has_rigid = false;      // rm holds the motion from eye_old to eye_new
         bool has_vertex_pair = false;
+        bool has_bone_slerp = false; // pre-decomposed eye-space bones for GPU quaternion-SLERP skinning
         bool has_inv_world_old = false;
         bool unique_skin = false; // the only skinned instance of its mesh in both scenes
+        std::uint8_t bone_count = 0;
+        std::uint32_t skin_start = 0;
+        std::array<bones::DecomposedBone, 8> bones_old{};
+        std::array<bones::DecomposedBone, 8> bones_new{};
         interpolation::Matrix eye_old{};
         interpolation::Matrix eye_new{};
         interpolation::Matrix inv_world_old{};

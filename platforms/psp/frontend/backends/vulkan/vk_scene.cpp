@@ -90,11 +90,19 @@ bool VkBackend::prepare_snap_raw(SnapRawBuf &dst, std::size_t rbytes, bool non_b
     return dst.buffer.mapped && dst.buffer.address != 0;
 }
 
-bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts, bool non_blocking) {
+bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts,
+                                const std::vector<vk::SkinGpuVertex> &skin_verts, bool non_blocking) {
     const std::size_t rbytes = verts.size() * sizeof(vk::RawGpuVertex);
-    if (!prepare_snap_raw(dst, rbytes, non_blocking)) return false;
+    const std::size_t sbytes = skin_verts.size() * sizeof(vk::SkinGpuVertex);
+    if (!prepare_snap_raw(dst, rbytes + sbytes, non_blocking)) return false;
     std::memcpy(dst.buffer.mapped, verts.data(), rbytes);
-    if (pace_trace_) pace_raw_bytes_ += rbytes;
+    if (sbytes > 0u) {
+        std::memcpy(static_cast<std::uint8_t *>(dst.buffer.mapped) + rbytes, skin_verts.data(), sbytes);
+        dst.skin_address = dst.buffer.address + rbytes;
+    } else {
+        dst.skin_address = 0u;
+    }
+    if (pace_trace_) pace_raw_bytes_ += rbytes + sbytes;
     return true;
 }
 
@@ -929,6 +937,33 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     interp_dyn_xforms_.clear();
     const auto &rt_flags = blend_older_.draw_rt_flags;
 
+    // Pre-allocate GPU bone palettes for paired skinned draws (monsters, hunter, Palicoes, NPCs).
+    std::uint32_t bone_palette_cap = 0u;
+    if (native_paired && cur_old_buf.skin_address != 0u) {
+        for (const auto &np : native_pairs_) {
+            if (np.has_bone_slerp) ++bone_palette_cap;
+        }
+    }
+    vk::BonePaletteGpu *bone_palettes = nullptr;
+    VkDeviceAddress bone_palettes_addr = 0u;
+    std::uint32_t bone_palette_idx = 0u;
+    if (bone_palette_cap > 0u) {
+        const auto bslice = f.params.allocate(bone_palette_cap * sizeof(vk::BonePaletteGpu), 16);
+        if (bslice.ptr) {
+            bone_palettes = reinterpret_cast<vk::BonePaletteGpu *>(bslice.ptr);
+            bone_palettes_addr = bslice.address;
+        }
+    }
+    const auto mul_cam_row3x4 = [](const interpolation::Matrix &cam, const float b[12], float out[12]) noexcept {
+        for (int r = 0; r < 3; ++r) {
+            const float c0 = cam[r], c1 = cam[4 + r], c2 = cam[8 + r], c3 = cam[12 + r];
+            out[r * 4 + 0] = c0 * b[0] + c1 * b[4] + c2 * b[8];
+            out[r * 4 + 1] = c0 * b[1] + c1 * b[5] + c2 * b[9];
+            out[r * 4 + 2] = c0 * b[2] + c1 * b[6] + c2 * b[10];
+            out[r * 4 + 3] = c0 * b[3] + c1 * b[7] + c2 * b[11] + c3;
+        }
+    };
+
     for (std::size_t i = 0; i < ndraws; ++i) {
         const PreparedDraw &pd = prepared_draws_[i];
         if (!pd.active) continue; // zero vertices in raw_verts -> never read by place_v2.comp!
@@ -946,12 +981,47 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
         const NativePair *pair = use_camera && native_paired ? native_pair(pd) : nullptr;
         tr.pair_info[2] = 0u;
+        bool used_bone_slerp = false;
         if (pair && pair->has_vertex_pair) {
             used_world_to_eye_new = interpolation::multiply(cam_rt, pair->prev_view);
             used_has_new = true;
             pack_3x4(used_world_to_eye, tr.mv_old);
             pack_3x4(used_world_to_eye_new, tr.mv_new);
             tr.pair_info[2] = 1u;
+            if (pair->has_bone_slerp && bone_palettes && bone_palette_idx < bone_palette_cap) {
+                vk::BonePaletteGpu &gp = bone_palettes[bone_palette_idx];
+                const float back_prev = std::min(native_back + obj_motion_dphase, 1.0f);
+                const bool need_prev = want_obj_motion && obj_motion_dphase > 0.0f;
+                bool ok = true;
+                for (std::uint8_t b = 0; b < pair->bone_count; ++b) {
+                    float eye_b[12]{};
+                    if (!bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], native_back, eye_b)) {
+                        ok = false;
+                        break;
+                    }
+                    mul_cam_row3x4(cam_rt, eye_b, gp.curr[b]);
+                    if (need_prev) {
+                        float prev_b[12]{};
+                        if (bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], back_prev, prev_b)) {
+                            mul_cam_row3x4(cam_rt, prev_b, gp.prev[b]);
+                        } else {
+                            std::copy_n(gp.curr[b], 12, gp.prev[b]);
+                        }
+                    } else {
+                        std::copy_n(gp.curr[b], 12, gp.prev[b]);
+                    }
+                }
+                if (ok) {
+                    for (std::uint8_t b = pair->bone_count; b < 8u; ++b) {
+                        std::fill_n(gp.curr[b], 12, 0.0f);
+                        std::fill_n(gp.prev[b], 12, 0.0f);
+                    }
+                    tr.pair_info[2] = 1u | 2u | (bone_palette_idx << 8u);
+                    tr.pair_info[3] = pair->skin_start;
+                    ++bone_palette_idx;
+                    used_bone_slerp = true;
+                }
+            }
         } else if (pair && (pair->has_rigid || pair->has_inv_world_old)) {
             const auto object = pair->has_rigid
                 ? interpolation::multiply(interpolation::rigid_at(pair->rm, native_back), older.view)
@@ -984,7 +1054,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         std::copy_n(zoomed ? native.sampled_projection.data() : older.projection.data(), 16, tr.proj);
         tr.pair_info[0] = pd.old_start;
         tr.pair_info[1] = pd.new_start;
-        tr.pair_info[3] = pd.max_deform_bits;
+        if (!used_bone_slerp) tr.pair_info[3] = pd.max_deform_bits;
 
 
         // Cache dynamic RT draw transforms in CPU RAM (NEVER read back from write-combined GPU `transforms`!).
@@ -1032,7 +1102,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                              query_base + kGpuPlacementBegin);
     interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.buffer.address, new_addr, tslice.address, raw_count,
                                     native_back, want_obj_motion,
-                                    obj_motion_dphase);
+                                    obj_motion_dphase, cur_old_buf.skin_address, bone_palettes_addr);
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_,
                              query_base + kGpuPlacementEnd);

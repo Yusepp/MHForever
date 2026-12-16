@@ -1984,6 +1984,13 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     cur_snap_.draw_raw_start.push_back(static_cast<std::uint32_t>(cur_snap_.raw_verts.size()));
     cur_snap_.draw_raw_count.push_back(0u);
     cur_snap_.draw_rt_flags.push_back(0u);
+    bones::BonePalette bp{};
+    if (draw.bone_count > 0u) {
+        bp.count = std::min<std::uint8_t>(draw.bone_count, 8u);
+        for (std::uint8_t bi = 0; bi < bp.count; ++bi) bp.matrices[bi] = draw.bones[bi];
+    }
+    cur_snap_.draw_bones.push_back(bp);
+    cur_snap_.draw_skin_start.push_back(static_cast<std::uint32_t>(cur_snap_.skin_verts.size()));
     cur_draw_eligible_ = next_eligible;
 }
 
@@ -2032,6 +2039,38 @@ void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
             rv.world_normal[2] = v.normal[2];
         }
         cur_snap_.raw_verts.push_back(rv);
+        if (v.weight_count > 0u) {
+            vk::SkinGpuVertex sv{};
+            sv.bind_pos[0] = v.bind_pos[0];
+            sv.bind_pos[1] = v.bind_pos[1];
+            sv.bind_pos[2] = v.bind_pos[2];
+            if (v.has_normal) {
+                const float l1 = std::fabs(v.bind_normal[0]) + std::fabs(v.bind_normal[1]) + std::fabs(v.bind_normal[2]);
+                if (l1 >= 1e-5f) {
+                    float ox = v.bind_normal[0] / l1;
+                    float oy = v.bind_normal[1] / l1;
+                    if (v.bind_normal[2] < 0.0f) {
+                        const float tx = (1.0f - std::fabs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+                        const float ty = (1.0f - std::fabs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+                        ox = tx;
+                        oy = ty;
+                    }
+                    const auto snorm16 = [](float x) noexcept -> std::uint16_t {
+                        return static_cast<std::uint16_t>(
+                            static_cast<std::int16_t>(std::lround(std::clamp(x, -1.0f, 1.0f) * 32767.0f)));
+                    };
+                    const std::uint32_t packed = static_cast<std::uint32_t>(snorm16(ox)) |
+                                                 (static_cast<std::uint32_t>(snorm16(oy)) << 16u);
+                    sv.bind_normal_oct = packed == 0u ? 1u : packed;
+                }
+            }
+            const unsigned wc = std::min<unsigned>(v.weight_count, 8u);
+            for (unsigned wi = 0; wi < wc; ++wi) {
+                sv.weights[wi] = static_cast<std::uint16_t>(
+                    std::clamp(std::lround(v.weights[wi] * 32768.0f), 0l, 65535l));
+            }
+            cur_snap_.skin_verts.push_back(sv);
+        }
     };
     push_raw(a);
     push_raw(b);

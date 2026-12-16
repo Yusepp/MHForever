@@ -25,6 +25,21 @@ struct alignas(16) RawGpuVertex {
 };
 static_assert(sizeof(RawGpuVertex) == 48);
 
+// Per-vertex bind-pose skinning inputs (stored only for skinned draws: monsters, hunter, Palicoes, NPCs).
+struct alignas(16) SkinGpuVertex {
+    float bind_pos[3]{};
+    std::uint32_t bind_normal_oct{0}; // oct-encoded unit bind-pose normal (0 = absent)
+    std::uint16_t weights[8]{};       // fixed-point weight * 32768 (exact for PSP u8/128 and u16/32768)
+};
+static_assert(sizeof(SkinGpuVertex) == 32);
+
+// Per-skinned-draw GPU bone palette: 8 current eye-space 3x4 row-major bones + 8 previous-frame bones for motion.
+struct alignas(16) BonePaletteGpu {
+    float curr[8][12]{};
+    float prev[8][12]{};
+};
+static_assert(sizeof(BonePaletteGpu) == 768);
+
 struct alignas(16) DrawTransform {
     float mv_old[12]{};   // 3x4 affine rows: eye_blend * inverse(older_world)
     float mv_new[12]{};   // 3x4 affine rows: eye_blend * inverse(newer_world)
@@ -46,8 +61,10 @@ struct PlacePush {
     VkDeviceAddress out_motion{0};
     float motion_dphase{0.0f};
     std::uint32_t motion_on{0};
+    VkDeviceAddress skin_verts{0};
+    VkDeviceAddress bone_palettes{0};
 };
-static_assert(sizeof(PlacePush) == 56);
+static_assert(sizeof(PlacePush) == 72);
 
 // Matches water_plane.comp.
 struct WaterPlanePush {
@@ -75,7 +92,8 @@ public:
     void dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceAddress raw_verts_old_bda,
                            VkDeviceAddress raw_verts_new_bda, VkDeviceAddress transforms_bda,
                            std::uint32_t vertex_count, float phase, bool motion = false,
-                           float motion_dphase = 0.0f);
+                           float motion_dphase = 0.0f, VkDeviceAddress skin_verts_bda = 0,
+                           VkDeviceAddress bone_palettes_bda = 0);
 
     // Dispatches water_plane.comp over the placed water batches of `slot`: writes the plane of the water the screen
     // shows most of into the MirrorParams at `mirror_bda`, for the vertex and fragment shaders that follow.

@@ -131,6 +131,32 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
                 [](const NativeKeyCount &entry, std::uint64_t key) { return entry.key < key; });
             pair.unique_skin = it != native_key_counts_.end() && it->key == current.key_hash &&
                                it->count == 0x00010001u;
+            // Pre-decompose eye-space bone palettes in this background worker so the 120/240 Hz native render
+            // loop can SLERP every monster/hunter/NPC skeleton in microseconds with zero chord shrinkage.
+            if (i < scene.draw_bones.size() && old < previous.draw_bones.size() &&
+                i < scene.draw_skin_start.size()) {
+                const auto &cb = scene.draw_bones[i];
+                const auto &pb = previous.draw_bones[old];
+                const std::uint32_t sstart = scene.draw_skin_start[i];
+                if (cb.count > 0u && cb.count == pb.count &&
+                    static_cast<std::uint64_t>(sstart) + count <= scene.skin_verts_count) {
+                    bool all_ok = true;
+                    float probe[12]{};
+                    for (std::uint8_t b = 0; b < cb.count; ++b) {
+                        pair.bones_old[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_old, cb.matrices[b]));
+                        pair.bones_new[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_new, pb.matrices[b]));
+                        if (!bones::slerp_bone_row_major(pair.bones_old[b], pair.bones_new[b], 0.5f, probe)) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if (all_ok) {
+                        pair.has_bone_slerp = true;
+                        pair.bone_count = cb.count;
+                        pair.skin_start = sstart;
+                    }
+                }
+            }
         }
     }
     return previous.scene;
@@ -364,8 +390,9 @@ bool VkBackend::activate_native_scene() {
                                                 : pick_ready_raw_slot(native_camera_window_ ? raw_old_slot_ : -1, -1);
     if (recording_on_native_worker_ ? native_raw_scene_ != blend_newer_.scene : slot < 0) return false;
     const auto publication = std::exchange(native_scene_pending_, std::nullopt);
-    const bool ready = recording_on_native_worker_ ? native_raw_ready_
-                                                   : upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts, true);
+    const bool ready = recording_on_native_worker_
+                           ? native_raw_ready_
+                           : upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts, blend_newer_.skin_verts, true);
     if (!ready) {
         blend_newer_.clear();
         native_camera_window_.reset();
@@ -1008,7 +1035,9 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     if (native_raw_scene_ == scene) return true;
     const auto stage_begin = (native_lock_trace_ || native_admission_trace_) ? std::chrono::steady_clock::now()
                                                                            : std::chrono::steady_clock::time_point{};
-    const auto bytes = blend_newer_.raw_verts.size() * sizeof(vk::RawGpuVertex);
+    const auto raw_bytes = blend_newer_.raw_verts.size() * sizeof(vk::RawGpuVertex);
+    const auto skin_bytes = blend_newer_.skin_verts.size() * sizeof(vk::SkinGpuVertex);
+    const auto bytes = raw_bytes + skin_bytes;
     // The active raw slot stays immutable even if the GE replaces the pending scene during the copy.
     auto &dst = native_raw_staging_;
     const bool gpu_busy = frame_trace_ && native_raw_.last_gpu_timeline != 0u &&
@@ -1016,6 +1045,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     native_raw_scene_ = scene;
     native_raw_ready_ = false;
     if (!prepare_snap_raw(dst, bytes, true)) return true;
+    dst.skin_address = skin_bytes > 0u ? (dst.buffer.address + raw_bytes) : 0u;
 
     // Keep the CPU inputs on the worker while the GE may replace the publication.
     // Scene identity and texture leases stay in the shared pending snapshot.
@@ -1026,9 +1056,12 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
     const bool log_sample = log_endpoint || frame_trace_;
     const auto swap_inputs = [&] {
         source.raw_verts.swap(blend_newer_.raw_verts);
+        source.skin_verts.swap(blend_newer_.skin_verts);
         source.summaries.swap(blend_newer_.summaries);
         source.draw_raw_start.swap(blend_newer_.draw_raw_start);
         source.draw_raw_count.swap(blend_newer_.draw_raw_count);
+        source.draw_bones.swap(blend_newer_.draw_bones);
+        source.draw_skin_start.swap(blend_newer_.draw_skin_start);
     };
     swap_inputs();
     const auto stage_release = native_lock_trace_ ? std::chrono::steady_clock::now() : stage_begin;
@@ -1045,13 +1078,19 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         native_pair_staged_.summaries = source.summaries;
         native_pair_staged_.draw_raw_start = source.draw_raw_start;
         native_pair_staged_.draw_raw_count = source.draw_raw_count;
+        native_pair_staged_.draw_bones = source.draw_bones;
+        native_pair_staged_.draw_skin_start = source.draw_skin_start;
+        native_pair_staged_.skin_verts_count = static_cast<std::uint32_t>(source.skin_verts.size());
         native_pair_launched_ = std::chrono::steady_clock::now();
         native_pair_job_.start([this, window] {
             return pair_native_draws(native_pair_staged_, window);
         });
     }
     const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    std::memcpy(dst.buffer.mapped, source.raw_verts.data(), bytes);
+    std::memcpy(dst.buffer.mapped, source.raw_verts.data(), raw_bytes);
+    if (skin_bytes > 0u) {
+        std::memcpy(static_cast<std::uint8_t *>(dst.buffer.mapped) + raw_bytes, source.skin_verts.data(), skin_bytes);
+    }
     const auto copied = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     prepare_native_draws(source, pending_native_draws_, log_endpoint && native_admission_trace_);
     const auto staged = (pace_trace_ || native_lock_trace_ || native_admission_trace_)

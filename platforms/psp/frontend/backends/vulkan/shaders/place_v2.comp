@@ -40,8 +40,27 @@ struct GpuVertexOut {
     uint normal_oct;
 };
 
+struct SkinGpuVertex {
+    vec3 bind_pos;
+    uint bind_normal_oct;
+    uvec4 packed_weights; // 8 x uint16 (2 per uint32): weight * 32768
+};
+
+struct BonePaletteGpu {
+    vec4 curr[24]; // 8 bones x 3 rows (row-major 3x4 affine)
+    vec4 prev[24]; // 8 bones x 3 rows for previous native frame motion
+};
+
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RawVertexBuf {
     RawGpuVertex items[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer SkinVertexBuf {
+    SkinGpuVertex items[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer BonePaletteBuf {
+    BonePaletteGpu items[];
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TransformBuf {
@@ -67,6 +86,8 @@ layout(push_constant) uniform PlacePush {
     OutMotionBuf out_motion; // written only when motion_on != 0; degenerate vertices are left unwritten
     float motion_dphase;     // how much further back the previous frame sampled the vertex pairs
     uint motion_on;
+    SkinVertexBuf skin_verts;
+    BonePaletteBuf bone_palettes;
 } pc;
 
 const float kNearW = 1e-4;
@@ -90,6 +111,15 @@ uint pack_oct_normal(vec3 n) {
     }
     uint packed = packSnorm2x16(clamp(oct, vec2(-1.0), vec2(1.0)));
     return packed == 0u ? 1u : packed;
+}
+
+vec3 unpack_oct_normal(uint packed) {
+    vec2 oct = unpackSnorm2x16(packed);
+    vec3 n = vec3(oct.x, oct.y, 1.0 - abs(oct.x) - abs(oct.y));
+    float t = max(-n.z, 0.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    return normalize(n);
 }
 
 vec4 unpack_u8x4(uint c) {
@@ -170,10 +200,82 @@ void main() {
     eye_old[2] = mul_3x4(tr.mv_old, rvs[2].world_pos);
 
     // At phase 0 the pair still gives the motion from the frame before; positions stay at the old vertex.
-    bool has_pair = (tr.pair_info.z & 1u) != 0u && (pc.phase > 0.0 || (has_motion() && pc.motion_dphase > 0.0));
+    bool use_bone_slerp = (tr.pair_info.z & 2u) != 0u;
+    bool has_pair = !use_bone_slerp && (tr.pair_info.z & 1u) != 0u &&
+                    (pc.phase > 0.0 || (has_motion() && pc.motion_dphase > 0.0));
     bool use_deform = false;
     RawGpuVertex nvs[3];
     vec3 eye_new[3];
+
+    if (use_bone_slerp) {
+        uint pal_idx = tr.pair_info.z >> 8u;
+        uint skin_base = tr.pair_info.w;
+        bool blend_attrs = (tr.pair_info.z & 1u) != 0u && pc.phase > 0.0;
+        bool write_motion = has_motion();
+        for (uint k = 0u; k < 3u; ++k) {
+            uint v_in_draw = (base + k) - tr.pair_info.x;
+            SkinGpuVertex sv = pc.skin_verts.items[skin_base + v_in_draw];
+            vec4 bp = vec4(sv.bind_pos, 1.0);
+            bool has_bn = (sv.bind_normal_oct != 0u);
+            vec3 bn = has_bn ? unpack_oct_normal(sv.bind_normal_oct) : vec3(0.0);
+
+            vec3 eye_p = vec3(0.0);
+            vec3 eye_prev = vec3(0.0);
+            vec3 vnorm = vec3(0.0);
+            float wsum = 0.0;
+            for (uint b = 0u; b < 8u; ++b) {
+                uint word = sv.packed_weights[b >> 1u];
+                uint raw_w = ((b & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+                if (raw_w == 0u) continue;
+                float bw = float(raw_w) * (1.0 / 32768.0);
+                wsum += bw;
+                uint m0 = b * 3u;
+                vec4 r0 = pc.bone_palettes.items[pal_idx].curr[m0 + 0u];
+                vec4 r1 = pc.bone_palettes.items[pal_idx].curr[m0 + 1u];
+                vec4 r2 = pc.bone_palettes.items[pal_idx].curr[m0 + 2u];
+                eye_p += bw * vec3(dot(r0, bp), dot(r1, bp), dot(r2, bp));
+                if (has_bn) {
+                    vnorm += bw * vec3(dot(r0.xyz, bn), dot(r1.xyz, bn), dot(r2.xyz, bn));
+                }
+                if (write_motion) {
+                    vec4 p0 = pc.bone_palettes.items[pal_idx].prev[m0 + 0u];
+                    vec4 p1 = pc.bone_palettes.items[pal_idx].prev[m0 + 1u];
+                    vec4 p2 = pc.bone_palettes.items[pal_idx].prev[m0 + 2u];
+                    eye_prev += bw * vec3(dot(p0, bp), dot(p1, bp), dot(p2, bp));
+                }
+            }
+            if (wsum < 1e-4) {
+                eye_p = eye_old[k];
+                eye_prev = eye_old[k];
+                vnorm = mul_3x3(tr.mv_old, rvs[k].world_normal);
+            } else if (!has_bn) {
+                vnorm = mul_3x3(tr.mv_old, rvs[k].world_normal);
+            }
+
+            vec4 clip = tr.proj * vec4(eye_p, 1.0);
+            vec2 uv = rvs[k].uv;
+            uint col_u = rvs[k].color_rgba;
+            uint spec_u = rvs[k].spec_rgba;
+            float fog = rvs[k].fog;
+            if (blend_attrs) {
+                RawGpuVertex nv = pc.raw_verts_new.items[tr.pair_info.y + v_in_draw];
+                vec2 duv = abs(nv.uv - rvs[k].uv);
+                if (duv.x < kMaxUvScroll) uv.x = mix(rvs[k].uv.x, nv.uv.x, pc.phase);
+                if (duv.y < kMaxUvScroll) uv.y = mix(rvs[k].uv.y, nv.uv.y, pc.phase);
+                col_u = pack_u8x4(mix(unpack_u8x4(col_u), unpack_u8x4(nv.color_rgba), pc.phase));
+                spec_u = pack_u8x4(mix(unpack_u8x4(spec_u), unpack_u8x4(nv.spec_rgba), pc.phase));
+                fog = mix(fog, nv.fog, pc.phase);
+            }
+
+            uint out_idx = base + k;
+            pc.out_verts.items[out_idx] = project_vert_clip(clip, uv, col_u, spec_u, fog, vnorm, tr);
+            if (write_motion) {
+                vec3 motion = eye_prev - eye_p;
+                pc.out_motion.items[out_idx] = uvec2(packHalf2x16(motion.xy), packHalf2x16(vec2(motion.z, 0.0)));
+            }
+        }
+        return;
+    }
 
     if (has_pair) {
         uint max_dist_bits = tr.pair_info.w;
