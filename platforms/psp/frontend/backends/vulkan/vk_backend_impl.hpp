@@ -1114,7 +1114,7 @@ private:
     void fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint32_t src_slot, VkDeviceAddress params);
     bool fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t disp_w, std::uint32_t disp_h,
                         std::uint32_t render_w, std::uint32_t render_h, float jx, float jy);
-    void fg_capture_final(vk::Image &color);
+    void fg_capture_final(vk::Image &color, bool separate_hud = false);
     void fg_generate(const float *phases, std::uint32_t outs);
     std::uint32_t fg_plan_bundle(std::array<float, kFgBundle> &phases);
     [[nodiscard]] std::int64_t fg_refresh_ns() const noexcept;

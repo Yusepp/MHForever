@@ -37,7 +37,7 @@ struct FrameGenPush {
     float phases[4];        // generation: output k is at t = phases[k] between A (0) and B (1)
     std::uint32_t pre_slots[2];
     std::uint32_t linear_sampler;
-    std::uint32_t pad0;
+    std::uint32_t separate_hud;
 };
 static_assert(sizeof(FrameGenPush) == 80);
 
@@ -247,7 +247,7 @@ void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint3
                             {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]},
                             {fg_hist_[0].pre.bindless_slot, fg_hist_[1].pre.bindless_slot},
                             vk::BindlessDescriptors::sampler_index(true, false, true, true, 1),
-                            0u};
+                            pending_hud_slot_ != 0u ? 1u : 0u};
     VkCommandBuffer cmd = recording_cmd();
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg_pipe_);
     const VkDescriptorSet sets[2] = {descriptors_.set(), fg_set_};
@@ -309,12 +309,14 @@ bool VkBackend::fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t
     return true;
 }
 
-void VkBackend::fg_capture_final(vk::Image &color) {
-    end_render_pass();
-    transition_resource(color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    fg_storage_layout();
-    fg_dispatch(kFgCaptureFinal, 1u, color.bindless_slot, 0u);
+void VkBackend::fg_capture_final(vk::Image &color, bool separate_hud) {
+    if (!separate_hud) {
+        end_render_pass();
+        transition_resource(color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        fg_storage_layout();
+        fg_dispatch(kFgCaptureFinal, 1u, color.bindless_slot, 0u);
+    }
     fg_cur_valid_ = true;
     fg_pre_captured_ = false;
 
@@ -513,7 +515,8 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     }
     // Generated frames come in chunks of fg_out_.size(): the first with the real frame, the others after the blits of
     // the chunk before (into the same images), so a long real interval needs no more images.
-    auto &final = fg_hist_[fg_cur_].final;
+    const bool separate_hud = pending_hud_slot_ != 0u;
+    auto &final = separate_hud ? fg_hist_[fg_cur_].pre : fg_hist_[fg_cur_].final;
     const auto chunk = static_cast<std::uint32_t>(fg_out_.size());
     const auto generate = [&](std::uint32_t first) {
         const std::uint32_t outs = std::min(chunk, generated - first);
@@ -521,12 +524,14 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         for (std::uint32_t k = 0; k < outs; ++k)
             transition_resource(fg_out_[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        transition_resource(final, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        if (!separate_hud)
+            transition_resource(final, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     };
     if (generated == 0u) {
-        transition_resource(final, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        if (!separate_hud)
+            transition_resource(final, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     } else {
         generate(0u);
     }

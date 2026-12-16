@@ -73,7 +73,7 @@ layout(push_constant) uniform FrameGenPush {
     vec4 phases;    // generated frame k is at t = phases[k] (0 = A, 1 = B)
     uvec2 pre_slots;     // bindless slots for h.pre[0..1] (hardware bilinear in resolve)
     uint linear_sampler; // bindless linear clamp sampler
-    uint pad0;
+    uint separate_hud;   // 1 when 2D HUD is composited separately after frame gen (skip u_final diff)
 } pc;
 
 const float kSky = 60000.0;
@@ -226,20 +226,25 @@ bool inside(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessTh
 
 void resolve(ivec2 ip) {
     uint b = pc.cur, a = 1u - pc.cur;
-    vec4 final_b = imageLoad(u_final[b], ip);
-    vec4 pre_b = texelFetch(u_textures[pc.pre_slots[b]], ip, 0);
-    bool hud = any(greaterThan(abs(final_b.rgb - pre_b.rgb), vec3(1.5 / 255.0)));
-    // How much of the scene a HUD pixel lets through: a HUD that stayed in place from A to B passes that share of the
-    // scene's change, final_b - final_a = (pre_b - pre_a) * see. Unknown (the scene stayed) counts as opaque.
+    bool hud = false;
     float see = 0.0;
-    if (hud) {
-        vec3 dp = pre_b.rgb - texelFetch(u_textures[pc.pre_slots[a]], ip, 0).rgb;
-        vec3 df = final_b.rgb - imageLoad(u_final[a], ip).rgb;
-        float dd = dot(dp, dp);
-        if (dd > 3.0 * (8.0 / 255.0) * (8.0 / 255.0)) see = clamp(dot(df, dp) / dd, 0.0, 1.0);
-        if (see < 0.05) {
-            imageStore(u_out[g_k], ip, vec4(final_b.rgb, 1.0));
-            return;
+    vec4 final_b = vec4(0.0);
+    vec4 pre_b = vec4(0.0);
+    if (pc.separate_hud == 0u) {
+        final_b = imageLoad(u_final[b], ip);
+        pre_b = texelFetch(u_textures[pc.pre_slots[b]], ip, 0);
+        hud = any(greaterThan(abs(final_b.rgb - pre_b.rgb), vec3(1.5 / 255.0)));
+        // How much of the scene a HUD pixel lets through: a HUD that stayed in place from A to B passes that share of the
+        // scene's change, final_b - final_a = (pre_b - pre_a) * see. Unknown (the scene stayed) counts as opaque.
+        if (hud) {
+            vec3 dp = pre_b.rgb - texelFetch(u_textures[pc.pre_slots[a]], ip, 0).rgb;
+            vec3 df = final_b.rgb - imageLoad(u_final[a], ip).rgb;
+            float dd = dot(dp, dp);
+            if (dd > 3.0 * (8.0 / 255.0) * (8.0 / 255.0)) see = clamp(dot(df, dp) / dd, 0.0, 1.0);
+            if (see < 0.05) {
+                imageStore(u_out[g_k], ip, vec4(final_b.rgb, 1.0));
+                return;
+            }
         }
     }
     vec2 uv = (vec2(ip) + 0.5) / vec2(pc.disp_size);

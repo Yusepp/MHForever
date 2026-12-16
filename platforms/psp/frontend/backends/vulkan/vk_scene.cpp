@@ -1950,7 +1950,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         // No HUD drawn: the picture before the HUD is the final one.
         fg_capture_pre_hud();
         if (fg_pre_captured_) {
-            fg_capture_final(interp_upscaled ? fsr_out_color_ : interp_rt_.color);
+            fg_capture_final(interp_upscaled ? fsr_out_color_ : interp_rt_.color, interp_hud_layer);
             return fg_present_bundle(blend_older_.scene);
         }
     }
