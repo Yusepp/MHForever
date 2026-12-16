@@ -2,6 +2,7 @@
 // motion, instances of one mesh paired by where they are, and cuts. Frames are made up the way MHFU draws: the view
 // matrix stays put and the camera is inside every world matrix.
 
+#include "bone_slerp.hpp"
 #include "frame_matching.hpp"
 #include "frame_pacer.hpp"
 
@@ -295,6 +296,37 @@ int main() {
         // Basis orthogonality check (column 0 dot column 2 == 0).
         const float dot02 = mid[0] * mid[8] + mid[1] * mid[9] + mid[2] * mid[10];
         MHF_CHECK(std::fabs(dot02) < 1e-4f);
+    }
+
+    // Skeletal bone SLERP: 90-degree limb swing preserves full radius (1.0, not 0.707 chord shrinkage),
+    // interpolates translation/scale, and rejects >120 deg flips or mirrored reflections cleanly.
+    {
+        using namespace mhf::psp::bones;
+        const std::array<float, 12> m0 = {1, 0, 0,  0, 1, 0,  0, 0, 1,  10, 20, 30};
+        // 90 deg around Y + uniform scale 2.0 + translation (30, 40, 50)
+        const std::array<float, 12> m1 = {0, 0, -2,  0, 2, 0,  2, 0, 0,  30, 40, 50};
+        const DecomposedBone d0 = decompose_4x3(m0);
+        const DecomposedBone d1 = decompose_4x3(m1);
+        MHF_CHECK(d0.valid && d1.valid);
+        float out[12]{};
+        MHF_CHECK(slerp_bone_row_major(d0, d1, 0.5f, out));
+        // Midpoint scale is 1.5, translation is (20, 30, 40), point (1, 0, 0) rotates 45 deg around Y at radius 1.5.
+        const float px = out[0] * 1.0f + out[3];
+        const float py = out[4] * 1.0f + out[7];
+        const float pz = out[8] * 1.0f + out[11];
+        const float rad = std::hypot(px - 20.0f, pz - 40.0f);
+        MHF_CHECK(std::fabs(rad - 1.5f) < 1e-3f);
+        MHF_CHECK(std::fabs(py - 30.0f) < 1e-4f);
+
+        // 150-degree flip must be rejected so caller falls back safely.
+        const float c150 = std::cos(150.0f * 3.14159265f / 180.0f);
+        const float s150 = std::sin(150.0f * 3.14159265f / 180.0f);
+        const std::array<float, 12> m_flip = {c150, 0, -s150,  0, 1, 0,  s150, 0, c150,  10, 20, 30};
+        MHF_CHECK(!slerp_bone_row_major(d0, decompose_4x3(m_flip), 0.5f, out));
+
+        // Negative-determinant reflection must fail decomposition.
+        const std::array<float, 12> m_refl = {-1, 0, 0,  0, 1, 0,  0, 0, 1,  0, 0, 0};
+        MHF_CHECK(!decompose_4x3(m_refl).valid);
     }
 
     // FramePacer: FPS limits, the presentation counter and stall immunity (sim ticks advance without presents).
