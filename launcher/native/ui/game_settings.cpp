@@ -339,8 +339,7 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
         Choices scales;
         for (int i = 1; i <= 10; ++i) scales.emplace_back(Json(static_cast<double>(i)), resolution_name(i));
         choice_row(ui, l, sec, "scale", "Internal resolution",
-                   upscaler != 0 ? "Controlled by FSR4 (outputs to display resolution)."
-                                 : (resolution(scale) + (scale == 4 ? " (recommended)" : "")),
+                   resolution(scale) + (upscaler != 0 ? " (FSR4 output)" : (scale == 4 ? " (recommended)" : "")),
                    scales, Json(1.0));
         toggle_row(ui, l, sec, "fullscreen", "Fullscreen",
                    "Starts the game in fullscreen. Press F11 or Alt+Enter to switch while playing.");
