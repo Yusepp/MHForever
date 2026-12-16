@@ -1339,11 +1339,11 @@ private:
         std::uint32_t count = 0;
     };
     std::vector<NativeKeyCount> native_key_counts_;
-    std::array<unsigned, 3> native_pair_counts_{}; // eligible, paired, vertex-paired draws of the last pairing
+    std::array<unsigned, 4> native_pair_counts_{}; // eligible, paired, vertex-paired, bone-SLERP draws of the last pairing
     std::vector<vk::RawGpuVertex> native_pair_prior_raw_; // CPU side of native_raw_prev_ (shadows, motion trace)
     std::uint64_t native_pair_prior_scene_{};
     float native_back_ = 0.0f;                     // the last native frame's blend weight toward the previous scene
-    unsigned pace_pair_eligible_ = 0, pace_pair_matched_ = 0, pace_pair_vertex_ = 0, pace_pair_late_ = 0;
+    unsigned pace_pair_eligible_ = 0, pace_pair_matched_ = 0, pace_pair_vertex_ = 0, pace_pair_bone_ = 0, pace_pair_late_ = 0;
     std::vector<std::uint32_t> planar_ranges_; // scratch: placed vertex ranges of the open water, for the mirror plane
     // One draw of a retained scene as native placement reads it. The transforms loop walks every draw each native
     // frame, so this stays small; the matrices a paired draw blends with live in native_pairs_.

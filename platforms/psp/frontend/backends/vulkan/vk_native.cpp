@@ -154,6 +154,7 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
                         pair.has_bone_slerp = true;
                         pair.bone_count = cb.count;
                         pair.skin_start = sstart;
+                        ++native_pair_counts_[3];
                     }
                 }
             }
@@ -411,6 +412,7 @@ bool VkBackend::activate_native_scene() {
             pace_pair_eligible_ += native_pair_counts_[0];
             pace_pair_matched_ += native_pair_counts_[1];
             pace_pair_vertex_ += native_pair_counts_[2];
+            pace_pair_bone_ += native_pair_counts_[3];
         }
     }
     if (recording_on_native_worker_) {

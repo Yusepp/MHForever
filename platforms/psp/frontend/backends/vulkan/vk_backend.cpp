@@ -3534,7 +3534,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
                      "content_spread_us=%u display_latency_us=%lld "
                      "wait_shared=%u wait_native=%u wait_other=%u guest_gpu_ms=%.1f "
-                     "pair_eligible=%u pair_matched=%u pair_vertex=%u pair_late=%u\n",
+                     "pair_eligible=%u pair_matched=%u pair_vertex=%u pair_bone=%u pair_late=%u\n",
                      sec > 0.0 ? static_cast<double>(pace_sim_ticks_) / sec : 0.0,
                      sec > 0.0 ? static_cast<double>(pace_presents_) / sec : 0.0,
                      static_cast<unsigned long long>(pace_sim_ticks_),
@@ -3554,8 +3554,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
                      content_spread, static_cast<long long>(native_display_latency_ns_ / 1000),
                      pace_wait_shared_, pace_wait_native_, pace_wait_other_, guest_gpu_ms_,
-                     pace_pair_eligible_, pace_pair_matched_, pace_pair_vertex_, pace_pair_late_);
-        pace_pair_eligible_ = pace_pair_matched_ = pace_pair_vertex_ = pace_pair_late_ = 0;
+                     pace_pair_eligible_, pace_pair_matched_, pace_pair_vertex_, pace_pair_bone_, pace_pair_late_);
+        pace_pair_eligible_ = pace_pair_matched_ = pace_pair_vertex_ = pace_pair_bone_ = pace_pair_late_ = 0;
         guest_gpu_ms_ = 0.0;
         pace_wait_shared_ = pace_wait_native_ = pace_wait_other_ = 0;
         pace_content_us_.clear();
