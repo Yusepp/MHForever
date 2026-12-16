@@ -66,6 +66,29 @@ struct PlacePush {
 };
 static_assert(sizeof(PlacePush) == 72);
 
+// Matches zone_cull.comp.
+struct alignas(16) ZoneCullBatch {
+    float aabb_min[3]{};
+    std::uint32_t first_vertex{0};
+    float aabb_max[3]{};
+    std::uint32_t vertex_count{0};
+    std::uint32_t draw_params_idx{0};
+    std::uint32_t group_id{0};
+    std::uint32_t group_cmd_base{0};
+    std::uint32_t has_aabb{0};
+};
+static_assert(sizeof(ZoneCullBatch) == 48);
+
+struct ZoneCullPush {
+    VkDeviceAddress batches{0};
+    VkDeviceAddress out_cmds{0};
+    VkDeviceAddress out_counts{0};
+    VkDeviceAddress frustum{0};
+    std::uint32_t batch_count{0};
+    std::uint32_t frustum_valid{0};
+};
+static_assert(sizeof(ZoneCullPush) == 40);
+
 // Matches water_plane.comp.
 struct WaterPlanePush {
     VkDeviceAddress placed{0};
@@ -100,6 +123,16 @@ public:
     bool dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDeviceAddress ranges_bda, std::uint32_t range_count,
                               VkDeviceAddress mirror_bda, float target_w, float target_h);
 
+    // Dispatches zone_cull.comp to frustum-cull and compact static terrain draws for vkCmdDrawIndirectCount.
+    bool dispatch_zone_cull(VkCommandBuffer cmd, int slot, VkDeviceAddress batches_bda, std::uint32_t batch_count,
+                            std::uint32_t group_count, VkDeviceAddress frustum_bda, bool frustum_valid);
+
+    [[nodiscard]] bool zone_cull_ready() const noexcept { return cull_pipe_ != VK_NULL_HANDLE; }
+    [[nodiscard]] VkBuffer indirect_cmd_buffer(int slot) const noexcept { return indirect_cmd_buf_[slot & 1].buffer; }
+    [[nodiscard]] VkBuffer indirect_count_buffer(int slot) const noexcept { return indirect_count_buf_[slot & 1].buffer; }
+    static constexpr std::uint32_t kMaxIndirectBatches = 4096u;
+    static constexpr std::uint32_t kMaxIndirectGroups = 1024u;
+
     [[nodiscard]] VkBuffer out_vertex_buffer(int slot) const noexcept { return out_buf_[slot & 1].buffer; }
     // Per output vertex object motion (two packed half-float words), written when dispatched with motion.
     [[nodiscard]] VkDeviceAddress out_motion_address(int slot) const noexcept { return motion_buf_[slot & 1].address; }
@@ -112,9 +145,13 @@ private:
     VkPipeline pipe_ = VK_NULL_HANDLE;
     VkPipelineLayout plane_layout_ = VK_NULL_HANDLE;
     VkPipeline plane_pipe_ = VK_NULL_HANDLE;
+    VkPipelineLayout cull_layout_ = VK_NULL_HANDLE;
+    VkPipeline cull_pipe_ = VK_NULL_HANDLE;
     // One per frame in flight, so consecutive native frames never overwrite a stream the GPU still reads.
     Buffer out_buf_[kOutSlots];
     Buffer motion_buf_[kOutSlots];
+    Buffer indirect_cmd_buf_[kOutSlots];
+    Buffer indirect_count_buf_[kOutSlots];
     Buffer plane_history_; // the mirror plane of the last dispatch, so one frame's stray peak cannot move it
     bool plane_history_clear_ = true;
     std::uint32_t max_in_vertices_ = 262144u; // 256K input verts -> 512K output verts (~18.8 MB device-local per slot)

@@ -54,6 +54,7 @@ layout(location = 3) out float v_fog;
 layout(location = 4) out vec3 v_normal;
 layout(location = 5) out float v_has_normal;
 layout(location = 6) out vec3 v_obj_motion;
+layout(location = 7) flat out uint v_draw_idx;
 
 out gl_PerVertex {
     vec4 gl_Position;
@@ -70,7 +71,9 @@ vec3 unpack_oct_normal(uint packed) {
 }
 
 void main() {
-    DrawParams p = pc.params.items[pc.draw_idx];
+    uint draw_idx = pc.draw_idx + uint(gl_BaseInstance);
+    v_draw_idx = draw_idx;
+    DrawParams p = pc.params.items[draw_idx];
     uint motion_mode = pc.motion_on & 3u;
     bool clip_space = (pc.motion_on & 4u) != 0u;
     bool rev_z = (pc.motion_on & 8u) != 0u;

@@ -499,13 +499,16 @@ bool Context::init(SDL_Window *win) {
     f12.vulkanMemoryModelDeviceScope = avail_f12.vulkanMemoryModelDeviceScope;
     f12.samplerFilterMinmax = avail_f12.samplerFilterMinmax;
     f12.shaderBufferInt64Atomics = avail_f12.shaderBufferInt64Atomics;
+    f12.drawIndirectCount = avail_f12.drawIndirectCount;
 
     VkPhysicalDeviceVulkan11Features f11{}; f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES; f11.pNext = &f12;
     f11.storageBuffer16BitAccess = avail_f11.storageBuffer16BitAccess;
     f11.uniformAndStorageBuffer16BitAccess = avail_f11.uniformAndStorageBuffer16BitAccess;
+    f11.shaderDrawParameters = avail_f11.shaderDrawParameters;
 
     VkPhysicalDeviceFeatures2 f2{}; f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; f2.pNext = &f11;
     f2.features.depthClamp = avail_f2.features.depthClamp;
+    f2.features.multiDrawIndirect = avail_f2.features.multiDrawIndirect;
     f2.features.shaderClipDistance = avail_f2.features.shaderClipDistance; // planar water mirror
     f2.features.samplerAnisotropy = avail_f2.features.samplerAnisotropy;
     f2.features.textureCompressionBC = avail_f2.features.textureCompressionBC;
@@ -523,6 +526,8 @@ bool Context::init(SDL_Window *win) {
 
     caps.depth_clamp = avail_f2.features.depthClamp == VK_TRUE;
     caps.int64_buffer_atomics = f2.features.shaderInt64 == VK_TRUE && f12.shaderBufferInt64Atomics == VK_TRUE;
+    caps.multi_draw_indirect = (f2.features.multiDrawIndirect == VK_TRUE && f12.drawIndirectCount == VK_TRUE &&
+                                f11.shaderDrawParameters == VK_TRUE);
 
     const bool dedicated_compute = families.has_dedicated_compute();
     if (!dedicated_compute) families.compute = families.graphics;

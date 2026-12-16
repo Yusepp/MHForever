@@ -29,6 +29,7 @@ SHADERS = [
     ("kRtGiProbesCompSpv", "rt_gi_probes.comp"),
     ("kRtGiReduceCompSpv", "rt_gi_reduce.comp"),
     ("kPlaceV2CompSpv", "place_v2.comp"),
+    ("kZoneCullCompSpv", "zone_cull.comp"),
     ("kWaterPlaneCompSpv", "water_plane.comp"),
     ("kGtaoCompSpv", "gtao.comp"),
     ("kGtaoDenoiseCompSpv", "gtao_denoise.comp"),

@@ -81,6 +81,7 @@ layout(location = 3) in float v_fog;
 layout(location = 4) in vec3 v_normal;
 layout(location = 5) in float v_has_normal;
 layout(location = 6) in vec3 v_obj_motion;
+layout(location = 7) flat in uint v_draw_idx;
 
 layout(location = 0) out vec4 o_color;
 layout(location = 1) out uint o_mat_id;

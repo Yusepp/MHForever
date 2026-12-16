@@ -43,6 +43,7 @@ struct Capabilities {
     bool fsr4_features = false;
     bool cooperative_matrix = false;
     bool int64_buffer_atomics = false; // shaderInt64 + shaderBufferInt64Atomics (frame generation splats)
+    bool multi_draw_indirect = false;  // multiDrawIndirect + drawIndirectCount + shaderDrawParameters
     bool integrated_gpu = false;       // VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU (unified memory)
     std::string device_name;
     std::uint32_t vendor_id = 0;
