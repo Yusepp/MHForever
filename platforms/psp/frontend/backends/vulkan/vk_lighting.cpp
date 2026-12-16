@@ -2000,7 +2000,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool want_contact = (mask & LiveSettings::kVkEffectContactShadows) != 0u;
     const bool want_vol     = (mask & LiveSettings::kVkEffectVolumetricFog) != 0u;
     const bool want_bloom   = (mask & LiveSettings::kVkEffectBloom) != 0u;
-    const bool want_ssgi    = (mask & LiveSettings::kVkEffectSsgi) != 0u;
+    // Per-pixel RT GI rays + probes already provide 3D short-range and off-screen diffuse bounce;
+    // skip redundant 4-pass quarter-res SSGI + temporal SSGI history when RT GI contact rays are active.
+    const bool rt_gi_replaces_ssgi = (in.rt_gi_slot != 0u && in.rt_gi_rays);
+    const bool want_ssgi    = ((mask & LiveSettings::kVkEffectSsgi) != 0u) && !rt_gi_replaces_ssgi;
     // On skipped dispatches ssgi_blur_tex_ keeps the previous result in SHADER_READ_ONLY layout.
     if (!want_ssgi) ssgi_valid_ = false;
     const bool want_temporal = (mask & LiveSettings::kVkEffectTemporalFilter) != 0u;
