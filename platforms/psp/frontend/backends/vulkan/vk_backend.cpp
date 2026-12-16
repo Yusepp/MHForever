@@ -2021,8 +2021,8 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     cur_draw_eligible_ = next_eligible;
 }
 
-void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
-    if (!cur_draw_eligible_ || cur_snap_.summaries.empty()) return;
+bool VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) {
+    if (!cur_draw_eligible_ || cur_snap_.summaries.empty()) return false;
     apply_state(ge);
     if (setup_is_rt_caster_ && !cur_snap_.draw_rt_flags.empty()) {
         cur_snap_.draw_rt_flags.back() |=
@@ -2104,6 +2104,76 @@ void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
     push_raw(b);
     push_raw(c);
     cur_snap_.draw_raw_count.back() += 3u;
+
+    // Fast native-only 3D path: consume the unclipped world-space triangle directly so Ge skips
+    // redundant view/proj/clip/to_screen/triangle() on all ~72K native 3D vertices per tick!
+    if (!setup_skip_batch_verts_) return false;
+    batch_skipped_verts_ += 3u;
+    const auto shadow_begin = cur_shadow_verts_.size();
+    const auto accum_meta = [&](const gpu::Vertex &v) {
+        if (setup_.is_additive_vfx && v.has_world) {
+            batch_world_sum_[0] += v.world[0];
+            batch_world_sum_[1] += v.world[1];
+            batch_world_sum_[2] += v.world[2];
+            float wx = v.world[0], wy = v.world[1], wz = v.world[2];
+            if (cur_light_in_.fog_camera.valid) {
+                const auto &vm = ge.view_matrix().m;
+                const float ex = vm[0] * wx + vm[3] * wy + vm[6] * wz + vm[9];
+                const float ey = vm[1] * wx + vm[4] * wy + vm[7] * wz + vm[10];
+                const float ez = vm[2] * wx + vm[5] * wy + vm[8] * wz + vm[11];
+                const auto &m = cur_light_in_.fog_camera.world_to_eye;
+                const float dx = ex - m[12], dy = ey - m[13], dz = ez - m[14];
+                wx = m[0] * dx + m[1] * dy + m[2] * dz;
+                wy = m[4] * dx + m[5] * dy + m[6] * dz;
+                wz = m[8] * dx + m[9] * dy + m[10] * dz;
+            }
+            batch_world_min_[0] = std::min(batch_world_min_[0], wx);
+            batch_world_min_[1] = std::min(batch_world_min_[1], wy);
+            batch_world_min_[2] = std::min(batch_world_min_[2], wz);
+            batch_world_max_[0] = std::max(batch_world_max_[0], wx);
+            batch_world_max_[1] = std::max(batch_world_max_[1], wy);
+            batch_world_max_[2] = std::max(batch_world_max_[2], wz);
+            batch_col_sum_[0] += std::clamp(v.r, 0.0f, 255.0f);
+            batch_col_sum_[1] += std::clamp(v.g, 0.0f, 255.0f);
+            batch_col_sum_[2] += std::clamp(v.b, 0.0f, 255.0f);
+            ++batch_world_cnt_;
+        }
+        if (setup_.is_skinned && v.has_world) {
+            if (v.world[0] < batch_skin_min_[0]) batch_skin_min_[0] = v.world[0];
+            if (v.world[1] < batch_skin_min_[1]) batch_skin_min_[1] = v.world[1];
+            if (v.world[2] < batch_skin_min_[2]) batch_skin_min_[2] = v.world[2];
+            if (v.world[0] > batch_skin_max_[0]) batch_skin_max_[0] = v.world[0];
+            if (v.world[1] > batch_skin_max_[1]) batch_skin_max_[1] = v.world[1];
+            if (v.world[2] > batch_skin_max_[2]) batch_skin_max_[2] = v.world[2];
+            ++batch_skin_cnt_;
+        }
+        if (setup_is_shadow_caster_ && v.has_world && cur_shadow_verts_.size() < 180000u) {
+            cur_shadow_verts_.push_back({v.world[0], v.world[1], v.world[2], v.u, v.v});
+        }
+    };
+    accum_meta(a);
+    accum_meta(b);
+    accum_meta(c);
+    const auto shadow_end = cur_shadow_verts_.size();
+    if (shadow_end > shadow_begin && cur_draw_index_ < cur_snap_.summaries.size()) {
+        const std::uint32_t raw_start = (shadow_end - shadow_begin == 3u)
+                                            ? static_cast<std::uint32_t>(cur_snap_.raw_verts.size() - 3u)
+                                            : UINT32_MAX;
+        const auto draw = static_cast<std::uint32_t>(cur_draw_index_);
+        if (!cur_shadow_sources_.empty()) {
+            auto &last = cur_shadow_sources_.back();
+            const bool adjacent_raw = last.raw_start == UINT32_MAX
+                                          ? raw_start == UINT32_MAX
+                                          : last.raw_start + (last.end - last.begin) == raw_start;
+            if (last.draw == draw && last.end == shadow_begin && adjacent_raw) {
+                last.end = static_cast<std::uint32_t>(shadow_end);
+                return true;
+            }
+        }
+        cur_shadow_sources_.push_back({static_cast<std::uint32_t>(shadow_begin),
+                                       static_cast<std::uint32_t>(shadow_end), draw, raw_start});
+    }
+    return true;
 }
 
 // The colour a ray sees where it hits this triangle (RGBA8, sRGB): the texture's average colour times the hue of the

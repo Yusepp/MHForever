@@ -128,7 +128,8 @@ private:
     };
     [[nodiscard]] DecodedVertex decode_vertex(std::uint32_t address, const VertexLayout &layout,
                                               const std::uint8_t *pre_resolved = nullptr) const;
-    [[nodiscard]] Vertex transform(const DecodedVertex &in) const;
+    [[nodiscard]] Vertex transform(const DecodedVertex &in, bool need_clip = true) const;
+    [[nodiscard]] Vertex project_clip(const Vertex &v) const;
     void light(const float world_pos[3], const float world_normal[3], Vertex &out, const DecodedVertex &in) const;
     // Lighting's values that do not change within a draw (registers are only written between draws), worked out once
     // by draw_primitive instead of once per vertex: the same operations in the same order, so the colours are the same.

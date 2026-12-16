@@ -619,7 +619,7 @@ void Ge::light(const float wp[3], const float wn[3], Vertex &out, const DecodedV
     out.sb = std::min(sb, 255.0f);
 }
 
-Vertex Ge::transform(const DecodedVertex &in) const {
+Vertex Ge::transform(const DecodedVertex &in, bool need_clip) const {
     const std::uint32_t vt = regs_[kVertexType];
     Vertex out;
     const bool through = (vt & (1u << 23u)) != 0;
@@ -667,7 +667,7 @@ Vertex Ge::transform(const DecodedVertex &in) const {
         std::copy(p, p + 3, model);
         if (need_normal) std::copy(nn, nn + 3, normal);
     }
-    float world[3], view[3], wn[3] = {0.0f, 0.0f, 0.0f};
+    float world[3], wn[3] = {0.0f, 0.0f, 0.0f};
     mul43(world_, model, world);
     if (need_normal || lighting_on) mul43(world_, normal, wn, 0.0f);
     if (need_normal) {
@@ -680,11 +680,18 @@ Vertex Ge::transform(const DecodedVertex &in) const {
             out.has_normal = true;
         }
     }
-    mul43(view_, world, view);
-    const float v4[4] = {view[0], view[1], view[2], 1.0f};
-    float clip[4];
-    mul44(proj_, v4, clip);
-    out.x = clip[0]; out.y = clip[1]; out.z = clip[2]; out.w = clip[3];
+    float view_z = 0.0f;
+    if (need_clip) {
+        float view[3];
+        mul43(view_, world, view);
+        view_z = view[2];
+        const float v4[4] = {view[0], view[1], view[2], 1.0f};
+        float clip[4];
+        mul44(proj_, v4, clip);
+        out.x = clip[0]; out.y = clip[1]; out.z = clip[2]; out.w = clip[3];
+    } else if ((regs_[kFogEnable] & 1u) != 0) {
+        view_z = view_.m[2] * world[0] + view_.m[5] * world[1] + view_.m[8] * world[2] + view_.m[11];
+    }
     std::copy(world, world + 3, out.world);
     out.has_world = true;
 
@@ -715,8 +722,21 @@ Vertex Ge::transform(const DecodedVertex &in) const {
     }
     // Fog factor from view-space depth.
     if ((regs_[kFogEnable] & 1u) != 0) {
-        out.fog = std::clamp((view[2] + vp_setup_.fog1) * vp_setup_.fog2, 0.0f, 1.0f);
+        out.fog = std::clamp((view_z + vp_setup_.fog1) * vp_setup_.fog2, 0.0f, 1.0f);
     }
+    return out;
+}
+
+Vertex Ge::project_clip(const Vertex &v) const {
+    Vertex out = v;
+    float view[3], clip[4];
+    mul43(view_, v.world, view);
+    const float v4[4] = {view[0], view[1], view[2], 1.0f};
+    mul44(proj_, v4, clip);
+    out.x = clip[0];
+    out.y = clip[1];
+    out.z = clip[2];
+    out.w = clip[3];
     return out;
 }
 
@@ -788,6 +808,10 @@ void Ge::draw_primitive(std::uint32_t data) {
         decode_start = std::chrono::steady_clock::now();
     }
     if (count > 0 && !through && (regs_[kLightingEnable] & 1u) != 0) prepare_lighting(); // once per draw
+    const std::uint32_t target = regs_[kFramebufPtr] & 0x1FFFF0u;
+    const bool clear_mode = (regs_[kClearMode] & 1u) != 0;
+    const bool need_clip = through || backend_ == nullptr || type < 3 || type == 6 ||
+                           backend_->wants_clip_coords(target, through, clear_mode);
     const std::uint32_t idx_stride = index_format == 1 ? 1u : index_format == 2 ? 2u : index_format == 3 ? 4u : 0u;
     const std::uint8_t *const idx_ptr = (idx_stride != 0u && count > 0u) ? host(iaddr, count * idx_stride) : nullptr;
     const std::uint8_t *const vtx_base = (index_format == 0u && count > 0u) ? host(vaddr, count * vsize) : nullptr;
@@ -815,7 +839,7 @@ void Ge::draw_primitive(std::uint32_t data) {
         const std::uint32_t src_addr = vaddr + index * vsize;
         const std::uint8_t *const vtx_ptr = vtx_base != nullptr ? vtx_base + i * vsize : nullptr;
         const auto decoded = decode_vertex(src_addr, layout, vtx_ptr);
-        verts[i] = transform(decoded);
+        verts[i] = transform(decoded, need_clip);
         verts[i].source = src_addr;
     }
     if (yielded) {
@@ -913,10 +937,13 @@ void Ge::draw_bezier_or_spline(std::uint32_t cmd, std::uint32_t) {
 // inside the GE's 4096x4096 screen coordinate space (before the screen offset), or the whole triangle is dropped.
 // Games rely on this culling: the alternative (clipping at w ~ 0) produces huge stretched triangles.
 void Ge::draw_triangle(const Vertex &a, const Vertex &b, const Vertex &c) {
-    if (backend_ != nullptr) {
-        backend_->triangle_unclipped(*this, a, b, c);
+    if (backend_ != nullptr && backend_->triangle_unclipped(*this, a, b, c)) {
+        return;
     }
-    const Vertex *const in[3] = {&a, &b, &c};
+    const Vertex pa = (a.w == 1.0f && a.x == 0.0f && a.y == 0.0f && a.z == 0.0f && a.has_world) ? project_clip(a) : a;
+    const Vertex pb = (b.w == 1.0f && b.x == 0.0f && b.y == 0.0f && b.z == 0.0f && b.has_world) ? project_clip(b) : b;
+    const Vertex pc = (c.w == 1.0f && c.x == 0.0f && c.y == 0.0f && c.z == 0.0f && c.has_world) ? project_clip(c) : c;
+    const Vertex *const in[3] = {&pa, &pb, &pc};
     const float offset_x = vp_setup_.offset_x;
     const float offset_y = vp_setup_.offset_y;
     bool any_clipped = false;

@@ -51,12 +51,22 @@ public:
     // through mode), u, v normalized (through mode: texels), colors 0..255, fog 0..1.
     virtual void triangle(const Ge &ge, const Vertex &a, const Vertex &b, const Vertex &c) = 0;
     // A 3D triangle as the GE has it before clipping and culling (clip-space vertices, with their world positions),
-    // for frame interpolation; triangle() follows for what of it reaches the screen.
-    virtual void triangle_unclipped(const Ge &ge, const Vertex &a, const Vertex &b, const Vertex &c) {
+    // for frame interpolation; returns true if the backend consumed the world-space triangle directly and does not
+    // need GE near-plane clipping, viewport projection, or triangle().
+    virtual bool triangle_unclipped(const Ge &ge, const Vertex &a, const Vertex &b, const Vertex &c) {
         (void)ge;
         (void)a;
         (void)b;
         (void)c;
+        return false;
+    }
+    // When false, Ge::transform skips view/proj clip-coordinate math on 3D draws (recomputing lazily only if
+    // triangle_unclipped returns false).
+    [[nodiscard]] virtual bool wants_clip_coords(std::uint32_t target, bool through, bool clear) const noexcept {
+        (void)target;
+        (void)through;
+        (void)clear;
+        return true;
     }
     // A drawing command starts (called even when nothing of it reaches the screen).
     virtual void draw_started(const DrawInfo &draw) { (void)draw; }
