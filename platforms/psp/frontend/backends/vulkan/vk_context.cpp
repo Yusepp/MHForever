@@ -509,6 +509,7 @@ bool Context::init(SDL_Window *win) {
     VkPhysicalDeviceFeatures2 f2{}; f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; f2.pNext = &f11;
     f2.features.depthClamp = avail_f2.features.depthClamp;
     f2.features.multiDrawIndirect = avail_f2.features.multiDrawIndirect;
+    f2.features.tessellationShader = avail_f2.features.tessellationShader;
     f2.features.shaderClipDistance = avail_f2.features.shaderClipDistance; // planar water mirror
     f2.features.samplerAnisotropy = avail_f2.features.samplerAnisotropy;
     f2.features.textureCompressionBC = avail_f2.features.textureCompressionBC;
@@ -528,6 +529,7 @@ bool Context::init(SDL_Window *win) {
     caps.int64_buffer_atomics = f2.features.shaderInt64 == VK_TRUE && f12.shaderBufferInt64Atomics == VK_TRUE;
     caps.multi_draw_indirect = (f2.features.multiDrawIndirect == VK_TRUE && f12.drawIndirectCount == VK_TRUE &&
                                 f11.shaderDrawParameters == VK_TRUE);
+    caps.tessellation = (f2.features.tessellationShader == VK_TRUE);
 
     const bool dedicated_compute = families.has_dedicated_compute();
     if (!dedicated_compute) families.compute = families.graphics;

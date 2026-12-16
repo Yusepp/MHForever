@@ -21,6 +21,8 @@ SHADERS = [
     ("kBlurVertSpv", "blur.vert"),
     ("kBlurFragSpv", "blur.frag"),
     ("kGeDrawVertSpv", "ge_draw.vert"),
+    ("kGeDrawTessCtrlSpv", "ge_draw_tess.tesc"),
+    ("kGeDrawTessEvalSpv", "ge_draw_tess.tese"),
     ("kGeDrawFragSpv", "ge_draw.frag"),
     ("kGeDrawWaterFragSpv", "ge_draw_water.frag"),
     ("kSunShadowVertSpv", "sun_shadow.vert"),
