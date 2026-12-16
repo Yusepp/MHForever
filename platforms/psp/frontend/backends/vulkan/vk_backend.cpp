@@ -257,7 +257,7 @@ void VkBackend::destroy_device_objects() {
 
     for (vk::Image *image : {&cpu_display_tex_, &copy_tex_, &overlay_tex_, &perf_tex_, &blur_a_, &blur_b_, &killcam_clean_,
                              &killcam_staging_, &killcam_pinned_.image, &interp_rt_.color, &interp_rt_.depth,
-                             &fsr_out_color_, &fsr_out_depth_, &vram_rb_img_})
+                             &fsr_out_color_, &fsr_out_depth_, &hud_targets_[0], &hud_targets_[1], &vram_rb_img_})
         image->destroy_now(ctx_, &descriptors_);
     for (auto *image : guest_scratch_.images()) image->destroy_now(ctx_, &descriptors_);
     for (auto *image : native_scratch_.images()) image->destroy_now(ctx_, &descriptors_);
@@ -1289,6 +1289,33 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                      (((mask >> 8u) & 0xFFu) != 0xFFu ? VK_COLOR_COMPONENT_G_BIT : 0u) |
                      (((mask >> 16u) & 0xFFu) != 0xFFu ? VK_COLOR_COMPONENT_B_BIT : 0u) |
                      (!keep_alpha ? VK_COLOR_COMPONENT_A_BIT : 0u);
+        if (hud_layer_pass_ && ctx_.caps.extended_dynamic_state3) {
+            // Accumulate premultiplied alpha into the transparent hud_layer_ (cleared to 0,0,0,0) so
+            // overlay_pipe (ONE, ONE_MINUS_SRC_ALPHA) reproduces PSP blending after FSR4 and Frame Gen.
+            write_mask |= VK_COLOR_COMPONENT_A_BIT;
+            if (!blend_en) {
+                blend_en = VK_TRUE;
+                blend_const[3] = 1.0f;
+                blend_eq = {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+                            VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
+            } else if (blend_eq.colorBlendOp == VK_BLEND_OP_ADD && blend_eq.dstColorBlendFactor == VK_BLEND_FACTOR_ONE) {
+                blend_eq.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                blend_eq.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                blend_eq.alphaBlendOp = VK_BLEND_OP_ADD;
+            } else if (blend_eq.colorBlendOp == VK_BLEND_OP_ADD &&
+                       blend_eq.srcColorBlendFactor == VK_BLEND_FACTOR_CONSTANT_COLOR &&
+                       blend_eq.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR) {
+                blend_const[3] = (blend_const[0] + blend_const[1] + blend_const[2]) * (1.0f / 3.0f);
+                blend_eq.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+                blend_eq.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+                blend_eq.alphaBlendOp = VK_BLEND_OP_ADD;
+            } else {
+                // Standard Porter-Duff SOURCE_OVER (SRC_ALPHA / ONE, ONE_MINUS_SRC_ALPHA).
+                blend_eq.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                blend_eq.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                blend_eq.alphaBlendOp = VK_BLEND_OP_ADD;
+            }
+        }
     }
 
     const auto mat_cls = static_cast<MaterialClass>(setup.material_id);

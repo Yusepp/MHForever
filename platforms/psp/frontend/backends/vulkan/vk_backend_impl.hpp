@@ -561,6 +561,8 @@ private:
     PassStateCache main_pass_state_{};
     // While set, HDR GE pipelines carry the object motion attachment (native FSR scene pass).
     bool obj_motion_pass_ = false;
+    // While set, 2D HUD draws accumulate premultiplied alpha into hud_layer_ for post-FSR/post-FG composition.
+    bool hud_layer_pass_ = false;
 
     [[nodiscard]] bool bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w,
                                           std::uint32_t rt_h, bool is_soft_particle, bool hdr_3d,
@@ -956,6 +958,10 @@ private:
     vk::VkUpscaler upscaler_;
     vk::Image fsr_out_color_;
     vk::Image fsr_out_depth_;
+    // Double-buffered transparent 2D HUD targets (indexed by native_slot_), composited after FSR4 and Frame Gen.
+    std::array<vk::Image, kFramesInFlight> hud_targets_{};
+    std::uint32_t pending_hud_slot_ = 0u;
+    float pending_hud_uv_[2]{1.0f, 1.0f};
     std::uint32_t fsr_jitter_idx_ = 0;
     float active_jitter_ndc_[2]{0.0f, 0.0f};
     float active_lod_bias_ = 0.0f;

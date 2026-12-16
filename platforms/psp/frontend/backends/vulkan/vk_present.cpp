@@ -123,6 +123,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     }
 
     record_swapchain_blit(img_idx, tex_slot, uv_max_x, uv_max_y, linear_filter);
+    pending_hud_slot_ = 0u;
     return submit_swapchain_image(img_idx, source);
 }
 
@@ -181,6 +182,16 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
     vkCmdPushConstants(cmd, pipelines_.present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(pp), &pp);
     vkCmdDraw(cmd, 3, 1, 0, 0);
+
+    // Composite separate 2D HUD layer (premultiplied alpha) after upscaling and frame generation.
+    if (pending_hud_slot_ != 0u) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.overlay_pipe);
+        vk::PresentPush hp{{pending_hud_uv_[0], pending_hud_uv_[1]}, pending_hud_slot_,
+                           vk::BindlessDescriptors::sampler_index(linear_filter, false, true, true, 1), 1.0f};
+        vkCmdPushConstants(cmd, pipelines_.present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(hp), &hp);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+    }
 
     // Draw overlay (system dialogs, in-game menu, HUD overlays).
     if (overlay_visible_ && overlay_tex_.bindless_slot != 0) {

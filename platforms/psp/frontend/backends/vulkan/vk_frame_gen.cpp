@@ -560,6 +560,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         const auto slot = k < generated ? fg_out_[k % chunk].bindless_slot : final.bindless_slot;
         record_swapchain_blit(images[k], slot, 1.0f, 1.0f, true);
     }
+    pending_hud_slot_ = 0u;
     if (time_gpu)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query + 1u);
     end_render_pass();

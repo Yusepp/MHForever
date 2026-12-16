@@ -738,6 +738,18 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // placement and dynamic BVH build overlap frame N's post-processing, SMAA and swapchain blit.
     ensure_recording(/*defer_cross_submit=*/true);
     end_render_pass();
+    struct HudLayerScope {
+        bool &pass;
+        std::uint32_t &slot;
+        explicit HudLayerScope(bool &p, std::uint32_t &s) noexcept : pass(p), slot(s) {
+            pass = false;
+            slot = 0u;
+        }
+        ~HudLayerScope() noexcept {
+            pass = false;
+            slot = 0u;
+        }
+    } hud_layer_scope(hud_layer_pass_, pending_hud_slot_);
 
     const bool time_gpu = recording_on_native_worker_ && native_gpu_queries_;
     const bool time_passes = time_gpu && native_pass_timing_;
@@ -1384,6 +1396,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     VkDeviceSize last_vb_off = UINT64_MAX;
     bool interp_saw_3d = false;
     bool interp_lit = false;
+    bool interp_hud_layer = false;
     bool interp_depth_snapped = false;
     bool interp_water_snapped = false;
     vk::RingRef interp_water_params{};
@@ -1768,6 +1781,78 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                         active_jitter_ndc_[1] = 0.0f;
                         active_lod_bias_ = 0.0f;
                         capture_native_killcam();
+                        ri.renderArea = {{0, 0}, {disp_w, disp_h}};
+                        vp_full = {0.0f, 0.0f,
+                                   static_cast<float>(disp_w) * static_cast<float>(blend_older_.width) / 480.0f,
+                                   static_cast<float>(disp_h) * static_cast<float>(blend_older_.height) / 272.0f,
+                                   0.0f, 1.0f};
+                    } else {
+                        capture_native_killcam();
+                    }
+                    // Route post-3D 2D HUD draws to the separate transparent hud_layer_ (composited after FSR4 and
+                    // Frame Gen) whenever all remaining batches use premultiplied-alpha-compatible blend modes.
+                    bool can_use_hud_layer = ctx_.caps.extended_dynamic_state3;
+                    if (can_use_hud_layer) {
+                        for (auto hi = it; hi != blend_older_.batches.end(); ++hi) {
+                            if (hi->v_count == 0 || hi->setup.target != blend_older_.shown_addr) continue;
+                            const auto HR = [&](std::uint32_t reg) { return key_reg(hi->setup.key, reg); };
+                            if ((HR(kClearMode) & 1u) != 0u || !hi->setup.through || hi->setup.self_sampled) {
+                                can_use_hud_layer = false;
+                                break;
+                            }
+                            if ((HR(kAlphaBlendEnable) & 1u) != 0u) {
+                                const std::uint32_t bm = HR(kBlendMode);
+                                const std::uint32_t op = (bm >> 8u) & 0xFu;
+                                const std::uint32_t sf = bm & 0xFu;
+                                const std::uint32_t df = (bm >> 4u) & 0xFu;
+                                // Premultiplied-alpha HUD supports ADD with src/const/alpha factors and dst != DST_COLOR/DST_ALPHA.
+                                if (op != 0u || sf == 0u || sf == 1u || sf == 4u || sf == 5u ||
+                                    df == 0u || df == 1u || df == 4u || df == 5u) {
+                                    can_use_hud_layer = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    auto &hud_img = hud_targets_[static_cast<std::size_t>(native_slot_)];
+                    const std::uint32_t hud_w = interp_upscaled ? disp_w : pw;
+                    const std::uint32_t hud_h = interp_upscaled ? disp_h : ph;
+                    if (can_use_hud_layer &&
+                        (hud_img.image == VK_NULL_HANDLE || hud_img.width != hud_w || hud_img.height != hud_h)) {
+                        retire_image(hud_img);
+                        if (!hud_img.create(ctx_, &descriptors_, "hud layer", hud_w, hud_h, VK_FORMAT_R8G8B8A8_UNORM,
+                                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            VK_IMAGE_ASPECT_COLOR_BIT)) {
+                            can_use_hud_layer = false;
+                        }
+                    }
+                    if (fg_frame) fg_capture_pre_hud();
+                    if (can_use_hud_layer) {
+                        interp_hud_layer = true;
+                        hud_layer_pass_ = true;
+                        transition_resource(hud_img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        color_atts[0].imageView = hud_img.view;
+                        color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        color_atts[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+                        if (interp_upscaled) {
+                            transition_resource(fsr_out_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                            depth_att.imageView = fsr_out_depth_.view;
+                            depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                            depth_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                        } else {
+                            transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                            depth_att.imageView = interp_rt_.depth.view;
+                            depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                            depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        }
+                    } else if (interp_upscaled) {
                         transition_resource(fsr_out_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -1780,37 +1865,19 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                         depth_att.imageView = fsr_out_depth_.view;
                         depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                         depth_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-                        ri.renderArea = {{0, 0}, {disp_w, disp_h}};
-                        vp_full = {0.0f, 0.0f,
-                                   static_cast<float>(disp_w) * static_cast<float>(blend_older_.width) / 480.0f,
-                                   static_cast<float>(disp_h) * static_cast<float>(blend_older_.height) / 272.0f,
-                                   0.0f, 1.0f};
                     } else {
-                        capture_native_killcam();
-                        color_atts[0].imageView = interp_rt_.color.view;
-                        depth_att.imageView = interp_rt_.depth.view;
                         transition_resource(interp_rt_.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
                         transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                                             VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        color_atts[0].imageView = interp_rt_.color.view;
                         color_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                         color_atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                        depth_att.imageView = interp_rt_.depth.view;
                         depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                         depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                    }
-                    if (fg_frame) {
-                        fg_capture_pre_hud();
-                        // Back to drawing the HUD into the same targets.
-                        auto &hud_color = interp_upscaled ? fsr_out_color_ : interp_rt_.color;
-                        transition_resource(hud_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-                        if (!interp_upscaled)
-                            transition_resource(interp_rt_.depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
                     }
                     ctx_.checkpoint(recording_cmd(), vk::Context::Pass::Hud);
                     sync_rendering_attachments(recording_cmd());
@@ -1827,6 +1894,15 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     }
 
     vkCmdEndRendering(recording_cmd());
+    hud_layer_pass_ = false;
+    if (interp_hud_layer) {
+        auto &hud_img = hud_targets_[static_cast<std::size_t>(native_slot_)];
+        transition_resource(hud_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        pending_hud_slot_ = hud_img.bindless_slot;
+        pending_hud_uv_[0] = interp_upscaled ? 1.0f : static_cast<float>(vis_w) / static_cast<float>(pw);
+        pending_hud_uv_[1] = interp_upscaled ? 1.0f : static_cast<float>(vis_h) / static_cast<float>(ph);
+    }
     mark_pass(kGpuSceneEnd);
     const auto loop_end = cpu_time();
     const auto lighting_in_loop_ns = draw_cpu.lighting_ns;
