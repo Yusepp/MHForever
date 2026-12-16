@@ -44,8 +44,9 @@ inline constexpr GraphicsLadder kShadowLadder{
       {"Low", kShadowLow, "Sun shadows cast by monsters, hunters and terrain. Cost: light."},
       {"Medium", kShadowMedium, "Adds contact shadows that ground feet and props. Cost: light."},
       {"High", kShadowHigh,
-       "Sharp at contact and softer with distance, with a second map out to about 116 m. Cost: moderate."},
-      {"Ultra", kShadowUltra, "Hardware ray-traced sun shadows. Cost: heavy. Needs a ray-tracing GPU."}}}};
+       "2-cascade 32-bit CSM + PCSS (21 m crisp near, 105 m far). Cost: moderate."},
+      {"Ultra", kShadowUltra,
+       "Hardware ray-traced sun shadows (replaces shadow maps). Cost: heavy. Needs a ray-tracing GPU."}}}};
 
 inline constexpr GraphicsLadder kAmbientLadder{
     "gfxAmbient", "Ambient & bounce light", kAmbientUltra, 5,
