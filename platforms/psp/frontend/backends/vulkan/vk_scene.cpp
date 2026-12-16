@@ -543,7 +543,7 @@ void VkBackend::fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_
     mvp.proj_info[1] = 1.0f / scale(pr[5], 2.40f);
     mvp.proj_info[2] = pr[10];
     mvp.proj_info[3] = pr[14];
-    mvp.vz_and_size[0] = last_light_in_.vz_scale;
+    mvp.vz_and_size[0] = reversed_z_pass_ ? -std::fabs(last_light_in_.vz_scale) : std::fabs(last_light_in_.vz_scale);
     mvp.vz_and_size[1] = last_light_in_.vz_center;
     mvp.vz_and_size[2] = static_cast<float>(render_w);
     mvp.vz_and_size[3] = static_cast<float>(render_h);
@@ -800,6 +800,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         native_history_valid_ = true;
     }
 
+    struct ReversedZPass {
+        bool &flag;
+        ~ReversedZPass() { flag = false; }
+    } reversed_z_scope{reversed_z_pass_};
+    reversed_z_pass_ = true;
+
     const bool use_fsr = upscaler_.active() &&
                          swapchain_.extent.width >= 480u && swapchain_.extent.height >= 272u;
     live_->perf.upscaling.store(use_fsr, std::memory_order_relaxed);
@@ -994,7 +1000,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
 
         const auto &vp = blend_older_.viewports[i];
-        set_placement_viewport(tr, vp);
+        set_placement_viewport(tr, vp, /*reversed_z=*/true);
         // Pick the largest static perspective terrain draw's exact world->eye matrix (skips skybox / small props!).
         if (!older.skinned && older.perspective && pd.world_invertible &&
             std::fabs(vp[0]) >= 100.0f && std::fabs(vp[1]) >= 50.0f) {
@@ -1063,6 +1069,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         interp_light_in.vz_scale = exact_terrain_vz_scale;
         interp_light_in.vz_center = exact_terrain_vz_center;
     }
+    // Negative vz_scale signals Reversed-Z D32_SFLOAT (near=1.0, far=0.0) to depth_common.glsl across all passes.
+    interp_light_in.vz_scale = -std::fabs(interp_light_in.vz_scale);
     const float *m = interp_view.data();
     interp_light_in.view_rot[0] = m[0]; interp_light_in.view_rot[1] = m[4]; interp_light_in.view_rot[2] = m[8];
     interp_light_in.view_rot[3] = m[1]; interp_light_in.view_rot[4] = m[5]; interp_light_in.view_rot[5] = m[9];
@@ -1314,7 +1322,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    depth_att.clearValue.depthStencil = {1.0f, 0u};
+    depth_att.clearValue.depthStencil = {0.0f, 0u};
 
     if (pass_hdr) {
         transition_resource(images.hdr_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1460,6 +1468,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             push.motion_addr = interpolator_.out_motion_address(placement_slot);
         }
         if (rb.use_gpu_raw) push.motion_on |= 4u;
+        if (reversed_z_pass_) push.motion_on |= 8u;
         vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(push), &push);
         vkCmdDraw(recording_cmd(), draw_vcount, 1, first_vertex, 0);
@@ -1606,7 +1615,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         mirror_depth.imageView = images.water_planar_depth.view;
         mirror_depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         mirror_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        mirror_depth.clearValue.depthStencil = {1.0f, 0u};
+        mirror_depth.clearValue.depthStencil = {0.0f, 0u};
         auto mirror_pass = ri;
         mirror_pass.colorAttachmentCount = pass_hdr ? 2u : 1u; // replay pipelines carry no object motion
         mirror_pass.renderArea = {{0, 0}, {rw, rh}};

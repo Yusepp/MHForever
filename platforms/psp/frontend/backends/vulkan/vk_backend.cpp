@@ -1399,11 +1399,15 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
         depth_op = VK_COMPARE_OP_ALWAYS;
         depth_write = (R(kClearMode) & 0x400u) != 0 ? VK_TRUE : VK_FALSE;
     } else if ((R(kZTestEnable) & 1u) != 0) {
-        static constexpr VkCompareOp kOps[8] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS, VK_COMPARE_OP_EQUAL,
-                                                VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_LESS, VK_COMPARE_OP_LESS_OR_EQUAL,
-                                                VK_COMPARE_OP_GREATER, VK_COMPARE_OP_GREATER_OR_EQUAL};
+        static constexpr VkCompareOp kOpsFwd[8] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS, VK_COMPARE_OP_EQUAL,
+                                                   VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_LESS, VK_COMPARE_OP_LESS_OR_EQUAL,
+                                                   VK_COMPARE_OP_GREATER, VK_COMPARE_OP_GREATER_OR_EQUAL};
+        static constexpr VkCompareOp kOpsRev[8] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS, VK_COMPARE_OP_EQUAL,
+                                                   VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER,
+                                                   VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_LESS,
+                                                   VK_COMPARE_OP_LESS_OR_EQUAL};
         depth_test = VK_TRUE;
-        depth_op = kOps[R(kZTest) & 7u];
+        depth_op = (reversed_z_pass_ ? kOpsRev : kOpsFwd)[R(kZTest) & 7u];
         // A final blended haze layer can otherwise replace the whole scene depth
         // before lighting and motion reconstruction. Keep its colour and depth test.
         const bool haze_overlay = hdr_3d && !reflection_replay && !setup.through &&
@@ -1942,7 +1946,7 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
                 cur_light_in_.fog_camera = live_->scene_camera;
             }
             std::copy_n(sum.projection.data(), 16, cur_light_in_.proj);
-            cur_light_in_.vz_scale = draw.viewport[2];
+            cur_light_in_.vz_scale = std::fabs(draw.viewport[2]);
             cur_light_in_.vz_center = draw.viewport[5];
             cur_view_mat_ = sum.view;
             has_cur_view_mat_ = true;

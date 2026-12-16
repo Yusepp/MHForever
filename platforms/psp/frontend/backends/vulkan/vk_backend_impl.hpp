@@ -563,6 +563,7 @@ private:
     bool obj_motion_pass_ = false;
     // While set, 2D HUD draws accumulate premultiplied alpha into hud_layer_ for post-FSR/post-FG composition.
     bool hud_layer_pass_ = false;
+    bool reversed_z_pass_ = false;
 
     [[nodiscard]] bool bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w,
                                           std::uint32_t rt_h, bool is_soft_particle, bool hdr_3d,
@@ -1511,14 +1512,14 @@ inline void sync_rendering_attachments(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd, &dependency);
 }
 
-inline void set_placement_viewport(vk::DrawTransform &tr, const std::array<float, 8> &vp) {
+inline void set_placement_viewport(vk::DrawTransform &tr, const std::array<float, 8> &vp, bool reversed_z = false) {
     tr.vp_scale[0] = vp[0];
     tr.vp_scale[1] = vp[1];
-    tr.vp_scale[2] = vp[2];
+    tr.vp_scale[2] = reversed_z ? -vp[2] : vp[2];
     tr.vp_scale[3] = 0.0f;
     tr.vp_center[0] = vp[3] - vp[6];
     tr.vp_center[1] = vp[4] - vp[7];
-    tr.vp_center[2] = vp[5];
+    tr.vp_center[2] = reversed_z ? (65535.0f - vp[5]) : vp[5];
     tr.vp_center[3] = 1.0f;
 }
 

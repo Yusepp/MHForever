@@ -73,10 +73,13 @@ void main() {
     DrawParams p = pc.params.items[pc.draw_idx];
     uint motion_mode = pc.motion_on & 3u;
     bool clip_space = (pc.motion_on & 4u) != 0u;
+    bool rev_z = (pc.motion_on & 8u) != 0u;
     float w;
     vec2 ndc_no_jitter_w;
     if (clip_space) {
         // place_v2.comp emits homogeneous clip-space (sx*w, sy*w, sz*w, w) at 1x vertex count.
+        // Under Reversed-Z, place_v2.comp already receives negated vp_scale.z and (65535 - vp_center.z),
+        // so a_pos.z / 65535.0 is already z_rev * w with full float32 far-plane precision.
         w = a_pos.w;
         ndc_no_jitter_w = (a_pos.xy / p.target_size) * 2.0 - vec2(w);
         gl_Position = vec4(ndc_no_jitter_w + p.jitter_and_lod.xy * w, a_pos.z / 65535.0, w);
@@ -86,6 +89,7 @@ void main() {
         vec2 ndc = a_pos.xy / p.target_size * 2.0 - 1.0;
         ndc_no_jitter_w = ndc * w;
         float z = clamp(a_pos.z / 65535.0, 0.0, 1.0);
+        if (rev_z) z = 1.0 - z;
         gl_Position = vec4((ndc + p.jitter_and_lod.xy) * w, z * w, w);
     }
     gl_ClipDistance[0] = 1.0;
@@ -99,7 +103,9 @@ void main() {
         e -= 2.0 * above * m.plane.xyz;
         float we = -e.z;
         // GE depth = centre + scale * (P14 / we - P10), times we so it interpolates like the main pass.
-        float zw = ((m.depth.y - m.depth.x * m.proj.z) * we + m.depth.x * m.proj.w) / 65535.0;
+        float zw = rev_z
+            ? (((65535.0 - m.depth.y + m.depth.x * m.proj.z) * we - m.depth.x * m.proj.w) / 65535.0)
+            : (((m.depth.y - m.depth.x * m.proj.z) * we + m.depth.x * m.proj.w) / 65535.0);
         gl_Position = vec4(e.xy / m.proj.xy, zw, we);
     }
     v_uv = a_uv * p.uv_xform.xy + p.uv_xform.zw;

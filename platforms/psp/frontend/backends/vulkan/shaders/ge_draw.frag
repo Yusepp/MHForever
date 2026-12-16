@@ -29,6 +29,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Dr
 layout(push_constant) uniform DrawPush {
     DrawParamsBuf params;
     uint draw_idx;
+    uint motion_on;
 } pc;
 
 // Specialization constants eliminate divergent branches and keep Early-Z/Hi-Z enabled for opaque draws.
@@ -385,8 +386,9 @@ void main() {
                 if (!alpha_compare(af, a, ref)) discard;
             }
         }
+        bool rev_z = (pc.motion_on & 8u) != 0u;
         if (kSpecZRange != 0u && ((bits & 0x100u) != 0u)) {
-            float z = gl_FragCoord.z * 65535.0;
+            float z = (rev_z ? (1.0 - gl_FragCoord.z) : gl_FragCoord.z) * 65535.0;
             if (z < p.fog_and_zmin.w || z > p.zmax_pad.x + 0.5) discard;
         }
         // Soft 3D Particles: smoothly fade depth-tested non-depth-writing blended billboards
@@ -397,13 +399,14 @@ void main() {
             ivec2 dsize = textureSize(u_textures[soft_depth_slot], 0);
             ivec2 dip = clamp(ivec2(gl_FragCoord.xy), ivec2(0), dsize - ivec2(1));
             float scene_d = texelFetch(u_textures[soft_depth_slot], dip, 0).r;
-            if (scene_d < 0.99992 && length(dz_frag) < 3e-6) {
+            bool scene_valid = rev_z ? (scene_d > 0.00008) : (scene_d < 0.99992);
+            if (scene_valid && length(dz_frag) < 3e-6) {
                 // Camera-facing billboards have near-zero screen-space depth slope (constant Z across the quad);
                 // angled floor/wall/cave transition meshes have large depth slope (> 4e-5) and must never be erased!
-                // Perspective depth delta scales with (1 - d)^2; scale fade smoothly across view distance.
-                float inv_z = max(1.0 - gl_FragCoord.z, 0.002);
+                // Perspective depth delta scales with distance; scale fade smoothly across view distance.
+                float inv_z = max(rev_z ? gl_FragCoord.z : (1.0 - gl_FragCoord.z), 0.002);
                 float fade_range = p.zmax_pad.y * inv_z;
-                float diff = scene_d - gl_FragCoord.z;
+                float diff = rev_z ? (gl_FragCoord.z - scene_d) : (scene_d - gl_FragCoord.z);
                 float soft_fade = clamp(diff / max(fade_range, 1e-6), 0.0, 1.0);
                 soft_fade = soft_fade * soft_fade * (3.0 - 2.0 * soft_fade);
                 if ((bits & 0x200u) != 0u) {

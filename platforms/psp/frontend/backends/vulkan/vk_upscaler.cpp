@@ -542,7 +542,8 @@ bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std:
     ffxCreateContextDescUpscale upscale_desc{};
     upscale_desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     upscale_desc.header.pNext = &backend_desc.header;
-    upscale_desc.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+    upscale_desc.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION |
+                         FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
     upscale_desc.maxRenderSize = {render_w, render_h};
     upscale_desc.maxUpscaleSize = {display_w, display_h};
     upscale_desc.fpMessage = ffx_log_cb;
