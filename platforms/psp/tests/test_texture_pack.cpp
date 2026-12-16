@@ -3,12 +3,14 @@
 // finding a pack inside a folder, reviewing it, and decoding images on the loader's threads. Everything is made in a
 // temporary folder from synthetic data.
 
+#include "texture_bc7_cache.hpp"
 #include "texture_images.hpp"
 #include "texture_pack.hpp"
 
 #include "check.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -76,6 +78,35 @@ void write_test_png(const fs::path &file, std::uint32_t side) {
     std::vector<std::uint32_t> px(side * side);
     for (std::uint32_t i = 0; i < px.size(); ++i) px[i] = 0xFF000000u | (i * 16u);
     MHF_CHECK(write_png(file, side, side, px.data()));
+}
+
+// Independent Khronos-spec BC7 Mode 6 block decoder for unit-test verification.
+bool decode_bc7_mode6_block(const std::uint8_t *block, std::uint8_t out_rgba[16][4]) {
+    std::uint64_t lo = 0, hi = 0;
+    std::memcpy(&lo, block, 8u);
+    std::memcpy(&hi, block + 8u, 8u);
+    if ((lo & 0x7Fu) != 0x40u) return false; // Mode 6 tag
+    const int p0 = static_cast<int>((lo >> 63u) & 1u);
+    const int p1 = static_cast<int>(hi & 1u);
+    int ep0[4], ep1[4];
+    int bit = 7;
+    for (int c = 0; c < 4; ++c) {
+        ep0[c] = (static_cast<int>((lo >> bit) & 0x7Fu) << 1) | p0;
+        bit += 7;
+        ep1[c] = (static_cast<int>((lo >> bit) & 0x7Fu) << 1) | p1;
+        bit += 7;
+    }
+    static constexpr int kW[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+    for (int i = 0; i < 16; ++i) {
+        const int idx = (i == 0) ? static_cast<int>((hi >> 1u) & 0x7u)
+                                 : static_cast<int>((hi >> (4u + (i - 1) * 4u)) & 0xFu);
+        const int w = kW[idx];
+        const int iw = 64 - w;
+        for (int c = 0; c < 4; ++c) {
+            out_rgba[i][c] = static_cast<std::uint8_t>((iw * ep0[c] + w * ep1[c] + 32) >> 6);
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -252,6 +283,105 @@ int main() {
         MHF_CHECK(b == Loader::State::Failed);
         loader.forget("a");
         MHF_CHECK(loader.get("a", {dir.path / "pack" / "a.png"}, got) == Loader::State::Loading); // decoded again on demand
+    }
+
+    // BC7 Mode 6 encoder, alpha-weighted downsample, and .mhfbc disk cache.
+    {
+        // Alpha-weighted 2x2 downsample: one opaque green pixel + three transparent black pixels must keep green RGB.
+        const std::uint8_t cutout_2x2[16] = {
+            0, 200, 0, 255,   0, 0, 0, 0,
+            0, 0,   0, 0,     0, 0, 0, 0,
+        };
+        std::vector<std::uint8_t> down;
+        std::uint32_t dw = 0, dh = 0;
+        downsample_rgba8_box(cutout_2x2, 2, 2, down, dw, dh);
+        MHF_CHECK(dw == 1u && dh == 1u && down.size() == 4u);
+        MHF_CHECK(down[0] == 0u && down[1] == 200u && down[2] == 0u && down[3] == 64u);
+
+        // BC7 Mode 6 encode + decode check on an 8x8 RGBA gradient (linear ramp across RGBA).
+        std::vector<std::uint8_t> grad(8u * 8u * 4u);
+        for (std::uint32_t y = 0; y < 8u; ++y) {
+            for (std::uint32_t x = 0; x < 8u; ++x) {
+                std::uint8_t *p = grad.data() + (y * 8u + x) * 4u;
+                const std::uint32_t t = x + y;
+                p[0] = static_cast<std::uint8_t>(t * 16u + 12u);
+                p[1] = static_cast<std::uint8_t>(t * 14u + 20u);
+                p[2] = static_cast<std::uint8_t>(240u - t * 12u);
+                p[3] = static_cast<std::uint8_t>(255u - t * 8u);
+            }
+        }
+        std::vector<std::uint8_t> bc7;
+        encode_bc7_mode6_level(grad.data(), 8u, 8u, bc7);
+        MHF_CHECK(bc7.size() == 4u * 16u);
+
+        double sq_err = 0.0;
+        for (std::uint32_t by = 0; by < 2u; ++by) {
+            for (std::uint32_t bx = 0; bx < 2u; ++bx) {
+                std::uint8_t dec[16][4];
+                MHF_CHECK(decode_bc7_mode6_block(bc7.data() + (by * 2u + bx) * 16u, dec));
+                for (std::uint32_t dy = 0; dy < 4u; ++dy) {
+                    for (std::uint32_t dx = 0; dx < 4u; ++dx) {
+                        const std::uint8_t *src = grad.data() + ((by * 4u + dy) * 8u + (bx * 4u + dx)) * 4u;
+                        for (int c = 0; c < 4; ++c) {
+                            const double d = double(src[c]) - double(dec[dy * 4u + dx][c]);
+                            sq_err += d * d;
+                        }
+                    }
+                }
+            }
+        }
+        const double mse = sq_err / double(8u * 8u * 4u);
+        const double psnr = mse > 0.0 ? 10.0 * std::log10((255.0 * 255.0) / mse) : 99.0;
+        MHF_CHECK(psnr > 45.0);
+
+        // Solid 4x4 block must round-trip with <= 1 LSB error per channel.
+        std::vector<std::uint8_t> solid(4u * 4u * 4u);
+        for (std::size_t i = 0; i < 16u; ++i) {
+            solid[i * 4u + 0u] = 123u;
+            solid[i * 4u + 1u] = 64u;
+            solid[i * 4u + 2u] = 201u;
+            solid[i * 4u + 3u] = 255u;
+        }
+        std::vector<std::uint8_t> solid_bc7;
+        encode_bc7_mode6_level(solid.data(), 4u, 4u, solid_bc7);
+        std::uint8_t solid_dec[16][4];
+        MHF_CHECK(decode_bc7_mode6_block(solid_bc7.data(), solid_dec));
+        for (int i = 0; i < 16; ++i) {
+            for (int c = 0; c < 4; ++c) {
+                MHF_CHECK(std::abs(int(solid[i * 4 + c]) - int(solid_dec[i][c])) <= 1);
+            }
+        }
+
+        // Full mip chain + .mhfbc cache round-trip, invalidation on source edit, and corrupt-file rejection.
+        const fs::path src_file = dir.path / "pack" / "sub" / "b.png";
+        const fs::path cache_dir = dir.path / "bc7_cache";
+        Image chain;
+        MHF_CHECK(build_bc7_mip_chain(grad.data(), 8u, 8u, chain));
+        MHF_CHECK(chain.format == Image::Format::Bc7 && chain.levels.size() == 4u);
+        MHF_CHECK(chain.levels[0].size() == 64u && chain.levels[1].size() == 16u &&
+                  chain.levels[2].size() == 16u && chain.levels[3].size() == 16u);
+        MHF_CHECK(!try_load_bc7_cache(src_file, chain, cache_dir));
+        MHF_CHECK(save_bc7_cache(src_file, chain, cache_dir));
+
+        Image loaded;
+        MHF_CHECK(try_load_bc7_cache(src_file, loaded, cache_dir));
+        MHF_CHECK(loaded.format == Image::Format::Bc7 && loaded.width == 8u && loaded.height == 8u);
+        MHF_CHECK(loaded.levels == chain.levels);
+
+        // Modifying source size invalidates the cache entry.
+        write_test_png(src_file, 16u);
+        Image stale;
+        MHF_CHECK(!try_load_bc7_cache(src_file, stale, cache_dir));
+
+        // Corrupting the cache file (truncation) is rejected cleanly.
+        MHF_CHECK(save_bc7_cache(src_file, chain, cache_dir));
+        for (const auto &entry : fs::directory_iterator(cache_dir)) {
+            if (entry.path().extension() == ".mhfbc") {
+                std::ofstream(entry.path(), std::ios::binary | std::ios::trunc) << "MHFBC01";
+            }
+        }
+        Image corrupt;
+        MHF_CHECK(!try_load_bc7_cache(src_file, corrupt, cache_dir));
     }
 
     return mhf::test::finish("texture_pack");
