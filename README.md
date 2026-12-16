@@ -2,111 +2,93 @@
   <img src="assets/branding/banner.png" alt="MHForever" width="720">
 </h1>
 
-[![CI](https://github.com/Mango77x/MHForever/actions/workflows/ci.yml/badge.svg)](https://github.com/Mango77x/MHForever/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Mango77x/MHForever)](https://github.com/Mango77x/MHForever/releases)
-[![License: GPL-3.0-or-later](https://img.shields.io/github/license/Mango77x/MHForever)](LICENSE)
-[![Website](https://img.shields.io/badge/website-mango77x.github.io%2FMHForever--site-f2a541)](https://mango77x.github.io/MHForever-site/)
+[![CI](https://github.com/Yusepp/MHForever/actions/workflows/ci.yml/badge.svg)](https://github.com/Yusepp/MHForever/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Yusepp/MHForever)](https://github.com/Yusepp/MHForever/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/github/license/Yusepp/MHForever)](LICENSE)
 
-**Monster Hunter Freedom Unite on PC: an unofficial native port through static recompilation.**
+**Monster Hunter Freedom Unite and Monster Hunter Freedom on Windows and Linux.**
 
-MHForever turns the PSP version of *Monster Hunter Freedom Unite* (*Monster Hunter Portable 2nd G* in Japan, MHFU) into a
-native PC program: no emulator, any controller, and a launcher that sets everything up from your own disc image.
+This is Yusepp’s fork of [MHForever](https://github.com/Mango77x/MHForever).
+It runs the PSP games as native 64-bit PC programs. One launcher sets up your copies, remembers the settings for
+each one and starts the right program. This fork focuses on Vulkan rendering, smoother motion and optional changes
+to the way you play Freedom Unite.
 
-**Supported today: *Monster Hunter Freedom Unite* (European, North American and Japanese releases), complete, and *Monster Hunter Freedom* (European, North American and Japanese releases). More games are planned**: MHForever is
-the first step of a wider Monster Hunter recompilation project, and each game is a module of its own.
-
-> Not affiliated with, endorsed by or sponsored by Capcom or Sony. Requires your own legitimate copy of the game.
-> No game assets are included or downloaded: no disc image, textures, models, audio, text or saves. "Monster Hunter" is
-> a trademark of its owner and is used here only to describe which games the project works with.
-
-## Website
-
-**https://mango77x.github.io/MHForever-site/**
-
-The project website explains what MHForever is, shows which games are supported, and always links to the latest
-release. It is built from its own repository,
-[MHForever-site](https://github.com/Mango77x/MHForever-site). The downloads, the code and the issues live here.
-
-## Community
-
-Questions, bug reports, suggestions and release news: **https://discord.gg/6xrxY2buDf**. Bring your own copy of the game; there is
-no piracy talk there. Bugs can also be reported as [issues](https://github.com/Mango77x/MHForever/issues).
+> Unofficial and independent of Capcom and Sony. You need your own legitimate copy of each game.
+> MHForever reads the game data from your disc image. It includes no game assets or fan patches.
+> “Monster Hunter” belongs to its owner and is used here to identify compatible games.
 
 ## Supported games
 
-| Game | Original platform | Release | Status |
-|---|---|---|---|
-| **Monster Hunter Freedom Unite** | PSP | Europe (`ULES01213`, v1.01) | **Playable** |
-| **Monster Hunter Freedom Unite** | PSP | North America (`ULUS10391`, v1.01) | **Playable** |
-| Monster Hunter Portable 2nd G | PSP | Japan (`ULJM05500`, v1.01) | **Playable** |
-| Monster Hunter Portable 2nd G + FUComplete | PSP | Japan, patched with FUComplete v1.4.0 | **Playable** |
-| **Monster Hunter Freedom** | PSP | Europe (`ULES00318`, v1.01) | **Playable** |
-| **Monster Hunter Freedom** | PSP | North America (`ULUS10084`, v1.00) | **Playable**, new |
-| Monster Hunter Portable | PSP | Japan (`ULJM05066`, v1.03) | **Playable**, new |
-| Monster Hunter Freedom + Freedom DX | PSP | Europe, North America and Japan (original or English translation), patched with Freedom DX v1.8.6 | **Playable**, new |
-| Other Monster Hunter games | PSP, later PS2 | | Planned, see the [roadmap](docs/10-roadmap.md) |
+| Game | Release | Status |
+|---|---|---|
+| **Monster Hunter Freedom Unite** | Europe (`ULES01213`, v1.01), North America (`ULUS10391`, v1.01) | Playable |
+| Monster Hunter Portable 2nd G | Japan (`ULJM05500`, v1.01), also with FUComplete v1.4.0 | Playable |
+| **Monster Hunter Freedom** | Europe (`ULES00318`, v1.01), North America (`ULUS10084`, v1.00) | Playable |
+| Monster Hunter Portable | Japan (`ULJM05066`, v1.03) | Playable |
+| Freedom DX v1.8.6 | Europe, North America and Japan, including the English translation of the Japanese edition | Playable |
 
-The first five rows work today (online play is experimental). The others are plans, not promises: they are listed so you know where the project is going.
+Both downloads include all four Freedom Unite programs and all seven Freedom programs. Check the
+[release notes](https://github.com/Yusepp/MHForever/releases/latest) to see which games received changes.
 
-## Where the project is today
+## Features
 
-| | |
-|---|---|
-| **Playable game** | **Monster Hunter Freedom Unite** (PSP), European (`ULES01213`, v1.01) and North American (`ULUS10391`, v1.01) releases. Each release has its own video, audio and control settings in the launcher. |
-| **Frame rate** | The game logic keeps its original 30 fps; with the Vulkan renderer the picture runs **as fast as your GPU allows** (native render clock: camera, monsters and the hunter move between game ticks), with an optional frame rate limit. **Frame generation** (Auto, ×2, ×3, ×4) adds frames between real ones, and **FSR4** upscales (installed from the launcher). See [FRAMEGEN.md](FRAMEGEN.md). |
-| **Online play** | **Experimental (0.6).** Quests together on the PSP ad hoc servers PPSSPP uses, with other copies of MHForever and with PPSSPP players; pick the server in the launcher under Settings → Online. Private rooms with a code and friends (added by code, who is online, invites) shipped in 0.8.0. |
-| **Platforms** | Windows (64-bit) and Linux (64-bit). The launcher is native (SDL3), so it also opens on SteamOS (Steam Deck); `MHForever-cli` is the same launcher without a window (`--install`, `--set`, `--play`) for a terminal or Steam's game mode. The maintainers have no Deck to test on; reports are welcome. |
-| **Controllers** | Gamepads work out of the box. **Tested with a PS5 DualSense**; other pads recognized by SDL should work too. Keyboard and controller buttons are changed in Game settings (Home) or from the in-game menu. |
-| **Saves** | Kept in `Documents\MHForever\saves` on Windows and `~/.local/share/MHForever/saves` on Linux, one folder per game; settings in `%APPDATA%\MHForever` or `$XDG_DATA_HOME/MHForever`. Updating never loses them. Saves use the PSP format: import them from a PSP or PPSSPP in Game settings (your own version of the game: a European save only works with the European release, and a North American one with the North American release), or copy MHForever's into PPSSPP. |
-| **Crash reports** | If the game crashes, the launcher saves one zip with the game's log, your settings and where it crashed, without your folders, name or online room, and **Show crash report** opens its folder. Nothing is sent; attach the zip to an issue to help fix the crash. |
-| **Resolution** | Up to several times the original 480x272, with an optional smoother texture filter. |
-| **HUD scale** | The hunting HUD (health and stamina, clock, minimap, item bar) can be made smaller, down to 50%, each part staying in its corner: Game settings → Display → HUD scale, or the in-game menu. Menus and the village keep their size. |
-| **HD textures** | Texture packs made for PPSSPP (a folder with a `textures.ini`, PNG or KTX2 images), such as KHD, for the European, North American and Japanese releases: choose one per copy of the game in Game settings → Texture pack. None is included: download a pack yourself. |
-| **Text font** | The game's text in HD by default. Any font of your own (`.ttf` or `.otf`) can replace it, per copy of the game: Game settings → Display → Text font. |
-| **Widescreen** | On a wide window or screen (21:9, 32:9) the 3D fills it with a wider view while the HUD and menus keep their shape, the quest HUD at the screen's edges: Game settings → Display → Widescreen, or the in-game menu. |
-| **Graphics** | A quality preset (Original, Low, Medium, High, Ultra) sets three settings with levels: Shadows, Ambient & bounce light, and Fog & atmosphere. Ultra adds ray-traced shadows and global illumination on GPUs with ray tracing. Effects that are a matter of taste (weather, water, bloom, vignette, colour grading and more) are switches of their own: Game settings → Graphics, or the in-game menu. |
-| **Other games and regions** | The Japanese release (Portable 2nd G, `ULJM05500`) is playable too, with its Japanese text. **Monster Hunter Freedom** (European `ULES00318`, North American `ULUS10084`, and Japanese `ULJM05066` as Monster Hunter Portable) is playable with frame interpolation up to 180 fps and the HUD scale, plus the launcher's video, audio, language, controls and texture pack settings. Other games of the series are planned. |
-| **Latest release** | [![Latest release](https://img.shields.io/github/v/release/Mango77x/MHForever?label=version)](https://github.com/Mango77x/MHForever/releases/latest) [![Release date](https://img.shields.io/github/release-date/Mango77x/MHForever?label=published)](https://github.com/Mango77x/MHForever/releases/latest) See the [Releases](../../releases) page. |
+- **Controls.** Use a controller or keyboard. Change the bindings in **Game settings → Controls** or press Esc
+  while playing. Freedom Unite also has analog and mouse cameras and adjustable controller rumble.
+- **Picture.** Choose a font under **Game settings → Display** or add a PPSSPP texture pack under **Graphics**.
+  Packs are optional and supplied separately.
+- **Online play** is experimental. Meet other players on a PSP ad hoc server, share a private room code or
+  add friends by code and invite them from the launcher.
 
-It is early software: according to the maintainer's testing, single player can be played from start to finish, but expect rough edges and bugs. Reports are welcome.
+In **Freedom Unite**, open **Game settings** for the copy you want to change.
 
-## How it works for a player
+- **Display** sets the resolution, widescreen view and hunting HUD size. The game still advances about 30 times
+  a second. Vulkan can draw the camera and characters more often, even with frame generation off.
+  [Frame generation](FRAMEGEN.md) adds pictures between rendered frames. FSR4 is a separate, optional download.
+- **Graphics** lets you choose a preset or adjust shadows, lighting and fog individually. High uses two shadow
+  maps for near and distant scenery. Ultra adds ray tracing on supported GPUs.
+- **Gameplay** includes gathering indicators, hold to gather or carve, key quest markers, a sharpness gauge,
+  hunting horn songs and smithy trees. Options vary by edition.
+- **Perf. Monitor** shows frame times and frame rates while you play.
 
-1. Download MHForever from the [Releases](../../releases) page and unzip it anywhere (on Linux see
-   [BUILDING.md](BUILDING.md#running-on-linux)).
-2. Open `MHForever.exe` on Windows or `MHForever` on Linux, and add **your own** `.iso` of Freedom Unite or Freedom (a plain,
-   uncompressed image of your UMD).
-3. The launcher checks your copy and prepares everything it needs from it on your PC. You can also let it keep a copy
-   of your image in its own folder.
-4. Press **Play**.
+## How to play
 
-The game's assets (graphics, audio, text, data) are never included in MHForever or sent anywhere: they are read from the
-image you provide.
-Your saves live in `Documents\MHForever\saves` on Windows and `~/.local/share/MHForever/saves` on Linux (one folder per game), outside the program folder, so updating never loses them. Any controller recognized by SDL should work (tested with a PS5 DualSense); there are keyboard defaults too.
+1. Download the [latest release of this fork](https://github.com/Yusepp/MHForever/releases/latest) for Windows or
+   [Linux](BUILDING.md#running-on-linux) and extract the whole archive.
+2. Open `MHForever.exe` on Windows or `./MHForever` on Linux. Add your own uncompressed `.iso` of a supported game.
+   For FUComplete or Freedom DX, apply the patch to your own image first.
+3. The launcher checks the image and prepares the executable locally. For Freedom DX event quests, choose the
+   patch’s `FDXDAT` folder under **Game settings → Gameplay**. Press **Play**.
 
-**Keyboard:** arrows = D-pad, WASD = analog stick, K/L/J/I = cross/circle/square/triangle, Q/E = L/R, Enter = Start,
-Backspace = Select. Change them, and the controller's buttons, in **Game settings → Controls** or from the in-game menu (Esc).
+**Saves** use the PSP format. Import a matching save under **Game settings → Saves & Copy**. The default folders
+are `Documents\MHForever\saves` on Windows and `~/.local/share/MHForever/saves` on Linux. Keep a backup before
+changing editions. A save that loads in FUComplete can fail to decrypt in the original Japanese game.
+
+**Keyboard.** The arrows move the D-pad and WASD moves the analog stick. K/L/J/I are cross/circle/square/triangle,
+Q/E are L/R, Enter is Start and Backspace is Select.
+
+**From a terminal**, use `MHForever-cli --list` to find your copies and `MHForever-cli --play ULES01213` to start
+the European Freedom Unite. On Linux, run `./MHForever-cli` from the extracted folder.
 
 ## What this is
 
-MHForever is not an emulator. The game's program is **statically recompiled** into native PC code, and the console's
-system services are re-implemented. The result is a normal desktop program (Windows or Linux) that runs the game
-directly, with a modern launcher around it. That is what makes things like higher resolutions, any controller and, later, online play practical.
+Static recompilation translates each game’s PSP instructions to C++ ahead of time. The desktop program runs that
+code and provides the PSP services the game calls. The game still reads maps, music and other assets from your image.
 
 Developed with AI assistance.
 
 ## For developers and contributors
 
-Build instructions are in [BUILDING.md](BUILDING.md). Pull requests and bug reports are welcome; every change is reviewed and merged by the maintainer. See
-[CONTRIBUTING.md](CONTRIBUTING.md).
+Start with [Building from source](BUILDING.md) and [Contributing](CONTRIBUTING.md).
+The [roadmap](docs/10-roadmap.md) records what has shipped in this fork.
 
-| | |
+| How it works | Games and launcher |
 |---|---|
-| [Overview](docs/00-overview.md) | [Architecture](docs/02-architecture.md) |
-| [PSP platform](docs/03-psp-platform.md) | [Recompiler](docs/04-recompiler.md) |
-| [Runtime / HLE](docs/05-runtime-hle.md) | [Freedom Unite module](docs/06-mhfu-module.md) |
-| [Launcher, controllers, Steam Deck](docs/07-launcher-ux.md) | [Multiplayer](docs/08-multiplayer.md) |
-| [Roadmap](docs/10-roadmap.md) | |
+| [Overview](docs/00-overview.md) | [Freedom Unite and FUComplete](docs/06-mhfu-module.md) |
+| [Architecture](docs/02-architecture.md) | [Freedom and Freedom DX](docs/16-mhf1-module.md) |
+| [PSP platform](docs/03-psp-platform.md) | [Launcher, controls and Steam Deck](docs/07-launcher-ux.md) |
+| [Recompiler](docs/04-recompiler.md) | [Multiplayer](docs/08-multiplayer.md) |
+| [Runtime and rendering](docs/05-runtime-hle.md) | [Rooms and friends](docs/14-rooms-and-friends.md) |
+| [Vulkan design history](VULKAN.md) | [Frame timing and FSR4](FRAMEGEN.md) |
 
 ## Special thanks
 
@@ -141,7 +123,7 @@ Build instructions are in [BUILDING.md](BUILDING.md). Pull requests and bug repo
   from the one PPSSPP publishes.
 - **[FFmpeg](https://ffmpeg.org)**, whose libavcodec decodes the movie pictures and sound and the game's music.
 - **[Kethen](https://github.com/Kethen)**, for [aemu_postoffice](https://github.com/Kethen/aemu_postoffice), the client and the
-  protocol that PSP ad hoc servers speak, which MHForever's online play uses (GPL-3.0, included unmodified,
+  protocol that PSP ad hoc servers speak, which MHForever's online play uses (GPL-3.0, [local changes](third_party/aemu_postoffice/NOTICE.md),
   with [ENet](https://github.com/zpl-c/enet), MIT).
 - **The volunteers who run the PSP ad hoc servers** for the PPSSPP community, and in particular those MHForever lists:
   Socom (socom.cc), Madness Gaming Network (psp.mgn.pub), Games Nexus (adhoc.gamesnexus.ovh), Psi-Hate (psi-hate.com)
@@ -150,7 +132,7 @@ Build instructions are in [BUILDING.md](BUILDING.md). Pull requests and bug repo
   whose documented formats and names helped a great deal.
 - Everyone who tested the releases and reported problems on GitHub, Reddit and Discord.
 
-The full list of third-party code and its licenses is in `THIRD_PARTY.md`.
+The full list of third-party code and its licenses is in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## License
 

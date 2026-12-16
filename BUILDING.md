@@ -2,9 +2,13 @@
 
 Requirements: CMake ≥ 3.20, Ninja, Clang (Linux) or Visual Studio 2022 with clang-cl (Windows), Python 3 for repository checks.
 The launcher is C++ like the rest (`-DMHF_BUILD_LAUNCHER=OFF` skips it); its TLS, crypto and screen-reader libraries
-are pinned downloads built or linked statically (`cmake/friends.cmake`, `cmake/accesskit.cmake`). On Linux SDL3 looks
-for the audio, OpenGL and input development packages. The CI installs:
-`ninja-build clang pkg-config libasound2-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev`.
+are pinned downloads built or linked statically (`cmake/friends.cmake`, `cmake/accesskit.cmake`).
+The Linux CI build uses these Ubuntu packages.
+
+```sh
+sudo apt install ninja-build clang pkg-config libasound2-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev \
+    libavcodec-dev libavutil-dev libssl-dev libdrm-dev spirv-tools spirv-headers
+```
 
 ```sh
 cmake --preset linux-clang        # or windows-clang / windows-msvc
@@ -24,10 +28,13 @@ FFmpeg.
 
 ## Running on Linux
 
-The release tarball is a portable folder: extract it and run `./MHForever`. It needs only what any desktop has: the C
-library, ALSA (or PipeWire/PulseAudio through it) and an OpenGL 3.3 driver (`libasound2t64 libgl1` on Debian/Ubuntu,
-`alsa-lib mesa-libGL` on Fedora, `alsa-lib mesa` on Arch). X11 and Wayland are both supported; SDL3 is linked into the
-programs.
+Extract the whole Linux archive and run `./MHForever`. SDL3 is linked into the programs and supports X11 and
+Wayland. Keep the fonts and `plugins/fsr` beside the programs. Audio uses ALSA, including through PipeWire or
+PulseAudio. For hardware rendering, install your GPU's Vulkan driver and the Vulkan loader.
+
+If the launcher opens but the game exits, check `game.log` beside the launcher. The Vulkan backend checks for
+Vulkan 1.3, dynamic rendering, synchronization2, shader demote, buffer device addresses and bindless descriptors.
+For a rendering comparison, run the game command below with `--backend software` and then `--backend vulkan`.
 
 To install a local build for the current user (launcher, game when it was built, fonts, desktop entry and icon):
 
@@ -53,15 +60,21 @@ This uses your own copy of the game and never produces anything that may be comm
    cmake --preset <preset> -B build/game -DMHF_MHFU_GENERATED=user_data/generated/ULES01213 -DMHF_BUILD_TESTS=OFF
    cmake --build build/game --target mhfu
    ```
-   Every region has its own program, because the recompiled code is the release's own. The European one is `mhfu`; for
-   North America generate from `ULUS10391` and configure with `-DMHF_MHFU_PROGRAM_NAME=mhfu-us`, for Japan from
-   `ULJM05500` with `-DMHF_MHFU_PROGRAM_NAME=mhfu-jp`, so the launcher finds it (it starts `mhfu`, `mhfu-us` or `mhfu-jp`
-   by the disc in the library).
+   For another edition pass `--region <id>` to `prepare.py` and use the matching generated folder and
+   `-DMHF_MHFU_PROGRAM_NAME=<program>`. The build target stays `mhfu`.
+
+   | Edition | Region folder | Program |
+   |---|---|---|
+   | Europe | `ULES01213` | `mhfu` |
+   | North America | `ULUS10391` | `mhfu-us` |
+   | Japan | `ULJM05500` | `mhfu-jp` |
+   | FUComplete | `ULJM05500-FUC` | `mhfu-fuc` |
+
 4. Run it: `build/game/games/mhfu/mhfu --iso <your.iso> --exe <decrypted EBOOT> --window`
    (`--dump-frames <dir>` saves PNGs of the screen, `--trace` logs every system call, `--seconds N` stops after N s).
 
 Keyboard: arrows = D-pad, WASD = analog stick, K/L/J/I = cross/circle/square/triangle, Q/E = L/R, Enter = Start,
-Backspace = Select. The launcher's Settings → Controls changes them, and `--keymap "south=KeyK,east=KeyL,..."` does the
+Backspace = Select. The launcher's Game settings → Controls changes them, and `--keymap "south=KeyK,east=KeyL,..."` does the
 same from the command line (`--padmap` for the controller's buttons). Any controller SDL recognizes works (Xbox layout: A = cross, B = circle, X = square, Y = triangle).
 
 ### Trying online play (developers)
@@ -85,9 +98,10 @@ is set, and nothing is contacted before the game first uses the ad hoc libraries
 - PPSSPP as the other end: network on, the server's address set, and its "Try to use the packet relay of the server" setting forced on,
   changed with no game loaded (for a server that is not in PPSSPP's published list).
 
-Enable the content guard once per clone:
+Enable the content guard once per clone. On Unix, Git needs the executable bit.
 
 ```sh
+chmod +x .githooks/pre-commit
 git config core.hooksPath .githooks
 ```
 
@@ -95,41 +109,34 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the rules every change must follow.
 
 ## Making a release
 
-The archives are assembled from programs built elsewhere; game data never goes into them.
+Build from a clean `dev` checkout. Set the version in the root `CMakeLists.txt` before building. Use Release builds
+and generate each edition separately. See the [Freedom and Freedom DX build](docs/16-mhf1-module.md) for the other
+seven programs.
+
+Run `python3 scripts/package_release.py --help` for the paths the packager accepts. Run it once per platform.
+A complete release uses all of these inputs, even where the script accepts a smaller test package.
+
+| Contents | Options |
+|---|---|
+| Launcher and terminal version | `--launcher`, `--launcher-cli` |
+| Freedom Unite | `--game`, `--game-us`, `--game-jp`, `--game-fuc` |
+| Freedom | `--game-mhf1`, `--game-mhf1-us`, `--game-mhf1-jp` |
+| Freedom DX | `--game-mhf1-fdx`, `--game-mhf1-fdx-us`, `--game-mhf1-fdx-jp`, `--game-mhf1-fdx-en` |
+| Fonts and licences | Repeat `--fonts` for Liberation Sans, Selawik, Sora and Manrope. Pass `--japanese-font <build>/_deps/fonts/NotoSansJP-Regular.otf`. |
 
 ### Windows
 
-1. Build the launcher on Windows (`cmake --preset windows-msvc`, then `cmake --build --preset windows-msvc`). The C/C++
-   runtime is linked statically, so the launcher runs on a clean Windows install.
-2. Build `mhfu.exe` from the generated code (see above) in a Release configuration.
-3. Package them with the free fonts and the licenses:
-   ```sh
-   python scripts/package_release.py --launcher <MHForever.exe> --game <mhfu.exe> --fonts <the fonts folder next to mhfu.exe> \
-       --ffmpeg-dlls <build folder>/bin
-   ```
-   This writes `MHForever-<version>-windows-x64.zip` and its `.sha256`. The text shown to players is `dist/PLAYER_README.txt`.
-   `--ffmpeg-dlls` is the folder CMake copies FFmpeg's DLLs to (`<build folder>/bin`); they go next to `mhfu.exe`, because
-   the game loads them from its own folder and a clean Windows install has none. The script refuses to build the
-   archive without them. The FFmpeg licence and source note (`third_party/ffmpeg/`) go into the archive as they are.
-   `--game-us <mhfu-us.exe>` and `--game-jp <mhfu-jp.exe>` add the North America and Japan programs to the same archive.
-   `--version` is optional: it defaults to `project(MHForever VERSION ...)` in `CMakeLists.txt`, which is the only place
-   the version is written, so the archive, the launcher and `mhf --version` always agree. Bump it there (and only there)
-   when preparing a release; pass `--version` only for a one-off archive.
+Use `--platform windows`, the `.exe` programs, `--ffmpeg-dlls` pointing to the folder containing the game’s DLLs
+and `--sensor-service` pointing to `mhf-sensors.exe`. Extract the zip on Windows and check `MHForever-cli.exe --version`.
 
 ### Linux
 
-1. Build the launcher (`cmake --preset linux-clang`, then `cmake --build --preset linux-clang`).
-2. Build `mhfu` from the generated code (see above) in a Release configuration, with `-DMHF_FFMPEG=bundled` so FFmpeg is
-   built from the pinned release and linked statically: the archive then needs nothing from the player's distribution.
-3. Package the programs, the free fonts and the licenses:
-   ```sh
-   python scripts/package_release.py --platform linux \
-       --launcher <MHForever> --game <mhfu> --game-us <mhfu-us> --game-jp <mhfu-jp> --fonts <the fonts folder next to mhfu>
-   ```
-   This writes `MHForever-<version>-linux-x64.tar.gz` and its `.sha256`; the execute permission of the programs is
-   kept. FFmpeg is inside the programs (static), so the archive carries only its licence and source note
-   (`third_party/ffmpeg/`). The text shown to players is `dist/PLAYER_README_LINUX.txt`. As on Windows, the version comes from
-   `CMakeLists.txt`.
+Build with `-DMHF_FFMPEG=bundled` for static FFmpeg. Use `--platform linux` and point `--fsr-plugins` at the
+portable bridge folder containing `libffx_vk_linux.so`. Extract the tarball and check `./MHForever-cli --version`.
+
+Check both archives for the same eleven game programs, fonts, licences and absence of game data. Test the extracted
+builds, verify `SHA256SUMS.txt` and publish both archives and the checksum file under the matching `vX.Y.Z` tag.
+List any programs reused from an earlier release in the notes.
 
 Release archives are always built by the maintainer on their own machine (for Linux: on a Linux install, a virtual
 machine or WSL), never by CI and never by a third party, because they are programs people will run. CI only builds and

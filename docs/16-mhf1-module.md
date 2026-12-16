@@ -1,7 +1,7 @@
-# Freedom module (`games/mhf1`)
+# 16 — Freedom module (`games/mhf1`)
 
 Monster Hunter Freedom (PSP, 2005/2006; Monster Hunter Portable in Japan) as a game module of its own on the PSP
-platform. Status: in development; European, North American and Japanese releases.
+platform. Both desktop archives include the European, North American and Japanese games and four Freedom DX editions.
 
 ## 1. Where it sits
 
@@ -47,6 +47,8 @@ North American one character creation. The Japanese release confirms with Circle
 2. `python games/mhf1/tools/prepare.py --iso <image.iso> --exe <prepared executable> --tools <build dir>` extracts the
    overlays and recompiles everything to `user_data/generated/mhf1/<region>/` (git-ignored).
 3. Configure a build with `-DMHF_GAMES=mhf1 -DMHF_MHF1_GENERATED=<that folder>` and build the `mhf1` target.
+   For another edition pass `--region <id>` to the preparation script and set `-DMHF_MHF1_PROGRAM_NAME=<program>`
+   when configuring. Use the program names in §2.1 and §3.1 so the launcher can find each edition.
 4. `mhf1 --iso <image.iso> --exe <prepared executable> --window`.
 
 Measured on the European release: the recompiler covers 95.0 % of the executable's code and 82.8 % of the overlays'.
@@ -67,8 +69,8 @@ are copies of their own too: `ULUS10084-FDX` (`mhf1-fdx-us`), `ULJM05066-FDX` (`
 patches make executables of the same size, so identify() also compares the executable's SHA-1.
 
 The game reads its options and event quests from `PSP/SAVEDATA/FDXDAT` (CONFIG.BIN, EVENT.BIN), which comes with the
-player's download, not on the disc: Game settings > Freedom DX copies the folder the player chooses into the copy's
-saves. Its saves are the European release's (`ULES00318...` folders), which the save import looks for. Measured: the
+player's download, not on the disc: **Game settings → Gameplay → FDXDAT folder** copies it into the selected game’s
+saves. The European patch uses the European release’s saves (`ULES00318...` folders), which the save import looks for. Measured: the
 title (Freedom DX v1.8.6), a save loaded and the village, at 30 fps.
 
 Most of those options take effect by Freedom DX's code storing into the game's code at run time (`source/<release>/

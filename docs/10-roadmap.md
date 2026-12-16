@@ -8,7 +8,7 @@ Each milestone has verifiable acceptance criteria. Mark `[x]` when done with dat
       `.gitattributes`, `THIRD_PARTY.md`, PSPRecomp vendored in `third_party/psprecomp/` (2026-10-16).
 - [x] Root CMake with presets `linux-clang`, `windows-clang`, `windows-msvc`; builds and passes tests on Linux (2026-10-16)
       and on Windows (CI and the release build, 2026-10-19).
-- [x] GitHub Actions CI (content guard + build/test on Ubuntu and Windows) green on `main` since 2026-10-19.
+- [x] [CI](../BUILDING.md) checks feature merges into `dev` and version tags on Ubuntu and Windows.
 - [x] Content guard `scripts/check_repo_content.py` (paths, the images, dumps and ROMs of every console, keys and BIOS dumps, their signatures such as `~PSP`, ISO, 3DS NCSD/NCCH, Switch, Wii/GameCube, Xbox, MIPS and Wii U ELF, size) + `.githooks/pre-commit`
       (enable with `git config core.hooksPath .githooks`) (2026-10-16).
 - [x] pspdev toolchain in CI (Linux job) to build our own `homebrew/` (2026-10-16).
@@ -44,9 +44,8 @@ Each milestone has verifiable acceptance criteria. Mark `[x]` when done with dat
       `mh_overlay_prepare` recorded in `regions/ULES01213/symbols.toml` (2026-10-16).
 - [ ] Full VFPU in the recompiler + vfputest.
 - [x] GE (software): T&L, vertex formats, swizzled/CLUT/DXT textures, framebuffers in VRAM (2026-10-16).
-- [x] GE hardware renderer: OpenGL 3.3 behind the `gpu::Backend` interface, upscaling and render to texture
-      (2026-10-17; known gaps in `05` §6).
-- [ ] Vulkan backend (optional: OpenGL already covers Windows, Linux and the Deck).
+- [x] Hardware rendering behind `gpu::Backend`. The first OpenGL renderer shipped in October 2026.
+- [x] [Vulkan 1.3](05-runtime-hle.md) for hardware rendering, with the software path kept for comparison.
 - [x] Developer build of the game: `games/mhfu/tools/prepare.py` + `-DMHF_MHFU_GENERATED=...` → `mhfu` executable that
       reads the ISO directly (2026-10-16).
 - [x] `sceLibFont` over a free font (Liberation Sans + stb_truetype); menu and dialog text render (2026-10-16).
@@ -149,8 +148,10 @@ Each milestone has verifiable acceptance criteria. Mark `[x]` when done with dat
 
 ## Phase 7 — Optional enhancements
 
-Done: internal resolution (`--scale`, launcher setting), bilinear texture option, right stick as D-pad camera, fullscreen toggle.
-Done too: 60 to 180 fps by frame interpolation (`--fps`, launcher setting; `05-runtime-hle.md` §6, v0.2.0).
+- [x] Internal resolution, bilinear filtering, right-stick camera and fullscreen toggle.
+- [x] [Native rendering, frame generation and FSR4](../FRAMEGEN.md) for Freedom Unite.
+- [x] Two cascades for High shadows, a separate HUD target, BC7 texture caching and controller rumble (0.19.6).
+
 Done too: HD texture packs in PPSSPP's format, one per copy of the game, in Game settings (0.8.2; `05-runtime-hle.md`, texture packs).
 Done too: true weapon values in menus, attack and element without the display multipliers (`--true-weapon-values`,
 launcher setting; `06-mhfu-module.md` §9).
@@ -182,21 +183,18 @@ Done too: an in-game menu on Escape (pause, blurred full-screen backdrop, tabs, 
 internal resolution (1x to 10x), frame rate, fullscreen and texture smoothing while playing (`07-launcher-ux.md` §3c).
 Done too: the keyboard bindings are chosen in the launcher (Settings → Controls; `07-launcher-ux.md` §5), and so are the
 controller's buttons and stick; both can also be changed from the in-game menu (Controls tab) and are kept (2026-10-23).
-Widescreen (2026-11-11) and the mouse camera are done too. Pending: per-controller profiles, per-controller icons, vsync, and in-between
-pictures made on a thread of their own:
-the GE runs the game's display lists (about 10 ms per frame in heavy scenes) on the same thread, which caps 180 fps at
-about 150 there (measured with `MHF_PROFILE=1`, 0.2.3). See `06-mhfu-module.md` §9.
+Widescreen and the mouse camera shipped in November 2026. Per-controller profiles and icons remain open.
 
-## Phase 8 — Next game
+## Phase 8 — Freedom and Freedom DX
 
-Freedom (European release) is playable since 0.11.0 as its own module (`games/mhf1`, `16-mhf1-module.md`). Next: the
-shared engine library for Freedom, Freedom 2 and Freedom Unite, Freedom Unite's enhancements in Freedom, then Freedom 2 and
-Portable 3rd (PSP), reusing the runtime. Then PS2 (Monster Hunter 1/G/2 "Dos") once PS2Recomp is usable, and
-3DS (MH4U, Generations) once a base exists.
+- [x] [Freedom](16-mhf1-module.md) runs as a second PSP module for Europe, North America and Japan.
+- [x] Four Freedom DX programs cover those regions and the English translation of the Japanese edition.
+
+The two modules share the PSP runtime. Each release lists which programs were rebuilt. Check the
+[supported games](../README.md#supported-games) before preparing an image.
 
 ## Backlog / ideas
 
-- Import PSP/PPSSPP saves (careful: save encryption).
 - Local "download server" for event quests the player already owns (`05` §1, P3).
 - Recording, voice chat.
 - macOS/ARM64 ports.

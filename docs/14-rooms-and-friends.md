@@ -7,8 +7,7 @@ them in one click). With both, and the open experiments of `13-online-plan.md` �
 finished.
 
 It refines `08-multiplayer.md` §4 and `13-online-plan.md` §6.2 and §6.6, and replaces the Mainline DHT as the way
-friends find each other (§4.3). Addresses in the game's code are in the local `research/rooms-2026-10-29.md`, as
-`CLAUDE.md` asks.
+friends find each other (§4.3). Addresses in the game's code are in the local `research/rooms-2026-10-29.md`.
 
 Tags: **[verified]** checked against a primary source or measured on this date; **[to test]** expected from the
 evidence but not yet seen working.

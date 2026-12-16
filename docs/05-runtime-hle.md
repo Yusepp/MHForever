@@ -158,7 +158,7 @@ amber accent, Liberation Sans) and feeds keys/text back with `dialog_key()`/`dia
   Requests with nothing to ask (sizes, listings, nothing to load) answer without UI. Freedom Unite draws its own slot
   menus and uses autosave/autoload, so in practice it shows toasts.
 - **Drawing**: CPU raster (`DialogOverlay`, stb_truetype) into premultiplied RGBA on a worker thread whenever the view
-  changes (about 30 ms at 4x), so the emulation never waits for it. The OpenGL backend composites it over the
+  changes (about 30 ms at 4x), so the emulation never waits for it. The Vulkan backend composites it over the
   letterboxed game with a 150 ms fade-in (1920x1088 image); the software path blends it into the 480x272 frame.
 - `RuntimeOptions::interactive_dialogs` is on only in a window (`--auto-dialogs` turns it off); headless runs and tests
   keep the old automatic answers ("yes" / OK / "back", the default text, the game's own slot).
@@ -311,7 +311,7 @@ mirrors the recompiler's emitter case by case) instead of crashing; each such fu
 `MHF_INTERPRET_ONLY=1` runs everything except HLE stubs in the interpreter: every homebrew test also runs in that mode
 (`homebrew_<name>_interpreted`), which keeps the two execution paths in agreement.
 
-## 6. GE rendering (`platforms/psp/gpu`, `platforms/psp/frontend`): software reference, OpenGL 3.3; Vulkan later
+## 6. GE rendering (software and Vulkan)
 
 **Implemented first (2026-10-16)**: a software reference renderer (`platforms/psp/gpu/ge.cpp`) that runs display lists
 synchronously on submission and draws straight into guest VRAM: list control flow (jump/call/return/signal/finish,
@@ -340,57 +340,26 @@ writes guest memory through direct pointers (no per-pixel bounds checks). Measur
 opening scene: 18 → 25 fps; the software renderer is now the bottleneck (~28 ms per frame), hence the GPU backend.
 `[perf]` lines in the log report frames per second and display-list time every 5 s.
 
-**Hardware renderer, OpenGL 3.3 (2026-10-17)**: `platforms/psp/frontend/gl_backend.cpp`, behind the
-`gpu::Backend` interface (`platforms/psp/gpu/backend.hpp`). The Ge keeps list processing, vertex decoding, T&L and
-near-plane clipping; screen-space primitives go to the backend, which batches them by draw state and draws them with
-one ubershader (texture functions, fog, alpha test, depth range) and fixed-function depth/blend/scissor/masks.
-- *Render targets*: every framebuffer address drawn to gets a color texture + depth buffer at `--scale N` (default 4,
-  i.e. 1920×1088) times its PSP size; up to 48, least recently used dropped.
-- *Textures*: decoded on the CPU once (CLUT, swizzle, DXT via the Ge's own decoder) and cached by parameters; the
-  content hash (bytes + palette) is checked once per frame and after each palette load. A texture whose address lies in
-  a framebuffer the GE has drawn samples that render target directly (render to texture); the target being drawn is
-  copied first.
-- *Block transfers* out of a render target are blits on the GPU; CPU pixels copied into a drawn framebuffer are uploaded.
-- *Presentation*: `sceDisplaySetFrameBuf` queues a flip in order with the lists; the GE thread draws the displayed
-  target letterboxed into the window and swaps (no vsync: pacing is the emulated vblank). A framebuffer the GE has not
-  drawn recently (movies, CPU-made screens) is uploaded from guest memory instead.
-- The GE thread owns the OpenGL context; the main thread only pumps window/input events. Without OpenGL 3.3 the
-  frontend falls back to the software renderer (`--software` forces it). F11 or Alt+Enter toggles fullscreen.
-- Known gaps: stencil, color test, logic ops, 2×alpha blend factors (approximated), CPU reads of framebuffers (VRAM is
-  not updated; `MHF_GL_READBACK=1` copies targets back after every list, for tests), CLUT textures read from a render
-  target, Bézier/spline patches. `homebrew_getest_opengl` runs the GE test through it (offscreen EGL, read back).
-- Debugging: `MHF_GL_DUMP=<dir>` (+ `MHF_GL_DUMP_EVERY=n`) writes presented frames as PPM.
-- *Frame interpolation* (removed): the OpenGL renderer once made in-between pictures from each 30 fps flip at a whole
-  multiple of 30 fps (`--fps 60..180`). The Vulkan renderer replaced it with the native render clock, which draws each
-  game tick's retained scene again at the GPU's own rate with the camera and the paired objects placed at the frame's
-  own time (`frontend/frame_matching.*`, after Yakumo's, MIT, see `THIRD_PARTY.md`). `--fps` is now a limit on those
-  frames (auto = a cap just under a VRR refresh, 0 = Off, 30..360): see [FRAMEGEN.md](../FRAMEGEN.md).
-- *Widescreen* (enhancement, off by default; `--widescreen`, the Video tab changes it while playing; 2026-11-11): in a window wider than 480:272 the game draws its 3D at the window's shape (up to 32:9; the camera hooks in `06-mhfu-module.md` §9) and a picture with 3D in it is stretched to the window. 2D drawn over such a picture is narrowed by as much, so it keeps its shape: the quest HUD toward the edge it sits at (the clock's layer to the left, the minimap and the item panel to the right, as `size_hud` places them), everything else toward the middle; what covers the whole screen (fades, backgrounds) is stretched with the picture. A narrowed draw is filtered and its texture coordinates pulled in by half a texel, as a sized HUD piece. A screen without 3D (menus, movies, loading) is shown at 480:272. The hunting horn's songs are drawn over the stretched picture, by the HUD at the left edge (top middle and the player's own spot stay around the middle). The in-game menu and the system dialogs keep 480:272. A window no wider than 480:272 and the software renderer change nothing. Name tags over hunters are 2D the game places where the head is (a weapon icon and a draw per letter): a small piece whose bottom sits on the top of a skinned 3D draw (a head or hood) is narrowed toward that draw's middle instead, and the other pieces of the same tag take the same anchor, so the tag stays over the head wherever the hunter is on screen. Debugging: `MHF_WINDOW_SIZE=2560x1080` opens the window at that size and `MHF_WINDOW_HIDDEN=1` keeps it hidden (with `MHF_GL_DUMP`, wide pictures can be checked without a wide screen).
-- *Projected shadows* (OpenGL only, so unused since Vulkan became the only GPU backend; the in-game menu no longer shows
-  them, 2026-12-11. Enhancement, off by default; `--projected-shadows` or `MHF_SHADOW=1` turns them on): the hunter,
-  the monsters and, with Whole map shadows, the scenery cast shadows from the game's own light, and sides turned away from
-  it go dark. The Video tab of the in-game menu turns them on and off and sets Whole map shadows (`--no-whole-map-shadows`),
-  Shadow quality (`--shadow-quality 0-2`, Low by default) and Shadow darkness (`--shadow-darkness 0-100`; 50: as each zone
-  was tuned, 0: no shade, 100: half as dark again); the controls file keeps them as `option.projectedShadows`,
-  `option.wholeMapShadows`, `option.shadowQuality` and `option.shadowDarkness`. Zones are recognised from their textures
-  (`games/mhfu/host/shadow_zones.inc`, made by `games/mhfu/tools/make_shadow_zones.py` from the zone folders of the
-  MH2G_KHD texture pack's ini), and the zone settings live in `games/mhfu/host/shadow_textures.hpp`.
+### Vulkan 1.3 (`frontend/backends/vulkan/`)
 
-Why OpenGL first instead of Vulkan : the same code runs on Windows, Linux and the Steam Deck, it needs no shader
-toolchain, and it was the fastest way to 30 fps at high resolution. The backend interface keeps a Vulkan
-implementation possible later without touching the Ge.
+Follow a display list from [the GE](../platforms/psp/gpu/ge.cpp) through
+[`gpu::Backend`](../platforms/psp/gpu/backend.hpp) to [the Vulkan backend](../platforms/psp/frontend/backends/vulkan/).
 
-Remaining components for a fuller hardware backend (Vulkan or extending this one):
-1. **List interpreter**: walks the list, keeps GE state (~256 registers), detects draw calls.
-2. **Vertex decoder**: converts GE formats to a fixed format; specializations per format.
-3. **Shaders**: ubershader or per-state generation (T&L, lights, fog, texturing, alpha test, color test, blending). Emulate in
-   shader what Vulkan lacks (ABSDIFF, 2×SRC, per-bit mask, color test, stencil-in-alpha).
-4. **Texture cache**: by address + format + CLUT + hash; deswizzle; CLUT shift/mask; DXT.
-5. **Framebuffer manager**: each GE framebuffer ↔ a Vulkan image; detect textures reading a framebuffer (render-to-texture), copies
-   to/from RAM, depth reads. The hardest part; start with what FU needs.
-6. **Scaling**: internal resolution ×N; widescreen as an enhancement (done, 2026-11-11: see the GL backend).
+1. The GE decodes commands and vertices. The backend groups draws, tracks render targets by guest address and
+   handles copies between those targets and guest memory. The game can use a picture it just drew as a texture.
+2. In Freedom Unite, `vk_native.cpp` retains consecutive scenes. The render worker samples the camera and
+   matched objects between game ticks. A camera cut starts a new pair. Menus and movies can use the game's
+   own frames directly.
+3. `vk_scene.cpp` draws the world. The native 3D path uses reversed depth. High shadows use two cascades.
+   On supported devices Ultra can trace shadow rays. The game module supplies the stage information for lighting.
+4. The renderer can keep the HUD separate while it upscales the world or generates intermediate pictures.
+   Widescreen expands the 3D view and keeps the clock and minimap near their respective edges.
+   [Frame timing](../FRAMEGEN.md) covers the rate limit, motion vectors and presentation.
 
-Behavior references: PPSSPP docs, ACX recomp's `runtime/gpu` (respect its license).
+For a reproducible check, run the same scene with `--backend software` and `--backend vulkan`. Set
+`MHF_VK_VALIDATION=1` with the Vulkan validation layer installed. After a shader change run
+`python3 platforms/psp/frontend/backends/vulkan/shaders/compile.py` and commit the regenerated
+`vk_shaders_spv.hpp` with the shader source.
 
 ### Texture packs (`frontend/texture_pack.*`, `frontend/texture_images.*`)
 
@@ -424,7 +393,7 @@ its folder (`--texture-pack`, or `MHF_TEXTURE_PACK`).
   512 MB. A failed image is not retried.
 - **Measured** (village, KHD, EU, 180 fps): 74 textures replaced, 13 not in the pack, 74 images decoded at about 13 ms each
   on the loader threads, about 250 to 370 MB on the GPU, the game's own drawing time unchanged (about 15 ms a frame).
-- The in-game menu's Video tab turns the pack off and on (every texture is uploaded again). `MHF_TEXTURE_LOG=1` logs each
+- The in-game menu's Graphics tab turns the pack off and on (every texture is uploaded again). `MHF_TEXTURE_LOG=1` logs each
   texture's key and what the pack does with it, and a summary every 300 flips; `MHF_TEXTURE_DUMP=<folder>` writes every
   texture the game uploads, once, as `<key>.png` with a `textures.ini`, which makes the folder a pack to edit (an edited
   image is never written over).
@@ -432,7 +401,7 @@ its folder (`--texture-pack`, or `MHF_TEXTURE_PACK`).
   boot (digits, Latin letters) and a cache it fills as new characters appear (accented letters, kana, kanji), whose
   content changes with what has been shown, so no key can name it. The runtime keeps every glyph it draws into a page
   (`mhf/psp/font_glyphs.hpp`: where, which character, and the same glyph drawn at 8 times the size from the same
-  font), and the GL frontend draws a page at 8 times its size whenever it changes: the texture as the game has it,
+  font), and the frontend draws a page at 8 times its size whenever it changes: the texture as the game has it,
   scaled up, with every glyph still in it (something other than the background in its box) drawn again sharp, with
   mip levels. Every release, every character, no pack needed.
   - **Glyph sheets**: an artist's drawing takes the font's place, a sheet per block of 256 code points,
@@ -450,9 +419,9 @@ its folder (`--texture-pack`, or `MHF_TEXTURE_PACK`).
     the player's pack (the player's wins for the same key). A pack's image for a page takes the place of the HD page.
 - Not supported: zipped packs (unzip them), DDS and ZIM images, and `[indexed]` (palette-index images).
 
-### HUD scale (`frontend/gl_backend.cpp`, `size_hud`)
+### HUD scale (`frontend/backends/vulkan/vk_backend.cpp`)
 
-The player can shrink the hunting HUD (`--hud-size 50..100`, the in-game menu's Video tab). The renderer recognizes it
+The player can shrink the hunting HUD (`--hud-size 50..100`, the in-game menu's Display tab). The renderer recognizes it
 by the order the game draws it, every flip on its own: the clock in the top left corner first, then the health and
 stamina bars, the sharpness and the name plate; then whatever lies in the minimap's square in the top right (only the
 visited areas until the map is taken from the supply box); then the item bar in the bottom right. Each part shrinks

@@ -3,7 +3,7 @@
 This document gathers what was researched on 2026-10-27 to take online play from "the Gathering Hall works" to a release,
 and on to the long-term vision of `08-multiplayer.md` (friends, rooms, every console on one network layer). It does not
 replace `08-multiplayer.md`: that stays the design reference; this is the evidence and the work plan. Details that come
-from the game's code (addresses, call arguments) are in the local `research/online-2026-10-27.md`, as `CLAUDE.md` asks.
+from the game's code (addresses, call arguments) are in the local `research/online-2026-10-27.md`.
 
 Tags: **[verified]** checked against a primary source or measured on this date; **[to test]** expected from the
 evidence but not yet seen working.

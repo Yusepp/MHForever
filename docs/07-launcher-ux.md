@@ -9,18 +9,16 @@
 
 ## 2. First-run flow
 
-1. Welcome + notice: "You need your own copy of the game. This program contains and downloads none of the game's assets."
-2. **Add game** → file picker (on Deck, SDL3's dialog / desktop portal; also "scan this folder").
-3. Hash identification → shows "Freedom Unite · Europe (ULES01213 v1.01) ✓" (or North America, ULUS10391) or an explained error.
-4. **Prepare**: the installer checks the image, prepares the game's executable from it and, if the player wants, keeps a copy of
-   the image, with a progress bar (§3b). The player never recompiles anything (model A); only model B would add local
-   recompilation and compilation.
-5. Play.
+1. Choose **Add my copy** on Home or in the Library and select an uncompressed ISO.
+2. The installer identifies the edition, checks the image and prepares its executable. You can keep the image
+   where it is or have the launcher copy it into its data folder.
+3. Choose **Play**. To add another edition, open the Library and choose **Add another copy**.
 
 ## 3. Screens
 
-Library (cards per game/region), global settings (video, audio, controllers, network, language), per-game settings (toggleable
-enhancements), multiplayer (create room / join with code), diagnostics (logs, "copy report").
+**Home** starts the selected copy and offers private rooms. The **Library** switches copies. **Settings** covers
+the launcher, server, storage and updates. **Game settings** applies to the selected copy. Its tabs are Display,
+Graphics, Perf. Monitor, Gameplay, Controls, Audio and Saves & Copy. Available options depend on the edition.
 
 ## 3b. Implementation (2026-10-17)
 
@@ -63,15 +61,11 @@ and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
   Before each start the launcher fills `PSP/SAVEDATA/FUCDAT` from the image when it is missing and writes those choices
   into its `CONFIG.BIN`; "Show true weapon values" switches FUComplete's own true raw display instead of
   `--true-weapon-values`, and FUComplete's minimap size stays at its default.
-- **Native host** (`launcher/native`): `launcher.cpp` keeps `launcher.json` next to the executable (portable for now):
-  pseudonym, identity seed, settings, library, stats. Adding a copy reads PARAM.SFO (`platforms/psp/tools/param_sfo`)
-  and compares size + SHA-1 with `games/*/regions/*/region.toml` (catalog generated at configure time; identification
-  data only). Launching runs `mhfu(.exe)` next to the launcher with the settings as flags (`--scale`, `--fullscreen`,
-  `--smooth-textures`, `--pack-mipmaps`, `--anisotropy`, `--projected-shadows`, `--no-whole-map-shadows`, `--shadow-quality`, `--shadow-darkness`, `--widescreen`, `--fps`, `--true-weapon-values`, `--fast-supply-box`, `--quest-autoclear`, `--smithy-browse`, `--smithy-layout`, `--horn-songs`, `--music-volume`, `--sfx-volume`, `--name`, `--language`), logs to `game.log`, and records play time and
-  sessions. The game also needs the prepared executable: the installer produces it (below); developer builds can instead use
-  `../exe/<DISC_ID>_EBOOT.BIN` (or one next to the ISO), checked against `dev_executable` in region.toml.
-- **Friend code**: generated locally (SHA-256 of a random identity seed, Crockford base32). Provisional: online play will
-  derive it from the Ed25519 public key (`08-multiplayer.md` §4.1); the backup file carries the seed.
+- **Native host** (`launcher/native`). The launcher keeps `launcher.json` in the user's data folder (§7).
+  It builds the launch arguments for the selected edition, starts its program alongside the launcher and
+  writes the session log to `game.log`. Both the window and `MHForever-cli` use the same library.
+- **Friends**. The launcher derives the player's identity from a local seed. Keep `launcher.json` private.
+  [Rooms and friends](14-rooms-and-friends.md) describes discovery and invitations.
 - **Input**: mouse, touch (pan, flick, a draggable scrollbar), keyboard (arrows/Enter/Esc) and gamepads through SDL (D-pad
   or stick move the focus spatially, A selects, B goes back; menus, drawers and dialogs trap the focus).
 - **Command line**: `MHForever` with an option of `cli.hpp` (`--play`, `--install`, `--list`...) runs it without opening
@@ -104,7 +98,7 @@ and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
   was built) in `bin/`, the fonts next to them, and `packaging/linux/MHForever.desktop` plus the icon in the desktop's
   folders. The launcher embeds the icon and sets its application name, so the task bar and alt-tab show MHForever even
   when the archive is run without installing it.
-- **Texture packs (2026-10-30)**: Home's **Game settings → Texture pack** takes an HD texture pack in PPSSPP's format
+- **Texture packs (2026-10-30)**: Home's **Game settings → Graphics → Texture pack** takes an HD texture pack in PPSSPP's format
   (`platforms/psp/frontend/texture_pack.hpp`) for that copy of the game, kept with its other settings
   (`gameSettings.<DISC_ID>`: `texturePack`, `texturePackEnabled`, a one-line summary). *Choose a pack…* reviews the folder
   first (`review_texture_pack`): the pack inside it (its own folder, a `MAIN` inside it, PPSSPP's `PSP/TEXTURES/<id>`), the
@@ -118,9 +112,9 @@ and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
   default: images are drawn as PPSSPP draws them, sharp far away with some shimmer; on, mip levels are made for images
   that ship none, softer far away without shimmer; passed as `--pack-mipmaps`) and **Anisotropic filtering**
   (`anisotropy`: Off, 2x, 4x, 8x or 16x, 16x by default; passed as `--anisotropy N` when not 16). Both go to the game
-  with the pack only; the in-game menu's Video tab changes both while playing (mipmaps upload the pack's images
+  with the pack only; the in-game menu's Graphics tab changes both while playing (mipmaps upload the pack's images
   again) and the launcher keeps what was chosen there (`option.packMipmaps`, `option.anisotropy` in the controls file).
-- **Text font (2026-11-14)**: Game settings > Video > **Text font** takes a TrueType or OpenType file of the player's for
+- **Text font (2026-11-14)**: Game settings → Display → **Text font** takes a TrueType or OpenType file of the player's for
   that copy (`set_text_font`: the file is checked by its first bytes, copied to `<data>/fonts/<DISC_ID>` and kept as
   `textFont` / `textFontName` in `gameSettings.<DISC_ID>`); **Default** goes back to Liberation Sans with Kaneda's HD
   text and deletes the copy. The game gets `--font <file>` (every game program: Freedom Unite and Freedom), draws the
@@ -136,18 +130,15 @@ and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
   setting, a mix that matches none shows as Custom, and a preset sets the three levels and turns `enhancedLighting` on
   (Original turns it off). The temporal filter follows the effects it steadies and ray-traced GI needs the ray-traced
   shadows (`settle_vk_mask`); Ambient Ultra sets Shadows to Ultra. Presets no longer set anti-aliasing.
-- **Projected shadows (2026-11-11, menu rows removed 2026-12-11: no renderer has read them since Vulkan became the only
-  GPU backend)**: set in the in-game menu's Video tab (docs/05-runtime-hle.md) and kept per copy:
-  `projectedShadows` (off by default, `--projected-shadows`), `wholeMapShadows` (on by default, `--no-whole-map-shadows`
-  when off), `shadowQuality` (0 low by default, 1 medium, 2 high; `--shadow-quality N` when not 0) and `shadowDarkness`
-  (0..100, 50 by default; `--shadow-darkness N` when not 50). The launcher reads them back from the controls file
-  (`option.projectedShadows`, `option.wholeMapShadows`, `option.shadowQuality`, `option.shadowDarkness`); the last three
-  travel even while the shadows are off, so turning them on in the game finds them as they were.
-- **Widescreen (2026-11-11)**: **Game settings → Video → Widescreen** (`widescreen` per copy, off by default, passed as `--widescreen`): in a window or on a screen wider than the PSP's, the 3D fills it with a wider view and the 2D keeps its shape (`05-runtime-hle.md`, GL backend). The in-game menu's Video tab turns it on and off while playing (GPU renderer only) and the launcher keeps it (`option.widescreen` in the controls file).
-- **HUD scale (2026-11-02)**: **Game settings → Video → HUD scale** (100% down to 50%, steps of 10; `hudSize` per copy,
-  passed as `--hud-size`) shrinks the hunting HUD into its corners; the in-game menu's Video tab has the same choice for the
+- **Shadows** in Graphics selects the Vulkan shadow path. High uses two cascades and Ultra requests ray tracing.
+  The old projected shadow switches are still accepted for compatibility.
+- **Controller rumble** in Gameplay applies to Freedom Unite. Off, Low, Medium and High map to `rumble` values
+  0 through 3. The game reports changes back to the launcher through the controls file.
+- **Widescreen (2026-11-11)**: **Game settings → Display → Widescreen** (`widescreen` per copy, off by default, passed as `--widescreen`): in a window or on a screen wider than the PSP's, the 3D fills it with a wider view and the 2D keeps its shape (`05-runtime-hle.md`, Vulkan backend). The in-game menu's Display tab turns it on and off while playing (GPU renderer only) and the launcher keeps it (`option.widescreen` in the controls file).
+- **HUD scale (2026-11-02)**: **Game settings → Display → HUD scale** (100% down to 50%, steps of 10; `hudSize` per copy,
+  passed as `--hud-size`) shrinks the hunting HUD into its corners; the in-game menu's Display tab has the same choice for the
   session. Only the quest HUD is sized: scaling the menus was tried and dropped (`05-runtime-hle.md`, HUD scale).
-- **Hunting horn songs (2026-11-02)**: **Game settings → Game → Show hunting horn songs** (off by default; `hornSongs` per
+- **Hunting horn songs (2026-11-02)**: **Game settings → Gameplay → Show hunting horn songs** (off by default; `hornSongs` per
   copy, passed as `--horn-songs`) lists the songs the hunter's horn can play over the quest HUD (`06-mhfu-module.md` §9).
   Its position (`hornSongsPlace`, `--horn-songs-place`): next to the horn's note sheet (default), top middle, under the
   name plates, bottom left, or `custom:X,Y`. The in-game menu's Game tab picks the position or drags the list anywhere;
@@ -166,7 +157,7 @@ and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
   `--mouse-camera`, off by default: the mouse turns and tilts the camera, and aims a bow or a bowgun, held in the game window with its pointer
   hidden while the game has the input; the in-game menu, a system dialog or another window lets it go) with **Mouse
   sensitivity** (`mouseCameraSpeed`, 25% to 300% in steps of 25, `--mouse-camera-speed` when not 100%)):
-  the game's options live there, Video keeps the picture's.
+  the game’s options live there. Display and Graphics control the picture.
 - **Updates (2026-10-29)**: when the launcher starts (Settings > About > Check for updates, on by default) it asks GitHub for
   the latest release; when it is newer, Home offers "Update now". The launcher downloads the archive for its system with the
   system's `curl`, checks it against the SHA-256 GitHub computes for every release asset (nothing to publish besides the
@@ -191,12 +182,13 @@ that stretched the launcher's own window over the game was dropped on purpose: l
 fullscreen, resizing, closing the game while it is up) is fragile on Windows and impossible on the Steam Deck's game
 mode, where no second window can be shown.
 
-- Sections: **Game** (back to the game, quit with a confirmation), **Audio** (music and sound effects in 1% steps, or 0.1% with Fine adjustment), **Video** (internal
-  resolution 1x to 10x, frame rate 30 to 180 fps, fullscreen, smooth textures, texture pack, HUD scale), **Controls**, and **Online** when a server
+- **Display** sets the resolution, frame rate limit, frame generation and HUD size. **Graphics** holds lighting,
+  effects and texture filtering. **Audio** adjusts music and sound effects in 1% steps, or 0.1% with Fine adjustment.
+  **Controls** changes bindings. **Online** shows the halls when a server
   is set. Since 2026-11-09 the Game section also changes, while playing, the enhancements whose hooks read a switch every
   time (`Frontend::add_game_option`): true weapon values (not for FUComplete, which has its own), fast supply box, the
   analog camera with its turn and tilt speeds and the mouse camera with its sensitivity, and the hunting horn songs on or off. The controls file
-  carries them back to the launcher (`option.<setting>=`, `horn-songs=`, and `hud-size=` for the Video section's HUD
+  carries them back to the launcher (`option.<setting>=`, `horn-songs=`, and `hud-size=` for the Display section's HUD
   scale), which keeps only those settings. The smithy options, the language and FUComplete's own options stay in the
   launcher: the smithy's instruction patches are fixed when the game starts, and the others apply before it does.
   The keyboard and the controller still do everything: Q / E, Tab, PageUp / PageDown or the shoulder buttons
@@ -217,15 +209,8 @@ mode, where no second window can be shown.
 - The frontend (`platforms/psp/frontend`) owns what the menu does: while the menu is up the game gets no
   input (no button stays pressed) but keeps running, the clock and the sound included, and changes apply at once. A dialog open in the game takes
   Escape first (it cancels the dialog).
-- The GL backend, while the menu is up, draws the game's pictures as they come, and the last one again whenever the
-  display refreshes with nothing new: it shrinks each picture to a small target, blurs it (three Gaussian passes, wider each time), and draws it over the whole window darkened, with the
-  menu image (letterboxed to 16:9) on top. Changes from the menu reach the drawing thread through `LiveSettings`: the
-  **internal resolution** redraws every render target at the new size when the next picture starts (what was on them is
-  scaled, not lost) and the **frame rate limit** applies from the next frame.
-- `core/link` (the local link between the game and the launcher: loopback, per-launch token, lines of text) is built
-  and tested but nothing uses it yet. Friends, rooms and invites will: the launcher owns the identity and the
-  connections (`08-multiplayer.md` §1.1), the game's menu shows their state (an Online tab) and sends actions (invite,
-  join) over it.
+- The frontend passes changes to the renderer through `LiveSettings`. The launcher keeps the player's settings
+  between sessions. See [Rooms and friends](14-rooms-and-friends.md) for the online controls.
 - The mouse works too: the cursor is shown while the menu is up; hovering a row selects it, a click picks a tab, presses a
   button, flips a toggle or steps a choice (left half back, right half forward), a click or drag on a slider's track sets
   its value, and the wheel changes the value under the pointer or else the tab. Positions come from
@@ -331,7 +316,7 @@ mode, where no second window can be shown.
 - Today the per-user folder holds `games/<DISC_ID>/executable.elf` (and `image.iso` when a copy is kept) and `launcher.json`
   (settings, library, identity). `game.log` stays next to the launcher (§3b); the saves are in
   `<Documents>/MHForever/saves/<DISC_ID>` on Windows and `$XDG_DATA_HOME/MHForever/saves/<DISC_ID>` on Linux.
-- Target: `saves/`, `logs/` and `config.toml` there too, and an option to move the folder.
+- For an isolated test, set both `MHF_DATA_DIR` and `MHF_SAVES_DIR` to separate test folders before starting the launcher.
 - Crash reports (2026-12-09). The launcher, `MHForever-cli` and the Freedom Unite programs install
   `core/crash/crash_handler.hpp` first thing in `main`. On a crash it writes `crash-<program>-<unix time>.txt` into
   `<data>/crashes`, and the summary into the log as well. The file holds the signal or exception, the address, the

@@ -2,23 +2,21 @@
 
 ## 1. What MHForever is
 
-A **single platform** (one launcher) from which players run classic games of the series **natively on PC**, with any
-controller and with friends over the internet — in the spirit of PokeMMO: the program ships no game assets and every player
-provides their own copy.
+One native SDL3 launcher starts eleven programs on 64-bit Windows and Linux. Each program runs a particular
+edition of a PSP game. The launcher checks the player's image against the supported editions, prepares the
+executable and remembers the settings for that copy.
 
-- **Native** means the game's code is translated *ahead of time* (static recompilation) to C++ and compiled for x86-64/ARM64.
-  There is no MIPS interpreter or JIT on the hot path.
-- **Legal by design**: the source repository only contains our own code. Players provide their own ISO; all game data is read
-  from it. See `CONTRIBUTING.md`.
-- **Modular**: each game is an independent module built on a per-console runtime (PSP first; later PS2/3DS/Wii) and a
-  shared core (launcher, input, network, rendering).
+- [Freedom Unite](06-mhfu-module.md) (`games/mhfu`) covers Europe, North America, Japan and FUComplete.
+- [Freedom](16-mhf1-module.md) (`games/mhf1`) covers the same three regions and four Freedom DX editions.
 
-**First module:** Freedom Unite (PSP), supporting all three regions (EU, US, JP/2nd G). Development starts on EU (ULES01213).
+The [recompiler](04-recompiler.md) translates the game to C++ ahead of time. The [PSP runtime](05-runtime-hle.md)
+provides the system calls and can interpret code missed by static analysis. Each game supplies its own symbol maps,
+hooks and enhancements. The launcher and game programs read the player's files locally.
 
 ## 2. What it is not
 
 - Not a general PSP emulator (it does not load arbitrary ISOs; only titles with a module).
-- Not a remake or clean-room reimplementation (a possible long-term evolution, see §5).
+- Not a remake or clean-room reimplementation.
 - It does not include or download game assets.
 
 ## 3. Why static recompilation (and not manual decompilation)
@@ -45,15 +43,9 @@ is used as a **knowledge source** (names, structures), not as the base of the po
 - **Region**: a market variant of the game with its own disc ID (ULES01213, ULUS10391, ULJM05500…).
 - **Ad-hoc**: the PSP's local wireless multiplayer, which we tunnel over the internet.
 
-## 5. Phased vision (summary; details in `10-roadmap.md`)
+## 5. Where to go next
 
-0. Foundations: repo, CI, legal, name, test homebrew.
-1. Minimal PSP runtime on our own homebrew (window, controller, audio, GE→OpenGL 3.3; Vulkan optional later).
-2. Freedom Unite boots to the main menu (EU first).
-3. Village and first quests playable, saving works.
-4. Launcher and packaging.
-5. Multiplayer (ad-hoc over the internet).
-6. US and JP regions.
-7. Optional enhancements (widescreen, high resolution, 60 fps, analog camera).
-8. Next game (Portable 3rd or Freedom/Freedom 2), reusing the PSP runtime. Long term: other consoles (PS2 when PS2Recomp
-   matures, 3DS) and progressive reimplementation of modules.
+- [Build the tools and a game](../BUILDING.md) or follow a disc image through the [architecture](02-architecture.md).
+- [Frame timing](../FRAMEGEN.md) explains the difference between a game tick, a rendered frame and a generated picture.
+- [Launcher settings](07-launcher-ux.md) and [multiplayer](08-multiplayer.md) cover controls, saves and online play.
+- The [roadmap](10-roadmap.md) tracks completed work and open questions.

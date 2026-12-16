@@ -1,16 +1,20 @@
 # 08 — Multiplayer
 
-## 1. Goal
+## 1. Playing together
 
-2–4 friends play quests together as on the PSP, over the internet, without router configuration. P2P whenever possible, relay
-otherwise.
+Choose the same server under **Settings → Online (experimental)**. For public play, enter the same Gathering
+Hall as the other players. For a private group of MHForever players, one hunter creates a room on Home and the
+others join with its code. Then enter the same hall in the game. A friend code identifies a player, while a room
+code selects a group. See [Rooms and friends](14-rooms-and-friends.md).
+
+The PSP games use the community ad hoc servers and their relays (§1.2). The cross-platform design below
+records the longer-term proposal. For a local two-player server test see [Building](../BUILDING.md#trying-online-play-developers).
 
 ### 1.1 Every platform, one network layer (decided 2026-10-22)
 
 Freedom Unite is the first game, not the only one: later titles may come from the 3DS, Switch, PS2, Wii or Wii U, each
 with its own kind of multiplayer. The friends system and the peer-to-peer layer are written once and shared; each
-console only adds an adapter. Nothing below `core/net` may know which console or game is running (the same rule as
-`core/` in `CLAUDE.md`).
+console only adds an adapter. Nothing below `core/net` may know which console or game is running (see [Architecture](02-architecture.md)).
 
 ```
 launcher            identity, friends, presence ("playing <game>"), invites, rooms        — shared by every game
@@ -49,8 +53,7 @@ Online play ships first on the servers the PSP community already runs for PPSSPP
 servers of our own and not on direct P2P. Reasons:
 - **It works on every network.** Each player only connects out to the server (TCP), so CG-NAT, mobile data and strict
   NATs are no obstacle; nobody opens ports. Direct P2P (§4) cannot promise that without a relay of some kind.
-- **No cost and no money.** Rule 7 of `CLAUDE.md` stays as it is; the servers are run by volunteers and listed by
-  PPSSPP.
+- **No cost and no money.** Volunteers run the servers listed by PPSSPP.
 - **Players from day one**, including PPSSPP and real PSP players, and the servers already group the European, North
   American and Japanese releases of the game together (see §3). The Japanese release names its rooms in Japanese, so in
   practice it does not meet the other two (`13-online-plan.md` §4).

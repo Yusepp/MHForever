@@ -1,17 +1,13 @@
-# MHForever Vulkan Backend Architecture & Implementation Plan (`feat/vulkan_backedn`)
+# Vulkan backend — original design notes
 
-> **Status:** Experimental design & implementation plan on branch `feat/vulkan_backedn` (branched from `dev` at `93088e8`).
-> **Goal:** Add a **modern Vulkan 1.3+ backend** alongside the existing OpenGL 3.3 and CPU software backends — not as a 1:1 OpenGL port, but engineered around Vulkan-native paradigms (dynamic rendering, bindless textures, Buffer Device Address, VMA, async transfers, GPU compute interpolation, and decoupled presentation) for lower CPU overhead, lower VRAM usage, zero shader hitching, and steady 120–180 FPS.
+This is the original proposal from `feat/vulkan_backedn`. The OpenGL audit and the milestones below describe
+the starting point. The fork now ships Vulkan 1.3 and a software renderer. See the
+[runtime guide](docs/05-runtime-hle.md) for the current rendering path and [frame timing](FRAMEGEN.md)
+for native rendering, frame generation and FSR4.
 
+## 1. Original OpenGL 3.3 backend
 
-> **Historical design document.** The backend shipped differently in places: frame interpolation is now the native
-> render clock plus image-based frame generation, and the upscaler is FSR4. The current design is in
-> [FRAMEGEN.md](FRAMEGEN.md).
----
-
-## 1. Audit of the Current OpenGL 3.3 Backend
-
-The current hardware renderer lives in [`platforms/psp/frontend/gl_backend.cpp`](platforms/psp/frontend/gl_backend.cpp) (6,561 lines) behind the [`mhf::psp::gpu::Backend`](platforms/psp/gpu/backend.hpp) interface and is wired through [`platforms/psp/frontend/psp_frontend.cpp`](platforms/psp/frontend/psp_frontend.cpp) and [`core/host/sdl_host.cpp`](core/host/sdl_host.cpp).
+The original hardware renderer lived in `platforms/psp/frontend/gl_backend.cpp` (6,561 lines) behind the [`mhf::psp::gpu::Backend`](platforms/psp/gpu/backend.hpp) interface and was wired through [`platforms/psp/frontend/psp_frontend.cpp`](platforms/psp/frontend/psp_frontend.cpp) and [`core/host/sdl_host.cpp`](core/host/sdl_host.cpp).
 
 ### 1.1 What `GlBackend` Currently Does
 - **Context & Threading:** Owns a single-threaded OpenGL 3.3 Core context on the GE thread (`SDL_WINDOW_OPENGL`, `SDL_GL_CreateContext`, `SDL_GL_SetSwapInterval(0)`).

@@ -12,8 +12,8 @@
                    │ Game executable (release binary, no assets)       │
                    │  recompiled code (main EBOOT + overlays)          │
                    │  + platforms/psp/runtime (HLE)                    │
-                   │  + platforms/psp/gpu (GE→OpenGL), audio           │
-                   │  + games/mhfu (profile, patches, enhancements)    │
+                   │  + platforms/psp/gpu (GE→Vulkan), audio          │
+                   │  + game module (profile, patches, enhancements)   │
                    │  + core (input, audio out, net, UI)               │
                    └───────────────────────┬──────────────────────────┘
                                            │ reads all data at runtime
@@ -27,8 +27,7 @@ Developer machine only (never CI):
 
 Layers, bottom-up:
 
-1. **core/** — console-independent: the SDL3 host (window, input, audio output) and base utilities. Config, logging,
-   network (P2P/relay) and a debug overlay are planned.
+1. **core/** supplies the SDL3 host, input, audio output, networking, overlays and performance counters.
 2. **platforms/psp/** — knows the PSP but no specific game:
    - `tools/`: ISO9660 and PARAM.SFO readers.
    - `recomp/`: function analyzer and Allegrex→C++ emitter (`mhf_recomp`); the ELF loader and MIPS decoder come from
@@ -36,9 +35,9 @@ Layers, bottom-up:
    - `runtime/`: memory, CPU context, kernel (fibers, threads, semaphores...), HLE of system libraries (by NID), SAS and
      ATRAC3+ audio, overlay manager, fallback interpreter.
    - `gpu/`: GE list processing, vertex decoding, T&L and the software renderer, behind a backend interface.
-   - `frontend/`: glue to the SDL3 host, the OpenGL 3.3 backend and the system dialogs drawn over the game.
+   - `frontend/`: glue to the SDL3 host, the Vulkan 1.3 backend and the system dialogs drawn over the game.
    - `hle/`: the NID database (system function names, no Sony code).
-3. **games/mhfu/** — the profile: regions (hashes, symbol maps), recompiler configuration, overlay table, patches, native fast
+3. **games/mhfu/** and **games/mhf1/** supply the game profiles, regions (hashes, symbol maps), recompiler configuration, overlay table, patches, native fast
    paths, optional enhancements, game tests.
 
 Dependency rule: `games → platforms → core`. Never the other way. `core` and `platforms` contain no game addresses.
@@ -48,7 +47,7 @@ Dependency rule: `games → platforms → core`. Never the other way. `core` and
 ```
 /
 ├─ CONTRIBUTING.md  README.md  BUILDING.md  THIRD_PARTY.md  LICENSE (GPL-3.0-or-later)
-├─ CMakeLists.txt            root; option -DMHF_GAMES="mhfu"
+├─ CMakeLists.txt            root; option -DMHF_GAMES="mhfu;mhf1"
 ├─ CMakePresets.json
 ├─ cmake/                    SDL3, FFmpeg, fonts and the launcher's libraries
 ├─ core/                     app/ (entry point), base/ (version), host/ (SDL3 window, input, audio)
@@ -57,9 +56,10 @@ Dependency rule: `games → platforms → core`. Never the other way. `core` and
 │  ├─ recomp/                analyzer and Allegrex→C++ emitter (mhf_recomp)
 │  ├─ runtime/               src/ (kernel, HLE libraries, interpreter, fibers), include/mhf/psp/, host/
 │  ├─ gpu/                   GE processing, software renderer, backend interface
-│  ├─ frontend/              SDL3 glue, OpenGL 3.3 backend, system dialogs
+│  ├─ frontend/              SDL3 glue, Vulkan 1.3 backend, system dialogs
 │  ├─ hle/                   NID database (system function names, no Sony code)
 │  └─ tests/
+├─ games/mhf1/               Freedom and Freedom DX, seven editions
 ├─ games/mhfu/
 │  ├─ game.toml              module metadata
 │  ├─ regions/ULES01213/     region.toml, symbols.toml, overlays.toml (ULUS10391 and ULJM05500: the same files)
@@ -77,8 +77,9 @@ Dependency rule: `games → platforms → core`. Never the other way. `core` and
 └─ user_data/                ALWAYS git-ignored: isos/, exe/, overlays/, generated/, build-game/, saves/
 ```
 
-Planned and not present yet: `games/mhfu/enhancements/` and per-region `patches/`, a network module in `core/`, and the
-JP symbol map.
+The [launcher](07-launcher-ux.md) and CLI share the same service. The window owns the UI state. The service
+prepares the selected copy and starts its game program. Friends and network events return to the window through
+posted events.
 
 ## 3. Player pipeline
 
@@ -110,10 +111,10 @@ Alternatively (model B), steps 1–3 move to the player's machine (requires a bu
 | Build | CMake ≥ 3.20 + Ninja, presets | Standard; PSPRecomp and N64Recomp use it |
 | Compiler | Clang on both OSes (clang-cl or MSVC on Windows acceptable) | Uniform behavior |
 | Window/input/audio | SDL3 | Controllers, Steam Input, Deck |
-| Rendering | OpenGL 3.3 (implemented); Vulkan 1.2+ possible later | Same code on Windows, Linux and Deck; backend interface keeps Vulkan open |
-| Debug UI | Dear ImGui (MIT), planned | Not used yet; ACX recomp uses the same |
-| Config | TOML, read with toml++ (`third_party/tomlplusplus`) | N64Recomp uses TOML |
-| Network | libjuice (MPL-2.0, ICE) or GameNetworkingSockets (BSD-3), planned | Phase 5, see `08-multiplayer.md` |
+| Rendering | Vulkan 1.3 and a software reference | [GE and rendering](05-runtime-hle.md), [native rendering and frame generation](../FRAMEGEN.md) |
+| Launcher UI | Native SDL3 window and AccessKit | [Launcher and controls](07-launcher-ux.md) |
+| Configuration | TOML for game and region metadata, JSON for launcher settings | One settings profile per copy |
+| Network | PSP ad hoc servers and the aemu relay | [Multiplayer](08-multiplayer.md) |
 | MIPS decoding | PSPRecomp decoder (MIT): covers all but 55 words of FU's main `.text` | Measured, `04-recompiler.md` §1 |
 | Tests | In-house `tests/support/check.hpp` + ctest | Dependency-free |
 | CI | GitHub Actions: Windows + Ubuntu, no game data | |

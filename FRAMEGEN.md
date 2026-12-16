@@ -1,8 +1,8 @@
 # Smooth frame rates: the native render clock and frame generation (Vulkan)
 
-The PSP game keeps its own clock: the game logic, the GE display lists and the netplay timing tick at ~29.97 Hz as on
+Freedom Unite keeps its own clock. The game logic, the GE display lists and the netplay timing tick at ~29.97 Hz as on
 the console. Smoothness above 30 fps comes from two layers in the Vulkan backend, both chosen in the launcher (Game
-settings → Video) or the in-game Display menu.
+settings → Display) or the in-game Display menu.
 
 ## 1. Native render clock (real frames at the GPU's rate)
 
@@ -13,8 +13,8 @@ drawn natively at the new camera only, with no blend across it.
 - Each game tick's 3D scene is kept (`vk_native.cpp`: retained scenes). A native render worker draws it again as often
   as the GPU allows, with the camera sampled at the frame's own time inside the window between two ticks.
 - Objects move between ticks too (the RT64 / Zelda64Recomp idea, generalized): the draws of two consecutive ticks are
-  paired by `frame_matching.cpp` (`Matcher`, known game camera). Skinned meshes with the same vertex count blend per
-  vertex in `place_v2.comp`, other moving draws blend rigidly or affinely, still scenery is left as it is. A draw holds
+  paired by `frame_matching.cpp` (`Matcher`, known game camera). For skinned draws with matching bone palettes, the GPU
+  interpolates bone rotations with quaternion SLERP. Other pairs can blend vertices or use a rigid or affine transform. A draw holds
   at the newest tick when it has no partner, its vertex count changed (particles, ribbons, respawns), it moved too far
   (teleport) or the camera cut. Shadows (sun shadow casters, ray traced shadow BLAS) blend the same way.
   `MHF_NATIVE_OBJECT_BLEND=0` keeps the camera smooth and holds every object (A/B only).
@@ -47,14 +47,15 @@ drawn natively at the new camera only, with no blend across it.
 Menu: **Off / Auto / ×2 / ×3 / ×4** (`vk_frame_gen.cpp`, `shaders/frame_gen.comp`). It needs the native render clock
 and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
 
-- Interpolation, not extrapolation: between the last two real native frames A and B. Per real frame the 3D colour
-  before the HUD, its depth and full-screen motion are kept; the HUD is kept apart (final ≠ pre-HUD) and composited
-  from B onto every generated frame.
+- The renderer keeps the colour before the HUD, depth and motion for two real frames, A and B. When the game
+  draws the HUD into a separate target, the renderer composites it after upscaling and frame generation.
+  Otherwise it compares the pictures before and after the HUD draw.
 - Motion is exact geometry motion, not optical flow: camera reprojection plus each paired object's own motion (the
   same per-vertex or rigid delta that blends it), written to an object-motion target by `ge_draw.frag`. The same
   vectors feed FSR4. Each generated frame forward-splats A's and B's pixels to its time (64-bit
-  depth/motion atomics, nearest surface wins), fills disocclusions from the side that sees them, and blends A and B
-  where both agree on depth (otherwise the one that sees the surface).
+  depth/motion atomics), fills disocclusions from the side that sees them, and blends A and B
+  where both agree on depth. At a moving edge, measured motion from B back to A takes priority over an older
+  prediction at similar depth. This keeps the old silhouette from covering newly visible scenery.
 - **×N**: N frames per real frame, evenly spaced at real interval / N, with a feedback trim from how late or early the
   GPU was for each slot. The present worker thread times them (it waits for the GPU and the slot itself), so a busy
   game tick cannot delay them; a frame more than 1 ms late restarts the spacing instead of catching up. Above the
@@ -66,7 +67,7 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
 ## 3. Upscalers
 
 **Off / FSR4**: FSR4 is HelixSR's HLX FSR 4 (AMD's FSR 4.1.2 Lite network; installed by the launcher, never
-shipped), on every GPU. It is a Windows Vulkan DLL: the Windows game loads it from `<data>/plugins/helixsr` itself, the
+shipped with the game). It is a Windows Vulkan DLL: the Windows game loads it from `<data>/plugins/helixsr` itself, the
 Linux game through the `plugins/fsr` bridge (`third_party/ffx_vk_linux`). It takes the motion vectors plus a reactive
 mask for fire, sparks, particles, rain and water (`motion_vectors.comp`). Antialiasing (Off / FXAA / SMAA) applies when no upscaler is on.
 
