@@ -29,7 +29,13 @@ struct WindowDeleter { void operator()(SDL_Window *p) const noexcept { SDL_Destr
 struct RendererDeleter { void operator()(SDL_Renderer *p) const noexcept { SDL_DestroyRenderer(p); } };
 struct TextureDeleter { void operator()(SDL_Texture *p) const noexcept { SDL_DestroyTexture(p); } };
 struct AudioStreamDeleter { void operator()(SDL_AudioStream *p) const noexcept { SDL_DestroyAudioStream(p); } };
-struct GamepadDeleter { void operator()(SDL_Gamepad *p) const noexcept { SDL_CloseGamepad(p); } };
+struct GamepadDeleter {
+    void operator()(SDL_Gamepad *p) const noexcept {
+        SDL_RumbleGamepad(p, 0, 0, 0);
+        SDL_RumbleGamepadTriggers(p, 0, 0, 0);
+        SDL_CloseGamepad(p);
+    }
+};
 struct SdlMemDeleter { void operator()(void *p) const noexcept { SDL_free(p); } };
 
 using WindowPtr = std::unique_ptr<SDL_Window, WindowDeleter>;
@@ -435,6 +441,17 @@ GamepadState SdlHost::input(bool keyboard) const {
         if (std::fabs(ry) > std::fabs(s.right_y)) s.right_y = ry;
     }
     return s;
+}
+
+void SdlHost::rumble(std::uint16_t low_freq, std::uint16_t high_freq,
+                     std::uint16_t left_trigger, std::uint16_t right_trigger, std::uint32_t duration_ms) const {
+    if (!impl_) return;
+    for (const auto &gp : impl_->gamepads) {
+        SDL_Gamepad *g = gp.get();
+        if (!g) continue;
+        SDL_RumbleGamepad(g, low_freq, high_freq, duration_ms);
+        SDL_RumbleGamepadTriggers(g, left_trigger, right_trigger, duration_ms);
+    }
 }
 
 void SdlHost::queue_audio(const std::int16_t *stereo, std::size_t frames) {

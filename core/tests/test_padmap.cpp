@@ -1,5 +1,6 @@
 // Controller bindings: the names the launcher stores, and the SDL inputs the desktop host reads (no game data needed).
 
+#include "host/haptics.hpp"
 #include "host/padmap.hpp"
 #include "host/padmap_sdl.hpp"
 
@@ -68,6 +69,28 @@ int main() {
     MHF_CHECK(pad_label("south") == "A (Cross)");
     MHF_CHECK(pad_label("left_shoulder+left_trigger") == "LB (L1) + LT (L2)");
     MHF_CHECK(pad_label("") == "Not set");
+
+    // HapticsMixer: quadratic decay, overlapping max-mix, scaling, and clear.
+    MHF_CHECK(rumble_level_scale(0) == 0.0f);
+    MHF_CHECK(rumble_level_scale(1) > 0.0f && rumble_level_scale(1) < rumble_level_scale(2));
+    MHF_CHECK(rumble_level_scale(2) < rumble_level_scale(3) && rumble_level_scale(3) == 1.0f);
+    MHF_CHECK(rumble_level_scale(99) == 0.0f);
+
+    HapticsMixer haptics;
+    MHF_CHECK(!haptics.sample(1000u, 1.0f).active);
+    haptics.trigger({1.0f, 0.5f, 0.25f, 0.75f, 200u}, 1000u);
+    const HapticSample start = haptics.sample(1000u, 1.0f);
+    MHF_CHECK(start.active && start.low == 65535u && start.high > 32000u && start.right_trigger > start.left_trigger);
+    const HapticSample mid = haptics.sample(1100u, 1.0f); // t = 0.5 -> env = 0.25
+    MHF_CHECK(mid.active && mid.low > 16000u && mid.low < 17000u);
+    haptics.trigger({0.2f, 1.0f, 0.0f, 0.0f, 100u}, 1100u); // overlaps: high dominates, low stays from first pulse
+    const HapticSample overlap = haptics.sample(1100u, 1.0f);
+    MHF_CHECK(overlap.active && overlap.low == mid.low && overlap.high == 65535u);
+    MHF_CHECK(!haptics.sample(1100u, 0.0f).active);
+    MHF_CHECK(!haptics.sample(1200u, 1.0f).active); // both expired
+    haptics.trigger({1.0f, 1.0f, 1.0f, 1.0f, 500u}, 2000u);
+    haptics.clear();
+    MHF_CHECK(!haptics.sample(2050u, 1.0f).active);
 
     return mhf::test::finish("host_padmap");
 }

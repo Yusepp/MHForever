@@ -83,6 +83,9 @@ public:
     void present(const std::uint32_t *pixels, int width, int height, int stride);
 
     [[nodiscard]] GamepadState input(bool keyboard = true) const; // keyboard false: the pads only (the menu reads keys as events)
+    // Drives rumble motors & impulse triggers on connected gamepads (non-blocking, safely no-ops if unsupported).
+    void rumble(std::uint16_t low_freq, std::uint16_t high_freq,
+                std::uint16_t left_trigger, std::uint16_t right_trigger, std::uint32_t duration_ms) const;
 
     // Key events since the last call (collected by poll()).
     [[nodiscard]] std::vector<KeyEvent> take_key_events();
