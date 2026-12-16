@@ -567,12 +567,16 @@ private:
     bool hud_layer_pass_ = false;
     bool reversed_z_pass_ = false;
 
+    void fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h, bool is_soft_particle,
+                             bool hdr_3d, float jitter_ndc_x, float jitter_ndc_y, float mip_lod_bias,
+                             VkDeviceAddress water_params_addr, bool reflection_replay, PassStateCache &cache,
+                             vk::DrawParams &dp);
     [[nodiscard]] bool bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w,
                                           std::uint32_t rt_h, bool is_soft_particle, bool hdr_3d,
                                           float jitter_ndc_x, float jitter_ndc_y, float mip_lod_bias,
                                           VkDeviceAddress &out_params_addr, PassStateCache &cache,
                                           VkDeviceAddress water_params_addr = 0, bool reflection_replay = false,
-                                          VkExtent2D fsr_extent = {});
+                                          VkExtent2D fsr_extent = {}, bool skip_params_alloc = false);
     void reset_interp_state() noexcept {
         pending_present_.reset();
         pacer_.reset();

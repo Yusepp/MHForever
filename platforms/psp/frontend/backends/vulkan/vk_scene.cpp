@@ -1408,6 +1408,116 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         depth_att.imageView = interp_rt_.depth.view;
     }
 
+    const cull::Frustum native_frustum =
+        has_exact_terrain_view ? cull::extract_frustum(exact_terrain_proj, interp_view.data()) : cull::Frustum{};
+
+    // GPU-driven static terrain culling & multi-draw indirect batching:
+    // Group consecutive static terrain draws that share pipeline/dynamic state (differing only in
+    // bindless texture / DrawParams), run zone_cull.comp once, and emit 1 vkCmdDrawIndirectCount per group.
+    struct IndirectGroup {
+        std::uint32_t first_batch = 0;
+        std::uint32_t count = 0;
+        std::uint32_t group_id = 0;
+        std::uint32_t cmd_base = 0;
+        VkDeviceAddress params_base_addr = 0;
+    };
+    std::vector<IndirectGroup> indirect_groups;
+    bool zone_cull_active = false;
+    PassStateCache pre_cull_sun_cache{};
+    if (interpolator_.zone_cull_ready() && !blend_older_.batches.empty()) {
+        const auto eligible = [&](const RecordedBatch &rb) -> bool {
+            if (!rb.is_static_terrain || !rb.use_gpu_raw || rb.v_count == 0u ||
+                rb.setup.target != blend_older_.shown_addr || rb.setup.through ||
+                rb.setup.self_sampled || rb.setup.soft_billboard) {
+                return false;
+            }
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) return false;
+            const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
+            if ((R(kClearMode) & 1u) != 0u) return false;
+            const auto mcls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (mcls == MaterialClass::Water || mcls == MaterialClass::ShallowWater ||
+                mcls == MaterialClass::CutoutPuddle || mcls == MaterialClass::WaterSparkle ||
+                mcls == MaterialClass::WeatherSheet ||
+                (mcls == MaterialClass::Fire && rb.setup.is_additive_vfx)) {
+                return false;
+            }
+            return true;
+        };
+        const auto compatible = [](const DrawSetup &a, const DrawSetup &b) -> bool {
+            if (a.material_id != b.material_id) return false;
+            static constexpr std::uint32_t kPipeRegs[] = {
+                kClearMode, kTextureMapEnable, kAlphaTestEnable, kAlphaBlendEnable, kBlendMode,
+                kBlendFixedA, kBlendFixedB, kZTestEnable, kZTest, kZWriteDisable,
+                kScissor1, kScissor2, kMinZ, kMaxZ, kMaskRgb, kMaskAlpha, kStencilTestEnable,
+            };
+            for (const std::uint32_t reg : kPipeRegs) {
+                if (key_reg(a.key, reg) != key_reg(b.key, reg)) return false;
+            }
+            return true;
+        };
+
+        std::uint32_t total_batched = 0u;
+        const std::size_t nb = blend_older_.batches.size();
+        for (std::size_t bi = 0; bi < nb;) {
+            if (!eligible(blend_older_.batches[bi])) {
+                ++bi;
+                continue;
+            }
+            std::size_t end = bi + 1u;
+            while (end < nb && eligible(blend_older_.batches[end]) &&
+                   compatible(blend_older_.batches[bi].setup, blend_older_.batches[end].setup) &&
+                   total_batched + (end - bi + 1u) <= vk::GpuInterpolator::kMaxIndirectBatches) {
+                ++end;
+            }
+            const std::uint32_t run = static_cast<std::uint32_t>(end - bi);
+            if (run >= 2u && indirect_groups.size() < vk::GpuInterpolator::kMaxIndirectGroups) {
+                const std::uint32_t gid = static_cast<std::uint32_t>(indirect_groups.size());
+                indirect_groups.push_back({static_cast<std::uint32_t>(bi), run, gid, total_batched, 0u});
+                total_batched += run;
+            }
+            bi = end;
+        }
+
+        if (total_batched > 0u) {
+            auto dp_slice = f.params.allocate(std::size_t(total_batched) * sizeof(vk::DrawParams), 16);
+            auto cb_slice = f.params.allocate(std::size_t(total_batched) * sizeof(vk::ZoneCullBatch), 16);
+            auto fr_slice = f.params.allocate(sizeof(native_frustum.planes), 16);
+            if (dp_slice.ptr && cb_slice.ptr && fr_slice.ptr) {
+                auto *dp_out = reinterpret_cast<vk::DrawParams *>(dp_slice.ptr);
+                auto *cb_out = reinterpret_cast<vk::ZoneCullBatch *>(cb_slice.ptr);
+                std::memcpy(fr_slice.ptr, native_frustum.planes, sizeof(native_frustum.planes));
+                const float jx = use_fsr ? active_jitter_ndc_[0] : 0.0f;
+                const float jy = use_fsr ? active_jitter_ndc_[1] : 0.0f;
+                const float lod_b = use_fsr ? active_lod_bias_ : 0.0f;
+                for (auto &g : indirect_groups) {
+                    g.params_base_addr = dp_slice.address + VkDeviceAddress(g.cmd_base) * sizeof(vk::DrawParams);
+                    for (std::uint32_t k = 0; k < g.count; ++k) {
+                        const auto &rb = blend_older_.batches[g.first_batch + k];
+                        const std::uint32_t slot_i = g.cmd_base + k;
+                        fill_ge_draw_params(rb.setup, blend_older_.width, blend_older_.height, false, pass_hdr,
+                                            jx, jy, lod_b, 0u, false, pre_cull_sun_cache, dp_out[slot_i]);
+                        vk::ZoneCullBatch cb{};
+                        if (rb.aabb.valid) {
+                            std::copy_n(rb.aabb.min, 3, cb.aabb_min);
+                            std::copy_n(rb.aabb.max, 3, cb.aabb_max);
+                            cb.has_aabb = 1u;
+                        }
+                        cb.first_vertex = rb.v_offset;
+                        cb.vertex_count = rb.v_count;
+                        cb.draw_params_idx = k; // relative to g.params_base_addr
+                        cb.group_id = g.group_id;
+                        cb.group_cmd_base = g.cmd_base;
+                        cb_out[slot_i] = cb;
+                    }
+                }
+                zone_cull_active = interpolator_.dispatch_zone_cull(
+                    recording_cmd(), placement_slot, cb_slice.address, total_batched,
+                    static_cast<std::uint32_t>(indirect_groups.size()), fr_slice.address, native_frustum.valid);
+            }
+            if (!zone_cull_active) indirect_groups.clear();
+        }
+    }
+
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {pw, ph}}, 1, 0,
                        pass_hdr ? (obj_motion ? 3u : 2u) : 1u, color_atts.data(), &depth_att, nullptr};
     struct ObjMotionPass {
@@ -1432,8 +1542,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
     }
 
-    const cull::Frustum native_frustum =
-        has_exact_terrain_view ? cull::extract_frustum(exact_terrain_proj, interp_view.data()) : cull::Frustum{};
     VkDescriptorSet set0 = descriptors_.set();
     vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
     // Frame generation keeps each real native frame's picture before the HUD, its depth and motion.
@@ -1727,8 +1835,50 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         mark_pass(kGpuPostEnd);
     };
     bool timed_water = false;
+    std::size_t next_indirect_group = 0u;
     const auto loop_begin = cpu_time();
     for (auto it = blend_older_.batches.begin(); it != blend_older_.batches.end(); ++it) {
+        const std::uint32_t batch_idx = static_cast<std::uint32_t>(it - blend_older_.batches.begin());
+        if (zone_cull_active && next_indirect_group < indirect_groups.size() &&
+            batch_idx == indirect_groups[next_indirect_group].first_batch) {
+            const IndirectGroup &g = indirect_groups[next_indirect_group++];
+            const auto &rep = *it;
+            VkDeviceAddress unused_params = 0u;
+            const float jx = use_fsr ? active_jitter_ndc_[0] : 0.0f;
+            const float jy = use_fsr ? active_jitter_ndc_[1] : 0.0f;
+            const float lod_b = use_fsr ? active_lod_bias_ : 0.0f;
+            if (bind_ge_draw_state(recording_cmd(), rep.setup, blend_older_.width, blend_older_.height, false,
+                                   pass_hdr, jx, jy, lod_b, unused_params, interp_state, 0u, false,
+                                   ri.renderArea.extent, /*skip_params_alloc=*/true)) {
+                recording_frame().placement_output = placement_slot;
+                VkBuffer gpu_vb = interpolator_.out_vertex_buffer(placement_slot);
+                if (last_vb != gpu_vb || last_vb_off != 0) {
+                    const VkDeviceSize zero = 0;
+                    vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &gpu_vb, &zero);
+                    last_vb = gpu_vb;
+                    last_vb_off = 0;
+                }
+                vk::DrawPush push{g.params_base_addr, 0u};
+                if (obj_motion_pass_) {
+                    push.motion_on = 1u;
+                    push.motion_addr = interpolator_.out_motion_address(placement_slot);
+                }
+                push.motion_on |= 4u;
+                if (reversed_z_pass_) push.motion_on |= 8u;
+                vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof(push), &push);
+                vkCmdDrawIndirectCount(recording_cmd(), interpolator_.indirect_cmd_buffer(placement_slot),
+                                       VkDeviceSize(g.cmd_base) * sizeof(VkDrawIndirectCommand),
+                                       interpolator_.indirect_count_buffer(placement_slot),
+                                       VkDeviceSize(g.group_id) * sizeof(std::uint32_t),
+                                       g.count, sizeof(VkDrawIndirectCommand));
+                interp_saw_3d = true;
+                if (time_draw_cpu) ++draw_cpu.draws;
+            }
+            it += static_cast<std::ptrdiff_t>(g.count - 1u);
+            continue;
+        }
         const auto &rb = *it;
         if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr) continue;
         const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };

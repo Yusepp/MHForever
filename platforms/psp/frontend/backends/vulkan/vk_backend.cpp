@@ -1103,16 +1103,10 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
         !moonlit_haze_candidate && native_presents_guest_scenes();
 }
 
-bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h,
-                                   bool is_soft_particle, bool hdr_3d, float jitter_ndc_x,
-                                   float jitter_ndc_y, float mip_lod_bias, VkDeviceAddress &out_params_addr,
-                                   PassStateCache &cache, VkDeviceAddress water_params_addr, bool reflection_replay,
-                                   VkExtent2D fsr_extent) {
-    FrameSlice &f = recording_frame();
-    auto pslice = f.params.allocate(sizeof(vk::DrawParams), 16);
-    if (!pslice.ptr) return false;
-    out_params_addr = pslice.address;
-
+void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h,
+                                    bool is_soft_particle, bool hdr_3d, float jitter_ndc_x, float jitter_ndc_y,
+                                    float mip_lod_bias, VkDeviceAddress water_params_addr, bool reflection_replay,
+                                    PassStateCache &cache, vk::DrawParams &dp) {
     const auto R = [&](std::uint32_t reg) { return key_reg(setup.key, reg); };
     const bool clear = (R(kClearMode) & 1u) != 0;
     const bool textured = !clear && (R(kTextureMapEnable) & 1u) != 0;
@@ -1128,7 +1122,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     const bool clamp_t = setup.is_killcam || ((R(kTexWrap) & 0x100u) != 0);
     const int aniso = std::clamp(live_->texture_pack_anisotropy.load(std::memory_order_relaxed), 1, 16);
 
-    vk::DrawParams dp{};
+    dp = vk::DrawParams{};
     std::copy_n(setup.uv_xform, 4, dp.uv_xform);
     unpack_rgb(R(kTexEnvColor), dp.env_and_flags);
     dp.env_and_flags[3] = active_native_sample_
@@ -1147,19 +1141,16 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                        (clear ? 32u : 0u) | (textured ? 64u : 0u) | (fog ? 128u : 0u) | (zrange ? 256u : 0u) |
                        (setup.is_skinned ? 2048u : 0u);
     apply_draw_fx_bits(dp, is_soft_particle, setup.is_killcam, R(kBlendMode));
-    // Reactive weight for the upscaler (ge_draw.frag): effects whose look changes without moving keep less history.
-    // Additive effects (fire, sparks, glints) cover by their colour, blended ones (smoke, dust, rain, haze) by alpha,
-    // water by a flat share for its animated surface and reflections.
     std::uint32_t reactive = 0u;
     if (hdr_3d && !clear && !setup.through) {
         const auto cls = static_cast<MaterialClass>(setup.material_id);
         const bool overlay = (R(kAlphaBlendEnable) & 1u) != 0 && (R(kZWriteDisable) & 1u) != 0;
         if (setup.is_additive_vfx || cls == MaterialClass::Fire || cls == MaterialClass::WaterSparkle)
-            reactive = 0x80u | 114u; // 0.9, by colour
+            reactive = 0x80u | 114u;
         else if (is_soft_particle || overlay || cls == MaterialClass::WeatherSheet || cls == MaterialClass::HazeIgnore)
-            reactive = 114u;         // 0.9, by alpha
+            reactive = 114u;
         else if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater)
-            reactive = 38u;          // 0.3
+            reactive = 38u;
     }
     dp.alpha_bits = (alpha_test ? (R(kAlphaTest) & 0xFFFFFFu) : 1u) | (reactive << 24u);
     dp.jitter_and_lod[0] = jitter_ndc_x;
@@ -1169,31 +1160,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                             want_vk_effect(LiveSettings::kVkEffectVolumetricFog))
                                ? 1.0f
                                : 0.0f;
-    // Every block a draw points at must live in the ring being recorded; anything else would be read by the GPU
-    // after its ring was reset (GPU page fault). Drop it and report instead.
-    if (water_params_addr != 0u && !f.params.holds(water_params_addr, sizeof(vk::WaterFrameParams))) {
-        if (stale_ring_refs_++ < 8u) {
-            const auto owner = [&]() -> const char * {
-                const auto in = [&](const vk::MappedRingBuffer &ring) {
-                    return water_params_addr >= ring.device_address &&
-                           water_params_addr < ring.device_address + ring.capacity;
-                };
-                if (in(frames_[0].params)) return &f == &frames_[0] ? "guest0-current" : "guest0";
-                if (in(frames_[1].params)) return &f == &frames_[1] ? "guest1-current" : "guest1";
-                if (in(native_frames_[0].params)) return &f == &native_frames_[0] ? "native0-current" : "native0";
-                if (in(native_frames_[1].params)) return &f == &native_frames_[1] ? "native1-current" : "native1";
-                return "unknown";
-            }();
-            std::fprintf(stderr, "[vk][stale-ring] water params %llx outside the recording ring (scene=%llu native=%d "
-                                 "owner=%s reflection=%d offset=%zu)\n",
-                         static_cast<unsigned long long>(water_params_addr),
-                         static_cast<unsigned long long>(frame_number_), recording_native_, owner, reflection_replay,
-                         f.params.offset);
-        }
-        water_params_addr = 0u;
-    }
     const bool use_forward_water = (water_params_addr != 0u) && !clear && !setup.through;
-    // Forward procedural materials (Glacial Ice parallax, Fire, Lava) stay active even when deferred IceCave is bypassed.
     const bool want_pbr_mat = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
                               (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
                                LiveSettings::kVkEffectPbrMaterials) != 0u;
@@ -1214,8 +1181,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
         dp.pbr_slots[2] = ((mcls == MaterialClass::ShallowWater || mcls == MaterialClass::CutoutPuddle) ? 1u : 0u) |
                           ((mcls == MaterialClass::CutoutPuddle) ? 2u : 0u) | (setup.poison_water ? 4u : 0u);
     } else if (textured && !clear && !setup.through && want_vk_effect(LiveSettings::kVkEffectPbrMaterials) &&
-        (setup.pbr_slots.normal_slot != 0u || setup.pbr_slots.rough_metal_slot != 0u ||
-         setup.pbr_slots.emissive_slot != 0u)) {
+               (setup.pbr_slots.normal_slot != 0u || setup.pbr_slots.rough_metal_slot != 0u ||
+                setup.pbr_slots.emissive_slot != 0u)) {
         dp.pbr_slots[0] = setup.pbr_slots.normal_slot;
         dp.pbr_slots[1] = setup.pbr_slots.rough_metal_slot;
         dp.pbr_slots[2] = setup.pbr_slots.emissive_slot;
@@ -1242,7 +1209,57 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
             }
         }
     }
-    std::memcpy(pslice.ptr, &dp, sizeof(dp));
+}
+
+bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h,
+                                   bool is_soft_particle, bool hdr_3d, float jitter_ndc_x,
+                                   float jitter_ndc_y, float mip_lod_bias, VkDeviceAddress &out_params_addr,
+                                   PassStateCache &cache, VkDeviceAddress water_params_addr, bool reflection_replay,
+                                   VkExtent2D fsr_extent, bool skip_params_alloc) {
+    FrameSlice &f = recording_frame();
+    const auto R = [&](std::uint32_t reg) { return key_reg(setup.key, reg); };
+    const bool clear = (R(kClearMode) & 1u) != 0;
+    const bool textured = !clear && (R(kTextureMapEnable) & 1u) != 0;
+    const bool alpha_test = !clear && (R(kAlphaTestEnable) & 1u) != 0;
+    const std::uint32_t minz = R(kMinZ) & 0xFFFFu, maxz = R(kMaxZ) & 0xFFFFu;
+    const bool zrange = !clear && !setup.through && maxz != 0 && (minz != 0 || maxz != 0xFFFFu);
+
+    // Every block a draw points at must live in the ring being recorded; anything else would be read by the GPU
+    // after its ring was reset (GPU page fault). Drop it and report instead.
+    if (water_params_addr != 0u && !f.params.holds(water_params_addr, sizeof(vk::WaterFrameParams))) {
+        if (stale_ring_refs_++ < 8u) {
+            const auto owner = [&]() -> const char * {
+                const auto in = [&](const vk::MappedRingBuffer &ring) {
+                    return water_params_addr >= ring.device_address &&
+                           water_params_addr < ring.device_address + ring.capacity;
+                };
+                if (in(frames_[0].params)) return &f == &frames_[0] ? "guest0-current" : "guest0";
+                if (in(frames_[1].params)) return &f == &frames_[1] ? "guest1-current" : "guest1";
+                if (in(native_frames_[0].params)) return &f == &native_frames_[0] ? "native0-current" : "native0";
+                if (in(native_frames_[1].params)) return &f == &native_frames_[1] ? "native1-current" : "native1";
+                return "unknown";
+            }();
+            std::fprintf(stderr, "[vk][stale-ring] water params %llx outside the recording ring (scene=%llu native=%d "
+                                 "owner=%s reflection=%d offset=%zu)\n",
+                         static_cast<unsigned long long>(water_params_addr),
+                         static_cast<unsigned long long>(frame_number_), recording_native_, owner, reflection_replay,
+                         f.params.offset);
+        }
+        water_params_addr = 0u;
+    }
+    if (!skip_params_alloc) {
+        auto pslice = f.params.allocate(sizeof(vk::DrawParams), 16);
+        if (!pslice.ptr) return false;
+        out_params_addr = pslice.address;
+        vk::DrawParams dp{};
+        fill_ge_draw_params(setup, rt_w, rt_h, is_soft_particle, hdr_3d, jitter_ndc_x, jitter_ndc_y, mip_lod_bias,
+                            water_params_addr, reflection_replay, cache, dp);
+        std::memcpy(pslice.ptr, &dp, sizeof(dp));
+    }
+    const bool use_forward_water = (water_params_addr != 0u) && !clear && !setup.through;
+    const bool want_pbr_mat = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
+                              (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
+                               LiveSettings::kVkEffectPbrMaterials) != 0u;
 
     vk::GePipelineKey pkey{};
     pkey.spec_clear = clear ? 1u : 0u;
