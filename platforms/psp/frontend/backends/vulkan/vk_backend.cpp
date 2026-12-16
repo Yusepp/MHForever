@@ -1087,9 +1087,11 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
     setup_is_rt_caster_ = want_rt && opaque_3d;
     // MHFU draws its whole world (terrain, rocks, trees) with blending on but still writing depth: solid to a GI ray.
     // It goes into the static BVH, which shadow rays leave out (instance mask), so RT shadows see what they always did.
-    setup_is_rt_static_ = want_rt && !setup_.through && !setup_.is_skinned && (RS(kClearMode) & 1u) == 0 &&
-                          (RS(kZTestEnable) & 1u) != 0 && (RS(kZWriteDisable) & 1u) == 0 &&
-                          is_shown_target(setup_.target);
+    const bool is_static_world_3d = !setup_.through && !setup_.is_skinned && (RS(kClearMode) & 1u) == 0 &&
+                                    (RS(kZTestEnable) & 1u) != 0 && (RS(kZWriteDisable) & 1u) == 0 &&
+                                    is_shown_target(setup_.target);
+    setup_is_rt_static_ = want_rt && is_static_world_3d;
+    setup_is_static_terrain_ = is_static_world_3d && setup_rt_world_identity_;
     setup_rt_world_identity_ = setup_is_rt_static_ && setup_rt_world_identity_;
     setup_is_shadow_caster_ = !want_rt && sun_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectSunShadows) &&
                               !active_lighting().active_is_cave() && opaque_3d;
@@ -1732,12 +1734,20 @@ void VkBackend::draw_batch() {
         rb.use_gpu_raw = true;
         rb.v_offset = cur_raw_batch_start_;
         rb.v_count = raw_cnt;
+        if (setup_is_static_terrain_ && cur_batch_aabb_.valid && !cur_snap_.summaries.empty()) {
+            const auto &vm = cur_snap_.summaries.back().view;
+            if (vm[12] * vm[12] + vm[13] * vm[13] + vm[14] * vm[14] > 1.0f) {
+                rb.is_static_terrain = true;
+                rb.aabb = cur_batch_aabb_;
+            }
+        }
     } else {
         rb.use_gpu_raw = false;
         rb.v_offset = static_cast<std::uint32_t>(cur_snap_.flat_verts.size());
         rb.v_count = static_cast<std::uint32_t>(batch_.size());
         cur_snap_.flat_verts.insert(cur_snap_.flat_verts.end(), batch_.begin(), batch_.end());
     }
+    cur_batch_aabb_.reset();
     cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
     cur_snap_.batches.push_back(rb);
     if (!cur_snap_.unblendable) {
@@ -2015,6 +2025,7 @@ void VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
             sum.world_sum[1] += v.world[1];
             sum.world_sum[2] += v.world[2];
             ++sum.world_points;
+            if (setup_is_static_terrain_) cur_batch_aabb_.expand(v.world[0], v.world[1], v.world[2]);
         }
         vk::RawGpuVertex rv{};
         rv.world_pos[0] = v.world[0];

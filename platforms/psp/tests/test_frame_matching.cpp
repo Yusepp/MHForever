@@ -3,6 +3,7 @@
 // matrix stays put and the camera is inside every world matrix.
 
 #include "bone_slerp.hpp"
+#include "frustum_cull.hpp"
 #include "frame_matching.hpp"
 #include "frame_pacer.hpp"
 
@@ -327,6 +328,29 @@ int main() {
         // Negative-determinant reflection must fail decomposition.
         const std::array<float, 12> m_refl = {-1, 0, 0,  0, 1, 0,  0, 0, 1,  0, 0, 0};
         MHF_CHECK(!decompose_4x3(m_refl).valid);
+    }
+
+    // World-space AABB 6-plane Gribb-Hartmann frustum culling.
+    {
+        using namespace mhf::psp::cull;
+        const Matrix view = identity();
+        // Standard OpenGL perspective: fovY=90 deg, aspect=1, near=1, far=100.
+        const float proj[16] = {
+            1.0f, 0.0f,  0.0f,                    0.0f,
+            0.0f, 1.0f,  0.0f,                    0.0f,
+            0.0f, 0.0f, -(101.0f / 99.0f),       -1.0f,
+            0.0f, 0.0f, -(200.0f / 99.0f),        0.0f,
+        };
+        const Frustum fr = extract_frustum(proj, view.data());
+        MHF_CHECK(fr.valid);
+        const float in_min[3] = {-2.0f, -2.0f, -15.0f}, in_max[3] = {2.0f, 2.0f, -5.0f};
+        const float behind_min[3] = {-2.0f, -2.0f, 5.0f}, behind_max[3] = {2.0f, 2.0f, 15.0f};
+        const float left_min[3] = {-60.0f, -2.0f, -12.0f}, left_max[3] = {-40.0f, 2.0f, -8.0f};
+        const float far_min[3] = {-2.0f, -2.0f, -150.0f}, far_max[3] = {2.0f, 2.0f, -120.0f};
+        MHF_CHECK(aabb_visible(fr, in_min, in_max));
+        MHF_CHECK(!aabb_visible(fr, behind_min, behind_max));
+        MHF_CHECK(!aabb_visible(fr, left_min, left_max));
+        MHF_CHECK(!aabb_visible(fr, far_min, far_max));
     }
 
     // FramePacer: FPS limits, the presentation counter and stall immunity (sim ticks advance without presents).

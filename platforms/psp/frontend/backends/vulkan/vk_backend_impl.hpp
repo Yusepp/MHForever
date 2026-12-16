@@ -3,6 +3,7 @@
 
 #include "vk_backend.hpp"
 #include "bone_slerp.hpp"
+#include "frustum_cull.hpp"
 #include "mhf/psp/trace.hpp"
 #include "frame_pacer.hpp"
 #include "vk_buffers.hpp"
@@ -599,6 +600,8 @@ private:
         std::uint32_t v_offset = 0;
         std::uint32_t v_count = 0;
         bool use_gpu_raw = false;
+        bool is_static_terrain = false;
+        cull::Aabb aabb{};
     };
     // A run of shadow vertices from one draw; raw_start is its raw triangle when the GE did not clip it.
     struct ShadowSource {
@@ -1010,6 +1013,8 @@ private:
     bool setup_is_shadow_caster_ = false;
     bool setup_is_rt_caster_ = false;
     bool setup_is_rt_static_ = false; // non-skinned depth-writing 3D: the static (GI) BVH
+    bool setup_is_static_terrain_ = false; // non-skinned depth-writing identity-world 3D (High & Ultra)
+    cull::Aabb cur_batch_aabb_{};
     bool setup_rt_world_identity_ = false;
     bool setup_skip_batch_verts_ = false;
 

@@ -1432,6 +1432,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
     }
 
+    const cull::Frustum native_frustum =
+        has_exact_terrain_view ? cull::extract_frustum(exact_terrain_proj, interp_view.data()) : cull::Frustum{};
     VkDescriptorSet set0 = descriptors_.set();
     vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
     // Frame generation keeps each real native frame's picture before the HUD, its depth and motion.
@@ -1478,6 +1480,10 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft,
                                          VkDeviceAddress water_params_addr, bool reflection_replay,
                                          VkDeviceAddress mirror_addr = 0u) {
+        if (!reflection_replay && rb.is_static_terrain && rb.aabb.valid && native_frustum.valid &&
+            !cull::aabb_visible(native_frustum, rb.aabb.min, rb.aabb.max)) {
+            return;
+        }
         VkDeviceAddress params_addr = 0;
         const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through;
         const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : 0.0f;
