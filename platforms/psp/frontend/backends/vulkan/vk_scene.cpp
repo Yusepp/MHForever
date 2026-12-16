@@ -1646,7 +1646,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
         if (rb.use_gpu_raw) push.motion_on |= 4u;
         if (reversed_z_pass_) push.motion_on |= 8u;
-        vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, pipelines_.ge_push_stages,
                            0, sizeof(push), &push);
         vkCmdDraw(recording_cmd(), draw_vcount, 1, first_vertex, 0);
         if (time_draw_cpu) {
@@ -1865,8 +1865,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 }
                 push.motion_on |= 4u;
                 if (reversed_z_pass_) push.motion_on |= 8u;
-                vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, pipelines_.ge_push_stages,
                                    0, sizeof(push), &push);
                 vkCmdDrawIndirectCount(recording_cmd(), interpolator_.indirect_cmd_buffer(placement_slot),
                                        VkDeviceSize(g.cmd_base) * sizeof(VkDrawIndirectCommand),

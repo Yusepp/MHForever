@@ -158,6 +158,8 @@ inline constexpr GraphicsEffect kGraphicsEffects[] = {
     {"vkVignette", kVkEffectVignette, "Moody vignette", "Darker edges in caves, swamps, volcanoes and sieges."},
     {"vkColorGrading", kVkEffectColorGrading, "Biome colour grading",
      "A subtle colour grade for each area, blended as you move between them."},
+    {"vkTessellation", kVkEffectTessellation, "Smooth character tessellation",
+     "Rounds out low-poly silhouettes on monsters, hunters and armor on the GPU."},
 };
 
 inline constexpr GraphicsEffect kGraphicsPbr{"vkPbrMaterials", kVkEffectPbrMaterials, "PBR material maps",

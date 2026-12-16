@@ -1047,7 +1047,7 @@ enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
-    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact,
+    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact, kVkTessellation,
     kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend,
     kFineVolume, kCheckRelays,
     kVkLevelBase // + an index into kGraphicsLadders: its level choice
@@ -2502,7 +2502,8 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         case kVkSoftShadows:
         case kVkColorGrading:
         case kVkRtGi:
-        case kVkRtGiContact: {
+        case kVkRtGiContact:
+        case kVkTessellation: {
             const std::uint32_t bit = 1u << static_cast<unsigned>(e.id - kVkAo);
             std::uint32_t m = impl.live.vulkan_effects_mask.load(std::memory_order_relaxed);
             if (e.value != 0) m |= bit;

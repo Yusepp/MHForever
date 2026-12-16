@@ -28,6 +28,7 @@ enum VulkanEffectBits : std::uint32_t {
     kVkEffectColorGrading   = 1u << 20, // per-biome colour grade LUTs (vk_grading.hpp)
     kVkEffectRtGi           = 1u << 21, // ray-traced probe GI (needs kVkEffectRayTracing; Ultra only)
     kVkEffectRtGiContact    = 1u << 22, // per-pixel GI rays (needs kVkEffectRtGi and kVkEffectTemporalFilter; Ultra)
+    kVkEffectTessellation   = 1u << 23, // GPU Phong tessellation on skinned monsters, hunters, and armor
     kVkEffectComputeMask    = kVkEffectAo | kVkEffectContactShadows | kVkEffectVolumetricFog |
                               kVkEffectBloom | kVkEffectSsgi | kVkEffectSpecular |
                               kVkEffectFxaa | kVkEffectVignette | kVkEffectSunShadows |
@@ -35,8 +36,8 @@ enum VulkanEffectBits : std::uint32_t {
                               kVkEffectWaterReflections | kVkEffectWeather | kVkEffectCombatVfx |
                               kVkEffectTemporalFilter | kVkEffectSoftShadows | kVkEffectColorGrading |
                               kVkEffectRtGi | kVkEffectRtGiContact,
-    kVkEffectDefault        = 0x1FBFFFu, // all ON except the opt-in Ultra ray tracing (RT shadows, RT GI, its rays)
-    kVkEffectAll            = 0x7FFFFFu,
+    kVkEffectDefault        = 0x9FBFFFu, // all ON except the opt-in Ultra ray tracing (RT shadows, RT GI, its rays)
+    kVkEffectAll            = 0xFFFFFFu,
 };
 
 // These keys travel from launcher.json to --vulkan-effects-mask and back through the game's controls file.
@@ -69,6 +70,7 @@ inline constexpr VulkanEffectSetting kVulkanEffectSettings[] = {
     {"vkColorGrading", kVkEffectColorGrading},
     {"vkRtGi", kVkEffectRtGi},
     {"vkRtGiContact", kVkEffectRtGiContact},
+    {"vkTessellation", kVkEffectTessellation},
 };
 
 } // namespace mhf::psp
