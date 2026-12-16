@@ -175,7 +175,8 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                vk::device_memory());
     for (auto &out : fg_out_)
-        ok = ok && out.create(ctx_, &descriptors_, "frame gen out", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color);
+        ok = ok && out.create(ctx_, &descriptors_, "frame gen out", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
+                              shown | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color); // snapshot readback
     if (!ok) {
         release_frame_gen_images();
         return false;
