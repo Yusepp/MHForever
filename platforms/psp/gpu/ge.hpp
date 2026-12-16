@@ -147,7 +147,15 @@ private:
         } lights[4];
     };
     void prepare_lighting();
+    [[nodiscard]] std::uint64_t compute_static_draw_key(std::uint32_t vaddr, std::uint32_t iaddr, std::uint32_t vt,
+                                                        unsigned type, unsigned count, unsigned index_format,
+                                                        std::uint32_t vsize, std::uint32_t idx_stride,
+                                                        const std::uint8_t *vtx_base,
+                                                        const std::uint8_t *idx_ptr);
     LightSetup light_setup_;
+    bool light_dirty_{true};
+    bool light_hash_dirty_{true};
+    std::uint64_t light_hash_{0};
 
     struct ViewportSetup {
         float xscale{}, yscale{}, zscale{};
