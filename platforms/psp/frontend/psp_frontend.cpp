@@ -46,6 +46,11 @@ struct MenuPad {
     std::uint64_t repeat_at_ms[4]{};
 };
 
+[[nodiscard]] std::uint64_t steady_ms() noexcept {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 // Where the hunting horn's songs go (overlay/song_panel.hpp): the point (x, y) of the 480x272 canvas that the card's
 // point (ax, ay) sits on (0 left or top, 1 right or bottom). The places stay out of the HUD's way at its size
 // (gl_backend.cpp, size_hud, where its parts were measured at full size: the health and stamina bars down to y 26, the
@@ -692,10 +697,8 @@ void Frontend::set_rumble_level(int level) {
 
 void Frontend::trigger_haptic(float low, float high, float left_trigger, float right_trigger, std::uint32_t duration_ms) {
     if (impl_->rumble_level.load(std::memory_order_relaxed) <= 0 || duration_ms == 0u) return;
-    const auto now_ms = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     std::lock_guard lock(impl_->haptics_mutex);
-    impl_->haptics.trigger({low, high, left_trigger, right_trigger, duration_ms}, now_ms);
+    impl_->haptics.trigger({low, high, left_trigger, right_trigger, duration_ms}, steady_ms());
 }
 
 void Frontend::set_mouse_look(std::function<bool()> wanted) { impl_->mouse_look = std::move(wanted); }
@@ -3217,8 +3220,7 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                 }
             }
             {
-                const auto now_ms = static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                const std::uint64_t now_ms = steady_ms();
                 if (impl->menu_open && !impl->rumble_menu_was_open) {
                     std::lock_guard lock(impl->haptics_mutex);
                     impl->haptics.clear();
