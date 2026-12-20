@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace mhf::psp::vk {
@@ -25,9 +26,34 @@ bool create_volume(const Context &ctx, Image &v, const char *name, std::uint32_t
     return v.create(ctx, nullptr, name, info, VK_IMAGE_VIEW_TYPE_3D);
 }
 
+void write_work_set(const Context &ctx, VkDescriptorSet ds, VkImageView out_v, VkSampler sampler,
+                    VkImageView in_v) {
+    VkDescriptorImageInfo out_i{VK_NULL_HANDLE, out_v, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo in_i{sampler, in_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w[2]{};
+    w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out_i, nullptr, nullptr};
+    w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in_i, nullptr, nullptr};
+    vkUpdateDescriptorSets(ctx.device, 2, w, 0, nullptr);
+}
+
 } // namespace
 
 bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) {
+    // A failed init has no submitted work. Release every partially created resource together.
+    struct InitGuard {
+        FroxelFog &fog;
+        const Context &ctx;
+        bool committed = false;
+        InitGuard(FroxelFog &owner, const Context &context) : fog(owner), ctx(context) {}
+        InitGuard(const InitGuard &) = delete;
+        InitGuard &operator=(const InitGuard &) = delete;
+        ~InitGuard() {
+            if (!committed) fog.shutdown(ctx);
+        }
+    } guard{*this, ctx};
+
     VkSamplerCreateInfo sci{};
     sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sci.magFilter = VK_FILTER_LINEAR;
@@ -38,14 +64,12 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(ctx.device, &sci, nullptr, &sampler3d_) != VK_SUCCESS ||
         vkCreateSampler(ctx.device, &sci, nullptr, &sampler2d_) != VK_SUCCESS) {
-        shutdown(ctx);
         return false;
     }
     VkSamplerCreateInfo nsci = sci;
     nsci.magFilter = VK_FILTER_NEAREST;
     nsci.minFilter = VK_FILTER_NEAREST;
     if (vkCreateSampler(ctx.device, &nsci, nullptr, &sampler_nearest_) != VK_SUCCESS) {
-        shutdown(ctx);
         return false;
     }
 
@@ -67,7 +91,6 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
                              vol_usage, color) ||
         !heightfield_tex_.create(ctx, nullptr, "fog heightfield", hf, hf, VK_FORMAT_R32_SFLOAT, fb_usage, color) ||
         !fallback_hf_.create(ctx, nullptr, "fog fallback", 1u, 1u, VK_FORMAT_R32_SFLOAT, fb_usage, color)) {
-        shutdown(ctx);
         return false;
     }
 
@@ -78,7 +101,6 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
         if (!stage.create(ctx, "fog heightfield staging", kHfBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                           upload_memory()) ||
             stage.mapped == nullptr) {
-            shutdown(ctx);
             return false;
         }
     }
@@ -116,7 +138,6 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
         vkCreateDescriptorSetLayout(ctx.device, &vdsl, nullptr, &vort_div_layout_) != VK_SUCCESS ||
         vkCreateDescriptorSetLayout(ctx.device, &pdsl, nullptr, &project_layout_) != VK_SUCCESS ||
         vkCreateDescriptorSetLayout(ctx.device, &sdsl, nullptr, &sample_set_layout_) != VK_SUCCESS) {
-        shutdown(ctx);
         return false;
     }
 
@@ -127,7 +148,6 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 18u, 2u, psizes};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &pool_) != VK_SUCCESS) {
-        shutdown(ctx);
         return false;
     }
 
@@ -144,7 +164,6 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     VkDescriptorSet alloc_sets[18]{};
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool_, 18u, alloc_layouts};
     if (vkAllocateDescriptorSets(ctx.device, &dsai, alloc_sets) != VK_SUCCESS) {
-        shutdown(ctx);
         return false;
     }
     inject_sets_[0]      = alloc_sets[0];
@@ -166,20 +185,12 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     volume_sample_sets_[1] = alloc_sets[16];
     ambient_set_           = alloc_sets[17];
 
-    auto write_work = [&](VkDescriptorSet ds, VkImageView out_v, VkSampler in_s, VkImageView in_v) {
-        VkDescriptorImageInfo out_i{VK_NULL_HANDLE, out_v, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo in_i{in_s, in_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w[2]{};
-        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out_i, nullptr, nullptr};
-        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in_i, nullptr, nullptr};
-        vkUpdateDescriptorSets(ctx.device, 2, w, 0, nullptr);
-    };
-    write_work(advect_sets_[0], fluid_state_[0].view, sampler2d_, fluid_state_[1].view);
-    write_work(advect_sets_[1], fluid_state_[1].view, sampler2d_, fluid_state_[0].view);
-    write_work(jacobi_sets_[0], fluid_press_[1].view, sampler2d_, fluid_press_[0].view);
-    write_work(jacobi_sets_[1], fluid_press_[0].view, sampler2d_, fluid_press_[1].view);
+    write_work_set(ctx, advect_sets_[0], fluid_state_[0].view, sampler2d_, fluid_state_[1].view);
+    write_work_set(ctx, advect_sets_[1], fluid_state_[1].view, sampler2d_, fluid_state_[0].view);
+    write_work_set(ctx, jacobi_sets_[0], fluid_press_[1].view, sampler2d_, fluid_press_[0].view);
+    write_work_set(ctx, jacobi_sets_[1], fluid_press_[0].view, sampler2d_, fluid_press_[1].view);
     // The bake only writes binding 0; binding 1 just has to be valid.
-    write_work(ambient_set_,    ambient_tex_.view,    sampler2d_, fluid_state_[0].view);
+    write_work_set(ctx, ambient_set_,    ambient_tex_.view,    sampler2d_, fluid_state_[0].view);
 
     auto write_vort_div = [&](VkDescriptorSet ds, VkImageView st_out, VkImageView div_out, VkImageView st_in) {
         VkDescriptorImageInfo o0{VK_NULL_HANDLE, st_out, VK_IMAGE_LAYOUT_GENERAL};
@@ -230,7 +241,6 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
         vkCreatePipelineLayout(ctx.device, &vd_plci,  nullptr, &vort_div_pipe_layout_) != VK_SUCCESS ||
         vkCreatePipelineLayout(ctx.device, &jac_plci, nullptr, &jacobi_pipe_layout_)   != VK_SUCCESS ||
         vkCreatePipelineLayout(ctx.device, &prj_plci, nullptr, &project_pipe_layout_)  != VK_SUCCESS) {
-        shutdown(ctx);
         return false;
     }
 
@@ -243,7 +253,11 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
                       VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
         cpci.layout = layout;
         VkPipeline p = VK_NULL_HANDLE;
-        vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &p);
+        const VkResult result = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &p);
+        if (result != VK_SUCCESS) {
+            std::fprintf(stderr, "[vk][fog] compute pipeline creation failed (%d)\n", static_cast<int>(result));
+            return VK_NULL_HANDLE;
+        }
         return p;
     };
     inject_pipe_    = make_pipe(shaders::kFroxelInjectCompSpv,    inject_pipe_layout_);
@@ -253,11 +267,8 @@ bool FroxelFog::init(const Context &ctx, VkDescriptorSetLayout bindless_layout) 
     jacobi_pipe_    = make_pipe(shaders::kFluidJacobiCompSpv,     jacobi_pipe_layout_);
     project_pipe_   = make_pipe(shaders::kFluidProjectCompSpv,    project_pipe_layout_);
     ambient_pipe_   = make_pipe(shaders::kMistAmbientBakeCompSpv, advect_pipe_layout_);
-    if (!ready()) {
-        shutdown(ctx);
-        return false;
-    }
-    return true;
+    guard.committed = ready();
+    return guard.committed;
 }
 
 void FroxelFog::shutdown(const Context &ctx) {
@@ -368,20 +379,10 @@ bool FroxelFog::ensure_volume(const Context &ctx) {
         integ_vol_.destroy_now(ctx, nullptr);
         return false;
     }
-    auto write_work = [&](VkDescriptorSet ds, VkImageView out_v, VkImageView in_v) {
-        VkDescriptorImageInfo out_i{VK_NULL_HANDLE, out_v, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo in_i{sampler3d_, in_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w[2]{};
-        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1,
-                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out_i, nullptr, nullptr};
-        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in_i, nullptr, nullptr};
-        vkUpdateDescriptorSets(ctx.device, 2, w, 0, nullptr);
-    };
-    write_work(inject_sets_[0], scatter_vol_[0].view, scatter_vol_[1].view);
-    write_work(inject_sets_[1], scatter_vol_[1].view, scatter_vol_[0].view);
-    write_work(integ_sets_[0],  integ_vol_.view,      scatter_vol_[0].view);
-    write_work(integ_sets_[1],  integ_vol_.view,      scatter_vol_[1].view);
+    write_work_set(ctx, inject_sets_[0], scatter_vol_[0].view, sampler3d_, scatter_vol_[1].view);
+    write_work_set(ctx, inject_sets_[1], scatter_vol_[1].view, sampler3d_, scatter_vol_[0].view);
+    write_work_set(ctx, integ_sets_[0],  integ_vol_.view, sampler3d_, scatter_vol_[0].view);
+    write_work_set(ctx, integ_sets_[1],  integ_vol_.view, sampler3d_, scatter_vol_[1].view);
     for (int i = 0; i < 2; ++i) {
         write_sample_set(ctx, volume_sample_sets_[i], integ_vol_.view, fluid_state_[i].view,
                          heightfield_tex_.view, ambient_tex_.view);
