@@ -304,6 +304,8 @@ void main() {
     float dbg_sun = 1.0;
     vec3 dbg_probe = vec3(1.0);
     vec3 dbg_ssgi = vec3(0.0);
+    vec3 dbg_local = vec3(0.0);
+    vec3 dbg_emission = vec3(0.0);
     vec3 dbg_normal = vec3(0.0, 0.0, 1.0);
     vec3 dbg_fallback = vec3(0.15, 0.25, 0.70); // blue = sky / no surface pass
 
@@ -606,9 +608,11 @@ void main() {
                 }
             }
             dyn_accum -= dominant_diffuse * (1.0 - pt_shadow);
+            dyn_accum = max(dyn_accum, vec3(0.0));
             dyn_accum = dyn_accum / (vec3(1.0) + dyn_accum * 0.85);
             vec3 headroom = clamp(vec3(1.0) - col_lin * 0.72, vec3(0.16), vec3(1.0));
-            col_lin += dyn_accum * headroom;
+            dbg_local = dyn_accum * headroom;
+            col_lin += dbg_local;
         }
 
         bool is_snow_surface = (mat_id == 3u) || (bid == 2u && !is_cave && mat_id == 0u && abs(dot(N, U)) > 0.65);
@@ -635,7 +639,8 @@ void main() {
                     float h_cur = texture(sampler2D(u_textures[snow_slot], u_samplers[lsamp]), suv0).r;
                     if (abs(h_cur) > 0.002) {
                         vec3 cam_w = p.inv_view[3].xyz;
-                        vec3 view_w = normalize(P_w - cam_w);
+                        vec3 view_d = P_w - cam_w;
+                        vec3 view_w = dot(view_d, view_d) > 1e-6 ? normalize(view_d) : vec3(0.0, 1.0, 0.0);
                         // 6-step POM ray-march into the 24m x 24m rolling snow heightfield (depth scale ~22 cm).
                         vec2 pom_dir = (view_w.xz / max(abs(view_w.y), 0.35)) * (22.0 / snow_wsize);
                         pom_dir = clamp(pom_dir, vec2(-0.035), vec2(0.035));
@@ -869,7 +874,8 @@ void main() {
                                       clamp(uv + heat_off, vec2(0.001), vec2(0.999))).rgb;
             bloom = mix(bloom, bloom_haze, 0.55);
         }
-        col_lin += srgb_to_linear_hdr(bloom) * (p.bloom_rim.y * 1.05);
+        dbg_emission = srgb_to_linear_hdr(bloom) * (p.bloom_rim.y * 1.05);
+        col_lin += dbg_emission;
     }
 
     vec3 dbg_linear = col_lin;
@@ -976,7 +982,7 @@ void main() {
     }
 
     // MHF_VK_DEBUG_LIGHTING: 1=scene, 2=ao, 3=contact, 4=sun, 5=probe, 6=ssgi, 7=linear,
-    //                        8=basecolor, 9=normal, 10=fallback.
+    //                        8=basecolor, 9=normal, 10=fallback, 11=local, 12=emission.
     uint dbg_light = (p.ext_slots.w >> 16u) & 0xFu;
     if (dbg_light != 0u) {
         if (dbg_light == 1u)       col = clamp(scene.rgb, vec3(0.0), vec3(1.0));
@@ -990,6 +996,8 @@ void main() {
                                                 : linear_to_srgb(clamp(albedo_est, vec3(0.0), vec3(1.0)));
         else if (dbg_light == 9u)  col = clamp(dbg_normal * 0.5 + 0.5, vec3(0.0), vec3(1.0));
         else if (dbg_light == 10u) col = dbg_fallback;
+        else if (dbg_light == 11u) col = linear_to_srgb(clamp(dbg_local, vec3(0.0), vec3(1.0)));
+        else if (dbg_light == 12u) col = linear_to_srgb(clamp(dbg_emission, vec3(0.0), vec3(1.0)));
     }
 
     // 12. Triangular IGN debanding before RGBA8 store.

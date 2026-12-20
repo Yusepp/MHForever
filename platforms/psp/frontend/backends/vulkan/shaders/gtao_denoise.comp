@@ -83,7 +83,12 @@ void main() {
         return;
     }
 
-    // 9-tap (3x3) depth-weighted bilateral filter on AO (.r) and Contact Shadows (.a),
+    float z0 = depth_to_eye_z(d0, p.vz_and_size, p.proj_info);
+    // Distance-invariant linear depth edge-stopping (4.5% of view depth, min 12 cm):
+    // prevents close-range under-filtering and mid/far-range hunter silhouette halos.
+    float inv_z_sigma = 1.0 / max(z0 * 0.045, 12.0);
+
+    // 9-tap (3x3) linear-depth bilateral filter on AO (.r) and Contact Shadows (.a),
     // keeping center reconstructed normal (.gb) crisp so specular & rim stay sharp.
     float ao_sum = center_ac.x * 0.25;
     float cs_sum = center_ac.y * 0.25;
@@ -102,7 +107,8 @@ void main() {
         ivec2 np = lpos + kOffs[i];
         float dn = s_depth[np.y][np.x];
         if (depth_is_sky(dn, p.vz_and_size)) continue;
-        float dw = exp(-abs(dn - d0) * 3200.0);
+        float zn = depth_to_eye_z(dn, p.vz_and_size, p.proj_info);
+        float dw = exp(-abs(zn - z0) * inv_z_sigma);
         float w = kWeights[i] * dw;
         vec2 s = s_ao_cs[np.y][np.x];
         ao_sum += s.x * w;

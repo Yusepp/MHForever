@@ -1988,9 +1988,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool want_contact = (mask & LiveSettings::kVkEffectContactShadows) != 0u;
     const bool want_vol     = (mask & LiveSettings::kVkEffectVolumetricFog) != 0u;
     const bool want_bloom   = (mask & LiveSettings::kVkEffectBloom) != 0u;
-    // Per-pixel RT GI rays + probes already provide 3D short-range and off-screen diffuse bounce;
-    // skip redundant 4-pass quarter-res SSGI + temporal SSGI history when RT GI contact rays are active.
-    const bool rt_gi_replaces_ssgi = (in.rt_gi_slot != 0u && in.rt_gi_rays);
+    // RT probe GI already provides 3D diffuse bounce; skip redundant 4-pass quarter-res SSGI + history
+    // whenever probe GI is active so bounce lighting is never applied twice.
+    const bool rt_gi_replaces_ssgi = (in.rt_gi_slot != 0u);
     const bool want_ssgi    = ((mask & LiveSettings::kVkEffectSsgi) != 0u) && !rt_gi_replaces_ssgi;
     // On skipped dispatches ssgi_blur_tex_ keeps the previous result in SHADER_READ_ONLY layout.
     if (!want_ssgi) ssgi_valid_ = false;
@@ -2112,6 +2112,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         if (s == "8" || s == "basecolor" || s == "albedo") return 8u;
         if (s == "9" || s == "normal") return 9u;
         if (s == "10" || s == "fallback") return 10u;
+        if (s == "11" || s == "local") return 11u;
+        if (s == "12" || s == "emission") return 12u;
         return 0u;
     }();
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |
