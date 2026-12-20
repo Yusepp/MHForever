@@ -154,10 +154,20 @@ void encode_bc7_mode6_block(const std::uint8_t px[16][4], std::uint8_t *dst) {
     for (int c = 0; c < 4; ++c) avg[c] *= (1.0f / 16.0f);
 
     float e0[4], e1[4];
-    float dir[4] = {max_c[0] - min_c[0], max_c[1] - min_c[1], max_c[2] - min_c[2], max_c[3] - min_c[3]};
-    const float diag_len2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2] + dir[3] * dir[3];
+    // Pick the farthest pixel from avg as the initial PCA axis so anti-correlated blocks
+    // (e.g. red vs green or black-opaque vs white-transparent) never start orthogonal to their covariance.
+    float dir[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float best_d2 = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float dx[4] = {px[i][0] - avg[0], px[i][1] - avg[1], px[i][2] - avg[2], px[i][3] - avg[3]};
+        const float d2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2] + dx[3] * dx[3];
+        if (d2 > best_d2) {
+            best_d2 = d2;
+            for (int c = 0; c < 4; ++c) dir[c] = dx[c];
+        }
+    }
 
-    if (diag_len2 < 1e-4f) {
+    if (best_d2 < 1e-4f) {
         // Constant block: both endpoints equal the constant pixel.
         for (int c = 0; c < 4; ++c) {
             e0[c] = avg[c];
@@ -475,6 +485,9 @@ bool try_load_bc7_cache(const fs::path &source_path, Image &out_image, const fs:
 bool save_bc7_cache(const fs::path &source_path, const Image &image, const fs::path &cache_dir_override) {
     if (image.format != Image::Format::Bc7 || image.levels.empty()) return false;
     if (image.width == 0u || image.height == 0u || image.width > kMaxSide || image.height > kMaxSide) return false;
+    if (image.levels.size() > std::min<std::uint32_t>(kMaxMipLevels, expected_mip_count(image.width, image.height))) {
+        return false;
+    }
 
     const fs::path cpath = cache_file_path(source_path, cache_dir_override);
     if (cpath.empty()) return false;

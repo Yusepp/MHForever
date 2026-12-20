@@ -40,7 +40,7 @@ struct DrawInfo {
     std::array<float, 16> projection{};
     std::array<float, 8> viewport{}; // x, y, z scale; x, y, z centre; the screen offset x, y
     std::uint8_t bone_count{};       // 0 = not skinned, 1..8 = active GE bone matrices
-    std::array<std::array<float, 12>, 8> bones{};
+    std::array<std::array<float, 12>, 8> bones; // uninitialized when bone_count == 0 to avoid 384B zero-fill per draw
     // Non-zero content+state key for static 3D terrain draws eligible for cross-frame decode caching.
     std::uint64_t static_cache_key{};
 };

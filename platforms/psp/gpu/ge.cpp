@@ -255,6 +255,8 @@ Ge::ListResult Ge::run_commands(std::uint32_t pc, std::uint32_t stall, const Lis
         }
     }
     std::fprintf(stderr, "[ge] display list did not end within the command limit at %08X\n", pc);
+    call_stack_.clear();
+    call_tags_.clear();
     return {pc, true, false};
 }
 

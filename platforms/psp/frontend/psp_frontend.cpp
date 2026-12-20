@@ -243,9 +243,11 @@ struct Frontend::Impl {
     std::mutex haptics_mutex;
     host::HapticsMixer haptics;
     std::atomic<int> rumble_level{2}; // 0=Off, 1=Low, 2=Medium, 3=High
+    std::atomic<bool> haptics_pending{false};
     bool rumble_active{};
     bool rumble_menu_was_open{};
     std::uint64_t last_rumble_ms{};
+    std::optional<PerfMonitor::Style> last_perf_style;
     std::string qol_note;                           // transient feedback line shown in the QoL tab subtitle
     std::function<bool()> mouse_look;               // set_mouse_look
     bool hud_size_changed{}; // the Display tab changed the HUD's size: the controls file keeps it
@@ -537,8 +539,11 @@ Frontend::~Frontend() {
         impl_->dialog_cv.notify_all();
         impl_->dialog_thread.join();
     }
-    // The GE thread draws into our window: stop it before the window is destroyed.
-    if (impl_->runtime != nullptr && impl_->gpu) stop_gpu_backend(*impl_->runtime);
+    // Clear the host poll callback before tearing down `impl_` so Runtime never dereferences a dangling `Impl*`.
+    if (impl_->runtime != nullptr) {
+        impl_->runtime->kernel_host_poll({});
+        if (impl_->gpu) stop_gpu_backend(*impl_->runtime);
+    }
 }
 
 void Frontend::set_graphics_backend(GraphicsBackend backend) { impl_->requested_backend = backend; }
@@ -699,6 +704,7 @@ void Frontend::trigger_haptic(float low, float high, float left_trigger, float r
     if (impl_->rumble_level.load(std::memory_order_relaxed) <= 0 || duration_ms == 0u) return;
     std::lock_guard lock(impl_->haptics_mutex);
     impl_->haptics.trigger({low, high, left_trigger, right_trigger, duration_ms}, steady_ms());
+    impl_->haptics_pending.store(true, std::memory_order_release);
 }
 
 void Frontend::set_mouse_look(std::function<bool()> wanted) { impl_->mouse_look = std::move(wanted); }
@@ -991,11 +997,13 @@ void show_songs(Frontend::Impl &impl, Runtime &rt) {
         if (aspect > 0.0f) {
             int pixel_w = 0, pixel_h = 0;
             impl.host.window_pixel_size(pixel_w, pixel_h);
-            width = pixel_w;
-            height = static_cast<int>(std::lround(static_cast<float>(pixel_w) / aspect));
-            if (height > pixel_h) {
-                height = pixel_h;
-                width = static_cast<int>(std::lround(static_cast<float>(pixel_h) * aspect));
+            if (pixel_w > 0 && pixel_h > 0) {
+                width = std::clamp(pixel_w, 480, 7680);
+                height = std::clamp(static_cast<int>(std::lround(static_cast<float>(width) / aspect)), 272, 4352);
+                if (height > pixel_h) {
+                    height = std::clamp(pixel_h, 272, 4352);
+                    width = std::clamp(static_cast<int>(std::lround(static_cast<float>(height) * aspect)), 480, 7680);
+                }
             }
         }
     }
@@ -1899,7 +1907,8 @@ void dump_menu_shots(Frontend::Impl &impl, const std::filesystem::path &dir) {
 void save_controls(const Frontend::Impl &impl) {
     if (impl.controls_file.empty()) return;
     std::error_code ec;
-    const std::filesystem::path temp = impl.controls_file.string() + ".tmp";
+    std::filesystem::path temp = impl.controls_file;
+    temp += ".tmp";
     {
         std::ofstream out(temp, std::ios::trunc);
         out << "keymap=" << host::format_keymap(impl.keys) << "\npadmap=" << host::format_padmap(impl.pad) << "\n";
@@ -1947,7 +1956,11 @@ void save_controls(const Frontend::Impl &impl) {
             else out << (o.value != 0 ? "true" : "false") << "\n";
         }
         if (impl.room_known) out << "room=" << impl.room << "\n" << "server=" << impl.server << "\n"; // the launcher offers them next time
-        if (!out) return;
+        if (!out) {
+            out.close();
+            std::filesystem::remove(temp, ec);
+            return;
+        }
     }
     std::filesystem::rename(temp, impl.controls_file, ec); // replaces the previous file in one step
     if (ec) std::fprintf(stderr, "[frontend] could not save the controls: %s\n", ec.message().c_str());
@@ -1973,12 +1986,26 @@ void show_main(Frontend::Impl &impl) { impl.menu.set(menu_main(impl)); }
 void sync_perf_monitor(Frontend::Impl &impl, const Runtime &rt) {
     if (impl.live.perf.corner.load() == 0 || impl.gpu_state != 1) {
         impl.perf_monitor.reset();
+        impl.last_perf_style.reset();
         return;
     }
     PerfMonitor::Style style = impl.perf_style;
     style.hidden = impl.menu_open.load();
-    if (impl.perf_monitor) impl.perf_monitor->set_style(style);
-    else impl.perf_monitor.emplace(impl.live, rt.options().font_directory, style);
+    if (impl.perf_monitor) {
+        if (!impl.last_perf_style ||
+            impl.last_perf_style->level != style.level ||
+            impl.last_perf_style->kernel_metrics != style.kernel_metrics ||
+            impl.last_perf_style->size != style.size ||
+            impl.last_perf_style->saturation != style.saturation ||
+            impl.last_perf_style->opacity != style.opacity ||
+            impl.last_perf_style->hidden != style.hidden) {
+            impl.perf_monitor->set_style(style);
+            impl.last_perf_style = style;
+        }
+    } else {
+        impl.perf_monitor.emplace(impl.live, rt.options().font_directory, style);
+        impl.last_perf_style = style;
+    }
 }
 
 // Builds the view shown again (its hints follow the keyboard or the controller).
@@ -3220,6 +3247,7 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                 if (impl->menu_open && !impl->rumble_menu_was_open) {
                     std::lock_guard lock(impl->haptics_mutex);
                     impl->haptics.clear();
+                    impl->haptics_pending.store(false, std::memory_order_relaxed);
                 }
                 impl->rumble_menu_was_open = impl->menu_open;
                 const float scale = host::rumble_level_scale(impl->rumble_level.load(std::memory_order_relaxed));
@@ -3227,21 +3255,25 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                     if (impl->rumble_active) {
                         impl->host.rumble(0u, 0u, 0u, 0u, 0u);
                         impl->rumble_active = false;
+                        impl->haptics_pending.store(false, std::memory_order_relaxed);
                     }
-                } else if (now_ms >= impl->last_rumble_ms + 16u || !impl->rumble_active) {
-                    host::HapticSample sample{};
-                    {
-                        std::lock_guard lock(impl->haptics_mutex);
-                        sample = impl->haptics.sample(now_ms, scale);
-                    }
-                    if (sample.active) {
-                        impl->last_rumble_ms = now_ms;
-                        impl->host.rumble(sample.low, sample.high, sample.left_trigger, sample.right_trigger, 60u);
-                        impl->rumble_active = true;
-                    } else if (impl->rumble_active) {
-                        impl->last_rumble_ms = now_ms;
-                        impl->host.rumble(0u, 0u, 0u, 0u, 0u);
-                        impl->rumble_active = false;
+                } else if (impl->rumble_active || impl->haptics_pending.load(std::memory_order_acquire)) {
+                    if (now_ms >= impl->last_rumble_ms + 16u || !impl->rumble_active) {
+                        host::HapticSample sample{};
+                        {
+                            std::lock_guard lock(impl->haptics_mutex);
+                            sample = impl->haptics.sample(now_ms, scale);
+                            if (!sample.active) impl->haptics_pending.store(false, std::memory_order_relaxed);
+                        }
+                        if (sample.active) {
+                            impl->last_rumble_ms = now_ms;
+                            impl->host.rumble(sample.low, sample.high, sample.left_trigger, sample.right_trigger, 60u);
+                            impl->rumble_active = true;
+                        } else if (impl->rumble_active) {
+                            impl->last_rumble_ms = now_ms;
+                            impl->host.rumble(0u, 0u, 0u, 0u, 0u);
+                            impl->rumble_active = false;
+                        }
                     }
                 }
             }
