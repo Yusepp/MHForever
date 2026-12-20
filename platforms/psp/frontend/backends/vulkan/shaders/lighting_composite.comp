@@ -299,6 +299,11 @@ void main() {
     vec2 uv = (vec2(ip) + 0.5) / p.vz_and_size.zw;
     uint bid = p.ext_slots.z;
     bool is_cave = (p.sun_dir_view.w > 0.5);
+    float dbg_ao = 1.0;
+    float dbg_contact = 1.0;
+    float dbg_sun = 1.0;
+    vec3 dbg_probe = vec3(1.0);
+    vec3 dbg_ssgi = vec3(0.0);
 
     // 1. Depth-aware bilateral upsample of denoised half-res GTAO, Contact Shadows & smooth normal.
     if (!is_sky && p.tex_slots.z != 0u) {
@@ -501,6 +506,9 @@ void main() {
             sun_shadow = mix(1.0, sun_shadow, 0.68);
             pt_shadow = mix(1.0, pt_shadow, 0.68);
         }
+        dbg_ao = ao_mat;
+        dbg_contact = contact_mat;
+        dbg_sun = sun_shadow;
 
         vec3 shadow_tint_lin = srgb_to_linear_hdr(p.shadow_tint.rgb);
         float ao_shaped = (bid == 3u) ? pow(ao_mat, 0.85) : (is_cave ? pow(ao_mat, 1.25) : ao_mat);
@@ -520,7 +528,8 @@ void main() {
         // lights. Water and non-surfaces (fire, lava, weather and haze cards) keep their look, as with AO.
         if (kSpecHasRt != 0u && p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
             float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
-            attenuation *= mix(vec3(1.0), rt_gi_factor(p, uv), 1.0 - 0.5 * sun_part);
+            dbg_probe = rt_gi_factor(p, uv);
+            attenuation *= mix(vec3(1.0), dbg_probe, 1.0 - 0.5 * sun_part);
         }
         // Retain some baked detail even where contact, sun, AO and GI all darken the same pixel.
         col_lin *= actor_rt ? max(attenuation, vec3(0.20)) : attenuation;
@@ -731,7 +740,8 @@ void main() {
             vec3 ssgi = srgb_to_linear_hdr(texture(sampler2D(u_textures[p.ext_slots.x],
                                                              u_samplers[p.aux_slots.y]),
                                                    uv).rgb);
-            col_lin += ssgi * (0.30 + 0.70 * albedo_est) * (p.world_up_view.w * (0.45 + 0.55 * ao));
+            dbg_ssgi = ssgi * (0.30 + 0.70 * albedo_est) * (p.world_up_view.w * (0.45 + 0.55 * ao));
+            col_lin += dbg_ssgi;
         }
     }
 
@@ -849,6 +859,8 @@ void main() {
         col_lin += srgb_to_linear_hdr(bloom) * (p.bloom_rim.y * 1.05);
     }
 
+    vec3 dbg_linear = col_lin;
+
     // 7. Gentle SDR-safe Adaptive Eye Exposure.
     if (p.phase1_slots.y != 0u) {
         float exp_gain = texelFetch(u_textures[p.phase1_slots.y], ivec2(0, 0), 0).r;
@@ -948,6 +960,18 @@ void main() {
     if ((p.ext_slots.w & 512u) != 0u && p.mist_motion.z > 0.5) {
         float len = texture(sampler2D(u_textures[uint(p.mist_motion.z)], u_samplers[p.aux_slots.y]), uv).b;
         col = mix(col, mix(vec3(1.0, 0.1, 0.05), vec3(0.1, 1.0, 0.2), clamp((len - 1.0) / 11.0, 0.0, 1.0)), 0.6);
+    }
+
+    // MHF_VK_DEBUG_LIGHTING: 1=scene, 2=ao, 3=contact, 4=sun, 5=probe, 6=ssgi, 7=linear.
+    uint dbg_light = (p.ext_slots.w >> 16u) & 0xFu;
+    if (dbg_light != 0u) {
+        if (dbg_light == 1u)      col = clamp(scene.rgb, vec3(0.0), vec3(1.0));
+        else if (dbg_light == 2u) col = vec3(clamp(dbg_ao, 0.0, 1.0));
+        else if (dbg_light == 3u) col = vec3(clamp(dbg_contact, 0.0, 1.0));
+        else if (dbg_light == 4u) col = vec3(clamp(dbg_sun, 0.0, 1.0));
+        else if (dbg_light == 5u) col = clamp(dbg_probe * 0.4, vec3(0.0), vec3(1.0));
+        else if (dbg_light == 6u) col = linear_to_srgb(clamp(dbg_ssgi, vec3(0.0), vec3(1.0)));
+        else if (dbg_light == 7u) col = linear_to_srgb(clamp(dbg_linear, vec3(0.0), vec3(1.0)));
     }
 
     // 12. Triangular IGN debanding before RGBA8 store.

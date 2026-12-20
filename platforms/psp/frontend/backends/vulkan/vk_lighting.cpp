@@ -2096,12 +2096,25 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");
         return v != nullptr && v[0] == '1';
     }();
+    static const std::uint32_t s_debug_lighting = []() -> std::uint32_t {
+        const char *v = std::getenv("MHF_VK_DEBUG_LIGHTING");
+        if (!v || !v[0]) return 0u;
+        const std::string_view s{v};
+        if (s == "1" || s == "scene") return 1u;
+        if (s == "2" || s == "ao") return 2u;
+        if (s == "3" || s == "contact") return 3u;
+        if (s == "4" || s == "sun") return 4u;
+        if (s == "5" || s == "probe") return 5u;
+        if (s == "6" || s == "ssgi") return 6u;
+        if (s == "7" || s == "linear") return 7u;
+        return 0u;
+    }();
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |
                         (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
                         (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) |
                         (s_debug_temporal ? 512u : 0u) | (s_debug_rt_albedo ? 4096u : 0u) |
                         ((mask & LiveSettings::kVkEffectSoftShadows) != 0u ? 1024u : 0u) |
-                        (has_poison_water ? 8192u : 0u);
+                        (has_poison_water ? 8192u : 0u) | (s_debug_lighting << 16u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);
     base.tex_slots[0] = src_color_slot;
