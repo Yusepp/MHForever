@@ -78,7 +78,7 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     scratch_alignment_ = as_props.minAccelerationStructureScratchOffsetAlignment;
 
     // Set 1: binding 0 = TLAS, binding 1 = RGBA8 shadow output, binding 2 = RGBA8 probe GI output.
-    VkDescriptorSetLayoutBinding bindings[3]{};
+    VkDescriptorSetLayoutBinding bindings[4]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     bindings[0].descriptorCount = 1;
@@ -89,17 +89,28 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     bindings[2] = bindings[1];
     bindings[2].binding = 2;
+    bindings[3] = bindings[1];
+    bindings[3].binding = 3;
 
-    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bindings};
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bindings};
     if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &rt_set_layout_) != VK_SUCCESS) return false;
+
+    VkDescriptorSetLayoutBinding mat_binding{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo mat_dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &mat_binding};
+    if (vkCreateDescriptorSetLayout(ctx.device, &mat_dslci, nullptr, &mat_set_layout_) != VK_SUCCESS) return false;
 
     VkDescriptorPoolSize psizes[2]{
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, static_cast<std::uint32_t>(kRingSlots)},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<std::uint32_t>(2 * kRingSlots)},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<std::uint32_t>(3 * kRingSlots)},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
                                     static_cast<std::uint32_t>(kRingSlots), 2, psizes};
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &rt_pool_) != VK_SUCCESS) return false;
+
+    VkDescriptorPoolSize mat_psize{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, static_cast<std::uint32_t>(kMatSetCache)};
+    VkDescriptorPoolCreateInfo mat_dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
+                                        static_cast<std::uint32_t>(kMatSetCache), 1, &mat_psize};
+    if (vkCreateDescriptorPool(ctx.device, &mat_dpci, nullptr, &mat_pool_) != VK_SUCCESS) return false;
 
     VkDescriptorSetLayout layouts[kRingSlots];
     for (int i = 0; i < kRingSlots; ++i) layouts[i] = rt_set_layout_;
@@ -107,9 +118,9 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                                      static_cast<std::uint32_t>(kRingSlots), layouts};
     if (vkAllocateDescriptorSets(ctx.device, &dsai, rt_sets_) != VK_SUCCESS) return false;
 
-    VkDescriptorSetLayout set_layouts[2] = {bindless_layout, rt_set_layout_};
+    VkDescriptorSetLayout set_layouts[3] = {bindless_layout, rt_set_layout_, mat_set_layout_};
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress)};
-    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, set_layouts, 1, &pcr};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 3, set_layouts, 1, &pcr};
     if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) return false;
 
     // Wave32 where the device lets us choose: AMD's advice for divergent ray-query kernels (both rt_shadows.comp and
@@ -175,6 +186,9 @@ void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     gi_cleared_ = false;
     if (pipe_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(ctx.device, pipe_layout_, nullptr); pipe_layout_ = VK_NULL_HANDLE; }
     if (rt_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, rt_pool_, nullptr); rt_pool_ = VK_NULL_HANDLE; }
+    if (mat_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, mat_pool_, nullptr); mat_pool_ = VK_NULL_HANDLE; }
+    for (auto &e : mat_cache_) e = {};
+    mat_cache_next_ = 0u;
     for (int i = 0; i < kRingSlots; ++i) {
         rt_sets_[i] = VK_NULL_HANDLE;
         if (tlas_[i] != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR) {
@@ -190,10 +204,13 @@ void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
         rt_desc_dirty_[i] = true;
     }
     if (rt_set_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(ctx.device, rt_set_layout_, nullptr); rt_set_layout_ = VK_NULL_HANDLE; }
+    if (mat_set_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(ctx.device, mat_set_layout_, nullptr); mat_set_layout_ = VK_NULL_HANDLE; }
     active_static_slot_ = -1;
     reset_zone_cache();
     out_.destroy_now(ctx, &desc);
     gi_out_.destroy_now(ctx, &desc);
+    refl_out_.destroy_now(ctx, &desc);
+    refl_written_ = false;
 }
 
 bool RayTracedShadows::ensure_buf(const Context &ctx, Buffer &b, const char *name, VkDeviceSize needed,
@@ -559,23 +576,47 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
 }
 
 bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh) {
-    if (out_.bindless_slot != 0u && out_.width == hw && out_.height == hh && gi_out_.bindless_slot != 0u) return true;
-    // Lighting samples the slots, and a retained scene may still record them. The GI output always exists: the
-    // shader's binding must be valid even with the probes off.
+    if (out_.bindless_slot != 0u && out_.width == hw && out_.height == hh &&
+        gi_out_.bindless_slot != 0u && refl_out_.bindless_slot != 0u) return true;
+    // Lighting samples the slots, and a retained scene may still record them. The GI & reflection outputs always
+    // exist when RT is active so the shader bindings remain valid even when skipped on a frame.
     retirer_->retire(out_, &desc, after_retained_scenes(ctx));
     retirer_->retire(gi_out_, &desc, after_retained_scenes(ctx));
+    retirer_->retire(refl_out_, &desc, after_retained_scenes(ctx));
     constexpr VkImageUsageFlags kUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (!out_.create(ctx, &desc, "rt shadow output", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, kUsage,
                      VK_IMAGE_ASPECT_COLOR_BIT) ||
         !gi_out_.create(ctx, &desc, "rt gi output", hw, hh, VK_FORMAT_R8G8B8A8_UNORM, kUsage,
                         VK_IMAGE_ASPECT_COLOR_BIT) ||
-        out_.bindless_slot == 0u || gi_out_.bindless_slot == 0u) {
+        !refl_out_.create(ctx, &desc, "rt refl output", hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, kUsage,
+                          VK_IMAGE_ASPECT_COLOR_BIT) ||
+        out_.bindless_slot == 0u || gi_out_.bindless_slot == 0u || refl_out_.bindless_slot == 0u) {
         out_.destroy_now(ctx, &desc);
         gi_out_.destroy_now(ctx, &desc);
+        refl_out_.destroy_now(ctx, &desc);
         return false;
     }
     for (int i = 0; i < kRingSlots; ++i) rt_desc_dirty_[i] = true;
     return true;
+}
+
+VkDescriptorSet RayTracedShadows::get_or_bind_mat_set(const Context &ctx, VkImageView view) {
+    if (view == VK_NULL_HANDLE || mat_pool_ == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    for (const auto &e : mat_cache_) {
+        if (e.view == view && e.set != VK_NULL_HANDLE) return e.set;
+    }
+    auto &slot = mat_cache_[mat_cache_next_];
+    mat_cache_next_ = (mat_cache_next_ + 1u) % kMatSetCache;
+    if (slot.set == VK_NULL_HANDLE) {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, mat_pool_, 1, &mat_set_layout_};
+        if (vkAllocateDescriptorSets(ctx.device, &ai, &slot.set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
+    VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, slot.set, 0, 0, 1,
+                           VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, nullptr, nullptr};
+    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+    slot.view = view;
+    return slot.set;
 }
 
 // Writes slot `fs`'s TLAS and output images into its set when any changed (before any command uses the set).
@@ -585,7 +626,8 @@ void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_[fs]};
     VkDescriptorImageInfo dii{VK_NULL_HANDLE, out_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo gii{VK_NULL_HANDLE, gi_out_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[3]{};
+    VkDescriptorImageInfo rii{VK_NULL_HANDLE, refl_out_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[4]{};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].pNext = &asw;
     writes[0].dstSet = rt_sets_[fs];
@@ -601,7 +643,10 @@ void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
     writes[2] = writes[1];
     writes[2].dstBinding = 2;
     writes[2].pImageInfo = &gii;
-    vkUpdateDescriptorSets(ctx.device, 3, writes, 0, nullptr);
+    writes[3] = writes[1];
+    writes[3].dstBinding = 3;
+    writes[3].pImageInfo = &rii;
+    vkUpdateDescriptorSets(ctx.device, 4, writes, 0, nullptr);
     rt_desc_dirty_[fs] = false;
 }
 
@@ -809,7 +854,7 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
                              const float sun_dir_world[3], bool is_cave, bool want_godrays,
                              VkDeviceAddress lights_bda, std::uint32_t light_count,
                              void *params_cpu, VkDeviceAddress params_bda,
-                             bool defer_post_barrier) {
+                             bool defer_post_barrier, VkImageView mat_id_view, bool wet_outdoors) {
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
     if (!ready() || !tlas_valid_[fs] || tlas_[fs] == VK_NULL_HANDLE || depth_slot == 0u || !params_cpu || params_bda == 0) {
         return false;
@@ -822,8 +867,10 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
 
     const bool have_gi = gi_params_for_trace_ != 0u;
     gi_written_ = have_gi && gi_apply_;
+    const VkDescriptorSet mat_set = get_or_bind_mat_set(ctx, mat_id_view);
+    refl_written_ = gi_written_ && mat_set != VK_NULL_HANDLE && refl_out_.bindless_slot != 0u;
     {
-        std::array<VkImageMemoryBarrier2, 2> bars{};
+        std::array<VkImageMemoryBarrier2, 3> bars{};
         std::uint32_t count = 0;
         auto push = [&](Image &img) {
             const bool fresh = img.layout == VK_IMAGE_LAYOUT_UNDEFINED;
@@ -837,8 +884,9 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
             img.layout = VK_IMAGE_LAYOUT_GENERAL;
         };
         push(out_);
-        // The trace pipeline binds the GI storage image even on frames that skip the GI store.
+        // The trace pipeline binds the GI & reflection storage images even on frames that skip storing to them.
         if (gi_out_.layout != VK_IMAGE_LAYOUT_GENERAL) push(gi_out_);
+        if (refl_out_.layout != VK_IMAGE_LAYOUT_GENERAL) push(refl_out_);
         const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, count, bars.data()};
         vkCmdPipelineBarrier2(cmd, &dep);
     }
@@ -873,7 +921,8 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
                (tlas_albedo_[fs] != 0u ? 8u : 0u) | (have_gi && gi_debug_view() == 1 ? 16u : 0u) |
                (gi_written_ ? 32u : 0u) | (have_gi && gi_debug_view() == 2 ? 64u : 0u) |
                (have_gi && gi_debug_view() == 3 ? 128u : 0u) | (gi_written_ && gi_rays_ ? 256u : 0u) |
-               (gi_debug_view() == 5 ? 1024u : 0u);
+               (gi_debug_view() == 5 ? 1024u : 0u) | (refl_written_ ? 2048u : 0u) |
+               (refl_written_ && wet_outdoors && !is_cave ? 4096u : 0u);
     rp.albedo_bda = tlas_albedo_[fs];
     rp.gi_bda = gi_params_for_trace_;
     last_gi_params_bda_ = gi_written_ ? gi_params_for_trace_ : 0u;
@@ -881,13 +930,18 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     std::memcpy(params_cpu, &rp, sizeof(rp));
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
-    VkDescriptorSet sets[2] = {bindless_set, rt_sets_[fs]};
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, sets, 0, nullptr);
+    if (mat_set != VK_NULL_HANDLE) {
+        VkDescriptorSet sets[3] = {bindless_set, rt_sets_[fs], mat_set};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 3, sets, 0, nullptr);
+    } else {
+        VkDescriptorSet sets[2] = {bindless_set, rt_sets_[fs]};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, sets, 0, nullptr);
+    }
     vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params_bda), &params_bda);
     vkCmdDispatch(cmd, (hw + 7u) / 8u, (hh + 7u) / 8u, 1u);
 
     if (!defer_post_barrier) {
-        std::array<VkImageMemoryBarrier2, 2> bars{};
+        std::array<VkImageMemoryBarrier2, 3> bars{};
         std::uint32_t count = 0;
         auto push = [&](Image &img) {
             bars[count++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr,
@@ -900,8 +954,13 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
         };
         push(out_);
         if (gi_written_) push(gi_out_);
+        if (refl_written_) push(refl_out_);
         const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, count, bars.data()};
         vkCmdPipelineBarrier2(cmd, &dep);
+    } else {
+        out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (gi_written_) gi_out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (refl_written_) refl_out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
     return true;
 }

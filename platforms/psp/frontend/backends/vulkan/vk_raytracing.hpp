@@ -162,15 +162,20 @@ public:
     [[nodiscard]] std::uint32_t gi_light_count() const noexcept { return gi_lights_; }
     // BDA of the current frame's RtGiParams written by update_gi() and consumed by trace(), 0 when probe GI is off.
     [[nodiscard]] VkDeviceAddress gi_params_bda() const noexcept { return gi_written_ ? last_gi_params_bda_ : 0u; }
+    // Half-res RGBA16F selective RT specular reflections of the last trace(), 0 when off/unavailable.
+    [[nodiscard]] std::uint32_t refl_slot() const noexcept { return refl_written_ ? refl_out_.bindless_slot : 0u; }
+    [[nodiscard]] VkImage refl_image() const noexcept { return refl_written_ ? refl_out_.image : VK_NULL_HANDLE; }
 
-    // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis).
+    // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis)
+    // and optional half-res RGBA16F selective RT specular reflections for verified Metal and wet Wood.
     bool trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                VkDescriptorSet bindless_set, int frame_slot, std::uint32_t full_w, std::uint32_t full_h,
                std::uint32_t depth_slot, const float view_mat[16], const LightingFrameInput &in,
                const float sun_dir_world[3], bool is_cave, bool want_godrays,
                VkDeviceAddress lights_bda, std::uint32_t light_count,
                void *params_cpu, VkDeviceAddress params_bda,
-               bool defer_post_barrier = false);
+               bool defer_post_barrier = false,
+               VkImageView mat_id_view = VK_NULL_HANDLE, bool wet_outdoors = false);
 
 private:
     struct BlasSlot {
@@ -268,6 +273,18 @@ private:
     Retirer *retirer_ = nullptr;
     Image out_; // half-res RGBA8 result, shared by both slots; lighting samples its bindless slot
     Image gi_out_; // half-res RGBA8 probe GI ambient factor (rt_shadows.comp's u_rt_gi_out), as out_
+    Image refl_out_; // half-res RGBA16F selective specular reflection (rt_shadows.comp's u_rt_refl_out)
+    bool refl_written_ = false;
+    VkDescriptorSetLayout mat_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool mat_pool_ = VK_NULL_HANDLE;
+    static constexpr std::size_t kMatSetCache = 16u;
+    struct MatSetEntry {
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
+    MatSetEntry mat_cache_[kMatSetCache]{};
+    std::size_t mat_cache_next_ = 0u;
+    VkDescriptorSet get_or_bind_mat_set(const Context &ctx, VkImageView view);
 };
 
 } // namespace mhf::psp::vk

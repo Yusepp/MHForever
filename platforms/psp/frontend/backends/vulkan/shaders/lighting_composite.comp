@@ -322,6 +322,7 @@ void main() {
     vec3 dbg_local = vec3(0.0);
     vec3 dbg_emission = vec3(0.0);
     vec3 dbg_normal = vec3(0.0, 0.0, 1.0);
+    vec3 dbg_refl = vec3(0.0);
     vec3 dbg_fallback = vec3(0.15, 0.25, 0.70); // blue = sky / no surface pass
 
     // 1. Depth-aware bilateral upsample of denoised half-res GTAO, Contact Shadows & smooth normal.
@@ -750,6 +751,12 @@ void main() {
             vec3 ground_lin = srgb_to_linear_hdr(p.ground_bounce.rgb);
             vec3 sun_lin = srgb_to_linear_hdr(p.scatter_color.rgb);
             vec3 env_col = eval_local_env(R, U, L, shadow_tint_lin, horizon_lin, ground_lin, sun_lin, sun_vis, is_cave);
+            // Phase 7: Blend selective hardware RT off-screen reflections by hit confidence over Phase 5 fallback.
+            if (kSpecHasRt != 0u && p.phase1_slots.x != 0u) {
+                vec4 rt_r = texture(sampler2D(u_textures[p.phase1_slots.x], u_samplers[p.aux_slots.y]), uv);
+                env_col = mix(env_col, rt_r.rgb, clamp(rt_r.a, 0.0, 1.0));
+            }
+            dbg_refl = env_col;
             float f_pow = pow(1.0 - ndotv_env, 5.0);
             if (mat_id == 5u) {
                 // Polished metal: metallic tinted Fresnel environment reflection (distinguishable from wood & water).
@@ -1041,6 +1048,7 @@ void main() {
         else if (dbg_light == 10u) col = dbg_fallback;
         else if (dbg_light == 11u) col = linear_to_srgb(clamp(dbg_local, vec3(0.0), vec3(1.0)));
         else if (dbg_light == 12u) col = linear_to_srgb(clamp(dbg_emission, vec3(0.0), vec3(1.0)));
+        else if (dbg_light == 13u) col = linear_to_srgb(clamp(dbg_refl, vec3(0.0), vec3(1.0)));
     }
 
     // 12. Triangular IGN debanding before RGBA8 store.

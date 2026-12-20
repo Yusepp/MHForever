@@ -2116,6 +2116,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         if (s == "10" || s == "fallback") return 10u;
         if (s == "11" || s == "local") return 11u;
         if (s == "12" || s == "emission") return 12u;
+        if (s == "13" || s == "refl") return 13u;
         return 0u;
     }();
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |
@@ -2265,6 +2266,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // resolve below replaces shadow_info.z with history whose alpha is eye depth.
     slots[kPassComposite].rt_gi[3] = rt_shadow_slot;
     slots[kPassComposite].rt_gi[0] = in.rt_gi_slot;
+    slots[kPassComposite].phase1_slots[0] = in.rt_refl_slot;
     slots[kPassComposite].rt_gi[2] = RayTracedShadows::gi_debug_view() >= 4 ? 1u : 0u; // 4: resolved GI, 5: full coverage
     // A resolve's own slot: raw input and size, shadow_from_view the reprojection, shadow_info the previous history.
     const auto fill_resolve_slot = [&](std::size_t idx, const TemporalHistory &h, bool usable, std::uint32_t raw_slot,
@@ -2547,6 +2549,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (run_exposure)   queue_to_read(exposure_tex_.image);
     if (in.rt_shadow_defer_img != VK_NULL_HANDLE) queue_to_read(in.rt_shadow_defer_img);
     if (in.rt_gi_defer_img != VK_NULL_HANDLE)     queue_to_read(in.rt_gi_defer_img);
+    if (in.rt_refl_defer_img != VK_NULL_HANDLE)   queue_to_read(in.rt_refl_defer_img);
     if (run_mist)       queue_to_general(mist_tex_.image);
     flush_barriers();
 

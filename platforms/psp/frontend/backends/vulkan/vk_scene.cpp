@@ -461,7 +461,8 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                           rt.depth.bindless_slot, view_mat->data(), fin, sun_dir,
                                           active_lighting().active_is_cave(), want_rt_godrays,
                                           lights_bda, light_cnt, rtslice.ptr, rtslice.address,
-                                          /*defer_post_barrier=*/true)) {
+                                          /*defer_post_barrier=*/true, mat_view,
+                                          active_lighting().active_weather_is_rain())) {
                         rt_slot = rt_shadows.shadow_slot();
                         fin.rt_gi_slot = rt_shadows.gi_slot();
                         fin.rt_gi_params_bda = rt_shadows.gi_params_bda();
@@ -470,6 +471,8 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                         fin.rt_gi_h = rt_shadows.gi_height();
                         fin.rt_shadow_defer_img = rt_shadows.shadow_image();
                         fin.rt_gi_defer_img = rt_shadows.gi_image();
+                        fin.rt_refl_slot = rt_shadows.refl_slot();
+                        fin.rt_refl_defer_img = rt_shadows.refl_image();
                     }
                     lighting_timing.mark(recording_cmd(), vk::LightingGpuTiming::RtShadows, true);
                 }

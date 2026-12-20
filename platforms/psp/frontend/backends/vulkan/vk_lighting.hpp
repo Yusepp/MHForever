@@ -236,6 +236,8 @@ struct LightingFrameInput {
     std::uint32_t rt_gi_w = 0, rt_gi_h = 0;
     VkImage rt_shadow_defer_img = VK_NULL_HANDLE; // GENERAL -> SHADER_READ_ONLY_OPTIMAL deferred into Barrier 1
     VkImage rt_gi_defer_img = VK_NULL_HANDLE;
+    std::uint32_t rt_refl_slot = 0; // RayTracedShadows::refl_slot() for Phase 7 selective RT reflections
+    VkImage rt_refl_defer_img = VK_NULL_HANDLE;
     FogActor fog_actors[FroxelFog::kMaxActors]{};
     std::uint32_t fog_actor_count = 0u;
     static constexpr std::size_t kMaxFireVolumes = 16;

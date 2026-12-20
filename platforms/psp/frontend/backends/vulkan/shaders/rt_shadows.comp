@@ -22,6 +22,9 @@ layout(set = 1, binding = 0) uniform accelerationStructureEXT u_tlas;
 layout(set = 1, binding = 1, rgba8) uniform writeonly image2D u_rt_shadow_out;
 // Probe GI (flags bit5): rgb = weighted GI factor / 2.5, a = probe luminance / 2.5 (0.4 = unchanged).
 layout(set = 1, binding = 2, rgba8) uniform writeonly image2D u_rt_gi_out;
+// Selective RT specular reflections (flags bit11): rgb = linear reflected radiance, a = hit confidence (0 = Phase 5 env fallback).
+layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D u_rt_refl_out;
+layout(set = 2, binding = 0) uniform utexture2D u_mat_id;
 
 #include "rt_gi_trace.glsl"
 
@@ -219,6 +222,7 @@ void main() {
 
     if (is_sky) {
         if ((p.flags & 32u) != 0u) imageStore(u_rt_gi_out, gid, vec4(0.4));
+        if ((p.flags & 2048u) != 0u) imageStore(u_rt_refl_out, gid, vec4(0.0));
         if ((p.flags & 208u) != 0u) {
             imageStore(u_rt_shadow_out, gid, vec4(0.02, 0.03, 0.12, 1.0));
             return;
@@ -288,6 +292,50 @@ void main() {
             return;
         }
         imageStore(u_rt_gi_out, gid, vec4(factor, dot(probe, vec3(0.2126, 0.7152, 0.0722))) * 0.4);
+    }
+
+    // Phase 7: Selective 1-ray hardware RT specular reflection for verified Metal (5) and wet outdoor Wood (6).
+    // All other pixels (95%+) write vec4(0.0) with zero ray trace; misses fall back seamlessly to Phase 5 env.
+    if ((p.flags & 2048u) != 0u) {
+        vec4 refl_out = vec4(0.0);
+        ivec2 mat_max = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
+        uint mat_raw = texelFetch(u_mat_id, clamp(ip, ivec2(0), mat_max), 0).r;
+        uint mat_id = mat_raw & 0xFu;
+        uint a4 = mat_raw >> 4u;
+        bool eligible = (mat_id == 5u || (mat_id == 6u && (p.flags & 4096u) != 0u)) && a4 >= 14u;
+        if (eligible && (p.flags & 32u) != 0u) {
+            vec3 V_world = normalize(p.inv_view[3].xyz - P_world);
+            if (dot(N_world, V_world) > 0.02) {
+                vec3 R_world = reflect(-V_world, N_world);
+                vec3 refl_org = P_world + N_world * max(z * 0.008, 6.0);
+                rayQueryEXT rrq;
+                rayQueryInitializeEXT(rrq, u_tlas,
+                                      gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+                                      0xFF, refl_org, 8.0, R_world, 2400.0);
+                while (rayQueryProceedEXT(rrq)) {}
+                if (rayQueryGetIntersectionTypeEXT(rrq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    float thit = rayQueryGetIntersectionTEXT(rrq, true);
+                    uint inst = rayQueryGetIntersectionInstanceCustomIndexEXT(rrq, true);
+                    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rrq, true));
+                    RtGiParams g = p.gi.p;
+                    vec3 hit_pos = refl_org + R_world * thit;
+                    vec3 hit_n = gi_hit_normal(inst == 0u ? g.static_vtx : g.dyn_vtx, prim, R_world);
+                    vec3 hit_alb = vec3(0.42);
+                    bool glows = false;
+                    if (inst == 0u && (p.flags & 8u) != 0u) {
+                        uint pk = p.albedo.rgba8[prim];
+                        hit_alb = srgb_to_linear(vec3(float(pk & 0xFFu), float((pk >> 8u) & 0xFFu),
+                                                      float((pk >> 16u) & 0xFFu)) * (1.0 / 255.0));
+                        glows = ((pk >> 24u) & 0x40u) != 0u;
+                    }
+                    uint rseed = uint(gid.x) * 1973u ^ uint(gid.y) * 9277u ^ (p.out_slots.w * 26699u);
+                    vec3 rad = gi_shade_hit(p.gi, g, hit_pos, hit_n, hit_alb, glows, rseed);
+                    float conf = 1.0 - smoothstep(1800.0, 2400.0, thit);
+                    refl_out = vec4(min(rad, vec3(6.0)), conf);
+                }
+            }
+        }
+        imageStore(u_rt_refl_out, gid, refl_out);
     }
 
     vec3 base_origin = P_world + N_world * 6.0;
