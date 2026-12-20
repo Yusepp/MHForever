@@ -19,8 +19,7 @@ struct DrawParams {
     uint tex_func_bits;
     uint alpha_bits;
     vec4 jitter_and_lod; // xy = NDC jitter (TAA), z = mip LOD bias, w = |P11| for Phong tessellation
-    uvec4 pbr_slots;
-    vec4 sun_dir_view;
+    uvec4 material; // xy = water parameters address, z = water flags, w = material ID and flags
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer DrawParamsBuf {
@@ -57,8 +56,6 @@ layout(location = 0) out vec2 v_uv;
 layout(location = 1) out vec4 v_color;
 layout(location = 2) out vec3 v_spec;
 layout(location = 3) out float v_fog;
-layout(location = 4) out vec3 v_normal;
-layout(location = 5) out float v_has_normal;
 layout(location = 6) out vec3 v_obj_motion;
 layout(location = 7) flat out uint v_draw_idx;
 
@@ -93,10 +90,6 @@ void main() {
     v_color = u * tc_color[0] + v * tc_color[1] + w * tc_color[2];
     v_spec = u * tc_spec[0] + v * tc_spec[1] + w * tc_spec[2];
     v_fog = u * tc_fog[0] + v * tc_fog[1] + w * tc_fog[2];
-    v_has_normal = u * tc_has_normal[0] + v * tc_has_normal[1] + w * tc_has_normal[2];
-    vec3 n_interp = u * tc_normal[0] + v * tc_normal[1] + w * tc_normal[2];
-    float n_len = length(n_interp);
-    v_normal = (n_len > 1e-5) ? (n_interp / n_len) : vec3(0.0, 0.0, 1.0);
     v_obj_motion = u * tc_obj_motion[0] + v * tc_obj_motion[1] + w * tc_obj_motion[2];
     uint draw_idx = tc_draw_idx[0];
     v_draw_idx = draw_idx;

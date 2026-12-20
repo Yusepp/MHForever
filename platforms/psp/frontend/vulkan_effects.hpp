@@ -17,7 +17,7 @@ enum VulkanEffectBits : std::uint32_t {
     kVkEffectKillcamDof     = 1u << 9,
     kVkEffectSunShadows     = 1u << 10,
     kVkEffectDynamicLights  = 1u << 11,
-    kVkEffectPbrMaterials   = 1u << 12,
+    // Bit 12 is retired. Keep subsequent bits stable for saved masks.
     kVkEffectFroxelFog      = 1u << 13,
     kVkEffectRayTracing     = 1u << 14,
     kVkEffectWaterReflections = 1u << 15,
@@ -36,8 +36,8 @@ enum VulkanEffectBits : std::uint32_t {
                               kVkEffectWaterReflections | kVkEffectWeather | kVkEffectCombatVfx |
                               kVkEffectTemporalFilter | kVkEffectSoftShadows | kVkEffectColorGrading |
                               kVkEffectRtGi | kVkEffectRtGiContact,
-    kVkEffectDefault        = 0x9FBFFFu, // all ON except the opt-in Ultra ray tracing (RT shadows, RT GI, its rays)
-    kVkEffectAll            = 0xFFFFFFu,
+    kVkEffectDefault        = 0x9FAFFFu, // all ON except the opt-in Ultra ray tracing (RT shadows, RT GI, its rays)
+    kVkEffectAll            = 0xFFEFFFu,
 };
 
 // These keys travel from launcher.json to --vulkan-effects-mask and back through the game's controls file.
@@ -59,7 +59,6 @@ inline constexpr VulkanEffectSetting kVulkanEffectSettings[] = {
     {"vkKillcamDof", kVkEffectKillcamDof},
     {"vkSunShadows", kVkEffectSunShadows},
     {"vkDynamicLights", kVkEffectDynamicLights},
-    {"vkPbrMaterials", kVkEffectPbrMaterials},
     {"vkFroxelFog", kVkEffectFroxelFog},
     {"vkRayTracing", kVkEffectRayTracing},
     {"vkWaterReflections", kVkEffectWaterReflections},

@@ -247,7 +247,7 @@ DDGI-style irradiance probes traced with inline ray queries against the RT shado
 
 Use enhanced lighting and a configured texture pack for texture identification. These developer
 views apply to keyed 3D batches. They do not install materials or override water, shadow, weather
-or PBR decisions. Leave the environment variables unset for normal play.
+or lighting decisions. Leave the environment variables unset for normal play.
 
 - `MHF_VK_DEBUG_MAT=1` shows the existing composited material attachment.
 - `MHF_VK_DEBUG_MAT=proposed` tints keyed draws by class, with gray for unknown.

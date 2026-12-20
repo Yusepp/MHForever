@@ -801,7 +801,6 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
         if (const auto fit = frame_tex_cache_.find(param_key); fit != frame_tex_cache_.end()) {
             if (prof_.enabled) ++prof_.tex_hits;
             setup_.tex_slot = fit->second.tex_slot;
-            setup_.pbr_slots = fit->second.pbr_slots;
             setup_.texture_mips = fit->second.texture_mips;
             setup_.linear_override = fit->second.linear_override;
             setup_.is_killcam = fit->second.is_killcam;
@@ -877,7 +876,6 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                     textures::Filter pfilter = textures::Filter::Auto;
                     bool has_mips = false;
                     bool pending = false;
-                    vk::PackPbrSlots pbr_slots{};
                     const std::uint32_t slot = pack_streamer_.lookup_or_queue(
                         ctx_, descriptors_, facts,
                         [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
@@ -886,10 +884,9 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                             end_render_pass();
                             return recording_cmd();
                         },
-                        frame_number_, has_mips, pfilter, pending, &pbr_slots);
+                        frame_number_, has_mips, pfilter, pending);
                     PackCacheEntry entry{};
                     entry.slot = slot;
-                    entry.pbr_slots = pbr_slots;
                     entry.has_mips = has_mips;
                     entry.linear_override = (pfilter == textures::Filter::Linear);
                     entry.pending = pending;
@@ -901,10 +898,9 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                 }
                 if (pit != pack_cache_.end() && pit->second.slot != 0) {
                     pack_slot = pit->second.slot;
-                    if (!need_query) pack_streamer_.touch(pack_slot, frame_number_, &pit->second.pbr_slots);
+                    if (!need_query) pack_streamer_.touch(pack_slot, frame_number_);
                     setup_.pack_active = true;
                     setup_.tex_slot = pack_slot;
-                    setup_.pbr_slots = pit->second.pbr_slots;
                     setup_.texture_mips = pit->second.has_mips;
                     setup_.linear_override = pit->second.linear_override;
                 }
@@ -961,7 +957,6 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
             }
             FrameTexBinding bind{};
             bind.tex_slot = setup_.tex_slot;
-            bind.pbr_slots = setup_.pbr_slots;
             bind.texture_mips = setup_.texture_mips;
             bind.linear_override = setup_.linear_override;
             bind.is_killcam = setup_.is_killcam;
@@ -1123,7 +1118,7 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
 void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h,
                                     bool is_soft_particle, bool hdr_3d, float jitter_ndc_x, float jitter_ndc_y,
                                     float mip_lod_bias, VkDeviceAddress water_params_addr, bool reflection_replay,
-                                    PassStateCache &cache, vk::DrawParams &dp) {
+                                    vk::DrawParams &dp) {
     const auto R = [&](std::uint32_t reg) { return key_reg(setup.key, reg); };
     const bool clear = (R(kClearMode) & 1u) != 0;
     const bool textured = !clear && (R(kTextureMapEnable) & 1u) != 0;
@@ -1189,54 +1184,23 @@ void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, 
                                ? 1.0f
                                : 0.0f;
     const bool use_forward_water = (water_params_addr != 0u) && !clear && !setup.through;
-    const bool want_pbr_mat = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
-                              (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
-                               LiveSettings::kVkEffectPbrMaterials) != 0u;
-    dp.pbr_slots[3] = (!clear && !setup.through)
-                          ? (static_cast<std::uint32_t>(setup.material_id) | (want_pbr_mat ? 0x400u : 0u) |
-                             (static_cast<std::uint32_t>(setup.audit_tint) << 16))
-                          : 0u;
+    dp.material[3] = (!clear && !setup.through)
+                         ? (static_cast<std::uint32_t>(setup.material_id) |
+                            (static_cast<std::uint32_t>(setup.audit_tint) << 16))
+                         : 0u;
     if (!reflection_replay && !clear && !setup.through && textured &&
         setup.material_id == static_cast<std::uint8_t>(MaterialClass::SplashAtlas) &&
         (R(kAlphaBlendEnable) & 1u) != 0 && (R(kBlendMode) & 0xFFFu) == 0x32u &&
         (R(kZTestEnable) & 1u) != 0 && (R(kZWriteDisable) & 1u) != 0 &&
         want_vk_effect(LiveSettings::kVkEffectWaterReflections)) {
-        dp.pbr_slots[3] |= 0x200u;
+        dp.material[3] |= 0x200u;
     }
     if (use_forward_water) {
-        dp.pbr_slots[0] = static_cast<std::uint32_t>(water_params_addr & 0xFFFFFFFFull);
-        dp.pbr_slots[1] = static_cast<std::uint32_t>(water_params_addr >> 32u);
+        dp.material[0] = static_cast<std::uint32_t>(water_params_addr & 0xFFFFFFFFull);
+        dp.material[1] = static_cast<std::uint32_t>(water_params_addr >> 32u);
         const auto mcls = static_cast<MaterialClass>(setup.material_id);
-        dp.pbr_slots[2] = ((mcls == MaterialClass::ShallowWater || mcls == MaterialClass::CutoutPuddle) ? 1u : 0u) |
+        dp.material[2] = ((mcls == MaterialClass::ShallowWater || mcls == MaterialClass::CutoutPuddle) ? 1u : 0u) |
                           ((mcls == MaterialClass::CutoutPuddle) ? 2u : 0u) | (setup.poison_water ? 4u : 0u);
-    } else if (textured && !clear && !setup.through && want_vk_effect(LiveSettings::kVkEffectPbrMaterials) &&
-               (setup.pbr_slots.normal_slot != 0u || setup.pbr_slots.rough_metal_slot != 0u ||
-                setup.pbr_slots.emissive_slot != 0u)) {
-        dp.pbr_slots[0] = setup.pbr_slots.normal_slot;
-        dp.pbr_slots[1] = setup.pbr_slots.rough_metal_slot;
-        dp.pbr_slots[2] = setup.pbr_slots.emissive_slot;
-        if (active_native_sample_ && cache.has_native_sun_dir) {
-            std::copy(cache.native_sun_dir.begin(), cache.native_sun_dir.end(), dp.sun_dir_view);
-        } else {
-            float sw[3]{0.34f, 0.78f, 0.52f};
-            const vk::LightingFrameInput &lin = has_cur_view_mat_ ? cur_light_in_ : last_light_in_;
-            active_lighting().resolve_sun_dir_world(lin, sw);
-            if (lin.has_view_rot) {
-                const float *r = lin.view_rot;
-                dp.sun_dir_view[0] = r[0] * sw[0] + r[1] * sw[1] + r[2] * sw[2];
-                dp.sun_dir_view[1] = r[3] * sw[0] + r[4] * sw[1] + r[5] * sw[2];
-                dp.sun_dir_view[2] = r[6] * sw[0] + r[7] * sw[1] + r[8] * sw[2];
-            } else {
-                dp.sun_dir_view[0] = sw[0];
-                dp.sun_dir_view[1] = sw[1];
-                dp.sun_dir_view[2] = sw[2];
-            }
-            dp.sun_dir_view[3] = active_lighting().active_is_cave() ? 0.0f : 1.0f;
-            if (active_native_sample_) {
-                std::copy_n(dp.sun_dir_view, 4, cache.native_sun_dir.begin());
-                cache.has_native_sun_dir = true;
-            }
-        }
     }
 }
 
@@ -1282,13 +1246,10 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
         out_params_addr = pslice.address;
         vk::DrawParams dp{};
         fill_ge_draw_params(setup, rt_w, rt_h, is_soft_particle, hdr_3d, jitter_ndc_x, jitter_ndc_y, mip_lod_bias,
-                            water_params_addr, reflection_replay, cache, dp);
+                            water_params_addr, reflection_replay, dp);
         std::memcpy(pslice.ptr, &dp, sizeof(dp));
     }
     const bool use_forward_water = (water_params_addr != 0u) && !clear && !setup.through;
-    const bool want_pbr_mat = live_->enhanced_lighting.load(std::memory_order_relaxed) &&
-                              (live_->vulkan_effects_mask.load(std::memory_order_relaxed) &
-                               LiveSettings::kVkEffectPbrMaterials) != 0u;
 
     vk::GePipelineKey pkey{};
     pkey.spec_clear = clear ? 1u : 0u;
@@ -1388,12 +1349,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     const bool write_motion = write_mat && z_write;
     pkey.motion_write = write_motion ? 1u : 0u;
     pkey.is_water = use_forward_water ? 1u : 0u;
-    pkey.spec_proc_mat = (!use_forward_water && !clear && !setup.through && textured && want_pbr_mat &&
-                          (mat_cls == MaterialClass::Ice ||
-                           (mat_cls == MaterialClass::Fire && setup.is_additive_vfx) ||
-                           mat_cls == MaterialClass::Lava))
-                             ? 1u
-                             : 0u;
+    pkey.spec_proc_mat = !use_forward_water && !clear && !setup.through && textured &&
+                         mat_cls == MaterialClass::Lava && live_->enhanced_lighting.load(std::memory_order_relaxed);
     pkey.tessellated = (setup.is_skinned && hdr_3d && !reflection_replay && !use_forward_water && !clear &&
                         !setup.through && !setup.is_additive_vfx && z_write && ctx_.caps.tessellation &&
                         want_vk_effect(LiveSettings::kVkEffectTessellation))
@@ -1693,7 +1650,7 @@ void VkBackend::draw_batch() {
     // Flat 2D crossed PSP flame quads are skipped when replaced by true 3D volumetric raymarched fire.
     const bool replace_2d_fire = !clear && !setup_.through && is_shown_target(setup_.target) &&
                                  mat_cls == MaterialClass::Fire && setup_.is_additive_vfx &&
-                                 want_vk_effect(LiveSettings::kVkEffectPbrMaterials);
+                                 enhanced_lighting_active();
     const bool skip_gpu_draw = replace_2d_fire || skip_guest_gpu_draw;
     if (!skip_gpu_draw) {
         if (stall_trace_until_.time_since_epoch().count() != 0 && stall_trace_target_ == UINT32_MAX &&
@@ -1816,12 +1773,7 @@ void VkBackend::draw_batch() {
     cur_batch_aabb_.reset();
     cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
     cur_snap_.batches.push_back(rb);
-    if (!cur_snap_.unblendable) {
-        const std::array slots{setup_.tex_slot, setup_.pbr_slots.normal_slot,
-                               setup_.pbr_slots.rough_metal_slot, setup_.pbr_slots.emissive_slot};
-        for (const auto slot : slots)
-            if (slot != 0u) cur_snap_.texture_slots.set(slot);
-    }
+    if (!cur_snap_.unblendable && setup_.tex_slot != 0u) cur_snap_.texture_slots.set(setup_.tex_slot);
 
     if (cur_shadow_verts_.size() > cur_shadow_batch_start_) {
         vk::ShadowBatch sb{};
@@ -1916,7 +1868,7 @@ void VkBackend::draw_batch() {
         }
     }
     if (mat_cls == MaterialClass::Fire && setup_.is_additive_vfx && batch_world_cnt_ >= 6u &&
-        is_shown_target(setup_.target) && want_vk_effect(LiveSettings::kVkEffectPbrMaterials)) {
+        is_shown_target(setup_.target) && enhanced_lighting_active()) {
         const float fx = 0.5f * (batch_world_min_[0] + batch_world_max_[0]);
         const float fby = batch_world_min_[1];
         const float fz = 0.5f * (batch_world_min_[2] + batch_world_max_[2]);

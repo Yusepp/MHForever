@@ -1800,7 +1800,6 @@ void LightingPipeline::dispatch_snow_heightfield(VkCommandBuffer cmd, const Cont
                                                  const LightingFrameInput &in, LightingComputeParams *slots,
                                                  VkDeviceAddress params_bda, LightingComputeParams &comp_params) {
     // Interactive Deformable Snow Heightfield (512x512 R16F, 24m x 24m, stepped once per 30 Hz game frame):
-    // Active in snow biomes (PokkeVillage / SnowyPeak) when PBR Materials are enabled.
     const bool snow_biome = (active_biome_ == BiomeKind::PokkeVillage || active_biome_ == BiomeKind::SnowyPeak);
     if (snow_biome && snow_deform_pipe_ != VK_NULL_HANDLE &&
         in.fog_camera.wake_actor_count > 0u && ensure_snow_targets(ctx, desc)) {
@@ -2002,9 +2001,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool want_vig     = (mask & LiveSettings::kVkEffectVignette) != 0u;
     const bool want_froxel  = (mask & LiveSettings::kVkEffectFroxelFog) != 0u;
     const bool want_water   = (mask & LiveSettings::kVkEffectWaterReflections) != 0u;
-    const bool want_pbr     = (mask & LiveSettings::kVkEffectPbrMaterials) != 0u;
 
-    const bool need_gtao_pass  = want_ao || want_contact || want_spec || want_ssgi || want_pbr ||
+    const bool need_gtao_pass  = want_ao || want_contact || want_spec || want_ssgi ||
                                  (mask & LiveSettings::kVkEffectSunShadows) != 0u ||
                                  (mask & LiveSettings::kVkEffectDynamicLights) != 0u ||
                                  (mask & LiveSettings::kVkEffectRayTracing) != 0u;
@@ -2100,7 +2098,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }();
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |
                         (want_froxel ? 8u : 0u) | (in.has_psp_fog ? 16u : 0u) |
-                        (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) | (want_pbr ? 256u : 0u) |
+                        (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) |
                         (s_debug_temporal ? 512u : 0u) | (s_debug_rt_albedo ? 4096u : 0u) |
                         ((mask & LiveSettings::kVkEffectSoftShadows) != 0u ? 1024u : 0u) |
                         (has_poison_water ? 8192u : 0u);
@@ -2572,7 +2570,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 
     if (run_denoise) timing.mark(cmd, LightingGpuTiming::Denoise, true);
 
-    if (want_pbr) dispatch_snow_heightfield(cmd, ctx, desc, in, slots, params_bda, slots[kPassComposite]);
+    dispatch_snow_heightfield(cmd, ctx, desc, in, slots, params_bda, slots[kPassComposite]);
 
     WeatherKind active_weather = WeatherKind::None;
     float weather_intensity = 0.0f;
@@ -2640,7 +2638,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const std::uint32_t fire_w = std::max((scene_w + 1u) / 2u, 1u);
     const std::uint32_t fire_h = std::max((scene_h + 1u) / 2u, 1u);
     const std::uint32_t vol_fire_count =
-        (want_pbr && fog_view != nullptr && in.fire_volume_count > 0u && vol_fire_pipe_ != VK_NULL_HANDLE &&
+        (fog_view != nullptr && in.fire_volume_count > 0u && vol_fire_pipe_ != VK_NULL_HANDLE &&
          vol_fire_composite_pipe_ != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u &&
          ensure_fire_half(ctx, desc, fire_w, fire_h))
             ? std::min<std::uint32_t>(in.fire_volume_count, static_cast<std::uint32_t>(LightingFrameInput::kMaxFireVolumes))
