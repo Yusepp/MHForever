@@ -19,9 +19,7 @@ namespace mhf::psp::vk {
 
 struct QueueFamilyIndices {
     std::uint32_t graphics = UINT32_MAX;
-    std::uint32_t transfer = UINT32_MAX;
     std::uint32_t compute = UINT32_MAX;
-    bool has_dedicated_transfer() const noexcept { return transfer != UINT32_MAX && transfer != graphics; }
     bool has_dedicated_compute() const noexcept { return compute != UINT32_MAX && compute != graphics; }
 };
 

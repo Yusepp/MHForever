@@ -33,6 +33,11 @@ VkResult VkBackend::wait_present_backlog() {
 
 bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
                                   PresentSource source, bool non_blocking) {
+    // Ensure a separate-HUD bindless slot never leaks onto the next unrelated present on early return.
+    struct ClearPendingHud {
+        std::uint32_t &slot;
+        ~ClearPendingHud() noexcept { slot = 0u; }
+    } clear_hud{pending_hud_slot_};
     if (pace_trace_ && guest_unlit_ && source.kind == SampleKind::Guest) ++pace_unlit_guest_;
     const auto now = std::chrono::steady_clock::now();
     if (graphics_failed_ || now < present_retry_ || submitted_image_ || !fg_queue_.empty() ||

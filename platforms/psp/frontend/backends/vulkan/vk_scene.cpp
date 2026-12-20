@@ -1272,12 +1272,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         // The static vertices are in the game's world of their frame; the trace works in interp_view's world, which
         // the game's eye reaches through the native camera's delta, as the dynamic vertices above do.
         interpolation::Matrix static_to_trace{interpolation::identity()};
-        {
-            interpolation::Matrix inv_view{interpolation::identity()};
-            if (interpolation::affine_inverse(interp_view, inv_view)) {
-                static_to_trace = interpolation::multiply(
-                    inv_view, interpolation::multiply(cam_rt, blend_older_.rt_static_view));
-            }
+        if (have_inv_view) {
+            static_to_trace = interpolation::multiply(
+                inv_interp_view, interpolation::multiply(cam_rt, blend_older_.rt_static_view));
         }
         // Run update_bvh (+ probe GI when enabled) on the hardware async compute queue so BOTH dynamic BVH build
         // and probe GI overlap place_v2, water_plane, 3D forward rasterization, water, and soft depth.

@@ -421,6 +421,20 @@ bool VkBackend::fg_take_present_slot(std::chrono::steady_clock::time_point now, 
 }
 
 bool VkBackend::fg_present_bundle(std::uint64_t scene) {
+    struct ClearPendingHud {
+        std::uint32_t &slot;
+        ~ClearPendingHud() noexcept { slot = 0u; }
+    } clear_hud{pending_hud_slot_};
+    // Snapshot pacing/content-time so returning false before acquiring any swapchain image never advances them.
+    const std::int64_t saved_real_due_ns = fg_real_due_ns_;
+    const std::int64_t saved_last_sample_ns = fg_last_sample_ns_;
+    const std::int64_t saved_auto_content_ns = fg_auto_content_ns_;
+    auto rollback_pacing = [&]() noexcept {
+        fg_real_due_ns_ = saved_real_due_ns;
+        fg_last_sample_ns_ = saved_last_sample_ns;
+        fg_auto_content_ns_ = saved_auto_content_ns;
+        return false;
+    };
     // Show the frames between the last two real frames (and the newest one when its time comes).
     std::array<float, kFgBundle> phases{};
     if (const double limit = pacer_.cap_fps(); limit > 0.0) {
@@ -444,10 +458,10 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         static_cast<std::uint32_t>(ph) != swapchain_.extent.height) {
         // Recreated once every image of the old swapchain has been presented.
         swapchain_dirty_ = true;
-        if (submitted_image_ || !fg_queue_.empty() || pw <= 0 || ph <= 0) return false;
+        if (submitted_image_ || !fg_queue_.empty() || pw <= 0 || ph <= 0) return rollback_pacing();
         submit_recorded_without_present();
-        if (!swapchain_.recreate(ctx_, pw, ph)) return false;
-        if (!pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format)) return false;
+        if (!swapchain_.recreate(ctx_, pw, ph)) return rollback_pacing();
+        if (!pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format)) return rollback_pacing();
         swapchain_dirty_ = false;
         ensure_recording();
     }
@@ -479,7 +493,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     if (count == 0u) {
         if (pace_trace_) ++pace_acquire_retries_;
         present_retry_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
-        return false;
+        return rollback_pacing();
     }
     ++fg_present_next_;
     if (count < frames) {

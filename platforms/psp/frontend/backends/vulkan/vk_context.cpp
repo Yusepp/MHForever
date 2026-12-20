@@ -241,17 +241,12 @@ bool Context::init(SDL_Window *win) {
             if ((qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present && qf.graphics == UINT32_MAX) {
                 qf.graphics = i;
             }
-            if ((qprops[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-                qf.transfer == UINT32_MAX) {
-                qf.transfer = i;
-            }
             if ((qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
                 qf.compute == UINT32_MAX) {
                 qf.compute = i;
             }
         }
         if (qf.graphics == UINT32_MAX) continue;
-        if (qf.transfer == UINT32_MAX) qf.transfer = qf.graphics;
         if (qf.compute == UINT32_MAX) qf.compute = qf.graphics;
 
         int score = 0;

@@ -315,6 +315,7 @@ void VkBackend::retire_image(vk::Image &res) {
     if (res.bindless_slot != 0) {
         if (res.bindless_slot == last_shown_slot_) last_shown_slot_ = 0;
         if (res.bindless_slot == blur_src_slot_) blur_src_slot_ = 0;
+        if (res.bindless_slot == pending_hud_slot_) pending_hud_slot_ = 0;
     }
     retirer_.retire(res, &descriptors_, vk::after_retained_scenes(ctx_));
 }

@@ -643,7 +643,7 @@ bool VkUpscaler::dispatch(const UpscalerDispatchInput &in) {
     const auto depth_ci = make_img_ci(in.depth_format, in.render_w, in.render_h,
                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     const auto mv_ci = make_img_ci(in.motion_format, in.render_w, in.render_h,
-                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     const auto out_ci = make_img_ci(in.output_format, in.display_w, in.display_h,
                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                         VK_IMAGE_USAGE_STORAGE_BIT);
