@@ -46,6 +46,7 @@ Each milestone has verifiable acceptance criteria. Mark `[x]` when done with dat
 - [x] GE (software): T&L, vertex formats, swizzled/CLUT/DXT textures, framebuffers in VRAM (2026-10-16).
 - [x] Hardware rendering behind `gpu::Backend`. The first OpenGL renderer shipped in October 2026.
 - [x] [Vulkan 1.3](05-runtime-hle.md) for hardware rendering, with the software path kept for comparison.
+- [ ] [Material-aware Vulkan lighting](17-vulkan-lighting.md), starting with ambient light and contact shadows.
 - [x] Developer build of the game: `games/mhfu/tools/prepare.py` + `-DMHF_MHFU_GENERATED=...` → `mhfu` executable that
       reads the ISO directly (2026-10-16).
 - [x] `sceLibFont` over a free font (Liberation Sans + stb_truetype); menu and dialog text render (2026-10-16).
