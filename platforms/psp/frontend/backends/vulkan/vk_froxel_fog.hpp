@@ -91,7 +91,9 @@ public:
                sampler2d_ != VK_NULL_HANDLE;
     }
     [[nodiscard]] VkDescriptorSetLayout sample_set_layout() const noexcept { return sample_set_layout_; }
-    [[nodiscard]] VkDescriptorSet sample_set() const noexcept { return sample_sets_[last_fluid_idx_]; }
+    [[nodiscard]] VkDescriptorSet sample_set() const noexcept {
+        return integ_vol_.empty() ? ground_sample_sets_[last_fluid_idx_] : volume_sample_sets_[last_fluid_idx_];
+    }
     [[nodiscard]] VkDescriptorSet fallback_sample_set() const noexcept { return fallback_sample_set_; }
 
     void reset_history() noexcept {
@@ -130,6 +132,8 @@ public:
                   float out_ground_info[4], float out_hf_info[4], bool volume = true, bool run_fluid = true);
 
 private:
+    void write_sample_set(const Context &ctx, VkDescriptorSet set, VkImageView volume, VkImageView fluid,
+                          VkImageView heightfield, VkImageView ambient) const;
     bool ensure_volume(const Context &ctx);
     VkSampler sampler3d_ = VK_NULL_HANDLE;
     VkSampler sampler2d_ = VK_NULL_HANDLE;
@@ -137,7 +141,7 @@ private:
     VkDescriptorSetLayout work_set_layout_ = VK_NULL_HANDLE;     // 1 storage + 1 sampler
     VkDescriptorSetLayout vort_div_layout_ = VK_NULL_HANDLE;     // 2 storage + 1 sampler
     VkDescriptorSetLayout project_layout_ = VK_NULL_HANDLE;      // 1 storage + 2 samplers
-    VkDescriptorSetLayout sample_set_layout_ = VK_NULL_HANDLE;   // 3 samplers (3D froxel + 2D fluid + 2D heightfield)
+    VkDescriptorSetLayout sample_set_layout_ = VK_NULL_HANDLE;   // 4 samplers (volume, fluid, heightfield, ambient)
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
 
     VkDescriptorSet inject_sets_[2]{};
@@ -146,7 +150,8 @@ private:
     VkDescriptorSet vort_div_sets_[2]{};
     VkDescriptorSet jacobi_sets_[2]{};
     VkDescriptorSet project_sets_[2]{};
-    VkDescriptorSet sample_sets_[2]{};
+    VkDescriptorSet ground_sample_sets_[2]{};
+    VkDescriptorSet volume_sample_sets_[2]{};
     VkDescriptorSet fallback_sample_set_ = VK_NULL_HANDLE;
     VkDescriptorSet ambient_set_ = VK_NULL_HANDLE;
 

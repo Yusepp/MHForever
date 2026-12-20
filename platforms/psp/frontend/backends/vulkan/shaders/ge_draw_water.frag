@@ -5,6 +5,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
+#include "material_audit.glsl"
 
 // Preserve the GE water shading and add reflections: the scene where the screen-space trace hits, the area's sky
 // where it misses (a screen-space ray cannot see what is off screen, such as the sky when the camera looks down).
@@ -23,8 +24,7 @@ struct DrawParams {
     uint tex_func_bits;
     uint alpha_bits;
     vec4 jitter_and_lod;
-    uvec4 pbr_slots;     // xy = uvec2 BDA of WaterFrameParams, z = water_flags (bit 0 = shallow), w = mat_id
-    vec4 sun_dir_view;   // xyz = view-space sun dir (+Y up), w = outdoor (1 or 0)
+    uvec4 material; // xy = water parameters address, z = water flags, w = material ID and flags
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer DrawParamsBuf {
@@ -78,8 +78,6 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_color;
 layout(location = 2) in vec3 v_spec;
 layout(location = 3) in float v_fog;
-layout(location = 4) in vec3 v_normal;
-layout(location = 5) in float v_has_normal;
 layout(location = 6) in vec3 v_obj_motion;
 layout(location = 7) flat in uint v_draw_idx;
 
@@ -185,9 +183,9 @@ const float kSkyReflection = 0.8;
 void main() {
     DrawParams p = pc.params.items[pc.draw_idx];
     o_obj_motion = vec4(v_obj_motion, min(float((p.alpha_bits >> 24u) & 0x7Fu) / 127.0, 0.9)); // reactive (ge_draw.frag)
-    uint mat_id = p.pbr_slots.w & 0xFu;
-    bool shallow = (p.pbr_slots.z & 1u) != 0u;
-    bool cutout_puddle = (p.pbr_slots.z & 2u) != 0u;
+    uint mat_id = p.material.w & 0xFu;
+    bool shallow = (p.material.z & 1u) != 0u;
+    bool cutout_puddle = (p.material.z & 2u) != 0u;
 
     if (kSpecZRange != 0u && ((p.tex_func_bits & 0x100u) != 0u)) {
         float z_psp = gl_FragCoord.z * 65535.0;
@@ -228,6 +226,7 @@ void main() {
         }
         float ra = clamp(orig_c.a, 0.0, 1.0);
         o_color = vec4(rock_srgb, ra);
+        o_color.rgb = audit_color(o_color.rgb, p.material.w);
         uint ra4 = uint(ra * 15.0 + 0.5);
         // Default rock material reserves opacity code 14 for skinned meshes.
         o_mat_id = ((ra4 == 14u ? 13u : ra4) << 4u);
@@ -236,13 +235,13 @@ void main() {
     // Poison water (the Swamp's toxic marsh, MaterialClass::PoisonWater): a thick, opaque liquid, not clear water.
     // Murky liquids hide what lies under them and move sluggishly; this one mirrors nothing and is opaque. The
     // composite hangs a purple haze over it (lighting_composite.comp, 4c).
-    float poison = (p.pbr_slots.z & 4u) != 0u ? 1.0 : 0.0;
+    float poison = (p.material.z & 4u) != 0u ? 1.0 : 0.0;
     float hole_mask = cutout_puddle ? (1.0 - smoothstep(0.08, 0.35, clamp(orig_c.a, 0.0, 1.0))) : 1.0;
     float shore_alpha = cutout_puddle ? 1.0 : clamp(orig_c.a, 0.0, 1.0);
     orig_c.rgb += v_spec;
     vec3 orig_lin = cutout_puddle ? vec3(0.0) : srgb_to_linear(clamp(orig_c.rgb, vec3(0.0), vec3(1.0)));
 
-    WaterFrameBuf wf_buf = WaterFrameBuf(p.pbr_slots.xy);
+    WaterFrameBuf wf_buf = WaterFrameBuf(p.material.xy);
     WaterFrameParams wf = wf_buf.wf;
 
     ivec2 ip = ivec2(gl_FragCoord.xy);
@@ -505,6 +504,7 @@ void main() {
         }
         float puddle_a = clamp(reflection_weight * 1.25 + ripple_crest * 0.75, 0.0, 0.88) * hole_mask;
         o_color = vec4(puddle_srgb, puddle_a);
+        o_color.rgb = audit_color(o_color.rgb, p.material.w);
         uint pa4 = uint(puddle_a * 15.0 + 0.5);
         o_mat_id = (2u) | (pa4 << 4u);
         return;
@@ -564,6 +564,7 @@ void main() {
         out_alpha = mix(out_alpha, 0.94, wf.storm_night_mood * 0.85 * water_presence);
     }
     o_color = vec4(clamp(out_srgb, vec3(0.0), vec3(1.0)), out_alpha);
+    o_color.rgb = audit_color(o_color.rgb, p.material.w);
 
     uint a4 = uint(clamp(out_alpha, 0.0, 1.0) * 15.0 + 0.5);
     // Poison marks itself as MaterialClass::PoisonWater (15) for the composite's haze over the pool.

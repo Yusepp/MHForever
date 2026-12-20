@@ -243,6 +243,82 @@ DDGI-style irradiance probes traced with inline ray queries against the RT shado
 
 ---
 
+### 4.13 Material audit
+
+Use enhanced lighting and a configured texture pack for texture identification. These developer
+views apply to keyed 3D batches. They do not install materials or override water, shadow, weather
+or lighting decisions. Leave the environment variables unset for normal play.
+
+- `MHF_VK_DEBUG_MAT=1` shows the existing composited material attachment.
+- `MHF_VK_DEBUG_MAT=proposed` tints keyed draws by class, with gray for unknown.
+- `MHF_VK_DEBUG_MAT=difference` tints only proposed additions.
+- `MHF_VK_DEBUG_MAT=confidence` shows current registry matches in green (A), observed
+  candidates in cyan (B), visual candidates in yellow (C), uncertain candidates in orange
+  (D) and unassigned keys in red (E). Grades B through D come from the supplied file.
+- `MHF_VK_DEBUG_MAT=unknown` highlights unresolved live keys in pink.
+
+Supply `MHF_VK_MAT_CANDIDATES=/absolute/path/audit_candidates.txt` for proposal views.
+Each whitespace-separated record contains a hexadecimal data hash, decimal MaterialClass
+ID (1–15) and grade (B, C or D). For example, `deadbeef 7 C` proposes foliage.
+Duplicate hashes or invalid records invalidate the file. The file is local to the audit.
+A proposal applies to every palette and zone where the actual registry left the key unknown.
+Check each palette and stage before promoting a hash. The draw tints precede post-processing
+and follow the normal blend and visibility rules. Suppressed weather may appear only in logs.
+
+Set `MHF_VK_DUMP_MAT_KEYS=1` for first observations and shutdown totals. The context includes
+native stage, zone, data and palette, size, format, draw flags and material pair. The flags
+in `[mat-count]` encode blending, alpha test, depth writes, skinning and pack replacement
+in bits 0 through 4. Counts cover guest batches before filtering and distinct guest frames,
+excluding native replays. Preserve the log before relaunching.
+
+#### Resume a mapping session
+
+The local Freedom Unite inventory lives in `../NOTES/texture-inventory`.
+Keep its images, extraction products, logs and per-game evidence outside Git.
+Use these files to resume a review without rebuilding the entire inventory.
+
+| File in the inventory | Purpose |
+|---|---|
+| `REPORT.md`, `AUDIT.md` | Pack coverage, visual review and ambiguous texture sheets |
+| `JOIN.md` | How original textures, model materials and regional pack keys relate |
+| `RUNTIME_AUDIT.md` | Historical runs and the original proposal generation procedure |
+| `HAZE_DEPTH_AUDIT.md` | Example of a palette-sensitive rendering fix |
+| `tools/review_originals.py`, `tools/make_proposal.py`, `tools/audit_candidates.py` | Original offline pipeline. Run on a working copy because it rewrites evidence files. |
+| `audit_candidates.csv`, `review_holds.csv` | Reviewed hypotheses and exclusions for the current preview |
+
+From the repository root, create a private working directory and generate a
+preview using the current `MaterialClass` values.
+
+```sh
+inventory=../NOTES/texture-inventory
+work=$(mktemp -d)
+python3 games/mhfu/tools/material_audit.py "$inventory" > "$work/preview.txt"
+```
+
+If generation succeeds, set the following variables in the shell that starts
+the game. Use a known area and exit normally so the shutdown counts are written.
+
+```sh
+export MHF_VK_MAT_CANDIDATES="$work/preview.txt"
+export MHF_VK_DEBUG_MAT=difference
+export MHF_VK_DUMP_MAT_KEYS=1
+```
+
+After the run, substitute the actual game log path below.
+
+```sh
+unset MHF_VK_MAT_CANDIDATES MHF_VK_DEBUG_MAT MHF_VK_DUMP_MAT_KEYS
+python3 games/mhfu/tools/material_audit.py "$inventory" --report /path/to/game.log > "$work/contexts.csv"
+```
+
+Compare `mat` (current class), `proposed` (preview after registry precedence)
+and `inventory_class_id` (historical hypothesis). A held key remains in the
+report for review and stays out of the preview. Examine each stage, palette
+and draw state separately. The original inventory uses EU keys. Verify
+regional aliases and compare an untinted frame before editing
+[the registry](games/mhfu/host/material_hashes.inc). A runtime match proves
+the texture was drawn. It cannot establish the surface type by itself.
+
 ## 5. Phased Implementation Roadmap & Verification Gates
 
 | Phase | Deliverables | Verification Gate |

@@ -1426,7 +1426,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     };
     std::vector<IndirectGroup> indirect_groups;
     bool zone_cull_active = false;
-    PassStateCache pre_cull_sun_cache{};
     if (interpolator_.zone_cull_ready() && !blend_older_.batches.empty()) {
         const auto eligible = [&](const RecordedBatch &rb) -> bool {
             if (!rb.is_static_terrain || !rb.use_gpu_raw || rb.v_count == 0u ||
@@ -1498,7 +1497,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                         const auto &rb = blend_older_.batches[g.first_batch + k];
                         const std::uint32_t slot_i = g.cmd_base + k;
                         fill_ge_draw_params(rb.setup, blend_older_.width, blend_older_.height, false, pass_hdr,
-                                            jx, jy, lod_b, 0u, false, pre_cull_sun_cache, dp_out[slot_i]);
+                                            jx, jy, lod_b, 0u, false, dp_out[slot_i]);
                         vk::ZoneCullBatch cb{};
                         if (rb.aabb.valid) {
                             std::copy_n(rb.aabb.min, 3, cb.aabb_min);
@@ -1896,7 +1895,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             continue;
         }
         if (!clear && !rb.setup.through && mat_cls == MaterialClass::Fire && rb.setup.is_additive_vfx &&
-            want_vk_effect(LiveSettings::kVkEffectPbrMaterials)) {
+            enhanced_lighting_active()) {
             continue;
         }
         const std::uint32_t bm_raw = R(kBlendMode);

@@ -11,6 +11,7 @@
 #include "vk_descriptors.hpp"
 #include "vk_interpolate.hpp"
 #include "vk_lighting.hpp"
+#include "vk_material_audit.hpp"
 #include "vk_pipelines.hpp"
 #include "vk_raytracing.hpp"
 #include "vk_resources.hpp"
@@ -114,7 +115,6 @@ struct CachedTexture {
 struct DrawSetup {
     DrawKey key{};
     std::uint32_t tex_slot = 0;
-    vk::PackPbrSlots pbr_slots{};
     float uv_xform[4]{1.0f, 1.0f, 0.0f, 0.0f};
     bool through = false;
     bool linear_override = false;
@@ -127,6 +127,8 @@ struct DrawSetup {
     std::uint32_t tex_data_hash = 0;
     std::uint32_t tex_clut_hash = 0;
     bool poison_water = false; // material_id is ShallowWater; the water shader shades it as poison
+    bool pack_active = false;
+    std::uint16_t audit_tint = 0;
     std::uint32_t tex_mean = 0u; // the texture's average colour, RGBA8 with alpha 0 = unknown (RT hit albedo)
     bool is_skinned = false;
     bool is_additive_vfx = false;
@@ -529,9 +531,11 @@ private:
                                     const SemanticSceneFrame *scene_lights = nullptr) const;
     void snapshot_soft_depth(RenderTarget &rt);
     bool snapshot_water_bg(RenderTarget &rt, bool use_hdr);
+    [[nodiscard]] bool enhanced_lighting_active() const noexcept {
+        return live_->enhanced_lighting.load(std::memory_order_relaxed) && !active_lighting().active_is_ice_cave();
+    }
     [[nodiscard]] bool want_vk_effect(std::uint32_t bit) const noexcept {
-        return live_->enhanced_lighting.load(std::memory_order_relaxed) &&
-               !active_lighting().active_is_ice_cave() &&
+        return enhanced_lighting_active() &&
                (live_->vulkan_effects_mask.load(std::memory_order_relaxed) & bit) != 0u;
     }
     void apply_draw_fx_bits(vk::DrawParams &dp, bool is_soft_particle, bool is_killcam,
@@ -563,8 +567,6 @@ private:
         VkColorComponentFlags write_mask = 0;
         VkColorComponentFlags mat_write_mask = 0;
         bool motion_write = false;
-        bool has_native_sun_dir = false;
-        std::array<float, 4> native_sun_dir{};
         void reset() noexcept { *this = PassStateCache{}; }
     };
     PassStateCache main_pass_state_{};
@@ -576,8 +578,7 @@ private:
 
     void fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, std::uint32_t rt_h, bool is_soft_particle,
                              bool hdr_3d, float jitter_ndc_x, float jitter_ndc_y, float mip_lod_bias,
-                             VkDeviceAddress water_params_addr, bool reflection_replay, PassStateCache &cache,
-                             vk::DrawParams &dp);
+                             VkDeviceAddress water_params_addr, bool reflection_replay, vk::DrawParams &dp);
     [[nodiscard]] bool bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, std::uint32_t rt_w,
                                           std::uint32_t rt_h, bool is_soft_particle, bool hdr_3d,
                                           float jitter_ndc_x, float jitter_ndc_y, float mip_lod_bias,
@@ -969,6 +970,7 @@ private:
     vk::BindlessDescriptors descriptors_;
     vk::Pipelines pipelines_;
     vk::PackStreamer pack_streamer_;
+    MaterialAudit material_audit_;
     vk::LightingPipeline lighting_;
     std::unique_ptr<vk::LightingPipeline> native_lighting_;
     std::uint16_t native_lighting_area_{};
@@ -1189,12 +1191,12 @@ private:
     bool test_pack_trim_pending_ = false;
     struct FrameTexBinding {
         std::uint32_t tex_slot = 0;
-        vk::PackPbrSlots pbr_slots{};
         bool texture_mips = false;
         bool linear_override = false;
         bool is_killcam = false;
         std::uint8_t material_id = 0;
         bool poison_water = false;
+        bool pack_active = false;
         std::uint32_t tex_mean = 0u;
         std::uint32_t tex_data_hash = 0;
         std::uint32_t tex_clut_hash = 0;
@@ -1202,7 +1204,6 @@ private:
     };
     struct PackCacheEntry {
         std::uint32_t slot = 0;
-        vk::PackPbrSlots pbr_slots{};
         bool has_mips = false;
         bool linear_override = false;
         bool pending = false;

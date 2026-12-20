@@ -183,6 +183,18 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     add(0x1b79291cu, 0x06bca910u, -1, MC::WeatherSheet); // Jungle rain overlay (32x32)
     add(0x9f2b3333u, 0xde8d56d2u, -1, MC::WeatherSheet); // Swamp rain overlay (64x64)
 
+    // Great Forest canopy, ferns and ground cover. Match only the observed palettes.
+    add(0xa32ee066u, 0x65c8f386u, -1, MC::Foliage);
+    add(0x8fc0e25eu, 0x2cbdc07du, -1, MC::Foliage);
+    add(0x451aaf2cu, 0x988b9467u, -1, MC::Foliage);
+    add(0xf027bb1du, 0xefe8d094u, -1, MC::Foliage);
+    add(0x4c7e021fu, 0x3a65c200u, -1, MC::Foliage);
+    add(0x543a77ecu, 0x361f23f2u, -1, MC::Foliage);
+
+    // Swamp lily pads and flowers.
+    add(0x456367e5u, 0xd986d100u, -1, MC::Foliage);
+    add(0x5e096fb2u, 0xda8f73bdu, -1, MC::Foliage);
+
     return out;
 }
 

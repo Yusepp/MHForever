@@ -1074,7 +1074,10 @@ enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
-    kVkSunShadows, kVkDynamicLights, kVkPbrMaterials, kVkFroxelFog, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx, kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact, kVkTessellation,
+    kVkSunShadows, kVkDynamicLights,
+    // These IDs follow effect bit positions. Bit 12 was retired.
+    kVkFroxelFog = kVkAo + 13, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx,
+    kVkTemporalFilter, kVkSoftShadows, kVkColorGrading, kVkRtGi, kVkRtGiContact, kVkTessellation,
     kPerfOverlay, kPerfLevel, kPerfKernelMetrics, kPerfSize, kPerfSaturation, kPerfOpacity, kFriendCode, kAddFriend,
     kFineVolume, kCheckRelays,
     kVkLevelBase // + an index into kGraphicsLadders: its level choice
@@ -1834,12 +1837,6 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         }
         vk_tab.items.push_back(menu_item(Kind::Heading, 0, "Textures"));
         vk_tab.items.insert(vk_tab.items.end(), textures.begin(), textures.end());
-        if (lit_on) {
-            overlay::MenuItem pbr = menu_item(Kind::Toggle, kVkPbrMaterials, kGraphicsPbr.label,
-                                              (mask & kGraphicsPbr.bit) != 0u ? 1 : 0);
-            pbr.detail = kGraphicsPbr.help;
-            vk_tab.items.push_back(std::move(pbr));
-        }
         v.tabs.push_back(std::move(vk_tab));
     }
     if (!perf_tab.items.empty()) v.tabs.push_back(std::move(perf_tab));
@@ -2523,7 +2520,6 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         case kVkKillcamDof:
         case kVkSunShadows:
         case kVkDynamicLights:
-        case kVkPbrMaterials:
         case kVkFroxelFog:
         case kVkRayTracing:
         case kVkWaterReflections:

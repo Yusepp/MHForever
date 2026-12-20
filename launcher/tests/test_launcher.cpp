@@ -1298,7 +1298,7 @@ int main(int argc, char **argv) {
         const std::string seed(64, 'a');
         std::ofstream(mig_data / "launcher.json")
             << R"({"identitySeed":")" << seed
-            << R"(","pseudonym":"Veteran","savesFolder":"/custom/saves","settings":{"scale":6,"widescreen":true,"nativeRender":false,"fps":30,"keys":{"south":"KeyZ"}}})";
+            << R"(","pseudonym":"Veteran","savesFolder":"/custom/saves","settings":{"scale":6,"widescreen":true,"nativeRender":false,"vkPbrMaterials":true,"vkFroxelFog":false,"fps":30,"keys":{"south":"KeyZ"}}})";
         Launcher migrated(dir, mig_data);
         const Json st = migrated.state();
         CHECK(st["pseudonym"].as_string() == "Veteran");
@@ -1306,6 +1306,8 @@ int main(int argc, char **argv) {
         CHECK(st["settings"]["scale"].as_number() == 6);
         CHECK(st["settings"]["widescreen"].as_bool() == true);
         CHECK(st["settings"]["keys"]["south"].as_string() == "KeyZ");
+        CHECK(!st["settings"].has("vkPbrMaterials"));
+        CHECK(st["settings"].has("vkFroxelFog") && !st["settings"]["vkFroxelFog"].as_bool());
         CHECK(!st["settings"].has("nativeRender")); // the removed native render switch
         CHECK(st["settings"]["fps"].as_number() == 1); // the old 30 fps and Uncapped defaults become Auto
         CHECK(st["settings"]["fpsAuto"].as_bool());
