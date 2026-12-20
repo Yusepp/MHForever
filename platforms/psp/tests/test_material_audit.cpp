@@ -20,6 +20,12 @@ int main() {
     MHF_CHECK(tint("unknown", 0) == 0xf1d);
     MHF_CHECK(tint("unknown", 1) == 0);
     MHF_CHECK(tint("1", 0) == 0);
+    MHF_CHECK(tint("proposed", 16) == 0);
+    audit.finish();
+    MHF_CHECK(!audit.enabled());
+    MHF_CHECK(tint("difference", 0) == 0);
+    audit.finish();
+    MHF_CHECK(!audit.enabled());
     for (auto bad : {"1 16 B", "1 5 D\n1 7 B", "1 5 B\n2", "1 0 B", "1 1 E", "1 5B", "-1 5 B",
                      "100000000 1 C", "1 1 B2 3 C", ""}) {
         std::istringstream invalid(bad);

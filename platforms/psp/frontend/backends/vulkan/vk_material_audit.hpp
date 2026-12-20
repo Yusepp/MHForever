@@ -14,6 +14,12 @@ namespace mhf::psp::vkimpl {
 
 // Diagnostics only. A proposal can tint a draw but never participates in material resolution.
 class MaterialAudit {
+    // RGB444, ordered by MaterialClass. Zero means no tint.
+    static constexpr std::array<unsigned, 16> colors{
+        0x555, 0x17f, 0x1ef, 0xeff, 0x8df, 0xdc5, 0xa63, 0x3d4,
+        0xf71, 0xf21, 0xd3e, 0x99c, 0xaff, 0x4af, 0x899, 0x718,
+    };
+
     struct Candidate {
         unsigned material;
         char grade;
@@ -52,7 +58,7 @@ public:
         while (input >> hash_text) {
             unsigned hash = 0, material = 0;
             if (!(input >> class_text >> grade) || !parse(hash_text, 16, hash) || !hash ||
-                !parse(class_text, 10, material) || !material || material > 15 ||
+                !parse(class_text, 10, material) || !material || material >= colors.size() ||
                 grade.size() != 1 || grade[0] < 'B' || grade[0] > 'D' ||
                 !candidates_.emplace(hash, Candidate{material, grade[0]}).second) {
                 candidates_.clear();
@@ -69,6 +75,7 @@ public:
     unsigned observe(std::uint64_t frame, unsigned stage, int zone, const char *name, unsigned data,
                      unsigned clut, unsigned width, unsigned height, unsigned format, unsigned flags,
                      unsigned current) {
+        if (current >= colors.size()) return 0;
         const auto it = candidates_.find(data);
         const Candidate c = current ? Candidate{current, 'A'} :
                             it != candidates_.end() ? it->second : Candidate{0, 'E'};
@@ -85,9 +92,6 @@ public:
                              flags >> 1 & 1u, flags >> 2 & 1u, flags >> 3 & 1u, flags >> 4 & 1u, c.material, c.grade);
             }
         }
-        // RGB444, ordered by MaterialClass. Zero means no tint.
-        constexpr unsigned colors[]{0x555, 0x17f, 0x1ef, 0xeff, 0x8df, 0xdc5, 0xa63, 0x3d4,
-                                    0xf71, 0xf21, 0xd3e, 0x99c, 0xaff, 0x4af, 0x899, 0x718};
         switch (view_) {
         case View::Proposed: return colors[c.material];
         case View::Difference: return current != c.material ? colors[c.material] : 0;
@@ -105,8 +109,7 @@ public:
                          w, h, fmt, flags, mat, proposed, static_cast<unsigned long long>(n.frames),
                          static_cast<unsigned long long>(n.draws));
         }
-        counts_.clear();
-        candidates_.clear();
+        *this = MaterialAudit{};
     }
 };
 
