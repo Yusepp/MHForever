@@ -18,25 +18,11 @@
 
 namespace mhf::psp::vk {
 
-struct PackPbrSlots {
-    std::uint32_t normal_slot = 0;      // _n tangent-space normal map
-    std::uint32_t rough_metal_slot = 0; // _r roughness (G) / metallic (B) map
-    std::uint32_t emissive_slot = 0;    // _e emissive glow map
-};
-
-struct PackCompanionGpu {
-    Image image;
-    std::size_t vram_bytes = 0;
-    std::string file_path; // empty if absent on disk
-    bool probed = false;
-};
-
 // Entries live in an unordered_map whose nodes never move, so slot_map_ can point at them.
 struct PackGpuImage {
     Image image;
     std::size_t vram_bytes = 0;
     std::uint64_t last_used = 0;
-    PackCompanionGpu pbr[3]{}; // 0 = _n, 1 = _r, 2 = _e
 };
 
 class PackStreamer {
@@ -58,13 +44,10 @@ public:
                                                 const std::function<VkCommandBuffer()> &begin_upload_cmd,
                                                 std::uint64_t frame_num, bool &has_mips,
                                                 textures::Filter &filter_out,
-                                                bool &pending_out,
-                                                PackPbrSlots *pbr_out = nullptr);
+                                                bool &pending_out);
 
-    // Updates LRU timestamp for a pack texture hit via an external slot cache, and optionally
-    // polls/returns its companion PBR slots (_n, _r, _e) once resident.
-    void touch(std::uint32_t bindless_slot, std::uint64_t frame_num,
-               PackPbrSlots *pbr_out = nullptr) noexcept;
+    // Update the LRU timestamp for a pack texture hit via an external slot cache.
+    void touch(std::uint32_t bindless_slot, std::uint64_t frame_num) noexcept;
 
     // Checks VMA heap budgets (VK_EXT_memory_budget when available) and evicts LRU pack images under pressure.
     // Returns true if any pack textures were evicted (so callers can invalidate cached slot lookups). Evicted images
@@ -76,9 +59,6 @@ private:
     // Creates `out` and records the upload into `cmd`; the staging buffer is retired after that recording.
     bool upload_image_async(const Context &ctx, BindlessDescriptors &desc, VkCommandBuffer cmd,
                             const textures::Image &img, Image &out, std::size_t &vram_bytes);
-    void probe_and_stream_pbr(const Context &ctx, BindlessDescriptors &desc,
-                              const std::string &base_id, const std::filesystem::path &base_file,
-                              const std::function<VkCommandBuffer()> &begin_upload_cmd, PackGpuImage &entry);
 
     std::unique_ptr<textures::Pack> pack_;
     std::unique_ptr<textures::Pack> builtin_pack_;
@@ -91,7 +71,6 @@ private:
 
     std::unordered_map<std::string, PackGpuImage> uploaded_;
     std::unordered_map<std::uint32_t, PackGpuImage *> slot_map_;
-    std::unordered_map<std::string, std::string> pbr_index_; // "<dir>/<stem>_n|_r|_e" -> companion file path
     std::size_t total_vram_bytes_ = 0;
 };
 

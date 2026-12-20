@@ -37,47 +37,12 @@ bool PackStreamer::init(const Context &ctx, Retirer &retirer, const std::string 
     const unsigned hw = std::thread::hardware_concurrency();
     const unsigned decode_threads = std::clamp(hw / 2u, 2u, 6u);
     loader_ = std::make_unique<textures::Loader>(decode_threads, 128u << 20, ctx.caps.bc_compression);
-
-    // Pre-index optional PBR companion files (*_n, *_r, *_e) once at startup so gameplay never performs
-    // synchronous std::filesystem::exists() syscalls on the GE thread while holding render_access_mutex_.
-    pbr_index_.clear();
-    for (const textures::Pack *p : {pack_.get(), builtin_pack_.get()}) {
-        if (!p) continue;
-        const auto root = p->ini().parent_path();
-        if (root.empty()) continue;
-        std::error_code ec;
-        for (std::filesystem::recursive_directory_iterator it(
-                 root, std::filesystem::directory_options::skip_permission_denied, ec),
-             end;
-             !ec && it != end; it.increment(ec)) {
-            if (!it->is_regular_file(ec) || ec) continue;
-            const auto &path = it->path();
-            const std::string ext = path.extension().string();
-            const bool is_ktx2 = (ext == ".ktx2");
-            if (!is_ktx2 && ext != ".png") continue;
-            const std::string stem = path.stem().string();
-            if (stem.size() < 2u || stem[stem.size() - 2u] != '_') continue;
-            const char tag = stem.back();
-            if (tag != 'n' && tag != 'r' && tag != 'e') continue;
-            const std::string key = textures::utf8(path.parent_path() / stem);
-            // Prefer .ktx2 over .png when both exist, matching kExts order.
-            if (is_ktx2 || !pbr_index_.contains(key)) {
-                pbr_index_.insert_or_assign(key, textures::utf8(path));
-            }
-        }
-    }
     return true;
 }
 
-void PackStreamer::touch(std::uint32_t bindless_slot, std::uint64_t frame_num,
-                         PackPbrSlots *pbr_out) noexcept {
+void PackStreamer::touch(std::uint32_t bindless_slot, std::uint64_t frame_num) noexcept {
     if (const auto it = slot_map_.find(bindless_slot); it != slot_map_.end() && it->second != nullptr) {
         it->second->last_used = frame_num;
-        if (pbr_out) {
-            pbr_out->normal_slot = it->second->pbr[0].image.bindless_slot;
-            pbr_out->rough_metal_slot = it->second->pbr[1].image.bindless_slot;
-            pbr_out->emissive_slot = it->second->pbr[2].image.bindless_slot;
-        }
     }
 }
 
@@ -86,10 +51,8 @@ void PackStreamer::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     pack_.reset();
     builtin_pack_.reset();
     slot_map_.clear();
-    pbr_index_.clear();
     for (auto &[id, entry] : uploaded_) {
         entry.image.destroy_now(ctx, &desc);
-        for (auto &comp : entry.pbr) comp.image.destroy_now(ctx, &desc);
     }
     uploaded_.clear();
     total_vram_bytes_ = 0;
@@ -193,57 +156,14 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
     return true;
 }
 
-void PackStreamer::probe_and_stream_pbr(const Context &ctx, BindlessDescriptors &desc,
-                                        const std::string &base_id, const std::filesystem::path &base_file,
-                                        const std::function<VkCommandBuffer()> &begin_upload_cmd,
-                                        PackGpuImage &entry) {
-    if (!loader_ || pbr_index_.empty()) return;
-    static constexpr const char *kSuffixes[3] = {"_n", "_r", "_e"};
-    constexpr std::uint32_t kMaxUploadsPerFrame = 4u;
-
-    for (int i = 0; i < 3; ++i) {
-        PackCompanionGpu &comp = entry.pbr[i];
-        if (comp.image.bindless_slot != 0) continue;
-        if (!comp.probed) {
-            comp.probed = true;
-            if (!base_file.empty()) {
-                const std::string key =
-                    textures::utf8(base_file.parent_path() / (base_file.stem().string() + kSuffixes[i]));
-                if (const auto pit = pbr_index_.find(key); pit != pbr_index_.end()) {
-                    comp.file_path = pit->second;
-                }
-            }
-        }
-        if (comp.file_path.empty()) continue;
-
-        const std::string cid = base_id + kSuffixes[i];
-        std::vector<std::filesystem::path> cfiles{textures::from_utf8(comp.file_path)};
-        std::shared_ptr<const textures::Image> decoded;
-        const auto st = loader_->get(cid, cfiles, decoded);
-        if (st == textures::Loader::State::Ready && decoded) {
-            if (uploads_this_frame_ >= kMaxUploadsPerFrame) continue;
-            ++uploads_this_frame_;
-            const VkCommandBuffer cmd = begin_upload_cmd ? begin_upload_cmd() : VK_NULL_HANDLE;
-            if (upload_image_async(ctx, desc, cmd, *decoded, comp.image, comp.vram_bytes))
-                total_vram_bytes_ += comp.vram_bytes;
-            loader_->forget(cid);
-        } else if (st == textures::Loader::State::Failed) {
-            comp.file_path.clear();
-            loader_->forget(cid);
-        }
-    }
-}
-
 std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescriptors &desc,
                                             const textures::TextureFacts &facts,
                                             const textures::MemoryReader &reader,
                                             const std::function<VkCommandBuffer()> &begin_upload_cmd,
                                             std::uint64_t frame_num, bool &has_mips,
                                             textures::Filter &filter_out,
-                                            bool &pending_out,
-                                            PackPbrSlots *pbr_out) {
+                                            bool &pending_out) {
     pending_out = false;
-    if (pbr_out) *pbr_out = PackPbrSlots{};
     if (!loader_) return 0;
     const textures::Pack *chosen = nullptr;
     textures::Match match{};
@@ -270,25 +190,6 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
     if (auto it = uploaded_.find(id); it != uploaded_.end()) {
         it->second.last_used = frame_num;
         has_mips = it->second.image.mip_levels > 1u;
-        // Stream optional PBR companion maps (_n, _r, _e) only if any slot still needs probing or upload.
-        bool pbr_pending = false;
-        for (int ci = 0; ci < 3; ++ci) {
-            const auto &c = it->second.pbr[ci];
-            if (c.image.bindless_slot == 0u && (!c.probed || !c.file_path.empty())) {
-                pbr_pending = true;
-                break;
-            }
-        }
-        if (pbr_pending) {
-            const auto base_file = match.entry->levels.empty() ? std::filesystem::path{}
-                                                               : chosen->path_of(match.entry->levels.begin()->second);
-            probe_and_stream_pbr(ctx, desc, id, base_file, begin_upload_cmd, it->second);
-        }
-        if (pbr_out) {
-            pbr_out->normal_slot = it->second.pbr[0].image.bindless_slot;
-            pbr_out->rough_metal_slot = it->second.pbr[1].image.bindless_slot;
-            pbr_out->emissive_slot = it->second.pbr[2].image.bindless_slot;
-        }
         return it->second.image.bindless_slot;
     }
 
@@ -317,13 +218,6 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
             auto [it, inserted] = uploaded_.emplace(id, std::move(gpu_img));
             if (inserted) {
                 slot_map_[slot] = &it->second;
-                const auto base_file = files.empty() ? std::filesystem::path{} : files.front();
-                probe_and_stream_pbr(ctx, desc, id, base_file, begin_upload_cmd, it->second);
-                if (pbr_out) {
-                    pbr_out->normal_slot = it->second.pbr[0].image.bindless_slot;
-                    pbr_out->rough_metal_slot = it->second.pbr[1].image.bindless_slot;
-                    pbr_out->emissive_slot = it->second.pbr[2].image.bindless_slot;
-                }
             }
             loader_->forget(id);
             return slot;
@@ -367,10 +261,7 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
     for (const auto &[id, img] : uploaded_) {
         const bool recent = img.last_used + grace_frames >= current_frame;
         if (recent && !force_test) continue;
-        if (leased_slots[img.image.bindless_slot] ||
-            std::ranges::any_of(img.pbr, [&](const auto &companion) {
-                return leased_slots[companion.image.bindless_slot];
-            })) {
+        if (leased_slots[img.image.bindless_slot]) {
             ++protected_count;
             continue;
         }
@@ -389,10 +280,6 @@ bool PackStreamer::trim_vram(const Context &ctx, BindlessDescriptors &desc, std:
         slot_map_.erase(it->second.image.bindless_slot);
         retirer_->retire(it->second.image, &desc, retire_after);
         total_vram_bytes_ = total_vram_bytes_ > it->second.vram_bytes ? (total_vram_bytes_ - it->second.vram_bytes) : 0;
-        for (auto &comp : it->second.pbr) {
-            retirer_->retire(comp.image, &desc, retire_after);
-            total_vram_bytes_ = total_vram_bytes_ > comp.vram_bytes ? (total_vram_bytes_ - comp.vram_bytes) : 0;
-        }
         uploaded_.erase(it);
         evicted = true;
     }
