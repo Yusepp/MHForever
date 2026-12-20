@@ -406,7 +406,8 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
                          void *inject_cpu, VkDeviceAddress inject_bda,
                          void *integ_cpu, VkDeviceAddress integ_bda,
                          void *fluid_cpu, VkDeviceAddress fluid_bda,
-                         float out_ground_info[4], float out_hf_info[4], bool volume, bool run_fluid) {
+                         float out_ground_info[4], float out_hf_info[4], bool volume, bool run_fluid,
+                         VkDeviceAddress gi_params_bda, const float *gi_inv_view) {
     if (!ready() || !view_mat || !inv_view || !inject_cpu || !integ_cpu || !fluid_cpu) return false;
     ensure_fallback(cmd);
 
@@ -757,6 +758,10 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
     ip.rt_and_flags[0] = rt_shadow_slot; ip.rt_and_flags[1] = camera_cut ? 1u : 0u; ip.rt_and_flags[2] = light_count;
     ip.rt_and_flags[3] = ground_mist_only ? 1u : 0u;
     ip.lights_bda = lights_bda;
+    if (gi_params_bda != 0u && gi_inv_view != nullptr) {
+        ip.gi_params_bda = gi_params_bda;
+        std::memcpy(ip.gi_inv_view, gi_inv_view, sizeof(ip.gi_inv_view));
+    }
     std::memcpy(inject_cpu, &ip, sizeof(ip));
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, inject_pipe_);

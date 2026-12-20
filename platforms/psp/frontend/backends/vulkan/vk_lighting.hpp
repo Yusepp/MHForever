@@ -230,6 +230,7 @@ struct LightingFrameInput {
     std::uint64_t frame_index = 0; // Authoritative 30 Hz sim_tick_id (fluid, snow, hit spawns, exposure)
     std::uint64_t render_seq = 0;  // Per-present monotonic render_seq_id (RT blue-noise seed, temporal passes)
     std::uint32_t rt_gi_slot = 0;  // RayTracedShadows::gi_slot() of this frame's trace (0 = no probe GI)
+    VkDeviceAddress rt_gi_params_bda = 0; // RayTracedShadows::gi_params_bda() for volumetric fog indirect light
     bool temporal_shadows = false;
     bool rt_gi_rays = false;       // it holds per-pixel GI rays, which the temporal filter accumulates
     std::uint32_t rt_gi_w = 0, rt_gi_h = 0;
@@ -316,7 +317,11 @@ public:
                           void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing = {});
 
     void reset_exposure() noexcept { exposure_reset_ = true; }
-    void reset_froxel_history() noexcept { froxel_.reset_history(); froxel_has_valid_ = false; }
+    void reset_froxel_history() noexcept {
+        froxel_.reset_history();
+        froxel_has_valid_ = false;
+        froxel_volume_valid_ = false;
+    }
     void reset_display_history() noexcept {
         ao_hist_.valid = ssgi_hist_.valid = gi_hist_.valid = shadow_hist_.valid = false;
         ssgi_valid_ = false;
@@ -422,6 +427,7 @@ private:
     FroxelFog froxel_;
     std::uint32_t froxel_subframe_idx_ = 0u;
     bool froxel_has_valid_ = false;
+    bool froxel_volume_valid_ = false;
     float froxel_last_ground_info_[4]{};
     float froxel_last_hf_info_[4]{};
     VkPipeline gtao_pipe_ = VK_NULL_HANDLE;

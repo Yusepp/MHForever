@@ -160,6 +160,8 @@ public:
     [[nodiscard]] std::uint32_t gi_height() const noexcept { return gi_out_.height; }
     // Point lights the last update_gi gave the probes (trace logs).
     [[nodiscard]] std::uint32_t gi_light_count() const noexcept { return gi_lights_; }
+    // BDA of the current frame's RtGiParams written by update_gi() and consumed by trace(), 0 when probe GI is off.
+    [[nodiscard]] VkDeviceAddress gi_params_bda() const noexcept { return gi_written_ ? last_gi_params_bda_ : 0u; }
 
     // Traces unified half-res RGBA8 hardware RT lighting (R=sun shadow, G=point-light shadow, B=RTAO, A=god-ray vis).
     bool trace(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -261,6 +263,7 @@ private:
     std::int32_t gi_epoch_ = 1;
     std::uint32_t gi_frame_ = 0u;
     VkDeviceAddress gi_params_for_trace_ = 0; // set by update_gi, read by this frame's trace()
+    VkDeviceAddress last_gi_params_bda_ = 0;  // valid for downstream passes (e.g. froxel fog) after trace()
 
     Retirer *retirer_ = nullptr;
     Image out_; // half-res RGBA8 result, shared by both slots; lighting samples its bindless slot

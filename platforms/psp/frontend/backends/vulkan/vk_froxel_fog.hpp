@@ -41,9 +41,10 @@ struct alignas(16) FroxelInjectParams {
     std::uint32_t slots[4]{};
     std::uint32_t rt_and_flags[4]{};
     VkDeviceAddress lights_bda = 0;
-    std::uint32_t pad_bda[2]{};
+    VkDeviceAddress gi_params_bda = 0; // 64-bit BDA of RtGiParams (0 = probe GI off/unavailable)
+    float gi_inv_view[16]{};           // column-major: PSP view (+Y up) -> RT probe world space (cm)
 };
-static_assert(sizeof(FroxelInjectParams) == 336);
+static_assert(sizeof(FroxelInjectParams) == 400);
 
 struct alignas(16) FroxelIntegrateParams {
     float slice_info[4]{};
@@ -129,7 +130,8 @@ public:
                   void *inject_cpu, VkDeviceAddress inject_bda,
                   void *integ_cpu, VkDeviceAddress integ_bda,
                   void *fluid_cpu, VkDeviceAddress fluid_bda,
-                  float out_ground_info[4], float out_hf_info[4], bool volume = true, bool run_fluid = true);
+                  float out_ground_info[4], float out_hf_info[4], bool volume = true, bool run_fluid = true,
+                  VkDeviceAddress gi_params_bda = 0, const float *gi_inv_view = nullptr);
 
 private:
     void write_sample_set(const Context &ctx, VkDescriptorSet set, VkImageView volume, VkImageView fluid,

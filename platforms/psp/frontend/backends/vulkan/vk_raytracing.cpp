@@ -876,6 +876,7 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
                (gi_debug_view() == 5 ? 1024u : 0u);
     rp.albedo_bda = tlas_albedo_[fs];
     rp.gi_bda = gi_params_for_trace_;
+    last_gi_params_bda_ = gi_written_ ? gi_params_for_trace_ : 0u;
     gi_params_for_trace_ = 0u;
     std::memcpy(params_cpu, &rp, sizeof(rp));
 

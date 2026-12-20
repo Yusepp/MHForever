@@ -2414,9 +2414,28 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         const bool active_3d_froxel = use_3d_froxel && (base.env_time[2] > 0.0001f || base.light_count > 0u);
         // Step the 160x90x80 3D froxel volume on every other native frame and sample it on every one:
         // froxel_inject.comp already temporally reprojects across 7 frames -> 2x lower 3D compute cost, zero visual loss!
-        const bool step_froxel = !froxel_has_valid_ || ((froxel_subframe_idx_ & 1u) == 0u);
+        const bool step_froxel = !froxel_has_valid_ || (active_3d_froxel && !froxel_volume_valid_) ||
+                                 ((froxel_subframe_idx_ & 1u) == 0u);
         ++froxel_subframe_idx_;
         if (step_froxel) {
+            // Compute rigid inverse of GE view_mat so froxel_inject samples RT GI probes in exact probe world space.
+            float gi_inv_view[16]{};
+            const float *gi_inv_ptr = nullptr;
+            if (in.rt_gi_params_bda != 0u && view_mat != nullptr) {
+                if (view_mat == fog_view) {
+                    gi_inv_ptr = base.inv_view;
+                } else {
+                    gi_inv_view[0] = view_mat[0]; gi_inv_view[1] = view_mat[4]; gi_inv_view[2]  = view_mat[8];  gi_inv_view[3]  = 0.0f;
+                    gi_inv_view[4] = view_mat[1]; gi_inv_view[5] = view_mat[5]; gi_inv_view[6]  = view_mat[9];  gi_inv_view[7]  = 0.0f;
+                    gi_inv_view[8] = view_mat[2]; gi_inv_view[9] = view_mat[6]; gi_inv_view[10] = view_mat[10]; gi_inv_view[11] = 0.0f;
+                    const float tx = view_mat[12], ty = view_mat[13], tz = view_mat[14];
+                    gi_inv_view[12] = -(view_mat[0] * tx + view_mat[1] * ty + view_mat[2] * tz);
+                    gi_inv_view[13] = -(view_mat[4] * tx + view_mat[5] * ty + view_mat[6] * tz);
+                    gi_inv_view[14] = -(view_mat[8] * tx + view_mat[9] * ty + view_mat[10] * tz);
+                    gi_inv_view[15] = 1.0f;
+                    gi_inv_ptr = gi_inv_view;
+                }
+            }
             // The fluid's breeze gusts with the fog layers and the weather particles.
             const float breeze_gust = 1.0f + kFogGustAmp * wind_gust(elapsed_sec);
             timing.mark(cmd, LightingGpuTiming::Froxel, false);
@@ -2435,10 +2454,12 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                 &slots[kSlotFroxelInject], params_bda + kSlotFroxelInject * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelInteg],  params_bda + kSlotFroxelInteg  * sizeof(LightingComputeParams),
                 &slots[kSlotFroxelFluid],  params_bda + kSlotFroxelFluid  * sizeof(LightingComputeParams),
-                ground_info, hf_info, active_3d_froxel, active_mist.enabled);
+                ground_info, hf_info, active_3d_froxel, active_mist.enabled,
+                in.rt_gi_params_bda, gi_inv_ptr);
             timing.mark(cmd, LightingGpuTiming::Froxel, true);
             if (froxel_dispatched) {
                 froxel_has_valid_ = true;
+                froxel_volume_valid_ = active_3d_froxel;
                 std::memcpy(froxel_last_ground_info_, ground_info, sizeof(ground_info));
                 std::memcpy(froxel_last_hf_info_, hf_info, sizeof(hf_info));
             }

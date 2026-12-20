@@ -464,6 +464,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                           /*defer_post_barrier=*/true)) {
                         rt_slot = rt_shadows.shadow_slot();
                         fin.rt_gi_slot = rt_shadows.gi_slot();
+                        fin.rt_gi_params_bda = rt_shadows.gi_params_bda();
                         fin.rt_gi_rays = rt_shadows.gi_rays();
                         fin.rt_gi_w = rt_shadows.gi_width();
                         fin.rt_gi_h = rt_shadows.gi_height();

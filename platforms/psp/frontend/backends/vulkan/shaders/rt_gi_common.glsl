@@ -222,4 +222,59 @@ vec3 gi_reference(RtGiParams g, vec3 n) {
     return max(sky * up + ground * (1.0 - up), vec3(1e-3));
 }
 
+// Low-frequency isotropic spherical average of surrounding probes for volumetric scattering (fog has no surface
+// normal). Rejects buried, stale, and mismatched-epoch probes and fades smoothly to 0 over the outer two cells.
+vec3 gi_sample_medium(RtGiParams g, vec3 pos, out float conf) {
+    float spacing = g.grid.x;
+    vec3 gp = pos / spacing - 0.5;
+    ivec3 lo = g.origin_cell.xyz;
+    ivec3 hi = lo + ivec3(g.dims.xyz) - 1;
+    vec3 edge = min(gp - vec3(lo), vec3(hi) - gp);
+    float fade = clamp(min(min(edge.x, edge.y), edge.z) * 0.5, 0.0, 1.0);
+    if (fade <= 0.0) {
+        conf = 0.0;
+        return vec3(0.0);
+    }
+    ivec3 base = ivec3(floor(gp));
+    vec3 f = gp - vec3(base);
+    // 4 tetrahedral unit directions form an exact L0 spherical average of cosine-weighted probe irradiance.
+    const vec3 kTet[4] = vec3[4](
+        vec3( 0.57735027,  0.57735027,  0.57735027),
+        vec3(-0.57735027, -0.57735027,  0.57735027),
+        vec3(-0.57735027,  0.57735027, -0.57735027),
+        vec3( 0.57735027, -0.57735027, -0.57735027)
+    );
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        ivec3 off = ivec3(i & 1, (i >> 1) & 1, i >> 2);
+        ivec3 cell = base + off;
+        if (any(lessThan(cell, lo)) || any(greaterThan(cell, hi))) continue;
+        uint slot = gi_slot_of_cell(cell, g.dims.xyz);
+        GiProbeState st = g.state.probes[slot];
+        if (st.cell_epoch.xyz != cell || st.cell_epoch.w != int(g.phase.y)) continue;
+        if ((st.flags & (kGiProbeOff | kGiProbeStale)) != 0u) continue;
+        vec3 tri = mix(vec3(1.0) - f, f, vec3(off));
+        float w = tri.x * tri.y * tri.z;
+        if (w <= 1e-5) continue;
+        vec3 iso = 0.25 * (gi_probe_irradiance(g, slot, kTet[0]) + gi_probe_irradiance(g, slot, kTet[1]) +
+                           gi_probe_irradiance(g, slot, kTet[2]) + gi_probe_irradiance(g, slot, kTet[3]));
+        sum += iso * w;
+        wsum += w;
+    }
+    conf = wsum > 0.0 ? clamp(wsum, 0.0, 1.0) * fade : 0.0;
+    return wsum > 0.0 ? sum / wsum : vec3(0.0);
+}
+
+// Isotropic area-average reference irradiance for volumetric fog (matches distant analytic fog in open air).
+vec3 gi_reference_medium(RtGiParams g) {
+    GiAvgBuf avg = g.avg;
+    if (avg.info.x == int(g.phase.y) && avg.up.w > 0.0) {
+        return max((avg.up.rgb + avg.down.rgb + 2.0 * avg.side.rgb) * 0.25, vec3(1e-3));
+    }
+    vec3 sky = g.sky_rgb.rgb;
+    vec3 ground = 0.3 * (sky * 0.70 + g.sun_rgb.rgb * max(g.sun_dir.y, 0.0) * g.sun_dir.w);
+    return max((sky + ground) * 0.5, vec3(1e-3));
+}
+
 #endif
