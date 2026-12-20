@@ -81,6 +81,7 @@ Json make_default_settings() {
     s["questStartTracker"] = false; // reveal large monsters on the map for the first 60s of each quest
     s["infiniteWhetstone"] = false; // sharpen without consuming Whetstones
     s["damageNumbers"] = false; // World/Rise/Wilds-style floating damage numbers
+    s["radialMenu"] = true;     // hold L in a quest for a right-stick radial item wheel
     s["comboBooksFromBox"] = false; // 100% combine rate once all 5 Books of Combos are owned
     s["infinitePaintballs"] = false; // throw Paintballs without consuming them
     s["copyImage"] = false; // keep a copy of the disc image in the data directory
@@ -321,7 +322,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     for (const char *key : {"fullscreen", "smoothTextures", "packMipmaps", "projectedShadows", "wholeMapShadows", "enhancedLighting",
                             "widescreen", "perfOverlayKernelMetrics", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
                             "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
-                            "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
+                            "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
                             "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",
                             "fucDrinkBuff", "fdxHoldToGather", "fdxTrueRaw", "fdxLaoEarlyKill", "fdxSnsDebuff", "fdxFileReplacer",
                             "fdxFelyneSkills", "fdxDrinkBuff", "fdxInstantSupply", "fdxOfflineTreasure"}) {

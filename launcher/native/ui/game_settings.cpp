@@ -67,6 +67,7 @@ constexpr Effect kCombat[] = {
     {"guildQuestScaling", "Dynamic Guild quest scaling",
      "Scales large-monster HP and part stagger in Guild quests to the active hunter count (1–4 players)."},
     {"damageNumbers", "Floating damage numbers", "Displays World/Rise/Wilds-style floating damage numbers when hitting monsters."},
+    {"radialMenu", "Radial item menu", "Hold L in a quest for a right-stick wheel of items; configure sets at the item box."},
     {"betterSharpness", "Better sharpness gauge", "Shows how much of each sharpness tier is left during a quest."},
     {"capturableIndicator", "Capturable monster indicator", "Turns a capturable large monster's minimap dot cyan instead of pink."},
     {"questStartTracker", "Quest-start monster tracker (60s)",

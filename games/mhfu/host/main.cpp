@@ -1627,6 +1627,7 @@ void keep_camera_aspect(Runtime &rt, float aspect) {
     const std::uint32_t wanted = aspect > 0.0f ? std::bit_cast<std::uint32_t>(aspect) : kPspAspectBits;
     g_wanted_aspect = wanted;
     if (wanted != kPspAspectBits && std::find(g_aspects_put.begin(), g_aspects_put.end(), wanted) == g_aspects_put.end()) {
+        if (g_aspects_put.size() >= 32u) g_aspects_put.erase(g_aspects_put.begin());
         g_aspects_put.push_back(wanted);
     }
     auto &memory = rt.memory();
@@ -2025,6 +2026,7 @@ int main(int argc, char **argv) {
         else if (a == "--quest-start-tracker") g_quest_start_tracker = true;
         else if (a == "--infinite-whetstone") g_infinite_whetstone = true;
         else if (a == "--damage-numbers") g_damage_numbers_enabled = true;
+        else if (a == "--no-radial-menu") g_radial_menu = false;
         else if (a == "--combo-books-from-box") g_combo_books_from_box = true;
         else if (a == "--infinite-paintballs") g_infinite_paintballs = true;
         else if (a == "--better-sharpness") better_sharpness = true;
@@ -2353,6 +2355,13 @@ int main(int argc, char **argv) {
 #if defined(MHF_HAS_FRONTEND)
         mhf::psp::Frontend frontend;
         HapticsFrontendScope haptics_scope{frontend};
+        struct FrontendGlobalsScope {
+            ~FrontendGlobalsScope() noexcept {
+                g_sharpness_frontend = nullptr;
+                g_render_camera_frontend = nullptr;
+                g_gathering.input_blocked = {};
+            }
+        } frontend_globals_scope;
         frontend.set_rumble_level(g_rumble_level.load(std::memory_order_relaxed));
         if (!backend_name.empty()) {
             if (const auto parsed = mhf::psp::parse_graphics_backend(backend_name)) {
@@ -2517,26 +2526,6 @@ int main(int argc, char **argv) {
                                           "Shows how much of each sharpness tier is left during a quest.",
                                           false, better_sharpness ? 1 : 0, 0, 1, 1, "",
                                           [](int v) { g_better_sharpness = v != 0; }, "Combat & HUD"});
-                frontend.add_game_option({"damageNumbers", "Floating damage numbers",
-                                          "Shows World/Rise/Wilds-style floating damage numbers when hitting monsters.",
-                                          false, g_damage_numbers_enabled.load() ? 1 : 0, 0, 1, 1, "",
-                                          [](int v) {
-                                              g_damage_numbers_enabled = v != 0;
-                                              if (v == 0) g_damage_numbers.clear();
-                                          }, "Combat & HUD"});
-                frontend.add_game_option({"radialMenu", "Radial item menu",
-                                          "Hold L in a quest for a wheel of items: point with the right stick, let go of L "
-                                          "to use, R3 for the next set. Set it up at the item box (Loadouts, Radial tab).",
-                                          false, g_radial_menu.load() ? 1 : 0, 0, 1, 1, "",
-                                          [](int v) { g_radial_menu = v != 0; }, "Combat & HUD"});
-                frontend.add_game_option({"capturableIndicator", "Capturable monster indicator",
-                                          "Turns a capturable large monster's minimap dot cyan instead of pink.",
-                                          false, g_capturable_indicator.load() ? 1 : 0, 0, 1, 1, "",
-                                          [](int v) { g_capturable_indicator = v != 0; }, "Combat & HUD"});
-                frontend.add_game_option({"questStartTracker", "Quest-start monster tracker (60s)",
-                                          "Reveals large monsters on the map for the first minute of each quest.",
-                                          false, g_quest_start_tracker.load() ? 1 : 0, 0, 1, 1, "",
-                                          [](int v) { g_quest_start_tracker = v != 0; }, "Combat & HUD"});
                 extra = [&frontend, &runtime, last_frame = std::uint64_t{0},
                          shown = std::optional<mhf::mhfu::Sharpness>{}, previous = std::move(extra)]() mutable {
                     if (previous) previous();
@@ -2558,6 +2547,26 @@ int main(int argc, char **argv) {
                     }
                 };
             }
+            frontend.add_game_option({"damageNumbers", "Floating damage numbers",
+                                      "Shows World/Rise/Wilds-style floating damage numbers when hitting monsters.",
+                                      false, g_damage_numbers_enabled.load() ? 1 : 0, 0, 1, 1, "",
+                                      [](int v) {
+                                          g_damage_numbers_enabled = v != 0;
+                                          if (v == 0) g_damage_numbers.clear();
+                                      }, "Combat & HUD"});
+            frontend.add_game_option({"radialMenu", "Radial item menu",
+                                      "Hold L in a quest for a wheel of items: point with the right stick, let go of L "
+                                      "to use, R3 for the next set. Set it up at the item box (Loadouts, Radial tab).",
+                                      false, g_radial_menu.load() ? 1 : 0, 0, 1, 1, "",
+                                      [](int v) { g_radial_menu = v != 0; }, "Combat & HUD"});
+            frontend.add_game_option({"capturableIndicator", "Capturable monster indicator",
+                                      "Turns a capturable large monster's minimap dot cyan instead of pink.",
+                                      false, g_capturable_indicator.load() ? 1 : 0, 0, 1, 1, "",
+                                      [](int v) { g_capturable_indicator = v != 0; }, "Combat & HUD"});
+            frontend.add_game_option({"questStartTracker", "Quest-start monster tracker (60s)",
+                                      "Reveals large monsters on the map for the first minute of each quest.",
+                                      false, g_quest_start_tracker.load() ? 1 : 0, 0, 1, 1, "",
+                                      [](int v) { g_quest_start_tracker = v != 0; }, "Combat & HUD"});
             if (region::mh_gathering_probe && region::mh_gathering_interact) {
                 frontend.add_game_option({"gatheringAssistance", "Gathering assistance",
                     "Shows nearby targets; Circle selects a usable pickaxe, bug net, or bait.",

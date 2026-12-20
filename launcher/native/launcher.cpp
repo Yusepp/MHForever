@@ -919,7 +919,7 @@ void Launcher::import_game_controls() {
                 // the launcher's own names. Only these settings; apply_settings checks each value.
                 static constexpr std::string_view kGameOptions[] = {"gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "keyQuestMarkers", "betterSharpness",
                                                                     "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator",
-                                                                    "questStartTracker", "infiniteWhetstone", "damageNumbers", "comboBooksFromBox", "infinitePaintballs",
+                                                                    "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
                                                                     "analogCamera", "analogCameraTurnSpeed", "analogCameraTiltSpeed",
                                                                     "mouseCamera", "mouseCameraSpeed", "rumble", "packMipmaps", "anisotropy",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality", "aaMode", "enhancedLighting",
@@ -1354,6 +1354,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
             plan.args.push_back("--rumble");
             plan.args.push_back(num("rumble"));
         }
+        if (s["radialMenu"].is_bool() && !s["radialMenu"].as_bool()) plan.args.push_back("--no-radial-menu");
         if (s["gatheringAssistance"].as_bool()) {
             plan.args.push_back("--gathering-indicators");
             plan.args.push_back("--auto-gathering-tools");
