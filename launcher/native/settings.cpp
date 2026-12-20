@@ -193,6 +193,7 @@ bool migrate_display(Json &settings) {
         settings["upscaler"] = 2;
         changed = true;
     }
+    if (settings.object().erase("vkPbrMaterials") != 0) changed = true;
     if (settings.object().erase("nativeRender") != 0) changed = true; // the native render clock is always on now
     // Before Auto (0.19.2) the default was Uncapped, and earlier a 30 fps limit that held native frames at the game's
     // own rate: both move to Auto once, so a later choice of Off or 30 stays. A copy without its own limit is left

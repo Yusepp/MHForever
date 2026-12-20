@@ -163,7 +163,4 @@ inline constexpr GraphicsEffect kGraphicsEffects[] = {
      "Rounds out low-poly silhouettes on monsters, hunters and armor on the GPU."},
 };
 
-inline constexpr GraphicsEffect kGraphicsPbr{"vkPbrMaterials", kVkEffectPbrMaterials, "PBR material maps",
-                                             "Uses a texture pack's normal, roughness/metallic and emissive maps."};
-
 } // namespace mhf::psp

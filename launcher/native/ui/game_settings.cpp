@@ -477,10 +477,6 @@ void Shell::graphics_tab(Ui &ui, Layout &l, int parent) {
     const int sec = section(ui, l, parent, "Textures");
     rise(l, sec, 0.09);
     toggle_row(ui, l, sec, "smoothTextures", "Smooth texture filtering", "Applies bilinear filtering to the game's textures.");
-    if (lighting) {
-        toggle_row(ui, l, sec, psp::kGraphicsPbr.key, psp::kGraphicsPbr.label, psp::kGraphicsPbr.help,
-                   effect_default(psp::kGraphicsPbr.key));
-    }
     sub_heading(ui, l, sec, "HD Texture Pack");
     texture_pack_rows(ui, l, sec);
     if (!s["texturePack"].as_string().empty() && s["texturePackEnabled"].as_bool()) {
