@@ -1466,12 +1466,14 @@ void LightingPipeline::fill_biome_params(LightingComputeParams &p, const Lightin
     const float ulen = std::sqrt(ux * ux + uy * uy + uz * uz);
     if (ulen > 1e-4f) { ux /= ulen; uy /= ulen; uz /= ulen; }
 
+    // Compute passes reconstruct view positions and normals in screen-aligned +Y down view space
+    // (matching fill_water_frame_params and froxel_inject.comp); negate Y from PSP +Y up view_rot.
     p.sun_dir_view[0] = lx;
-    p.sun_dir_view[1] = ly;
+    p.sun_dir_view[1] = -ly;
     p.sun_dir_view[2] = lz;
     p.sun_dir_view[3] = active_is_cave_ ? 1.0f : 0.0f;
     p.world_up_view[0] = ux;
-    p.world_up_view[1] = uy;
+    p.world_up_view[1] = -uy;
     p.world_up_view[2] = uz;
 
     // Project sun direction onto screen UV for volumetric god-rays (smoothly fades when sun is behind camera).

@@ -87,13 +87,13 @@ struct TemporalHistory {
 struct alignas(16) LightingComputeParams {
     float proj_info[4]{};         // x = 1/proj00, y = 1/proj11, z = proj10, w = proj14
     float vz_and_size[4]{};       // x = vz_scale, y = vz_center, z = full_w, w = full_h
-    float sun_dir_view[4]{};      // xyz = normalized sun dir in view space, w = is_cave (0 or 1)
+    float sun_dir_view[4]{};      // xyz = normalized sun dir (+Y down view), w = is_cave (0 or 1)
     float sun_screen[4]{};        // xy = sun UV in [0,1], z = sun_facing [0,1], w = frame_jitter
     float shadow_tint[4]{};       // rgb = biome/sky shadow tint, a = ao_strength
     float fog_color[4]{};         // rgb = biome/PSP fog color, a = fog_density
     float scatter_color[4]{};     // rgb = volumetric sun scatter color, a = scatter_strength
     float bloom_rim[4]{};         // x = bloom_threshold, y = bloom_strength, z = rim_strength, w = key_strength
-    float world_up_view[4]{};     // xyz = normalized world-up in view space, w = ssgi_strength
+    float world_up_view[4]{};     // xyz = normalized world-up (+Y down view), w = ssgi_strength
     float ground_bounce[4]{};     // rgb = biome ground/magma bounce tint, a = hemi_strength
     float spec_contact[4]{};      // x = spec_strength, y = spec_gloss, z = contact_shadow_str, w = vibrance
     std::uint32_t tex_slots[4]{}; // x = color_slot, y = depth_slot, z = gtao_slot, w = vol_slot
