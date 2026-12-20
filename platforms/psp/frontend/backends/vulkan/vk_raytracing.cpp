@@ -77,7 +77,19 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     vkGetPhysicalDeviceProperties2(ctx.physical_device, &props);
     scratch_alignment_ = as_props.minAccelerationStructureScratchOffsetAlignment;
 
-    // Set 1: binding 0 = TLAS, binding 1 = RGBA8 shadow output, binding 2 = RGBA8 probe GI output.
+    auto fail_init = [&]() noexcept -> bool {
+        if (pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
+        if (pipe_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(ctx.device, pipe_layout_, nullptr); pipe_layout_ = VK_NULL_HANDLE; }
+        if (mat_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, mat_pool_, nullptr); mat_pool_ = VK_NULL_HANDLE; }
+        if (rt_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, rt_pool_, nullptr); rt_pool_ = VK_NULL_HANDLE; }
+        for (int i = 0; i < kRingSlots; ++i) rt_sets_[i] = VK_NULL_HANDLE;
+        if (mat_set_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(ctx.device, mat_set_layout_, nullptr); mat_set_layout_ = VK_NULL_HANDLE; }
+        if (rt_set_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(ctx.device, rt_set_layout_, nullptr); rt_set_layout_ = VK_NULL_HANDLE; }
+        return false;
+    };
+
+    // Set 1: binding 0 = TLAS, binding 1 = RGBA8 shadow output, binding 2 = RGBA8 probe GI output,
+    //        binding 3 = RGBA16F selective specular reflection output.
     VkDescriptorSetLayoutBinding bindings[4]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
@@ -93,11 +105,11 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     bindings[3].binding = 3;
 
     VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bindings};
-    if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &rt_set_layout_) != VK_SUCCESS) return false;
+    if (vkCreateDescriptorSetLayout(ctx.device, &dslci, nullptr, &rt_set_layout_) != VK_SUCCESS) return fail_init();
 
     VkDescriptorSetLayoutBinding mat_binding{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo mat_dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &mat_binding};
-    if (vkCreateDescriptorSetLayout(ctx.device, &mat_dslci, nullptr, &mat_set_layout_) != VK_SUCCESS) return false;
+    if (vkCreateDescriptorSetLayout(ctx.device, &mat_dslci, nullptr, &mat_set_layout_) != VK_SUCCESS) return fail_init();
 
     VkDescriptorPoolSize psizes[2]{
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, static_cast<std::uint32_t>(kRingSlots)},
@@ -105,23 +117,23 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
                                     static_cast<std::uint32_t>(kRingSlots), 2, psizes};
-    if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &rt_pool_) != VK_SUCCESS) return false;
+    if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &rt_pool_) != VK_SUCCESS) return fail_init();
 
     VkDescriptorPoolSize mat_psize{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, static_cast<std::uint32_t>(kMatSetCache)};
     VkDescriptorPoolCreateInfo mat_dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0,
                                         static_cast<std::uint32_t>(kMatSetCache), 1, &mat_psize};
-    if (vkCreateDescriptorPool(ctx.device, &mat_dpci, nullptr, &mat_pool_) != VK_SUCCESS) return false;
+    if (vkCreateDescriptorPool(ctx.device, &mat_dpci, nullptr, &mat_pool_) != VK_SUCCESS) return fail_init();
 
     VkDescriptorSetLayout layouts[kRingSlots];
     for (int i = 0; i < kRingSlots; ++i) layouts[i] = rt_set_layout_;
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, rt_pool_,
                                      static_cast<std::uint32_t>(kRingSlots), layouts};
-    if (vkAllocateDescriptorSets(ctx.device, &dsai, rt_sets_) != VK_SUCCESS) return false;
+    if (vkAllocateDescriptorSets(ctx.device, &dsai, rt_sets_) != VK_SUCCESS) return fail_init();
 
     VkDescriptorSetLayout set_layouts[3] = {bindless_layout, rt_set_layout_, mat_set_layout_};
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkDeviceAddress)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 3, set_layouts, 1, &pcr};
-    if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) return false;
+    if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipe_layout_) != VK_SUCCESS) return fail_init();
 
     // Wave32 where the device lets us choose: AMD's advice for divergent ray-query kernels (both rt_shadows.comp and
     // rt_gi_probes.comp; context enables subgroupSizeControl whenever the device supports it).
@@ -137,7 +149,7 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                             (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
 
     auto mod = ctx.create_scoped_shader_module(shaders::kRtShadowsCompSpv);
-    if (!mod) return false;
+    if (!mod) return fail_init();
 
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -145,7 +157,7 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                   VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     cpci.layout = pipe_layout_;
     const VkResult res = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &pipe_);
-    if (res != VK_SUCCESS) return false;
+    if (res != VK_SUCCESS) return fail_init();
 
     // Probe GI is optional: without its pipeline the shadows still work.
     if (auto gi_mod = ctx.create_scoped_shader_module(shaders::kRtGiProbesCompSpv)) {

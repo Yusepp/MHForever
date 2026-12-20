@@ -39,15 +39,15 @@ Paths below are relative to [the Vulkan backend](../platforms/psp/frontend/backe
 
 ## Implementation order
 
-| Phase | Deliverable | Prerequisite |
-|---|---|---|
-| 1 | Reproducible lighting breakdown and a grounding test | Existing renderer |
-| 2 | Reliable surface inputs and conservative fallbacks | 1 |
-| 3 | Stable shadows, indirect light and surface response | 1–2 |
-| 4 | Indirect light for mist and particles | 3 and valid probe data |
-| 5 | Local environment reflections and wetness | 2–3, evidence of a visible gap |
-| 6 | Shared sky, weather and exposure inputs | 3, with checks against 4–5 when enabled |
-| 7 | Optional ray-traced reflections | 5–6 and demonstrated benefit over the fallback |
+| Phase | Deliverable | Prerequisite | Status |
+|---|---|---|---|
+| 1 | Reproducible lighting breakdown and a grounding test (`MHF_VK_DEBUG_LIGHTING`, `+Y down` `sun_dir_view`/`world_up_view` fix) | Existing renderer | Done |
+| 2 | Reliable surface inputs and conservative fallbacks (discontinuity-safe depth normals, tess edge crack fix, `basecolor`/`normal`/`fallback` diagnostics) | 1 | Done |
+| 3 | Stable shadows, indirect light and surface response (linear-depth `gtao_denoise`, RT/SSGI non-duplication, `local`/`emission` diagnostics) | 1–2 | Done |
+| 4 | Indirect light for mist (`gi_sample_medium` isotropic probe GI in `froxel_inject.comp`, half-rate volume guard) | 3 and valid probe data | Done |
+| 5 | Local environment reflections and weather-driven wetness (smoothed wetting/drying, `eval_local_env`, verified metal & wet wood Fresnel) | 2–3, evidence of a visible gap | Done |
+| 6 | Shared sky, weather and exposure inputs (unified `gi_light()` moonlit/rain atmosphere, lightning excluded from slow probes) | 3, with checks against 4–5 when enabled | Done |
+| 7 | Optional ray-traced reflections (selective 1-ray half-res RT reflections on verified metal & wet wood with Phase 5 fallback + `refl` diagnostic) | 5–6 and demonstrated benefit over the fallback | Done |
 
 Start with phases 1–3. Each subsequent phase needs its own visual and
 timing evidence before it becomes a default. Stop at the existing fallback
