@@ -46,6 +46,9 @@ struct Swapchain {
     bool create(const Context &ctx, int width, int height);
     void destroy(const Context &ctx);
     bool recreate(const Context &ctx, int width, int height);
+    [[nodiscard]] bool is_10bit() const noexcept {
+        return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    }
 };
 
 // The present mode's name for logs ("fifo_latest_ready", "mailbox"...).

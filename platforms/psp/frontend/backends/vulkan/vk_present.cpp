@@ -183,7 +183,8 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.present_layout, 0, 1, &set0, 0, nullptr);
 
     vk::PresentPush pp{{uv_max_x, uv_max_y}, tex_slot,
-                       vk::BindlessDescriptors::sampler_index(linear_filter, false, true, true, 1), 1.0f};
+                       vk::BindlessDescriptors::sampler_index(linear_filter, false, true, true, 1),
+                       swapchain_.is_10bit() ? (1.0f / 1023.0f) : 0.0f};
     vkCmdPushConstants(cmd, pipelines_.present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(pp), &pp);
     vkCmdDraw(cmd, 3, 1, 0, 0);

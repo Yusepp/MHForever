@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #ifdef _WIN32
@@ -26,12 +27,31 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     std::vector<VkSurfaceFormatKHR> formats(fmt_count);
     vkGetPhysicalDeviceSurfaceFormatsKHR(ctx.physical_device, ctx.surface, &fmt_count, formats.data());
 
+    // Prefer 10-bit SDR (A2B10G10R10_UNORM / A2R10G10B10_UNORM) when the display & compositor expose it
+    // to eliminate 8-bit sky/fog/water gradient banding; fall back cleanly to 8-bit UNORM otherwise.
+    static const bool s_force_8bit = [] {
+        const char *v = std::getenv("MHF_VK_8BIT");
+        return v != nullptr && v[0] == '1';
+    }();
     VkSurfaceFormatKHR chosen = formats[0];
-    for (const auto &f : formats) {
-        if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            chosen = f;
-            break;
+    bool found_10bit = false;
+    if (!s_force_8bit) {
+        for (const auto &f : formats) {
+            if ((f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
+                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                chosen = f;
+                found_10bit = true;
+                break;
+            }
+        }
+    }
+    if (!found_10bit) {
+        for (const auto &f : formats) {
+            if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                chosen = f;
+                break;
+            }
         }
     }
 
@@ -248,8 +268,13 @@ void log_swapchain(const Swapchain &swapchain, const char *why) {
     std::string offered;
     for (const VkPresentModeKHR m : swapchain.offered) offered += std::string(offered.empty() ? "" : ",") + present_mode_name(m);
     const auto hz = swapchain.timing.refresh_ns ? 1e9 / static_cast<double>(swapchain.timing.refresh_ns) : 0.0;
-    std::fprintf(stderr, "[vk][swapchain] %ux%u present=%s (%s) offered=%s images=%zu refresh=%.1f Hz vrr=%s\n",
-                 swapchain.extent.width, swapchain.extent.height, present_mode_name(swapchain.present_mode), why,
+    const char *fmt_name = swapchain.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? "A2B10G10R10_UNORM(10bit)"
+                         : swapchain.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? "A2R10G10B10_UNORM(10bit)"
+                         : swapchain.format == VK_FORMAT_B8G8R8A8_UNORM           ? "B8G8R8A8_UNORM(8bit)"
+                         : swapchain.format == VK_FORMAT_R8G8B8A8_UNORM           ? "R8G8B8A8_UNORM(8bit)"
+                                                                                   : "other";
+    std::fprintf(stderr, "[vk][swapchain] %ux%u format=%s present=%s (%s) offered=%s images=%zu refresh=%.1f Hz vrr=%s\n",
+                 swapchain.extent.width, swapchain.extent.height, fmt_name, present_mode_name(swapchain.present_mode), why,
                  offered.c_str(), swapchain.images.size(), hz,
                  swapchain.timing.vrr == 1 ? "yes" : swapchain.timing.vrr == 0 ? "no" : "unknown");
 }
