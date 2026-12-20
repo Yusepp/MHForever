@@ -2109,6 +2109,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         if (s == "5" || s == "probe") return 5u;
         if (s == "6" || s == "ssgi") return 6u;
         if (s == "7" || s == "linear") return 7u;
+        if (s == "8" || s == "basecolor" || s == "albedo") return 8u;
+        if (s == "9" || s == "normal") return 9u;
+        if (s == "10" || s == "fallback") return 10u;
         return 0u;
     }();
     base.ext_slots[3] = (active_is_cave_ ? 1u : 0u) | (want_vig ? 2u : 0u) |

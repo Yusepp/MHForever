@@ -106,22 +106,25 @@ void main() {
     float p00 = float(packed_proj & 0xFFFFu) * (1.0 / 4096.0);
     float p11 = float(packed_proj >> 16u) * (1.0 / 4096.0);
 
-    if (p00 > 1e-3 && p11 > 1e-3 && c0.w > 1.0 && c1.w > 1.0 && c2.w > 1.0 &&
-        tc_has_normal[0] > 0.5 && tc_has_normal[1] > 0.5 && tc_has_normal[2] > 0.5) {
+    bool ok0 = c0.w > 1.0 && tc_has_normal[0] > 0.5;
+    bool ok1 = c1.w > 1.0 && tc_has_normal[1] > 0.5;
+    bool ok2 = c2.w > 1.0 && tc_has_normal[2] > 0.5;
+    if (p00 > 1e-3 && p11 > 1e-3 && ((ok0 && ok1) || (ok1 && ok2) || (ok2 && ok0))) {
         float inv_p00 = 1.0 / p00;
         float inv_p11 = 1.0 / p11;
         vec2 jitter = p.jitter_and_lod.xy;
-        vec3 e0 = clip_to_eye(c0, jitter, inv_p00, inv_p11);
-        vec3 e1 = clip_to_eye(c1, jitter, inv_p00, inv_p11);
-        vec3 e2 = clip_to_eye(c2, jitter, inv_p00, inv_p11);
+        vec3 e0 = ok0 ? clip_to_eye(c0, jitter, inv_p00, inv_p11) : vec3(0.0);
+        vec3 e1 = ok1 ? clip_to_eye(c1, jitter, inv_p00, inv_p11) : vec3(0.0);
+        vec3 e2 = ok2 ? clip_to_eye(c2, jitter, inv_p00, inv_p11) : vec3(0.0);
 
         // Fade displacement smoothly to zero beyond 18m to match TCS LOD.
         float dist_fade = 1.0 - smoothstep(550.0, 1800.0, clip.w);
         float alpha = 0.60 * dist_fade;
 
-        vec3 delta = (u * v) * phong_edge_delta(e0, tc_normal[0], e1, tc_normal[1], alpha)
-                   + (v * w) * phong_edge_delta(e1, tc_normal[1], e2, tc_normal[2], alpha)
-                   + (w * u) * phong_edge_delta(e2, tc_normal[2], e0, tc_normal[0], alpha);
+        vec3 delta = vec3(0.0);
+        if (ok0 && ok1) delta += (u * v) * phong_edge_delta(e0, tc_normal[0], e1, tc_normal[1], alpha);
+        if (ok1 && ok2) delta += (v * w) * phong_edge_delta(e1, tc_normal[1], e2, tc_normal[2], alpha);
+        if (ok2 && ok0) delta += (w * u) * phong_edge_delta(e2, tc_normal[2], e0, tc_normal[0], alpha);
 
         float dw = -delta.z;
         bool rev_z = (pc.motion_on & 8u) != 0u;

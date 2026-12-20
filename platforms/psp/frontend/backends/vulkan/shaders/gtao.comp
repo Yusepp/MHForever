@@ -86,16 +86,28 @@ void main() {
     float dU = texelFetch(u_textures[dslot], ipU, 0).r;
     float dD = texelFetch(u_textures[dslot], ipD, 0).r;
 
-    vec3 PL = view_pos_at(p, ipL, dL);
-    vec3 PR = view_pos_at(p, ipR, dR);
-    vec3 PU = view_pos_at(p, ipU, dU);
-    vec3 PD = view_pos_at(p, ipD, dD);
+    bool okL = !depth_is_sky(dL, p.vz_and_size);
+    bool okR = !depth_is_sky(dR, p.vz_and_size);
+    bool okU = !depth_is_sky(dU, p.vz_and_size);
+    bool okD = !depth_is_sky(dD, p.vz_and_size);
 
-    vec3 dPdx = (abs(PR.z - P.z) < abs(P.z - PL.z)) ? (PR - P) : (P - PL);
-    vec3 dPdy = (abs(PD.z - P.z) < abs(P.z - PU.z)) ? (PD - P) : (P - PU);
-    vec3 cp = cross(dPdy, dPdx);
+    vec3 PL = okL ? view_pos_at(p, ipL, dL) : P;
+    vec3 PR = okR ? view_pos_at(p, ipR, dR) : P;
+    vec3 PU = okU ? view_pos_at(p, ipU, dU) : P;
+    vec3 PD = okD ? view_pos_at(p, ipD, dD) : P;
+
+    float dzL = okL ? abs(P.z - PL.z) : 1e20;
+    float dzR = okR ? abs(PR.z - P.z) : 1e20;
+    float dzU = okU ? abs(P.z - PU.z) : 1e20;
+    float dzD = okD ? abs(PD.z - P.z) : 1e20;
+    float max_step_dz = max(z0 * 0.18, 25.0);
+
+    vec3 dPdx = (dzR < dzL) ? (PR - P) : (P - PL);
+    vec3 dPdy = (dzD < dzU) ? (PD - P) : (P - PU);
+    bool valid_n = (min(dzL, dzR) < max_step_dz) && (min(dzU, dzD) < max_step_dz);
+    vec3 cp = valid_n ? cross(dPdy, dPdx) : vec3(0.0);
     float nlen = length(cp);
-    vec3 N = (nlen > 1e-5) ? (cp / nlen) : vec3(0.0, 0.0, 1.0);
+    vec3 N = (nlen > 1e-5) ? (cp / nlen) : normalize(-P);
     if (dot(N, -P) < 0.0) N = -N;
 
     // Horizon-based GTAO: 2 directions x 3 steps each side = 12 depth fetches (IGN-dithered).

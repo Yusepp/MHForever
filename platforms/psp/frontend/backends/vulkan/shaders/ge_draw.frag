@@ -245,7 +245,7 @@ void main() {
     // Reactive mask for the upscaler (alpha_bits 24..31, set by reactive_bits): how much this surface's look changes
     // without moving (fire, sparks, smoke, water), by its coverage: colour for additive effects, alpha otherwise.
     if (kSpecHdr != 0u && kSpecClear == 0u) {
-        uint rb = pc.params.items[pc.draw_idx].alpha_bits >> 24u;
+        uint rb = pc.params.items[v_draw_idx].alpha_bits >> 24u;
         float cover = (rb & 0x80u) != 0u ? max(max(c.r, c.g), c.b) : c.a;
         o_obj_motion.w = min(float(rb & 0x7Fu) / 127.0 * clamp(cover, 0.0, 1.0), 0.9);
     }
