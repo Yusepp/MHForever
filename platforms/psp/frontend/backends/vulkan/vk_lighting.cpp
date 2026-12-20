@@ -1376,15 +1376,17 @@ const LightingPipeline::ZoneInfo::Sun *LightingPipeline::active_zone_sun(const L
 }
 
 void LightingPipeline::gi_light(float sun_rgb[3], float sky_rgb[3]) const noexcept {
-    // The mood's sky shadow tint is the sky's colour, its scatter colour the sun's; their strengths are first guesses
-    // until the composite uses the probes (tuned there against the game's own ambient).
+    // Unified atmosphere: match probe miss sky/sun to the composite's biome, moonlit, and overcast rain state.
+    // Transient lightning flashes are deliberately excluded so one-frame flashes never bake into slow probe history.
     const float sky[3]{mood_.valid ? mood_.shadow_tint[0] : 0.55f, mood_.valid ? mood_.shadow_tint[1] : 0.62f,
                        mood_.valid ? mood_.shadow_tint[2] : 0.75f};
     const float sun[3]{mood_.valid ? mood_.scatter_color[0] : 1.0f, mood_.valid ? mood_.scatter_color[1] : 0.95f,
                        mood_.valid ? mood_.scatter_color[2] : 0.85f};
+    const float sky_scale = moonlit_ ? 0.72f : 1.0f;
+    const float sun_scale = (moonlit_ ? 0.65f : 1.0f) * (active_weather_is_rain_ ? 0.60f : 1.0f) * 2.5f;
     for (int c = 0; c < 3; ++c) {
-        sky_rgb[c] = std::pow(std::clamp(sky[c], 0.0f, 1.0f), 2.2f);
-        sun_rgb[c] = std::pow(std::clamp(sun[c], 0.0f, 1.0f), 2.2f) * 2.5f;
+        sky_rgb[c] = std::pow(std::clamp(sky[c], 0.0f, 1.0f), 2.2f) * sky_scale;
+        sun_rgb[c] = std::pow(std::clamp(sun[c], 0.0f, 1.0f), 2.2f) * sun_scale;
     }
 }
 
@@ -2618,7 +2620,20 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     float weather_flash = 0.0f;
     resolve_active_weather(in, active_weather, weather_intensity, weather_flash);
     active_weather_is_rain_ = (active_weather == WeatherKind::Rain && weather_intensity > 0.01f);
-    const float rain_wetness = (active_weather == WeatherKind::Rain) ? weather_intensity : 0.0f;
+    const float target_wetness = (!active_is_cave_ && active_weather == WeatherKind::Rain) ? weather_intensity : 0.0f;
+    const std::uint16_t cur_area = in.fog_camera.valid ? in.fog_camera.ground_area : 0u;
+    if (wetness_last_sec_ < 0.0f || cur_area != wetness_area_) {
+        // Snap on first frame or zone change so sheltered caves and new areas never inherit stale wetness.
+        smoothed_wetness_ = target_wetness;
+        wetness_area_ = cur_area;
+    } else {
+        const float dt = std::clamp(elapsed_sec - wetness_last_sec_, 0.0f, 0.25f);
+        const float rate = (target_wetness > smoothed_wetness_) ? 0.25f : 0.125f; // ~4s wet-in, ~8s dry-out
+        const float max_step = rate * dt;
+        smoothed_wetness_ += std::clamp(target_wetness - smoothed_wetness_, -max_step, max_step);
+    }
+    wetness_last_sec_ = elapsed_sec;
+    const float rain_wetness = smoothed_wetness_;
     float night_water_factor = 0.0f;
     if (in.has_psp_fog && !active_is_cave_) {
         const float psp_luma = in.psp_fog_rgb[0] * 0.2126f + in.psp_fog_rgb[1] * 0.7152f + in.psp_fog_rgb[2] * 0.0722f;

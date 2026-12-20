@@ -428,6 +428,9 @@ private:
     std::uint32_t froxel_subframe_idx_ = 0u;
     bool froxel_has_valid_ = false;
     bool froxel_volume_valid_ = false;
+    float smoothed_wetness_ = 0.0f;
+    float wetness_last_sec_ = -1.0f;
+    std::uint16_t wetness_area_ = 0u;
     float froxel_last_ground_info_[4]{};
     float froxel_last_hf_info_[4]{};
     VkPipeline gtao_pipe_ = VK_NULL_HANDLE;
