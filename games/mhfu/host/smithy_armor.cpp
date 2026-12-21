@@ -30,7 +30,7 @@ constexpr std::uint32_t kFirstSkillText = 906u;     // and the skills they turn 
 constexpr const char *kResistNames[] = {"Fire", "Water", "Thndr", "Ice", "Drgn"};
 constexpr std::size_t kResistColor[] = {1u, 2u, 3u, 5u, 4u};
 constexpr int kTierPoints[] = {-20, -15, -10, 10, 15, 20}; // where a tree's skills turn on
-constexpr std::size_t kSkillLines = 8u;                    // the set skills panel's lines
+constexpr std::size_t kSkillLines = 7u;                    // fits cleanly inside kRightY + kRightH (254) above help bar
 
 std::uint32_t armor_text_group(ArmorPart part) {
     switch (part) {
@@ -186,11 +186,10 @@ void SmithyTree::show_armor_on(std::int16_t focus) {
         break;
     }
     show_armor(focus);
-    if (armor_rows_.empty()) step_armor_rarity(1);
+    if (armor_search_ == 0u && armor_rows_.empty()) step_armor_rarity(1);
 }
 
-// Triangle: the trees with points on a discovered piece this class and gender can wear, by name.
-void SmithyTree::open_search() {
+void SmithyTree::rebuild_search_trees() {
     std::vector<bool> seen(tree_names_.size(), false);
     for (std::size_t i = 0; i < catalog_->armor().size(); ++i) {
         const ArmorPiece &a = catalog_->armor()[i];
@@ -206,6 +205,11 @@ void SmithyTree::open_search() {
     }
     std::sort(search_trees_.begin() + 1, search_trees_.end(),
               [&](std::uint8_t a, std::uint8_t b) { return tree_name(a) < tree_name(b); });
+}
+
+// Triangle: the trees with points on a discovered piece this class and gender can wear, by name.
+void SmithyTree::open_search() {
+    rebuild_search_trees();
     const auto at = std::find(search_trees_.begin(), search_trees_.end(), armor_search_);
     search_cursor_ = at == search_trees_.end() ? 0u : static_cast<std::size_t>(at - search_trees_.begin());
     search_scroll_ = std::max(0, static_cast<int>(search_cursor_) - kVisibleRows / 2);
@@ -379,6 +383,10 @@ void SmithyTree::draw_armor(mhf::overlay::Painter &painter) {
             const float x = cols_x + static_cast<float>(c) * kColPitch;
             const bool here = static_cast<std::size_t>(r) == armor_row_ && c == armor_col_;
             if (piece == kNoNode) {
+                if (here) {
+                    draw_mh_select_bar(painter, x, y, kCellW, kRowH);
+                    draw_rect_border(painter, x, y, kCellW, kRowH, 1.0f, kMhArrowGreen, 0.9f);
+                }
                 painter.rect(x + kCellW * 0.5f - 3.0f, y + kRowH * 0.5f - 0.5f, 6.0f, 1.0f, kMhBrassDark, 0.8f);
                 continue;
             }
@@ -466,8 +474,12 @@ void SmithyTree::draw_armor_info(mhf::overlay::Painter &painter) {
     float y = kInfoY + 34.0f;
     painter.text(x, y, "Rare " + std::to_string(a.rarity + 1u), 6.8f, rarity_color(a.rarity), 0.95f);
     painter.text(x + 46.0f, y, std::to_string(a.price) + "z", 6.8f, kMhWhite, 0.95f);
-    painter.text(x + 96.0f, y, "You have " + std::to_string(zenny_shown_) + "z", 6.8f, kMhDimText, 0.95f);
-    if (progress_.owns_armor(at)) painter.text(x + w - 30.0f, y, "Owned", 6.8f, kMhBrassLight, 0.95f, true);
+    const bool owned = progress_.owns_armor(at);
+    painter.text(x + 96.0f, y,
+                 fit_text(painter, "You have " + std::to_string(zenny_shown_) + "z", 6.8f,
+                          w - 96.0f - (owned ? 34.0f : 2.0f)),
+                 6.8f, kMhDimText, 0.95f);
+    if (owned) painter.text(x + w - 30.0f, y, "Owned", 6.8f, kMhBrassLight, 0.95f, true);
 
     constexpr float kSize = 7.0f, kLine = 10.0f;
     y += kLine + 1.0f;

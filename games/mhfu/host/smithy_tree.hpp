@@ -222,6 +222,7 @@ private:
     [[nodiscard]] static int tree_points(const ArmorPiece &piece, std::uint8_t tree) noexcept;
     void set_skills(ArmorRow &row) const;
     // Triangle: the skill search list, of the trees on discovered pieces for this class.
+    void rebuild_search_trees();
     void open_search();
     void poll_search(std::uint32_t pressed, std::uint32_t moved);
     void step_search(int step);
@@ -250,6 +251,7 @@ private:
     std::atomic<std::uint8_t> buy_result_{0};      // BuyResult
     // Game thread only: the buy being driven.
     std::uint64_t g_buy_want_{0}, g_buy_decided_us_{0}, g_buy_since_us_{0};
+    std::uint32_t g_buy_decided_key_{0};
     bool g_buy_asked_{false};
 
     // The model's requests to the game thread.
@@ -285,6 +287,7 @@ private:
     std::uint32_t buy_seq_{0};
     std::uint32_t zenny_shown_{0}; // read when the tree opens
     bool reopen_back_{false};  // the pending open is the tree coming back after a buy
+    bool buy_left_done_{false}; // BuyResult::kLeft succeeded: remove wish & toast once reopened
     std::uint64_t buy_since_us_{0};
     std::int16_t buy_node_{kNoNode};  // the tree's cursor when Circle bought, and its view
     std::int16_t buy_armor_{kNoNode}; // the same on the armor screen
@@ -344,6 +347,7 @@ private:
 
     std::string toast_;
     std::uint64_t toast_until_us_{0};
+    std::uint32_t toast_seq_{0};
 };
 
 } // namespace mhf::mhfu

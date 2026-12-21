@@ -1,6 +1,7 @@
 #include "smithy_wishlist.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -67,10 +68,22 @@ void Wishlist::remove(const Wish &wish) {
 void Wishlist::changed() {
     ++version_;
     if (path_.empty()) return;
-    std::ofstream out(path_, std::ios::trunc);
-    if (!out) return;
-    out << "# MHForever smithy wishlist (type id)\n";
-    for (const Wish &wish : wishes_) out << unsigned{wish.type} << ' ' << wish.id << '\n';
+    const std::string tmp = path_ + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << "# MHForever smithy wishlist (type id)\n";
+        for (const Wish &wish : wishes_) out << unsigned{wish.type} << ' ' << wish.id << '\n';
+        out.flush();
+        if (!out.good()) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path_, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
 }
 
 const Materials *wish_cost(const SmithyCatalog &catalog, const Wish &wish, std::span<const Wish> wishes,
@@ -95,7 +108,16 @@ const Materials *wish_cost(const SmithyCatalog &catalog, const Wish &wish, std::
 bool wish_ready(const SmithyCatalog &catalog, const Wish &wish, std::span<const Wish> wishes,
                 const HunterProgress &progress) noexcept {
     const Materials *cost = wish_cost(catalog, wish, wishes, progress);
-    return cost && SmithyCatalog::materials_in_hand(*cost, progress);
+    if (!cost || !SmithyCatalog::materials_in_hand(*cost, progress)) return false;
+    if (is_weapon(wish)) {
+        const std::int16_t index = SmithyCatalog::node_index(wish.type, wish.id);
+        if (index == kNoNode || static_cast<std::size_t>(index) >= catalog.weapons().size()) return false;
+        const WeaponNode &n = catalog.weapons()[static_cast<std::size_t>(index)];
+        if (cost == &n.upgrade) {
+            return n.parent != kNoNode && progress.owns(static_cast<std::size_t>(n.parent));
+        }
+    }
+    return true;
 }
 
 std::vector<WishNeed> wish_needs(const SmithyCatalog &catalog, std::span<const Wish> wishes,

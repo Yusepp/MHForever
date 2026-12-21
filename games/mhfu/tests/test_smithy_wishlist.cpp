@@ -72,6 +72,12 @@ void test_costs_and_needs() {
     MHF_CHECK(mhf::mhfu::wish_ready(catalog, w0, all, none));
     MHF_CHECK(!mhf::mhfu::wish_ready(catalog, w1, just1, none));
     MHF_CHECK(!mhf::mhfu::wish_ready(catalog, legs, all, none));
+    // Upgrade-only weapon w2 is not ready without owning its parent w1, even with all upgrade materials in hand.
+    HunterProgress rich = hunter(false);
+    rich.held[kScale] = 5u;
+    MHF_CHECK(!mhf::mhfu::wish_ready(catalog, w2, std::vector<Wish>{w2}, rich));
+    rich.owned[1] = true;
+    MHF_CHECK(mhf::mhfu::wish_ready(catalog, w2, std::vector<Wish>{w2}, rich));
 }
 
 // The line stops at the first weapon the hunter owns.

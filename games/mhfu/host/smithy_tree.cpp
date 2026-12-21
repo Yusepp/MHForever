@@ -297,6 +297,7 @@ bool SmithyTree::buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, s
         g_buy_want_ = want;
         g_buy_asked_ = false;
         g_buy_decided_us_ = 0u;
+        g_buy_decided_key_ = 0u;
         g_buy_since_us_ = now_us;
     }
     const auto finish = [&](BuyResult result) {
@@ -329,11 +330,17 @@ bool SmithyTree::buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, s
         }
         return std::nullopt;
     };
+    std::uint32_t step_key = static_cast<std::uint32_t>((want >> 24u) & 0xFFFFFFu);
     auto at = find(want >> 24u);
-    if (!at) at = find(want);
+    if (!at) {
+        step_key = static_cast<std::uint32_t>(want & 0xFFFFFFu);
+        at = find(want);
+    }
     if (!at) {
         return now_us - g_buy_since_us_ >= kBuySeekUs ? finish(BuyResult::kRefused) : false; // the extra row comes
     }
+    // Switching from the parent weapon (box list) to the upgrade target (upgrade sub-list) starts a new Decide step.
+    if (step_key != g_buy_decided_key_) g_buy_decided_us_ = 0u;
     if (memory.load32(list + kListSelected) != *at) {
         memory.store16(list + kListPage, static_cast<std::uint16_t>(*at / kRowsPerPage));
         memory.store16(list + kListCursor, static_cast<std::uint16_t>(*at % kRowsPerPage));
@@ -341,6 +348,7 @@ bool SmithyTree::buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, s
     }
     if (g_buy_decided_us_ == 0u) {
         g_buy_decided_us_ = now_us;
+        g_buy_decided_key_ = step_key;
         return true;
     }
     // Taken but still on the list: the game said no (its refusal sound played).
@@ -445,10 +453,8 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
     if (menu_up_) return poll_menu(buttons, now_us);
     select_holding_ = false;
     if (!enabled || !list_live(now_us)) {
-        open_ = weapon_list_ = false;
-        view_ = View::kTree;
-        model_open_.store(false, std::memory_order_release);
-        model_control_.store(false, std::memory_order_relaxed);
+        if (open_) close(memory);
+        weapon_list_ = false;
         return;
     }
     if (!open_) {
@@ -459,9 +465,19 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
         if (weapon_list_ && (open_pending_ || (!release_guard_ && (pressed & kSelect) != 0u))) {
             open_pending_ = false;
             menu_through_.store(false, std::memory_order_release);
+            const bool from_buy = buy_left_done_;
+            buy_left_done_ = false;
             open_ = open(memory, reopen_back_);
             reopen_back_ = false;
-            if (!open_) std::fprintf(stderr, "[smithy-tree] could not open: the game's tables were not read\n");
+            if (!open_) {
+                std::fprintf(stderr, "[smithy-tree] could not open: the game's tables were not read\n");
+            } else if (from_buy) {
+                if (const auto after = pick()) {
+                    const bool upgraded = !armor_ && improve_.load(std::memory_order_relaxed);
+                    wishlist_.remove({after->type, after->id});
+                    toast((upgraded ? "Upgraded to " : "Forged ") + pick_name(), now_us);
+                }
+            }
             last_poll_us_ = now_us;
         }
         return;
@@ -504,6 +520,7 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
             open_search();
         } else if ((pressed & kSelect) != 0u) {
             armor_gunner_ = !armor_gunner_;
+            if (armor_search_ != 0u) rebuild_search_trees();
             show_armor(armor_at());
         } else {
             move_armor(repeat ? buttons : pressed);
@@ -639,7 +656,7 @@ bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
     // The list is on the row already, or preview() moves it.
     const auto p = pick();
     previewed_ = row && p && p->type == row->type && p->id == row->id ? preview_key(p) : 0u;
-    model_shown_ = true;
+    model_shown_ = previewed_ != 0u;
     model_zoom_.store(false, std::memory_order_relaxed);
     model_turn_.store(0, std::memory_order_relaxed);
     model_control_.store(false, std::memory_order_relaxed);
@@ -656,6 +673,7 @@ void SmithyTree::close(psprecomp::GuestMemory &memory) {
                              : kExtraDrop,
                       std::memory_order_release);
     search_open_ = false;
+    armor_search_ = 0u;
     if (memory.contains(list, kListSize)) {
         memory.store16(list + kListPage, list_page_);
         memory.store16(list + kListCursor, list_cursor_);
@@ -761,6 +779,7 @@ void SmithyTree::move(std::uint32_t buttons) {
 void SmithyTree::toast(std::string text, std::uint64_t now_us) {
     toast_ = std::move(text);
     toast_until_us_ = now_us + kToastUs;
+    ++toast_seq_;
 }
 
 std::optional<std::uint32_t> SmithyTree::list_row_of(const psprecomp::GuestMemory &memory, std::uint8_t type,
@@ -804,7 +823,7 @@ void SmithyTree::watch_wishes(const psprecomp::GuestMemory &memory, WishWatch wh
     if (now_us < wish_check_us_ || wishlist_.wishes().empty()) return;
     wish_check_us_ = now_us + kWishCheckUs;
     if (!catalog_) catalog_ = SmithyCatalog::read(memory, symbols_);
-    if (!catalog_ || catalog_->armor().empty()) return;
+    if (!catalog_) return;
     const auto progress = read_hunter_progress(memory, symbols_, *catalog_);
     if (!progress) return;
     const std::vector<Wish> &wishes = wishlist_.wishes();
@@ -900,7 +919,9 @@ void SmithyTree::wish_many(std::uint64_t now_us) {
             wishes.push_back({static_cast<std::uint8_t>(a.part), a.id});
         }
     } else if (!cells_.empty()) {
-        const WeaponNode &n = node(cells_[cursor_].node);
+        const std::int16_t at = cells_[cursor_].node;
+        const WeaponNode &n = node(at);
+        if (progress_.owns(static_cast<std::size_t>(at))) return toast("Already owned", now_us);
         // The weapons before it the hunter doesn't own, as far back as they are discovered.
         for (const Wish &w : wish_line(*catalog_, {n.type, n.id}, progress_)) {
             if (catalog_->known(SmithyCatalog::node_index(w.type, w.id), progress_)) wishes.push_back(w);
@@ -929,6 +950,9 @@ void SmithyTree::jump(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
         }
         if (!list_row_of(memory, p->type, p->id) && !extra_row_allowed(*p)) return toast("Can be forged in G rank", now_us);
     }
+    model_control_.store(false, std::memory_order_relaxed);
+    model_pan_x_.store(0, std::memory_order_relaxed);
+    model_pan_y_.store(0, std::memory_order_relaxed);
     view_ = View::kConfirm;
 }
 
@@ -990,10 +1014,9 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
         open_ = false;
         model_open_.store(false, std::memory_order_release);
         reopen_back_ = true;
+        buy_left_done_ = true;
         return go_through_menu(now_us);
     }
-    const auto before = pick();
-    const bool had = before && before->owned;
     open_ = list_live(now_us) && open(memory, true);
     if (!open_) {
         model_open_.store(false, std::memory_order_release);
@@ -1003,7 +1026,7 @@ void SmithyTree::poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) 
     last_poll_us_ = now_us;
     const auto after = pick();
     const bool upgraded = !armor_ && improve_.load(std::memory_order_relaxed);
-    if (after && after->owned && !had) {
+    if (result == BuyResult::kDone && after && after->owned) {
         wishlist_.remove({after->type, after->id});
         toast((upgraded ? "Upgraded to " : "Forged ") + pick_name(), now_us);
     } else {
@@ -1052,12 +1075,14 @@ std::uint64_t SmithyTree::ui_key(std::uint64_t now_us) const noexcept {
                                      : static_cast<std::uint64_t>(scroll_col_);
     const std::uint64_t row = static_cast<std::uint64_t>(!armor_ ? scroll_row_ : search_open_ ? search_scroll_ : armor_scroll_);
     const std::uint64_t zoom = armor_ ? (search_open_ ? 1u : 0u) : static_cast<std::uint64_t>(zoom_ & 3);
+    const bool prompt_armor = open_ ? armor_ : (menu_up_ ? menu_armor_.load(std::memory_order_relaxed) : list_armor_);
     const std::uint64_t key = bit(open_, 63u) | bit(toasting, 62u) | bit(view_ == View::kModel, 61u) | bit(model_shown_, 60u) |
            bit(model_zoom_.load(std::memory_order_relaxed), 59u) | (zoom << 56u) |
            ((tab & 0xFu) << 48u) | ((cursor & 0xFFFFu) << 32u) | ((col & 0xFFu) << 24u) | ((row & 0xFFFFu) << 8u) |
-           bit(menu_up_, 7u) | bit(view_ == View::kConfirm, 6u) | bit(buying_, 5u) | bit(armor_, 4u) | hold_steps(now_us);
-    // Mixed in: only a change matters, and the wishlist can change with a toast already up.
-    return key ^ (std::uint64_t{wishlist_.version()} * 0x9E3779B97F4A7C15ull);
+           bit(menu_up_, 7u) | bit(view_ == View::kConfirm, 6u) | bit(buying_, 5u) | bit(prompt_armor, 4u) | hold_steps(now_us);
+    // Mixed in: only a change matters, and the wishlist/toast can change with a toast already up.
+    return key ^ (std::uint64_t{wishlist_.version()} * 0x9E3779B97F4A7C15ull) ^
+           (toasting ? std::uint64_t{toast_seq_} * 0xBF58476D1CE4E5B9ull : 0u);
 }
 
 void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::uint64_t now_us) {
@@ -1404,8 +1429,12 @@ void SmithyTree::draw_info(mhf::overlay::Painter &painter) {
     float y = kInfoY + 34.0f;
     painter.text(x, y, "Rare " + std::to_string(n.rarity + 1u), 6.8f, rarity_color(n.rarity), 0.95f);
     painter.text(x + 46.0f, y, std::to_string(n.price) + "z", 6.8f, kMhWhite, 0.95f);
-    painter.text(x + 96.0f, y, "You have " + std::to_string(zenny_shown_) + "z", 6.8f, kMhDimText, 0.95f);
-    if (progress_.owns(static_cast<std::size_t>(at))) painter.text(x + w - 30.0f, y, "Owned", 6.8f, kMhBrassLight, 0.95f, true);
+    const bool owned = progress_.owns(static_cast<std::size_t>(at));
+    painter.text(x + 96.0f, y,
+                 fit_text(painter, "You have " + std::to_string(zenny_shown_) + "z", 6.8f,
+                          w - 96.0f - (owned ? 34.0f : 2.0f)),
+                 6.8f, kMhDimText, 0.95f);
+    if (owned) painter.text(x + w - 30.0f, y, "Owned", 6.8f, kMhBrassLight, 0.95f, true);
     y += 11.0f;
     draw_stats(painter, n, x, y, w);
 }
