@@ -1105,6 +1105,11 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
                                     is_shown_target(setup_.target);
     setup_is_rt_static_ = want_rt && is_static_world_3d;
     setup_is_static_terrain_ = is_static_world_3d && setup_rt_world_identity_;
+    const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
+    const bool is_open_water = (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater);
+    setup_track_aabb_ = setup_is_static_terrain_ ||
+                        (!setup_.through && !setup_.is_skinned && (RS(kClearMode) & 1u) == 0 &&
+                         is_shown_target(setup_.target) && is_open_water && setup_rt_world_identity_);
     setup_rt_world_identity_ = setup_is_rt_static_ && setup_rt_world_identity_;
     setup_is_shadow_caster_ = !want_rt && sun_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectSunShadows) &&
                               !active_lighting().active_is_cave() && opaque_3d;
@@ -1758,10 +1763,10 @@ void VkBackend::draw_batch() {
         rb.use_gpu_raw = true;
         rb.v_offset = cur_raw_batch_start_;
         rb.v_count = raw_cnt;
-        if (setup_is_static_terrain_ && cur_batch_aabb_.valid && !cur_snap_.summaries.empty()) {
+        if (setup_track_aabb_ && cur_batch_aabb_.valid && !cur_snap_.summaries.empty()) {
             const auto &vm = cur_snap_.summaries.back().view;
             if (vm[12] * vm[12] + vm[13] * vm[13] + vm[14] * vm[14] > 1.0f) {
-                rb.is_static_terrain = true;
+                rb.is_static_terrain = setup_is_static_terrain_;
                 rb.aabb = cur_batch_aabb_;
             }
         }
@@ -2128,7 +2133,7 @@ bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw,
     sum.world_sum[1] += entry.world_sum[1];
     sum.world_sum[2] += entry.world_sum[2];
     sum.world_points += entry.world_points;
-    if (setup_is_static_terrain_ && entry.has_aabb) {
+    if (setup_track_aabb_ && entry.has_aabb) {
         cur_batch_aabb_.expand(entry.aabb_min[0], entry.aabb_min[1], entry.aabb_min[2]);
         cur_batch_aabb_.expand(entry.aabb_max[0], entry.aabb_max[1], entry.aabb_max[2]);
     }
@@ -2215,7 +2220,7 @@ bool VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
             sum.world_sum[1] += v.world[1];
             sum.world_sum[2] += v.world[2];
             ++sum.world_points;
-            if (setup_is_static_terrain_) cur_batch_aabb_.expand(v.world[0], v.world[1], v.world[2]);
+            if (setup_track_aabb_) cur_batch_aabb_.expand(v.world[0], v.world[1], v.world[2]);
         }
         vk::RawGpuVertex rv{};
         rv.world_pos[0] = v.world[0];

@@ -1151,8 +1151,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
                                    !active_lighting().active_is_snowy_peak();
     VkDeviceAddress planar_mirror_addr = 0;
+    bool has_water_y = false;
+    float water_min_y = 0.0f;
+    float water_max_y = 0.0f;
     if (want_modern_water) {
         planar_ranges_.clear();
+        bool all_water_aabbs = true;
         for (const auto &rb : blend_older_.batches) {
             if (!rb.use_gpu_raw || rb.v_count == 0 || rb.setup.through || rb.setup.target != blend_older_.shown_addr)
                 continue;
@@ -1161,7 +1165,15 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) continue;
             planar_ranges_.push_back(rb.v_offset);
             planar_ranges_.push_back(rb.v_count);
+            if (rb.aabb.valid) {
+                water_min_y = has_water_y ? std::min(water_min_y, rb.aabb.min[1]) : rb.aabb.min[1];
+                water_max_y = has_water_y ? std::max(water_max_y, rb.aabb.max[1]) : rb.aabb.max[1];
+                has_water_y = true;
+            } else {
+                all_water_aabbs = false;
+            }
         }
+        if (!all_water_aabbs) has_water_y = false;
         if (!planar_ranges_.empty()) {
             const float *v = interp_view.data();
             const float ux = v[4], uy = -v[5], uz = v[6]; // world up in the +Y-down view space of ge_draw_water.frag
@@ -1591,12 +1603,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft,
                                          VkDeviceAddress water_params_addr, bool reflection_replay,
                                          VkDeviceAddress mirror_addr = 0u) {
-        if (!reflection_replay && rb.is_static_terrain && rb.aabb.valid && native_frustum.valid &&
+        if (mirror_addr == 0u && rb.is_static_terrain && rb.aabb.valid && native_frustum.valid &&
             !cull::aabb_visible(native_frustum, rb.aabb.min, rb.aabb.max)) {
             return;
         }
         VkDeviceAddress params_addr = 0;
-        const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through;
+        const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through && mirror_addr == 0u;
         const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : 0.0f;
         const float jy_ndc = apply_fsr_jitter ? active_jitter_ndc_[1] : 0.0f;
         const float lod_b = apply_fsr_jitter ? active_lod_bias_ : 0.0f;
@@ -1670,6 +1682,40 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // depth-writing geometry using the same interpolated vertices as the main scene.
     const auto replay_reflection_scene = [&](auto first) {
         ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
+        const auto is_replay_batch = [&](const RecordedBatch &later) -> bool {
+            if (later.v_count == 0 || later.setup.target != blend_older_.shown_addr) return false;
+            if (later.setup.through || later.setup.self_sampled || later.setup.soft_billboard ||
+                later.setup.is_additive_vfx) {
+                return false;
+            }
+            const auto R = [&](std::uint32_t reg) { return key_reg(later.setup.key, reg); };
+            if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) return false;
+            const auto material = static_cast<MaterialClass>(later.setup.material_id);
+            if (material == MaterialClass::Water || material == MaterialClass::ShallowWater ||
+                material == MaterialClass::CutoutPuddle ||
+                material == MaterialClass::WaterSparkle || material == MaterialClass::HazeIgnore ||
+                material == MaterialClass::WeatherSheet || material == MaterialClass::Fire) {
+                return false;
+            }
+            if (later.is_static_terrain && later.aabb.valid && native_frustum.valid &&
+                !cull::aabb_visible(native_frustum, later.aabb.min, later.aabb.max)) {
+                return false;
+            }
+            return true;
+        };
+        bool any_replay = false;
+        for (auto it = first; it != blend_older_.batches.end(); ++it) {
+            if (it->v_count != 0 && it->setup.target == blend_older_.shown_addr &&
+                it->setup.through && !it->setup.self_sampled) {
+                break;
+            }
+            if (is_replay_batch(*it)) {
+                any_replay = true;
+                break;
+            }
+        }
+        if (!any_replay) return;
+
         const std::uint32_t rw = images.water_bg_color.width;
         const std::uint32_t rh = images.water_bg_color.height;
         if (pass_hdr) {
@@ -1724,16 +1770,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
         for (auto it = first; it != blend_older_.batches.end(); ++it) {
             const auto &later = *it;
-            if (later.v_count == 0 || later.setup.target != blend_older_.shown_addr) continue;
-            if (later.setup.through && !later.setup.self_sampled) break;
-            if (later.setup.through || later.setup.self_sampled) continue;
-            const auto R = [&](std::uint32_t reg) { return key_reg(later.setup.key, reg); };
-            if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) continue;
-            const auto material = static_cast<MaterialClass>(later.setup.material_id);
-            if (material == MaterialClass::Water || material == MaterialClass::ShallowWater ||
-                material == MaterialClass::CutoutPuddle ||
-                material == MaterialClass::WaterSparkle || material == MaterialClass::HazeIgnore ||
-                material == MaterialClass::WeatherSheet || material == MaterialClass::Fire) continue;
+            if (later.v_count != 0 && later.setup.target == blend_older_.shown_addr &&
+                later.setup.through && !later.setup.self_sampled) {
+                break;
+            }
+            if (!is_replay_batch(later)) continue;
             draw_recorded_batch(later, false, false, 0, true);
         }
         vkCmdEndRendering(recording_cmd());
@@ -1817,6 +1858,19 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
                 cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
                 continue;
+            if (has_water_y && rb.is_static_terrain && rb.aabb.valid) {
+                // Skip terrain strictly below the water plane (clipped by gl_ClipDistance[0]) or outside the
+                // conservative mirrored frustum across [water_min_y, water_max_y].
+                constexpr float kWaterPad = 4.0f;
+                const float lo_y = water_min_y - kWaterPad;
+                const float hi_y = water_max_y + kWaterPad;
+                if (rb.aabb.max[1] < lo_y) continue;
+                if (native_frustum.valid) {
+                    const float ref_min[3] = {rb.aabb.min[0], 2.0f * lo_y - rb.aabb.max[1], rb.aabb.min[2]};
+                    const float ref_max[3] = {rb.aabb.max[0], 2.0f * hi_y - rb.aabb.min[1], rb.aabb.max[2]};
+                    if (!cull::aabb_visible(native_frustum, ref_min, ref_max)) continue;
+                }
+            }
             draw_recorded_batch(rb, false, false, 0, true, planar_mirror_addr);
         }
         vkCmdEndRendering(recording_cmd());

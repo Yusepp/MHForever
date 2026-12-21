@@ -1027,6 +1027,7 @@ private:
     bool setup_is_rt_caster_ = false;
     bool setup_is_rt_static_ = false; // non-skinned depth-writing 3D: the static (GI) BVH
     bool setup_is_static_terrain_ = false; // non-skinned depth-writing identity-world 3D (High & Ultra)
+    bool setup_track_aabb_ = false;        // static terrain + identity-world open water (for mirror plane culling)
     cull::Aabb cur_batch_aabb_{};
     bool setup_rt_world_identity_ = false;
     bool setup_skip_batch_verts_ = false;
