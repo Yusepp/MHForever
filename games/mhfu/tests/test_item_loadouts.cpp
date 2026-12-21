@@ -461,6 +461,8 @@ void test_armor_upgraded_fallback_and_hybrid_guard() {
     put_piece(kEqBox + 1u * 12u, 5u, 2u, 20u);
     put_piece(kEqBase + 2u * 12u, 0u, 0u, 0u);
     MHF_CHECK(loadouts.apply_armor_preset(mem, 0).ok);
+    MHF_CHECK(loadouts.take_equip_refresh_pending());
+    MHF_CHECK(!loadouts.take_equip_refresh_pending());
     MHF_CHECK(mem.load8(kEqBase + 2u * 12u + 0u) == 5u && mem.load8(kEqBase + 2u * 12u + 2u) == 20u);
 
     // Now sell the Gunner weapon and equip a Blademaster weapon (type 5): applying Gunner set MUST fail (no hybrid!).
@@ -468,6 +470,7 @@ void test_armor_upgraded_fallback_and_hybrid_guard() {
     put_piece(kEqBase + 0u * 12u, 0u, 5u, 77u);
     put_piece(kEqBase + 2u * 12u, 0u, 2u, 99u);
     MHF_CHECK(!loadouts.apply_armor_preset(mem, 0).ok);
+    MHF_CHECK(!loadouts.take_equip_refresh_pending());
     MHF_CHECK(mem.load8(kEqBase + 2u * 12u + 2u) == 99u); // head untouched
 }
 

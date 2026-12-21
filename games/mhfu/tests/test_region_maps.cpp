@@ -61,7 +61,8 @@ void check_release(const std::string &disc_id, const std::vector<std::string> &o
     }
 
     for (const char *name : {"mh_sharpness_rows", "mh_sharpness_class_rows", "mh_game_sys", "mh_player_manager",
-                             "mh_cockpit", "mh_blademaster_weapons", "mh_weapon_model_classes", "mh_horn_songs"}) {
+                             "mh_cockpit", "mh_blademaster_weapons", "mh_weapon_model_classes", "mh_horn_songs",
+                             "mh_lobby_refresh_equip"}) {
         MHF_CHECK(entries.contains(name) && entries.at(name).has_value());
     }
 

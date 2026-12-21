@@ -710,6 +710,7 @@ LoadoutResult ItemLoadouts::apply_armor_preset(psprecomp::GuestMemory &memory, s
     }
 
     if (equipped == 0u && missing > 0u) return {false, "Missing all pieces for " + label};
+    equip_refresh_pending_.store(true, std::memory_order_release);
     if (missing > 0u) return {true, "Equipped " + label + " (" + std::to_string(missing) + " missing)"};
     return {true, "Equipped " + label};
 }

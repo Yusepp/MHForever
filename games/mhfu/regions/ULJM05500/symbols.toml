@@ -96,6 +96,7 @@ mh_smithy_panel_draw_entry = 0x09A7ED60 # mh_smithy_panel_draw, which the game p
 # The weapon tree's extra forge row (--smithy-trees): what the forge list builder fills in for each row.
 mh_smithy_forge_price = 0x09AA1540 # lobby_task.ovl: (List*, type, id) -> the row's price
 mh_smithy_armor_list_build = 0x09A9D950 # lobby_task.ovl: (List*) fills the create armor list for part u8 +38 and class u8 +48
+mh_lobby_refresh_equip     = 0x09A9C3D0 # lobby_task.ovl: syncs equipped gear from box indices to save/lobby/live Player & queues 3D model reload
 mh_equipment_name     = 0x0885C960 # (EquipSys*, type, id) -> the piece's name text
 mh_recipe_status      = 0x0885DF98 # (EquipSys*, table: 0 armor 1 weapons, recipe, 0) -> 0 hidden, 1 listed, 2 every material in hand
 mh_box_free_slot      = 0x088505E8 # (GameSys*) -> the first empty equipment box slot, 0xFFFF when the box is full

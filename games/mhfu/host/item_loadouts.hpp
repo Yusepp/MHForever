@@ -9,6 +9,7 @@
 #include "smithy_wishlist.hpp"
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <cstddef>
 #include <cstdint>
@@ -106,6 +107,10 @@ public:
     // Armor & Weapon Sets (0..4)
     LoadoutResult save_armor_preset(const psprecomp::GuestMemory &memory, std::size_t index);
     LoadoutResult apply_armor_preset(psprecomp::GuestMemory &memory, std::size_t index) const;
+    // Consumes the one-shot flag raised by apply_armor_preset so the game thread can run mh_lobby_refresh_equip.
+    [[nodiscard]] bool take_equip_refresh_pending() noexcept {
+        return equip_refresh_pending_.exchange(false, std::memory_order_acq_rel);
+    }
     LoadoutResult rename_armor_preset(std::size_t index, std::string name);
     LoadoutResult clear_armor_preset(std::size_t index);
 
@@ -229,6 +234,7 @@ private:
     enum class PendingAction : std::uint8_t { None = 0, Clear = 1, Overwrite = 2 };
     PendingAction pending_action_{PendingAction::None};
     std::uint64_t pending_until_us_{0};
+    mutable std::atomic<bool> equip_refresh_pending_{false};
 };
 
 } // namespace mhf::mhfu

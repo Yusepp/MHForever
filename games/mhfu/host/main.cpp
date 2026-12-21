@@ -1000,6 +1000,12 @@ void on_item_box_update(Runtime &rt, Context &ctx) {
         rt.memory().load8(box_obj + 56u) == 0u && rt.memory().load8(box_obj + 96u) != 0u) {
         g_item_loadouts.mark_box_open(rt.now_us());
     }
+    if constexpr (region::mh_lobby_refresh_equip.has_value()) {
+        if (g_item_loadouts.take_equip_refresh_pending()) {
+            Context c = ctx;
+            rt.call(c, *region::mh_lobby_refresh_equip);
+        }
+    }
 }
 
 void on_minimap_enemy_color(Runtime &, Context &ctx) {
