@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <numbers>
@@ -22,7 +23,7 @@ constexpr std::uint32_t kGameSysQuestPhase = 0x2Eu;
 constexpr std::uint32_t kGameSysSaveBase = 0x4A0u;
 constexpr std::uint32_t kGameSysEquippedBase = kGameSysSaveBase + 0x20u;    // 6 x 12 bytes (Weapon, Legs, Head, Chest, Arms, Waist)
 constexpr std::uint32_t kGameSysEquipBoxBase = kGameSysSaveBase + 0xA8u;    // 1000 x 12 bytes
-constexpr std::uint32_t kGameSysEquipIdxBase = kGameSysSaveBase + 16418u;   // u16[6] indices into Equipment Box
+constexpr std::uint32_t kGameSysEquipIdxBase = kGameSysSaveBase + 16416u;   // u16[6] indices into Equipment Box (Weapon, Legs, Head, Chest, Arms, Waist)
 constexpr std::uint32_t kGameSysBoxBase = 0x3428u;                          // 1000 x 4 bytes
 constexpr std::uint32_t kGameSysPouchBase = 0x6AEA6u;                       // 24 x 4 bytes
 constexpr std::uint32_t kSlotSize = 4u;
@@ -238,18 +239,21 @@ std::size_t count_decorations(const EquipPiece &p) noexcept {
     return n;
 }
 
+bool same_piece_identity(const EquipPiece &a, const EquipPiece &b) noexcept {
+    // Bytes 1..3 identify equipment type and item ID; byte 0 is upgrade level/attachments, bytes 6..11 decorations.
+    return a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
 bool piece_in_equip_box(const psprecomp::GuestMemory &memory, std::uint32_t gs, const EquipPiece &piece,
                         std::uint16_t hint_idx) noexcept {
     if (!piece_non_empty(piece) || gs == 0u) return false;
     if (hint_idx < kEquipBoxSlots) {
-        if (read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(hint_idx) * kEquipPieceSize) == piece) {
-            return true;
-        }
+        const EquipPiece at_idx = read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(hint_idx) * kEquipPieceSize);
+        if (at_idx == piece || same_piece_identity(at_idx, piece)) return true;
     }
     for (std::uint16_t b = 0; b < kEquipBoxSlots; ++b) {
-        if (read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(b) * kEquipPieceSize) == piece) {
-            return true;
-        }
+        const EquipPiece cand = read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(b) * kEquipPieceSize);
+        if (cand == piece || same_piece_identity(cand, piece)) return true;
     }
     return false;
 }
@@ -374,34 +378,71 @@ void ItemLoadouts::load_from_disk() {
     }
 }
 
+bool write_file_atomic(const std::string &path, const std::string &content) {
+    if (path.empty()) return false;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return false;
+        out << content;
+        out.flush();
+        if (!out.good()) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
 void ItemLoadouts::save_to_disk() const {
-    if (storage_path_.empty()) return;
-    if (std::ofstream out(storage_path_, std::ios::trunc); out) {
-        out << "# MHForever item pouch loadouts (slot_index id:count ...)\n";
-        for (std::size_t i = 0; i < kItemLoadoutCount; ++i) {
-            if (!presets_[i].name.empty()) out << "name " << i << ' ' << presets_[i].name << '\n';
-            if (!presets_[i].saved) continue;
-            out << i;
-            for (const ItemSlot &s : presets_[i].slots) out << ' ' << s.id << ':' << s.count;
-            out << '\n';
-        }
+    (void)save_items_to_disk();
+    (void)save_armor_to_disk();
+    save_radial_to_disk();
+}
+
+bool ItemLoadouts::save_items_to_disk() const {
+    if (storage_path_.empty()) return true;
+    std::ostringstream out;
+    out << "# MHForever item pouch loadouts (slot_index id:count ...)\n";
+    for (std::size_t i = 0; i < kItemLoadoutCount; ++i) {
+        if (!presets_[i].name.empty()) out << "name " << i << ' ' << presets_[i].name << '\n';
+        if (!presets_[i].saved) continue;
+        out << i;
+        for (const ItemSlot &s : presets_[i].slots) out << ' ' << s.id << ':' << s.count;
+        out << '\n';
     }
-    if (std::ofstream out(armor_storage_path(), std::ios::trunc); out) {
-        out << "# MHForever armor loadouts (slot_index box_idx hex12 ...)\n";
-        for (std::size_t i = 0; i < kItemLoadoutCount; ++i) {
-            if (!armor_presets_[i].name.empty()) out << "name " << i << ' ' << armor_presets_[i].name << '\n';
-            if (!armor_presets_[i].saved) continue;
-            out << i;
-            for (std::size_t s = 0; s < kEquipSlots; ++s) {
-                out << ' ' << armor_presets_[i].box_indices[s] << ' ';
-                for (std::uint8_t byte : armor_presets_[i].pieces[s]) {
-                    out << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned>(byte);
-                }
-                out << std::dec;
+    return write_file_atomic(storage_path_, out.str());
+}
+
+bool ItemLoadouts::save_armor_to_disk() const {
+    if (storage_path_.empty()) return true;
+    std::ostringstream out;
+    out << "# MHForever armor loadouts (slot_index box_idx hex12 ...)\n";
+    for (std::size_t i = 0; i < kItemLoadoutCount; ++i) {
+        if (!armor_presets_[i].name.empty()) out << "name " << i << ' ' << armor_presets_[i].name << '\n';
+        if (!armor_presets_[i].saved) continue;
+        out << i;
+        for (std::size_t s = 0; s < kEquipSlots; ++s) {
+            out << ' ' << armor_presets_[i].box_indices[s] << ' ';
+            for (std::uint8_t byte : armor_presets_[i].pieces[s]) {
+                out << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned>(byte);
             }
-            out << '\n';
+            out << std::dec;
         }
+        out << '\n';
     }
+    return write_file_atomic(armor_storage_path(), out.str());
+}
+
+void ItemLoadouts::save_radial_to_disk() const {
+    if (storage_path_.empty()) return;
     save_radial_sets(radial_storage_path(), radial_sets_);
 }
 
@@ -431,7 +472,7 @@ LoadoutResult ItemLoadouts::save_preset(const psprecomp::GuestMemory &memory, st
         p.slots[s] = read_slot(memory, gs + kGameSysPouchBase, s);
     }
     presets_[index] = std::move(p);
-    save_to_disk();
+    if (!save_items_to_disk()) return {false, "Failed to write item loadouts."};
     const std::string label = presets_[index].name.empty() ? ("Item Set " + std::to_string(index + 1)) : presets_[index].name;
     return {true, "Saved " + label};
 }
@@ -439,7 +480,7 @@ LoadoutResult ItemLoadouts::save_preset(const psprecomp::GuestMemory &memory, st
 LoadoutResult ItemLoadouts::rename_preset(std::size_t index, std::string name) {
     if (index >= kItemLoadoutCount) return {false, "Invalid loadout slot."};
     presets_[index].name = sanitize_loadout_name(std::move(name));
-    save_to_disk();
+    if (!save_items_to_disk()) return {false, "Failed to write item loadouts."};
     return {true, presets_[index].name.empty() ? ("Reset Item Set " + std::to_string(index + 1) + " name")
                                                : ("Renamed to " + presets_[index].name)};
 }
@@ -448,7 +489,7 @@ LoadoutResult ItemLoadouts::clear_preset(std::size_t index) {
     if (index >= kItemLoadoutCount) return {false, "Invalid loadout slot."};
     if (!presets_[index].saved && presets_[index].name.empty()) return {false, "Item Set is already empty."};
     presets_[index] = {};
-    save_to_disk();
+    if (!save_items_to_disk()) return {false, "Failed to write item loadouts."};
     return {true, "Cleared Item Set " + std::to_string(index + 1)};
 }
 
@@ -459,9 +500,16 @@ LoadoutResult ItemLoadouts::apply_preset(psprecomp::GuestMemory &memory, std::si
     const std::uint32_t pouch_base = gs + kGameSysPouchBase;
     const std::uint32_t box_base = gs + kGameSysBoxBase;
 
+    const std::string label =
+        presets_[index].name.empty() ? ("Item Set " + std::to_string(index + 1)) : presets_[index].name;
+    bool deposit_failed = false;
     for (std::size_t p = 0; p < kItemPouchSlots; ++p) {
         ItemSlot cur = read_slot(memory, pouch_base, p);
-        if (cur.id == 0u || cur.count == 0u) continue;
+        if (cur.id == 0u) continue;
+        if (cur.count == 0u) {
+            write_slot(memory, pouch_base, p, {0u, 0u});
+            continue;
+        }
         std::uint16_t rem = cur.count;
 
         for (std::size_t b = 0; b < kItemBoxSlots && rem > 0u; ++b) {
@@ -481,20 +529,53 @@ LoadoutResult ItemLoadouts::apply_preset(psprecomp::GuestMemory &memory, std::si
                 rem = static_cast<std::uint16_t>(rem - add);
             }
         }
+        if (rem > 0u) deposit_failed = true;
         write_slot(memory, pouch_base, p, rem > 0u ? ItemSlot{cur.id, rem} : ItemSlot{0u, 0u});
     }
 
     std::size_t missing = 0;
+    bool loaded_any = false;
     const auto &target = presets_[index].slots;
     for (std::size_t p = 0; p < kItemPouchSlots; ++p) {
         const ItemSlot want = target[p];
         if (want.id == 0u || want.count == 0u) continue;
+
+        // If deposit couldn't empty this item from the pouch, top up that existing stack instead of duplicating it.
+        std::optional<std::size_t> existing;
+        std::uint16_t have_in_pouch = 0u;
+        for (std::size_t q = 0; q < kItemPouchSlots; ++q) {
+            const ItemSlot s = read_slot(memory, pouch_base, q);
+            if (s.id == want.id && s.count > 0u) {
+                existing = q;
+                have_in_pouch = s.count;
+                break;
+            }
+        }
+        if (existing) {
+            loaded_any = true;
+            if (have_in_pouch >= want.count) continue;
+            std::uint16_t need = static_cast<std::uint16_t>(want.count - have_in_pouch);
+            std::uint16_t got = 0u;
+            for (std::size_t b = 0; b < kItemBoxSlots && got < need; ++b) {
+                ItemSlot box = read_slot(memory, box_base, b);
+                if (box.id == want.id && box.count > 0u) {
+                    const std::uint16_t take = static_cast<std::uint16_t>(std::min<std::uint32_t>(need - got, box.count));
+                    box.count = static_cast<std::uint16_t>(box.count - take);
+                    got = static_cast<std::uint16_t>(got + take);
+                    write_slot(memory, box_base, b, box.count > 0u ? box : ItemSlot{0u, 0u});
+                }
+            }
+            if (got > 0u) write_slot(memory, pouch_base, *existing, {want.id, static_cast<std::uint16_t>(have_in_pouch + got)});
+            if (got < need) ++missing;
+            continue;
+        }
+
         std::optional<std::size_t> dest;
-        if (read_slot(memory, pouch_base, p).id == 0u) {
+        if (const ItemSlot cur_p = read_slot(memory, pouch_base, p); cur_p.id == 0u || cur_p.count == 0u) {
             dest = p;
         } else {
             for (std::size_t alt = 0; alt < kItemPouchSlots; ++alt) {
-                if (read_slot(memory, pouch_base, alt).id == 0u) {
+                if (const ItemSlot cur_a = read_slot(memory, pouch_base, alt); cur_a.id == 0u || cur_a.count == 0u) {
                     dest = alt;
                     break;
                 }
@@ -514,14 +595,18 @@ LoadoutResult ItemLoadouts::apply_preset(psprecomp::GuestMemory &memory, std::si
                 write_slot(memory, box_base, b, box.count > 0u ? box : ItemSlot{0u, 0u});
             }
         }
-        if (got > 0u) write_slot(memory, pouch_base, *dest, {want.id, got});
+        if (got > 0u) {
+            write_slot(memory, pouch_base, *dest, {want.id, got});
+            loaded_any = true;
+        }
         if (got < want.count) ++missing;
     }
 
+    if (deposit_failed && !loaded_any) return {false, "Item Box is full."};
     if (missing > 0u) {
-        return {true, "Loaded Item Set " + std::to_string(index + 1) + " (" + std::to_string(missing) + " short)"};
+        return {true, "Loaded " + label + " (" + std::to_string(missing) + (deposit_failed ? " short, box full)" : " short)")};
     }
-    return {true, "Loaded Item Set " + std::to_string(index + 1)};
+    return {true, "Loaded " + label};
 }
 
 LoadoutResult ItemLoadouts::save_armor_preset(const psprecomp::GuestMemory &memory, std::size_t index) {
@@ -536,7 +621,7 @@ LoadoutResult ItemLoadouts::save_armor_preset(const psprecomp::GuestMemory &memo
         a.box_indices[s] = memory.load16(gs + kGameSysEquipIdxBase + static_cast<std::uint32_t>(s) * 2u);
     }
     armor_presets_[index] = std::move(a);
-    save_to_disk();
+    if (!save_armor_to_disk()) return {false, "Failed to write armor loadouts."};
     const std::string label = armor_presets_[index].name.empty() ? ("Armor Set " + std::to_string(index + 1)) : armor_presets_[index].name;
     return {true, "Saved " + label};
 }
@@ -544,7 +629,7 @@ LoadoutResult ItemLoadouts::save_armor_preset(const psprecomp::GuestMemory &memo
 LoadoutResult ItemLoadouts::rename_armor_preset(std::size_t index, std::string name) {
     if (index >= kItemLoadoutCount) return {false, "Invalid armor set slot."};
     armor_presets_[index].name = sanitize_loadout_name(std::move(name));
-    save_to_disk();
+    if (!save_armor_to_disk()) return {false, "Failed to write armor loadouts."};
     return {true, armor_presets_[index].name.empty() ? ("Reset Armor Set " + std::to_string(index + 1) + " name")
                                                      : ("Renamed to " + armor_presets_[index].name)};
 }
@@ -553,7 +638,7 @@ LoadoutResult ItemLoadouts::clear_armor_preset(std::size_t index) {
     if (index >= kItemLoadoutCount) return {false, "Invalid armor set slot."};
     if (!armor_presets_[index].saved && armor_presets_[index].name.empty()) return {false, "Armor Set is already empty."};
     armor_presets_[index] = {};
-    save_to_disk();
+    if (!save_armor_to_disk()) return {false, "Failed to write armor loadouts."};
     return {true, "Cleared Armor Set " + std::to_string(index + 1)};
 }
 
@@ -562,8 +647,46 @@ LoadoutResult ItemLoadouts::apply_armor_preset(psprecomp::GuestMemory &memory, s
     if (!can_use_loadouts(memory)) return {false, "Only available in Village or Hall."};
     const std::uint32_t gs = valid_game_sys(memory, symbols_);
     const auto &target = armor_presets_[index];
+    const std::string label = target.name.empty() ? ("Armor Set " + std::to_string(index + 1)) : target.name;
+
+    const auto locate_piece = [&](std::size_t s) -> std::optional<std::uint16_t> {
+        // 1. Exact 12-byte match (remembered index, then full box scan).
+        if (target.box_indices[s] < kEquipBoxSlots) {
+            const EquipPiece at_idx = read_piece(memory, gs + kGameSysEquipBoxBase +
+                                                             static_cast<std::uint32_t>(target.box_indices[s]) * kEquipPieceSize);
+            if (at_idx == target.pieces[s]) return target.box_indices[s];
+        }
+        for (std::uint16_t b = 0; b < kEquipBoxSlots; ++b) {
+            const EquipPiece cand = read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(b) * kEquipPieceSize);
+            if (cand == target.pieces[s]) return b;
+        }
+        // 2. Fallback: match equipment (type, id) so upgraded armor / swapped decorations still equip.
+        if (target.box_indices[s] < kEquipBoxSlots) {
+            const EquipPiece at_idx = read_piece(memory, gs + kGameSysEquipBoxBase +
+                                                             static_cast<std::uint32_t>(target.box_indices[s]) * kEquipPieceSize);
+            if (same_piece_identity(at_idx, target.pieces[s])) return target.box_indices[s];
+        }
+        for (std::uint16_t b = 0; b < kEquipBoxSlots; ++b) {
+            const EquipPiece cand = read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(b) * kEquipPieceSize);
+            if (same_piece_identity(cand, target.pieces[s])) return b;
+        }
+        return std::nullopt;
+    };
+
+    // Guard against illegal Blademaster/Gunner hybrid loadouts if the saved weapon is missing.
+    std::array<std::optional<std::uint16_t>, kEquipSlots> found{};
+    for (std::size_t s = 0; s < kEquipSlots; ++s) {
+        if (piece_non_empty(target.pieces[s])) found[s] = locate_piece(s);
+    }
+    if (piece_non_empty(target.pieces[0]) && !found[0]) {
+        const EquipPiece cur_wpn = read_piece(memory, gs + kGameSysEquippedBase);
+        if (piece_non_empty(cur_wpn) && cur_wpn[1] != target.pieces[0][1]) {
+            return {false, "Weapon missing (Blademaster/Gunner mismatch)."};
+        }
+    }
 
     std::size_t missing = 0;
+    std::size_t equipped = 0;
     for (std::size_t s = 0; s < kEquipSlots; ++s) {
         const std::uint32_t eq_addr = gs + kGameSysEquippedBase + static_cast<std::uint32_t>(s) * kEquipPieceSize;
         const std::uint32_t idx_addr = gs + kGameSysEquipIdxBase + static_cast<std::uint32_t>(s) * 2u;
@@ -576,37 +699,19 @@ LoadoutResult ItemLoadouts::apply_armor_preset(psprecomp::GuestMemory &memory, s
             }
             continue;
         }
-
-        // First check the remembered Equipment Box index; if the box was sorted, locate the matching piece.
-        std::optional<std::uint16_t> found_idx;
-        if (target.box_indices[s] < kEquipBoxSlots) {
-            const EquipPiece at_idx = read_piece(memory, gs + kGameSysEquipBoxBase +
-                                                             static_cast<std::uint32_t>(target.box_indices[s]) * kEquipPieceSize);
-            if (at_idx == target.pieces[s]) found_idx = target.box_indices[s];
-        }
-        if (!found_idx) {
-            for (std::uint16_t b = 0; b < kEquipBoxSlots; ++b) {
-                const EquipPiece cand = read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(b) * kEquipPieceSize);
-                if (cand == target.pieces[s]) {
-                    found_idx = b;
-                    break;
-                }
-            }
-        }
-        if (!found_idx) {
+        if (!found[s]) {
             ++missing;
             continue;
         }
-
-        const EquipPiece box_piece = read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(*found_idx) * kEquipPieceSize);
+        const EquipPiece box_piece = read_piece(memory, gs + kGameSysEquipBoxBase + static_cast<std::uint32_t>(*found[s]) * kEquipPieceSize);
         write_piece(memory, eq_addr, box_piece);
-        memory.store16(idx_addr, *found_idx);
+        memory.store16(idx_addr, *found[s]);
+        ++equipped;
     }
 
-    if (missing > 0u) {
-        return {true, "Equipped Armor Set " + std::to_string(index + 1) + " (" + std::to_string(missing) + " missing)"};
-    }
-    return {true, "Equipped Armor Set " + std::to_string(index + 1)};
+    if (equipped == 0u && missing > 0u) return {false, "Missing all pieces for " + label};
+    if (missing > 0u) return {true, "Equipped " + label + " (" + std::to_string(missing) + " missing)"};
+    return {true, "Equipped " + label};
 }
 
 void ItemLoadouts::mark_box_open(std::uint64_t now_us) noexcept {
@@ -657,6 +762,9 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
         select_holding_ = false;
         sort_pulse_active_ = false;
         sort_pulse_until_us_ = 0u;
+        radial_mode_ = RadialMode::sets;
+        picker_.clear();
+        pending_action_ = PendingAction::None;
         return;
     }
     box_active_ = true;
@@ -694,8 +802,10 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
         } else if ((pressed & kRTrigger) != 0u) {
             osk_page_ = (osk_page_ + 1) % 3;
         } else if ((pressed & kUp) != 0u) {
+            const int prev_row = osk_row_;
             osk_row_ = (osk_row_ + 3) % 4;
             if (osk_row_ == 3) osk_col_ = std::min(osk_col_ * 4 / 10, 3);
+            else if (prev_row == 3) osk_col_ = std::min(osk_col_ * 10 / 4, 9);
         } else if ((pressed & kDown) != 0u) {
             const int prev_row = osk_row_;
             osk_row_ = (osk_row_ + 1) % 4;
@@ -733,13 +843,18 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
         poll_radial_tab(memory, pressed, stick);
         return;
     }
+    if (pending_action_ != PendingAction::None && now_us >= pending_until_us_) {
+        pending_action_ = PendingAction::None;
+    }
     if ((pressed & (kLTrigger | kRTrigger | kLeft | kRight)) != 0u) {
         const int step = (pressed & (kLTrigger | kLeft)) != 0u ? kTabs - 1 : 1; // back one, or on one
         tab_ = static_cast<Tab>((static_cast<int>(tab_) + step) % kTabs);
         radial_mode_ = RadialMode::sets;
+        pending_action_ = PendingAction::None;
         if (tab_ == Tab::Wishlist) refresh_wishlist(memory);
     } else if ((pressed & (kCross | kStart)) != 0u) {
         panel_open_ = false;
+        pending_action_ = PendingAction::None;
         release_guard_ = true;
     } else if (tab_ == Tab::Wishlist) {
         poll_wishlist_tab(pressed, memory);
@@ -747,20 +862,42 @@ void ItemLoadouts::poll_box_ui(psprecomp::GuestMemory &memory, std::uint32_t but
         poll_radial_tab(memory, pressed);
     } else if ((pressed & kUp) != 0u) {
         selected_ = (selected_ + kItemLoadoutCount - 1u) % kItemLoadoutCount;
+        pending_action_ = PendingAction::None;
     } else if ((pressed & kDown) != 0u) {
         selected_ = (selected_ + 1u) % kItemLoadoutCount;
+        pending_action_ = PendingAction::None;
     } else if ((pressed & kCircle) != 0u) {
+        pending_action_ = PendingAction::None;
         set_toast(tab_ == Tab::Items ? apply_preset(memory, selected_) : apply_armor_preset(memory, selected_), now_us);
     } else if ((pressed & kTriangle) != 0u) {
-        set_toast(tab_ == Tab::Items ? save_preset(memory, selected_) : save_armor_preset(memory, selected_), now_us);
+        const bool already_saved = tab_ == Tab::Items ? presets_[selected_].saved : armor_presets_[selected_].saved;
+        if (already_saved && pending_action_ != PendingAction::Overwrite) {
+            pending_action_ = PendingAction::Overwrite;
+            pending_until_us_ = now_us + 3'000'000u;
+            set_toast({true, "Press Triangle again to overwrite"}, now_us);
+        } else {
+            pending_action_ = PendingAction::None;
+            set_toast(tab_ == Tab::Items ? save_preset(memory, selected_) : save_armor_preset(memory, selected_), now_us);
+        }
     } else if ((pressed & kSquare) != 0u) {
+        pending_action_ = PendingAction::None;
         renaming_ = true;
         rename_buf_ = tab_ == Tab::Items ? presets_[selected_].name : armor_presets_[selected_].name;
         osk_row_ = 0;
         osk_col_ = 0;
         osk_page_ = 0;
     } else if ((pressed & kSelect) != 0u) {
-        set_toast(tab_ == Tab::Items ? clear_preset(selected_) : clear_armor_preset(selected_), now_us);
+        const bool non_empty = tab_ == Tab::Items
+                                   ? (presets_[selected_].saved || !presets_[selected_].name.empty())
+                                   : (armor_presets_[selected_].saved || !armor_presets_[selected_].name.empty());
+        if (non_empty && pending_action_ != PendingAction::Clear) {
+            pending_action_ = PendingAction::Clear;
+            pending_until_us_ = now_us + 3'000'000u;
+            set_toast({true, "Press SELECT again to clear"}, now_us);
+        } else {
+            pending_action_ = PendingAction::None;
+            set_toast(tab_ == Tab::Items ? clear_preset(selected_) : clear_armor_preset(selected_), now_us);
+        }
     }
 }
 
@@ -769,17 +906,29 @@ void ItemLoadouts::fill_picker(const psprecomp::GuestMemory &memory) {
     // the quest-only ones; every combination, those the hunter holds both parts of first; or the twelve gestures.
     const RadialKind kind = radial_kind_of_set(radial_set_);
     std::vector<std::uint16_t> held;
+    std::array<bool, kRadialItemIdLimit> held_set{};
     if (const std::uint32_t gs = valid_game_sys(memory, symbols_); gs != 0u) {
         const auto add = [&](std::uint32_t base, std::size_t count) {
             for (std::size_t i = 0; i < count; ++i) {
                 const ItemSlot s = read_slot(memory, base, i);
-                if (s.id != 0u && s.count > 0u && std::ranges::find(held, s.id) == held.end()) held.push_back(s.id);
+                if (s.id != 0u && s.count > 0u) {
+                    if (s.id < kRadialItemIdLimit) {
+                        if (!held_set[s.id]) {
+                            held_set[s.id] = true;
+                            held.push_back(s.id);
+                        }
+                    } else if (std::ranges::find(held, s.id) == held.end()) {
+                        held.push_back(s.id);
+                    }
+                }
             }
         };
         add(gs + kGameSysPouchBase, kItemPouchSlots);
         add(gs + kGameSysBoxBase, kItemBoxSlots);
     }
-    const auto holds = [&](std::uint16_t id) { return std::ranges::find(held, id) != held.end(); };
+    const auto holds = [&](std::uint16_t id) {
+        return id < kRadialItemIdLimit ? held_set[id] : (std::ranges::find(held, id) != held.end());
+    };
     picker_.clear();
     if (kind == RadialKind::combine && live_.recipes) {
         const auto &recipes = live_.recipes();
@@ -1253,7 +1402,7 @@ bool ItemLoadouts::render_box_ui(mhf::overlay::Painter &painter, const psprecomp
             if (occ && gs != 0u) {
                 const EquipPiece cur = read_piece(memory, gs + kGameSysEquippedBase +
                                                               static_cast<std::uint32_t>(sv.raw_slot) * kEquipPieceSize);
-                equipped_now = (cur == piece);
+                equipped_now = (cur == piece || same_piece_identity(cur, piece));
             }
             const bool in_box = occ && (equipped_now || piece_in_equip_box(memory, gs, piece, view_armor.box_indices[sv.raw_slot]));
 
@@ -1483,7 +1632,7 @@ void ItemLoadouts::draw_wheel(mhf::overlay::Painter &painter, const psprecomp::G
         const float sx = cx + std::sin(angle) * kWheelRing, sy = cy - std::cos(angle) * kWheelRing;
         const RadialSlot &slot = slots[i];
         const bool sel = chosen == i;
-        draw_sprite(painter, slot.empty() ? art.slot_empty : sel ? art.slot_chosen : art.slot_filled, sx, sy, kWheelSlot,
+        draw_sprite(painter, sel ? art.slot_chosen : slot.empty() ? art.slot_empty : art.slot_filled, sx, sy, kWheelSlot,
                     opacity);
         if (slot.empty()) continue;
 
@@ -1504,7 +1653,13 @@ void ItemLoadouts::draw_wheel(mhf::overlay::Painter &painter, const psprecomp::G
         if (slot.kind == RadialKind::combine) {
             const CombineRecipe *r = recipe(slot.id);
             icon = r ? r->result : 0u;
-            if (r && live && live_.pouch_count) usable = live_.pouch_count(r->a) != 0u && live_.pouch_count(r->b) != 0u;
+            if (r && live && live_.pouch_count) {
+                usable = live_.pouch_count(r->a) != 0u && live_.pouch_count(r->b) != 0u;
+                if (usable && symbols_.item_table) {
+                    const unsigned lim = item_stack_limit(memory, *symbols_.item_table, r->result);
+                    if (lim != 0u && live_.pouch_count(r->result) >= lim) usable = false;
+                }
+            }
             if (r && live_.combine_rate)
                 if (const auto rate = live_.combine_rate(slot.id); rate && *rate >= 0) corner = std::to_string(*rate) + "%";
             corner_color = kMhHeaderYellow;

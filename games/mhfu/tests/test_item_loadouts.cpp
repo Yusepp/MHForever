@@ -68,7 +68,7 @@ void test_armor_set_save_and_equip_after_box_sort() {
 
     constexpr std::uint32_t kEqBase = kGameSysAddr + 0x4C0u;
     constexpr std::uint32_t kEqBox = kGameSysAddr + 0x548u;
-    constexpr std::uint32_t kEqIdx = kGameSysAddr + 0x4A0u + 16418u;
+    constexpr std::uint32_t kEqIdx = kGameSysAddr + 0x4A0u + 16416u;
 
     // Equip weapon (slot 0) at box index 2, head (slot 2) at box index 5.
     auto put_piece = [&](std::uint32_t addr, std::uint8_t type, std::uint8_t id) {
@@ -234,11 +234,16 @@ void test_rename_loadout_and_osk() {
     MHF_CHECK(!loadouts.renaming());
     MHF_CHECK(loadouts.preset(0).name == "AK47");
 
-    // Clear the selected set with SELECT
+    // Clear the selected set with two-tap SELECT confirmation (first tap arms, second tap clears).
     loadouts.mark_box_open(620'000u);
     loadouts.poll_box_ui(mem, 0u, 620'000u, true);
     loadouts.mark_box_open(640'000u);
     loadouts.poll_box_ui(mem, kSelect, 640'000u, true);
+    MHF_CHECK(loadouts.preset(0).name == "AK47"); // armed, not yet wiped
+    loadouts.mark_box_open(660'000u);
+    loadouts.poll_box_ui(mem, 0u, 660'000u, true);
+    loadouts.mark_box_open(680'000u);
+    loadouts.poll_box_ui(mem, kSelect, 680'000u, true);
     MHF_CHECK(!loadouts.has_preset(0));
     MHF_CHECK(loadouts.preset(0).name.empty());
 }
@@ -396,6 +401,106 @@ void test_radial_wheel_art() {
     MHF_CHECK(radial_wheel_art(3.0f).slot_filled.size == static_cast<int>(kWheelSlot * 3.0f));
 }
 
+void test_full_box_no_duplicate_pouch_stacks() {
+    psprecomp::GuestMemory mem;
+    mem.store32(kGameSysPtrAddr, kGameSysAddr);
+    mem.store8(kGameSysAddr + 0x2Eu, 0u);
+
+    // Preset wants 10 Potions (id=10).
+    set_slot(mem, kPouchBase, 0, 10u, 10u);
+    mhf::mhfu::ItemLoadouts loadouts({kGameSysPtrAddr, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt});
+    MHF_CHECK(loadouts.save_preset(mem, 0).ok);
+
+    // Fill all 1000 box slots: slot 0 has 5 Potions (id=10), rest are full stacks of item 999.
+    set_slot(mem, kBoxBase, 0, 10u, 5u);
+    for (std::size_t b = 1; b < mhf::mhfu::kItemBoxSlots; ++b) set_slot(mem, kBoxBase, b, 999u, 99u);
+    // Pouch has 4 Potions in slot 0 and an undepositable item (id=500, count=2) in slot 1.
+    set_slot(mem, kPouchBase, 0, 10u, 4u);
+    set_slot(mem, kPouchBase, 1, 500u, 2u);
+    // Zero-count stale slot 2 should be cleaned up cleanly.
+    set_slot(mem, kPouchBase, 2, 123u, 0u);
+
+    const auto res = loadouts.apply_preset(mem, 0);
+    MHF_CHECK(res.ok);
+    // Potions were deposited into box slot 0 (5+4=9) and withdrawn back to slot 0 (count=9, 1 short) — NEVER duplicated!
+    int potion_slots = 0;
+    for (std::size_t p = 0; p < mhf::mhfu::kItemPouchSlots; ++p) {
+        if (mem.load16(kPouchBase + static_cast<std::uint32_t>(p) * 4u) == 10u) ++potion_slots;
+    }
+    MHF_CHECK(potion_slots == 1);
+    MHF_CHECK(mem.load16(kPouchBase + 0u) == 10u && mem.load16(kPouchBase + 2u) == 9u);
+    MHF_CHECK(mem.load16(kPouchBase + 8u) == 0u); // stale zero-count slot cleared
+}
+
+void test_armor_upgraded_fallback_and_hybrid_guard() {
+    psprecomp::GuestMemory mem;
+    mem.store32(kGameSysPtrAddr, kGameSysAddr);
+    mem.store8(kGameSysAddr + 0x2Eu, 0u);
+
+    constexpr std::uint32_t kEqBase = kGameSysAddr + 0x4C0u;
+    constexpr std::uint32_t kEqBox = kGameSysAddr + 0x548u;
+    constexpr std::uint32_t kEqIdx = kGameSysAddr + 0x4A0u + 16416u;
+
+    auto put_piece = [&](std::uint32_t addr, std::uint8_t lvl, std::uint8_t type, std::uint8_t id) {
+        mem.store8(addr + 0u, lvl);
+        mem.store8(addr + 1u, type);
+        mem.store8(addr + 2u, id);
+    };
+    // Save a Gunner set (weapon type 6, id 10; head type 2, id 20).
+    put_piece(kEqBase + 0u * 12u, 0u, 6u, 10u);
+    put_piece(kEqBox + 0u * 12u, 0u, 6u, 10u);
+    mem.store16(kEqIdx + 0u * 2u, 0u);
+    put_piece(kEqBase + 2u * 12u, 1u, 2u, 20u);
+    put_piece(kEqBox + 1u * 12u, 1u, 2u, 20u);
+    mem.store16(kEqIdx + 2u * 2u, 1u);
+
+    mhf::mhfu::ItemLoadouts loadouts({kGameSysPtrAddr, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt});
+    MHF_CHECK(loadouts.save_armor_preset(mem, 0).ok);
+
+    // Upgrade the head piece's level (byte 0: 1 -> 5) and equip a different Gunner weapon: fallback still finds & equips it!
+    put_piece(kEqBox + 1u * 12u, 5u, 2u, 20u);
+    put_piece(kEqBase + 2u * 12u, 0u, 0u, 0u);
+    MHF_CHECK(loadouts.apply_armor_preset(mem, 0).ok);
+    MHF_CHECK(mem.load8(kEqBase + 2u * 12u + 0u) == 5u && mem.load8(kEqBase + 2u * 12u + 2u) == 20u);
+
+    // Now sell the Gunner weapon and equip a Blademaster weapon (type 5): applying Gunner set MUST fail (no hybrid!).
+    put_piece(kEqBox + 0u * 12u, 0u, 0u, 0u);
+    put_piece(kEqBase + 0u * 12u, 0u, 5u, 77u);
+    put_piece(kEqBase + 2u * 12u, 0u, 2u, 99u);
+    MHF_CHECK(!loadouts.apply_armor_preset(mem, 0).ok);
+    MHF_CHECK(mem.load8(kEqBase + 2u * 12u + 2u) == 99u); // head untouched
+}
+
+void test_radial_face_block_and_r3_reset() {
+    using namespace mhf::mhfu;
+    RadialWheel w;
+    // Holding L + face button before wheel shows blocks it until L is released.
+    RadialWheel::Input in{true, true, true, false, 0.0f, 0.0f, 100'000u};
+    MHF_CHECK(!w.step(in).has_value() && !w.visible());
+    in.face_held = false;
+    in.now_us = 500'000u;
+    MHF_CHECK(!w.step(in).has_value() && !w.visible()); // still blocked while L held
+    in.l_held = false;
+    in.now_us = 600'000u;
+    MHF_CHECK(!w.step(in).has_value());
+    // Fresh L hold without face button opens normally.
+    in.l_held = true;
+    in.now_us = 700'000u;
+    MHF_CHECK(!w.step(in).has_value() && !w.visible());
+    in.now_us = 950'000u;
+    MHF_CHECK(!w.step(in).has_value() && w.visible());
+    // Point at slot 0, relax into hysteresis band (0.35), press R3 -> chosen_ must clear!
+    in.y = -0.8f;
+    in.now_us = 960'000u;
+    w.step(in);
+    MHF_CHECK(w.chosen() == std::optional<std::size_t>{0u});
+    in.y = -0.35f;
+    in.r3_pressed = true;
+    in.now_us = 970'000u;
+    w.step(in);
+    MHF_CHECK(w.set() == 1u && !w.chosen().has_value());
+}
+
 } // namespace
 
 int main() {
@@ -410,5 +515,8 @@ int main() {
     test_radial_wheel();
     test_radial_catalog();
     test_radial_wheel_art();
+    test_full_box_no_duplicate_pouch_stacks();
+    test_armor_upgraded_fallback_and_hybrid_guard();
+    test_radial_face_block_and_r3_reset();
     return mhf::test::finish("mhfu_item_loadouts");
 }

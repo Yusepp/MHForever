@@ -2242,7 +2242,9 @@ int main(int argc, char **argv) {
         g_item_loadouts.set_radial_live({
             [](std::uint16_t id) { return g_gathering.pouch_count(id); },
             [](std::size_t recipe) { return g_gathering.combine_rate(recipe); },
-            []() -> const std::vector<mhf::mhfu::CombineRecipe> & { return g_gathering.combine_recipes(); },
+            [rt = &runtime]() -> const std::vector<mhf::mhfu::CombineRecipe> & {
+                return g_gathering.ensure_combine_recipes(rt->memory());
+            },
             [](std::uint64_t now) {
                 const auto &o = g_gathering.combine_outcome();
                 return o.at_us != 0u && now - o.at_us < kCombineNoticeUs ? std::pair{o.result, o.made}
@@ -2402,7 +2404,7 @@ int main(int argc, char **argv) {
             runtime.register_call_filter("mh_modern_carving_animation_update", &modern_carving_animation_update);
             frontend.offer_songs(horn_songs, mhf::overlay::parse_song_spot(horn_songs_place).value_or(mhf::overlay::SongSpot{}));
             extra = [&frontend, rt = &runtime, songs = mhf::mhfu::HornSongs{}, read_at = std::uint64_t{0},
-                     poll_at = std::uint64_t{0}, radial_r3 = false,
+                     poll_at = std::uint64_t{0}, radial_r3 = false, radial_stick_latch = false,
                      previous = std::move(extra)]() mutable {
                 const std::uint64_t now = rt->now_us();
                 if (now - poll_at >= 8'000u) {
@@ -2444,6 +2446,7 @@ int main(int argc, char **argv) {
                                            (g_radial_wheel.visible() ? g_gathering.radial_stays_open()
                                                                      : g_gathering.radial_ready(now));
                         wheel_in.l_held = (raw.buttons & kLTrigger) != 0u;
+                        wheel_in.face_held = (raw.buttons & (kCross | kCircle | kSquare | kTriangle)) != 0u;
                         wheel_in.r3_pressed = raw.right_stick_click && !radial_r3;
                         wheel_in.x = raw.right_stick_x;
                         wheel_in.y = raw.right_stick_y;
@@ -2455,7 +2458,10 @@ int main(int argc, char **argv) {
                             std::fprintf(stderr, "[mhfu][actions] t=%llu radial closed allowed=%d l_held=%d used=%d\n",
                                          static_cast<unsigned long long>(now / 1000u), wheel_in.allowed ? 1 : 0,
                                          wheel_in.l_held ? 1 : 0, use ? 1 : 0);
-                        if (use) {
+                        if (!wheel_in.allowed) {
+                            g_gathering.radial_item = g_gathering.radial_combine = 0;
+                            g_gathering.radial_gesture = 0;
+                        } else if (use) {
                             using mhf::mhfu::RadialKind;
                             const auto &slot = sets[g_radial_wheel.set()][*use];
                             if (slot.kind == RadialKind::item || slot.kind == RadialKind::ammo) g_gathering.radial_item = slot.id;
@@ -2464,7 +2470,16 @@ int main(int argc, char **argv) {
                             else if (slot.kind == RadialKind::gesture)
                                 g_gathering.radial_gesture = static_cast<std::uint8_t>(slot.id);
                         }
-                        g_gathering.radial_open = g_radial_steering = g_radial_wheel.visible();
+                        if (g_radial_wheel.visible()) {
+                            radial_stick_latch = true;
+                        } else if (radial_stick_latch &&
+                                   std::hypot(raw.right_stick_x, raw.right_stick_y) < mhf::mhfu::RadialWheel::kCentre) {
+                            radial_stick_latch = false;
+                        }
+                        g_gathering.radial_open = g_radial_wheel.visible();
+                        g_gathering.radial_combine_set =
+                            mhf::mhfu::radial_kind_of_set(g_radial_wheel.set()) == mhf::mhfu::RadialKind::combine;
+                        g_radial_steering = g_radial_wheel.visible() || radial_stick_latch;
                         frontend.set_game_input_suppressed(false);
                         // L stays with the game: its item bar is up beside the wheel and L with Square or Circle
                         // still turns it, as in later games.
@@ -2477,7 +2492,7 @@ int main(int argc, char **argv) {
                             g_smithy_tree.watch_wishes(rt->memory(), town ? Watch::kTown : Watch::kElsewhere, now);
                         }
                         g_radial_wheel.step({});
-                        g_gathering.radial_open = g_radial_steering = false;
+                        g_gathering.radial_open = g_gathering.radial_combine_set = g_radial_steering = radial_stick_latch = false;
                         // A pick still waiting for an update when the quest ended is dropped, not used in the next one.
                         g_gathering.radial_item = g_gathering.radial_combine = 0;
                         g_gathering.radial_gesture = 0;
@@ -2719,6 +2734,8 @@ int main(int argc, char **argv) {
                                          (combined.at_us != 0u && now - combined.at_us < kCombineNoticeUs) || show_wish;
                 if (g_monster_tracker.in_active_quest() || show_skip || show_radial) {
                     const bool show_dmg = g_damage_numbers_enabled.load(std::memory_order_relaxed) && g_damage_numbers.active_count() > 0u;
+                    const auto [ow, oh] = frontend.overlay_size();
+                    const std::uint64_t size_mix = (static_cast<std::uint64_t>(ow) << 32u) ^ static_cast<std::uint64_t>(oh);
                     if (!show_dmg && !show_skip && !show_radial) {
                         if (qol_overlay_active || image) {
                             qol_overlay_active = false;
@@ -2726,14 +2743,17 @@ int main(int argc, char **argv) {
                             frontend.set_game_overlay(nullptr);
                         }
                     } else if (const std::uint64_t radial_key =
-                                   show_radial ? radial_overlay_key(now) ^ (std::uint64_t{show_wish} << 63u) : 0u;
-                               show_radial ? radial_key != radial_drawn || !image : now - hud_drawn_at >= 33'000u) {
+                                   show_radial
+                                       ? (radial_overlay_key(now) ^ (std::uint64_t{show_wish} << 63u) ^
+                                          (std::uint64_t{show_skip} << 62u) ^ size_mix)
+                                       : 0u;
+                               show_radial ? (radial_key != radial_drawn || !image || (show_skip && now - hud_drawn_at >= 33'000u))
+                                           : now - hud_drawn_at >= 33'000u) {
                         // The radial menu is drawn again only when something on it changes.
                         hud_drawn_at = now;
                         radial_drawn = radial_key;
                         // The radial menu draws sharp, at the window's size; damage numbers wait while it is up.
                         if (show_radial || (show_skip && !show_dmg)) {
-                            const auto [ow, oh] = frontend.overlay_size();
                             auto buf = acquire_buf(static_cast<std::size_t>(ow) * static_cast<std::size_t>(oh), false);
                             qol_painter->begin(*buf, ow, oh, static_cast<float>(ow) / 480.0f);
                             if (show_skip) g_quest_timer_skip.render_card(*qol_painter, g_gathering.language);
@@ -2768,12 +2788,14 @@ int main(int argc, char **argv) {
                     return;
                 }
                 if (g_item_pouch_loadouts.load(std::memory_order_relaxed) && g_item_loadouts.box_shown(now)) {
-                    // Drawn again when its look changes, and twice a second for what it reads from the game.
-                    if (const std::uint64_t box_key = g_item_loadouts.box_ui_key(now);
-                        box_key != box_drawn || !qol_overlay_active || now - hud_drawn_at >= 500'000u) {
+                    const auto [ow, oh] = frontend.overlay_size();
+                    const std::uint64_t size_mix = (static_cast<std::uint64_t>(ow) << 32u) ^ static_cast<std::uint64_t>(oh);
+                    // Only refresh at 500ms while the panel is open; when closed, the static prompt redraws on key/resize only.
+                    if (const std::uint64_t box_key = g_item_loadouts.box_ui_key(now) ^ size_mix;
+                        box_key != box_drawn || !qol_overlay_active ||
+                        (g_item_loadouts.panel_open() && now - hud_drawn_at >= 500'000u)) {
                         hud_drawn_at = now;
                         box_drawn = box_key;
-                        const auto [ow, oh] = frontend.overlay_size();
                         auto buf = acquire_buf(static_cast<std::size_t>(ow) * static_cast<std::size_t>(oh), false);
                         qol_painter->begin(*buf, ow, oh, static_cast<float>(ow) / 480.0f);
                         const bool drew = g_item_loadouts.render_box_ui(*qol_painter, rt->memory(), now);
@@ -2788,11 +2810,12 @@ int main(int argc, char **argv) {
                     return;
                 }
                 if (g_smithy_tree.shown(now)) {
-                    // Drawn again only when its look changes.
-                    if (const std::uint64_t tree_key = g_smithy_tree.ui_key(now);
+                    const auto [ow, oh] = frontend.overlay_size();
+                    const std::uint64_t size_mix = (static_cast<std::uint64_t>(ow) << 32u) ^ static_cast<std::uint64_t>(oh);
+                    // Drawn again only when its look or overlay size changes.
+                    if (const std::uint64_t tree_key = g_smithy_tree.ui_key(now) ^ size_mix;
                         tree_key != box_drawn || !qol_overlay_active) {
                         box_drawn = tree_key;
-                        const auto [ow, oh] = frontend.overlay_size();
                         auto buf = acquire_buf(static_cast<std::size_t>(ow) * static_cast<std::size_t>(oh), false);
                         qol_painter->begin(*buf, ow, oh, static_cast<float>(ow) / 480.0f);
                         g_smithy_tree.render(*qol_painter, rt->memory(), now);
@@ -2864,7 +2887,7 @@ int main(int argc, char **argv) {
                                       false, g_combo_books_from_box.load() ? 1 : 0, 0, 1, 1, "",
                                       [](int v) { g_combo_books_from_box = v != 0; }, "Items & Crafting"});
             frontend.add_game_option({"itemPouchLoadouts", "Hunter loadouts (Item & Armor sets)",
-                                      "Press Select in your House or Guild Hall Item Box to save and load up to 5 Item & Armor Sets.",
+                                      "Hold Select in your House or Guild Hall Item Box to save and load up to 5 Item & Armor Sets.",
                                       false, g_item_pouch_loadouts.load() ? 1 : 0, 0, 1, 1, "",
                                       [](int v) { g_item_pouch_loadouts = v != 0; }, "Items & Crafting"});
             if (kSmithyBrowseMapped) {
@@ -2886,14 +2909,18 @@ int main(int argc, char **argv) {
                                           }});
                 frontend.add_game_action({"Save current pouch", "Stores your current pouch layout into the selected slot (Village/Hall only).",
                                           "itemPouchLoadouts", "Item Pouch Loadouts", {}, 0,
-                                          [rt = &runtime]() { return g_item_loadouts.can_use_loadouts(rt->memory()); },
+                                          [rt = &runtime]() {
+                                              return village_overlay_at(*rt, region::mh_smithy_create_info_setup.value_or(0)) &&
+                                                     g_item_loadouts.can_use_loadouts(rt->memory());
+                                          },
                                           [rt = &runtime, selected_slot](int) -> std::string {
                                               return g_item_loadouts.save_preset(rt->memory(), *selected_slot).message;
                                           }});
                 frontend.add_game_action({"Load from item box", "Deposits current pouch to box and withdraws the saved preset (Village/Hall only).",
                                           "itemPouchLoadouts", "Item Pouch Loadouts", {}, 0,
                                           [rt = &runtime, selected_slot]() {
-                                              return g_item_loadouts.can_use_loadouts(rt->memory()) &&
+                                              return village_overlay_at(*rt, region::mh_smithy_create_info_setup.value_or(0)) &&
+                                                     g_item_loadouts.can_use_loadouts(rt->memory()) &&
                                                      g_item_loadouts.has_preset(*selected_slot);
                                           },
                                           [rt = &runtime, selected_slot](int) -> std::string {

@@ -57,7 +57,7 @@ struct ItemLoadoutPreset {
 struct ArmorLoadoutPreset {
     bool saved{false};
     std::string name;
-    std::array<std::uint16_t, kEquipSlots> box_indices{}; // 0xFFFF = empty
+    std::array<std::uint16_t, kEquipSlots> box_indices{0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
     std::array<EquipPiece, kEquipSlots> pieces{};
 };
 
@@ -88,6 +88,9 @@ public:
     void set_icons(LoadoutIcons icons);
     void load_from_disk();
     void save_to_disk() const;
+    bool save_items_to_disk() const;
+    bool save_armor_to_disk() const;
+    void save_radial_to_disk() const;
 
     // True when the hunter is in Village / Gathering Hall (not on an active quest or post-quest countdown).
     [[nodiscard]] bool can_use_loadouts(const psprecomp::GuestMemory &memory) const noexcept;
@@ -223,6 +226,9 @@ private:
     std::string toast_;
     bool toast_ok_{true};
     std::uint64_t toast_until_us_{0};
+    enum class PendingAction : std::uint8_t { None = 0, Clear = 1, Overwrite = 2 };
+    PendingAction pending_action_{PendingAction::None};
+    std::uint64_t pending_until_us_{0};
 };
 
 } // namespace mhf::mhfu
