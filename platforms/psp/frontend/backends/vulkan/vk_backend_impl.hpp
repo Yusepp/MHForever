@@ -584,7 +584,8 @@ private:
                                           float jitter_ndc_x, float jitter_ndc_y, float mip_lod_bias,
                                           VkDeviceAddress &out_params_addr, PassStateCache &cache,
                                           VkDeviceAddress water_params_addr = 0, bool reflection_replay = false,
-                                          VkExtent2D fsr_extent = {}, bool skip_params_alloc = false);
+                                          VkExtent2D fsr_extent = {}, bool skip_params_alloc = false,
+                                          bool target_10bit = false);
     void reset_interp_state() noexcept {
         pending_present_.reset();
         pacer_.reset();

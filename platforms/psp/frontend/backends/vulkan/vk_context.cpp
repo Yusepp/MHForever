@@ -525,6 +525,21 @@ bool Context::init(SDL_Window *win) {
     caps.multi_draw_indirect = (f2.features.multiDrawIndirect == VK_TRUE && f12.drawIndirectCount == VK_TRUE &&
                                 f11.shaderDrawParameters == VK_TRUE);
     caps.tessellation = (f2.features.tessellationShader == VK_TRUE);
+    {
+        const char *force_8bit = std::getenv("MHF_VK_8BIT");
+        const bool want_8bit = (force_8bit != nullptr && force_8bit[0] == '1');
+        VkFormatProperties fp10{};
+        vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &fp10);
+        constexpr VkFormatFeatureFlags kNeed10Bit =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+        caps.color_10bit = !want_8bit &&
+                           (fp10.optimalTilingFeatures & kNeed10Bit) == kNeed10Bit &&
+                           f2.features.shaderStorageImageWriteWithoutFormat == VK_TRUE &&
+                           f2.features.shaderStorageImageReadWithoutFormat == VK_TRUE;
+    }
 
     const bool dedicated_compute = families.has_dedicated_compute();
     if (!dedicated_compute) families.compute = families.graphics;
@@ -615,7 +630,7 @@ bool Context::init(SDL_Window *win) {
 
     std::fprintf(stderr,
                  "[vk] %s (Vulkan %u.%u.%u, EDS3=%s, BC=%s, RayQuery=%s, AsyncCompute=%s, MemBudget=%s, "
-                 "FifoLatestReady=%s, PresentWait=%s)\n",
+                 "FifoLatestReady=%s, PresentWait=%s, Color10Bit=%s)\n",
                  caps.device_name.c_str(),
                  VK_API_VERSION_MAJOR(caps.api_version), VK_API_VERSION_MINOR(caps.api_version),
                  VK_API_VERSION_PATCH(caps.api_version),
@@ -625,7 +640,8 @@ bool Context::init(SDL_Window *win) {
                  families.has_dedicated_compute() ? "dedicated" : "shared",
                  caps.memory_budget ? "yes" : "no",
                  caps.present_fifo_latest_ready ? "yes" : "no",
-                 caps.present_wait ? "yes" : "no");
+                 caps.present_wait ? "yes" : "no",
+                 caps.color_10bit ? "yes" : "no");
     return true;
 }
 

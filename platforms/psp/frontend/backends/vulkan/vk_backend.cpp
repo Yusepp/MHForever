@@ -1214,7 +1214,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                                    bool is_soft_particle, bool hdr_3d, float jitter_ndc_x,
                                    float jitter_ndc_y, float mip_lod_bias, VkDeviceAddress &out_params_addr,
                                    PassStateCache &cache, VkDeviceAddress water_params_addr, bool reflection_replay,
-                                   VkExtent2D fsr_extent, bool skip_params_alloc) {
+                                   VkExtent2D fsr_extent, bool skip_params_alloc, bool target_10bit) {
     FrameSlice &f = recording_frame();
     const auto R = [&](std::uint32_t reg) { return key_reg(setup.key, reg); };
     const bool clear = (R(kClearMode) & 1u) != 0;
@@ -1265,6 +1265,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     pkey.spec_alpha_test = (alpha_test || is_water_mat) ? 1u : 0u;
     pkey.spec_zrange = zrange ? 1u : 0u;
     pkey.hdr_3d = hdr_3d ? 1u : 0u;
+    pkey.color_10bit = (!hdr_3d && target_10bit) ? 1u : 0u;
     pkey.obj_motion = hdr_3d && obj_motion_pass_ && !reflection_replay ? 1u : 0u;
 
     VkBool32 blend_en = VK_FALSE;

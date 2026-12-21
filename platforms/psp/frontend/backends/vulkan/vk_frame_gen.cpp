@@ -162,9 +162,10 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     constexpr VkImageAspectFlags color = VK_IMAGE_ASPECT_COLOR_BIT;
     bool ok = true;
     const auto field_w = (render_w + 1u) / 2u, field_h = (render_h + 1u) / 2u;
+    const VkFormat color_fmt = ctx_.scene_color_format();
     for (auto &h : fg_hist_) {
-        ok = ok && h.pre.create(ctx_, &descriptors_, "frame gen pre", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color) &&
-             h.final.create(ctx_, &descriptors_, "frame gen final", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM, shown, color) &&
+        ok = ok && h.pre.create(ctx_, &descriptors_, "frame gen pre", disp_w, disp_h, color_fmt, shown, color) &&
+             h.final.create(ctx_, &descriptors_, "frame gen final", disp_w, disp_h, color_fmt, shown, color) &&
              h.linz.create(ctx_, nullptr, "frame gen depth", render_w, render_h, VK_FORMAT_R16_SFLOAT, storage, color) &&
              h.mv.create(ctx_, nullptr, "frame gen motion", render_w, render_h, VK_FORMAT_R16G16_SFLOAT, storage, color) &&
              h.lo.create(ctx_, nullptr, "frame gen field", field_w, field_h, VK_FORMAT_R32G32_UINT, storage, color);
@@ -175,7 +176,7 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                vk::device_memory());
     for (auto &out : fg_out_)
-        ok = ok && out.create(ctx_, &descriptors_, "frame gen out", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
+        ok = ok && out.create(ctx_, &descriptors_, "frame gen out", disp_w, disp_h, color_fmt,
                               shown | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color); // snapshot readback
     if (!ok) {
         release_frame_gen_images();

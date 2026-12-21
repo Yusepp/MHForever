@@ -308,7 +308,8 @@ public:
                   std::uint32_t rt_shadow_slot = 0, const float *view_mat = nullptr,
                   float elapsed_sec = 0.0f, VkImageView mat_id_view = VK_NULL_HANDLE,
                   std::uint32_t soft_depth_slot = 0, bool has_water_draws = false,
-                  LightingGpuTiming timing = {}, bool has_poison_water = false);
+                  LightingGpuTiming timing = {}, bool has_poison_water = false,
+                  VkFormat scene_color_format = VK_FORMAT_R8G8B8A8_UNORM);
 
     // Standalone pre-HUD FXAA or SMAA pass (used when Enhanced Lighting is off for this frame).
     // Expects `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; leaves it in VK_IMAGE_LAYOUT_GENERAL.
@@ -316,7 +317,8 @@ public:
     bool dispatch_aa_only(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, AaPass aa,
                           VkImage scene_color, VkImageView scene_color_view,
                           std::uint32_t scene_w, std::uint32_t scene_h,
-                          void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing = {});
+                          void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing = {},
+                          VkFormat scene_color_format = VK_FORMAT_R8G8B8A8_UNORM);
 
     void reset_exposure() noexcept { exposure_reset_ = true; }
     void reset_froxel_history() noexcept {
@@ -371,7 +373,8 @@ public:
 private:
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_mist_target(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh);
-    bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
+    bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h,
+                        VkFormat format);
     bool ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc);
     bool ensure_noise3d(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
     bool ensure_grade_lut(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
@@ -457,13 +460,13 @@ private:
     VkPipeline smaa_weights_pipe_ = VK_NULL_HANDLE;
     VkPipeline smaa_blend_pipe_ = VK_NULL_HANDLE;
     VkPipeline snow_deform_pipe_ = VK_NULL_HANDLE;
-    VkPipeline weather_reactive_pipe_ = VK_NULL_HANDLE;
-    VkPipeline weather_pipe_ = VK_NULL_HANDLE;
-    VkPipeline combat_vfx_reactive_pipe_ = VK_NULL_HANDLE;
-    VkPipeline combat_vfx_pipe_ = VK_NULL_HANDLE;
+    std::array<VkPipeline, 2> weather_reactive_pipe_{}; // [0]=RGBA8, [1]=A2B10G10R10
+    std::array<VkPipeline, 2> weather_pipe_{};
+    std::array<VkPipeline, 2> combat_vfx_reactive_pipe_{};
+    std::array<VkPipeline, 2> combat_vfx_pipe_{};
     VkPipeline vol_fire_pipe_ = VK_NULL_HANDLE;
-    VkPipeline vol_fire_composite_reactive_pipe_ = VK_NULL_HANDLE;
-    VkPipeline vol_fire_composite_pipe_ = VK_NULL_HANDLE;
+    std::array<VkPipeline, 2> vol_fire_composite_reactive_pipe_{};
+    std::array<VkPipeline, 2> vol_fire_composite_pipe_{};
 
     static constexpr std::uint32_t kSnowGridSize = 512u;
     static constexpr float kSnowWorldSize = 2400.0f; // 24m x 24m rolling snow heightfield (4.6875 cm/texel)

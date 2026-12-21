@@ -43,6 +43,7 @@ struct Capabilities {
     bool int64_buffer_atomics = false; // shaderInt64 + shaderBufferInt64Atomics (frame generation splats)
     bool multi_draw_indirect = false;  // multiDrawIndirect + drawIndirectCount + shaderDrawParameters
     bool tessellation = false;         // tessellationShader (GPU Phong tessellation for skinned meshes)
+    bool color_10bit = false;          // A2B10G10R10_UNORM post-lighting 3D color chain + untyped storage I/O
     bool integrated_gpu = false;       // VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU (unified memory)
     std::string device_name;
     std::uint32_t vendor_id = 0;
@@ -76,6 +77,10 @@ struct Context {
     }
 
     Capabilities caps;
+
+    [[nodiscard]] VkFormat scene_color_format() const noexcept {
+        return caps.color_10bit ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
+    }
 
     bool init(SDL_Window *win);
     void shutdown();

@@ -95,6 +95,7 @@ struct GePipelineKey {
     std::uint8_t is_water{0};
     std::uint8_t spec_proc_mat{0};
     std::uint8_t tessellated{0};
+    std::uint8_t color_10bit{0};
     std::uint8_t blend_enable{0};
     std::uint8_t color_op{0};
     std::uint8_t src_factor{1};
@@ -116,7 +117,8 @@ struct GePipelineKey {
                (static_cast<std::uint64_t>(dst_factor) << 32u) | (static_cast<std::uint64_t>(color_mask) << 40u) |
                (static_cast<std::uint64_t>(spec_proc_mat & 1u) << 48u) |
                (static_cast<std::uint64_t>(motion_write & 1u) << 49u) |
-               (static_cast<std::uint64_t>(tessellated & 1u) << 50u);
+               (static_cast<std::uint64_t>(tessellated & 1u) << 50u) |
+               (static_cast<std::uint64_t>(color_10bit & 1u) << 51u);
     }
 };
 

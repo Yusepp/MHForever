@@ -267,12 +267,12 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     vkGetPhysicalDeviceFeatures(ctx.physical_device, &features);
     const char *single_target = std::getenv("MHF_VK_SINGLE_TARGET_PARTICLES");
     const bool single_target_particles = ctx.caps.vendor_id == 0x10deu || (single_target && single_target[0] == '1');
-    const auto make_reactive = [&](VkGraphicsPipelineCreateInfo info, VkPipeline &pipe) {
+    const auto make_reactive = [&](VkGraphicsPipelineCreateInfo info, VkFormat color_fmt, VkPipeline &pipe) {
         // RTX device loss at the composite/particle boundary. Keep motion read-only
         // on NVIDIA and use the single-target particle pipelines as a workaround.
         if (!features.independentBlend || single_target_particles) return;
         auto rendering = *static_cast<const VkPipelineRenderingCreateInfo *>(info.pNext);
-        const VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
+        const VkFormat formats[] = {color_fmt, VK_FORMAT_R16G16B16A16_SFLOAT};
         rendering.colorAttachmentCount = 2;
         rendering.pColorAttachmentFormats = formats;
         info.pNext = &rendering;
@@ -286,6 +286,17 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
         blend.pAttachments = attachments;
         info.pColorBlendState = &blend;
         vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &info, nullptr, &pipe);
+    };
+    const auto make_overlay_variants = [&](VkGraphicsPipelineCreateInfo gpci, VkPipelineRenderingCreateInfo &rci,
+                                           std::array<VkPipeline, 2> &pipes,
+                                           std::array<VkPipeline, 2> &reactive_pipes) {
+        const VkFormat fmts[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32};
+        const std::size_t n = ctx.caps.color_10bit ? 2u : 1u;
+        for (std::size_t i = 0; i < n; ++i) {
+            rci.pColorAttachmentFormats = &fmts[i];
+            vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &pipes[i]);
+            make_reactive(gpci, fmts[i], reactive_pipes[i]);
+        }
     };
 
     // Stateless Toroidal 3D Weather Volume graphics pipeline (pre-HUD, alpha-blended onto RGBA8).
@@ -344,8 +355,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 gpci.pColorBlendState = &cb;
                 gpci.pDynamicState = &dyn;
                 gpci.layout = weather_layout_;
-                vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &weather_pipe_);
-                make_reactive(gpci, weather_reactive_pipe_);
+                make_overlay_variants(gpci, rci, weather_pipe_, weather_reactive_pipe_);
             }
             // Step 5B: 120 Hz Analytic Ballistic Combat Hit VFX pipeline (reuses weather_layout_).
             auto cvs = ctx.create_scoped_shader_module(shaders::kCombatVfxVertSpv);
@@ -399,8 +409,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                 gpci.pColorBlendState = &cb;
                 gpci.pDynamicState = &dyn;
                 gpci.layout = weather_layout_;
-                vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &combat_vfx_pipe_);
-                make_reactive(gpci, combat_vfx_reactive_pipe_);
+                make_overlay_variants(gpci, rci, combat_vfx_pipe_, combat_vfx_reactive_pipe_);
             }
             // True 3D World-Space Volumetric Raymarched Fire pipeline (back-face culled cube, premultiplied alpha).
             auto fvs = ctx.create_scoped_shader_module(shaders::kVolFireVertSpv);
@@ -468,10 +477,7 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                     cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
                     cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
                     cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
-                    const VkFormat target_fmt = VK_FORMAT_R8G8B8A8_UNORM;
-                    rci.pColorAttachmentFormats = &target_fmt;
-                    vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &vol_fire_composite_pipe_);
-                    make_reactive(gpci, vol_fire_composite_reactive_pipe_);
+                    make_overlay_variants(gpci, rci, vol_fire_composite_pipe_, vol_fire_composite_reactive_pipe_);
                 }
             }
         }
@@ -590,13 +596,13 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     kill_pipe(smaa_weights_pipe_);
     kill_pipe(smaa_blend_pipe_);
     kill_pipe(snow_deform_pipe_);
-    kill_pipe(weather_reactive_pipe_);
-    kill_pipe(weather_pipe_);
-    kill_pipe(combat_vfx_reactive_pipe_);
-    kill_pipe(combat_vfx_pipe_);
+    for (auto &p : weather_reactive_pipe_) kill_pipe(p);
+    for (auto &p : weather_pipe_) kill_pipe(p);
+    for (auto &p : combat_vfx_reactive_pipe_) kill_pipe(p);
+    for (auto &p : combat_vfx_pipe_) kill_pipe(p);
     kill_pipe(vol_fire_pipe_);
-    kill_pipe(vol_fire_composite_reactive_pipe_);
-    kill_pipe(vol_fire_composite_pipe_);
+    for (auto &p : vol_fire_composite_reactive_pipe_) kill_pipe(p);
+    for (auto &p : vol_fire_composite_pipe_) kill_pipe(p);
     scene_set_views_.fill(VK_NULL_HANDLE);
     if (weather_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx.device, weather_layout_, nullptr);
@@ -945,14 +951,15 @@ bool LightingPipeline::ensure_mist_target(const Context &ctx, BindlessDescriptor
 }
 
 bool LightingPipeline::ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc,
-                                      std::uint32_t full_w, std::uint32_t full_h) {
-    if (lit_tmp_tex_.image != VK_NULL_HANDLE && lit_tmp_tex_.width == full_w && lit_tmp_tex_.height == full_h) {
+                                      std::uint32_t full_w, std::uint32_t full_h, VkFormat format) {
+    if (lit_tmp_tex_.image != VK_NULL_HANDLE && lit_tmp_tex_.width == full_w && lit_tmp_tex_.height == full_h &&
+        lit_tmp_tex_.format == format) {
         return true;
     }
-    // lit_tmp_set_ is rewritten in place (resolution change only), so no submitted frame may still use it.
+    // lit_tmp_set_ is rewritten in place (resolution/format change only), so no submitted frame may still use it.
     if (lit_tmp_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
     lit_tmp_tex_.destroy_now(ctx, &desc);
-    if (!lit_tmp_tex_.create(ctx, &desc, "lighting composite", full_w, full_h, VK_FORMAT_R8G8B8A8_UNORM,
+    if (!lit_tmp_tex_.create(ctx, &desc, "lighting composite", full_w, full_h, format,
                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                              VK_IMAGE_ASPECT_COLOR_BIT)) {
@@ -1972,7 +1979,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                                 std::uint32_t shadow_map_slot, const float *shadow_from_view,
                                 std::uint32_t rt_shadow_slot, const float *view_mat, float elapsed_sec,
                                 VkImageView mat_id_view, std::uint32_t soft_depth_slot, bool has_water_draws,
-                                LightingGpuTiming timing, bool has_poison_water) {
+                                LightingGpuTiming timing, bool has_poison_water, VkFormat scene_color_format) {
     if (!ready() || !params_cpu_ptr || params_bda == 0 || scene_depth_slot == 0 || scene_color_slot == 0) return false;
     if (!ensure_targets(ctx, desc, scene_w, scene_h)) return false;
     ensure_noise3d(cmd, ctx, desc);
@@ -2015,7 +2022,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     (void)want_water;
     (void)has_water_draws;
     (void)soft_depth_slot;
-    if (want_aa && !ensure_lit_tmp(ctx, desc, scene_w, scene_h)) return false;
+    const std::size_t fmt_idx = (scene_color_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 1u : 0u;
+    if (want_aa && !ensure_lit_tmp(ctx, desc, scene_w, scene_h, scene_color_format)) return false;
     // Temporal filter on AO/contact and SSGI. Only allocate/run on native frames that carry reprojection (guest
     // frames never reproject, so allocating history on guest lighting_ wastes ~31 MB VRAM).
     const bool has_reproj = temporal_reproj_.has_value();
@@ -2124,7 +2132,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                         (s_debug_mat ? 64u : 0u) | (want_water ? 128u : 0u) |
                         (s_debug_temporal ? 512u : 0u) | (s_debug_rt_albedo ? 4096u : 0u) |
                         ((mask & LiveSettings::kVkEffectSoftShadows) != 0u ? 1024u : 0u) |
-                        (has_poison_water ? 8192u : 0u) | (s_debug_lighting << 16u);
+                        (has_poison_water ? 8192u : 0u) | (s_debug_lighting << 16u) |
+                        (fmt_idx != 0u ? 0x100000u : 0u);
     base.vz_and_size[2] = static_cast<float>(scene_w);
     base.vz_and_size[3] = static_cast<float>(scene_h);
     base.tex_slots[0] = src_color_slot;
@@ -2652,7 +2661,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     fill_grade(slots[kPassComposite], mask, in.frame_index, active_weather, weather_intensity, grade_fog_surge);
 
     const bool run_weather_pass = (active_weather != WeatherKind::None) && (weather_intensity > 0.01f) &&
-                                  (fog_view != nullptr) && (weather_pipe_ != VK_NULL_HANDLE);
+                                  (fog_view != nullptr) && (weather_pipe_[fmt_idx] != VK_NULL_HANDLE);
     // Ingest new semantic combat hit events once per 30 Hz game frame (animates at full 120 Hz over 0.45s!).
     const bool want_combat_vfx = (mask & LiveSettings::kVkEffectCombatVfx) != 0u;
     if (in.fog_camera.ground_area != combat_hit_area_) {
@@ -2672,7 +2681,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     }
     CombatVfxParams cvp{};
     std::uint32_t active_hit_count = 0u;
-    if (want_combat_vfx && fog_view != nullptr && combat_vfx_pipe_ != VK_NULL_HANDLE) {
+    if (want_combat_vfx && fog_view != nullptr && combat_vfx_pipe_[fmt_idx] != VK_NULL_HANDLE) {
         for (const auto &ch : combat_hits_) {
             const float age = elapsed_sec - ch.birth_sec;
             if (age < 0.0f || age > 0.45f) continue;
@@ -2698,7 +2707,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const std::uint32_t fire_h = std::max((scene_h + 1u) / 2u, 1u);
     const std::uint32_t vol_fire_count =
         (fog_view != nullptr && in.fire_volume_count > 0u && vol_fire_pipe_ != VK_NULL_HANDLE &&
-         vol_fire_composite_pipe_ != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u &&
+         vol_fire_composite_pipe_[fmt_idx] != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u &&
          ensure_fire_half(ctx, desc, fire_w, fire_h))
             ? std::min<std::uint32_t>(in.fire_volume_count, static_cast<std::uint32_t>(LightingFrameInput::kMaxFireVolumes))
             : 0u;
@@ -2868,9 +2877,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         ri.renderArea = {{0, 0}, {scene_w, scene_h}};
         ri.layerCount = 1;
         const bool reactive = temporal_reproj_ && temporal_reproj_->motion_view &&
-                              (!run_weather_pass || weather_reactive_pipe_) &&
-                              (!run_vol_fire_pass || vol_fire_composite_reactive_pipe_) &&
-                              (!run_combat_pass || combat_vfx_reactive_pipe_);
+                              (!run_weather_pass || weather_reactive_pipe_[fmt_idx]) &&
+                              (!run_vol_fire_pass || vol_fire_composite_reactive_pipe_[fmt_idx]) &&
+                              (!run_combat_pass || combat_vfx_reactive_pipe_[fmt_idx]);
         VkRenderingAttachmentInfo attachments[] = {color_att, color_att};
         if (reactive) {
             attachments[1].imageView = temporal_reproj_->motion_view;
@@ -2890,7 +2899,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         vkCmdSetScissor(cmd, 0, 1, &sc);
         if (run_vol_fire_pass) {
             ctx.checkpoint(cmd, Context::Pass::FireBlend);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, reactive ? vol_fire_composite_reactive_pipe_ : vol_fire_composite_pipe_);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              reactive ? vol_fire_composite_reactive_pipe_[fmt_idx] : vol_fire_composite_pipe_[fmt_idx]);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(fire_addr), &fire_addr);
             vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
@@ -2899,7 +2909,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         if (run_weather_pass && inst_count > 0u) {
             ctx.checkpoint(cmd, Context::Pass::Weather);
             timing.mark(cmd, LightingGpuTiming::WeatherParticles, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, reactive ? weather_reactive_pipe_ : weather_pipe_);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              reactive ? weather_reactive_pipe_[fmt_idx] : weather_pipe_[fmt_idx]);
             const VkDeviceAddress waddr = params_bda + kSlotWeather * sizeof(LightingComputeParams);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(waddr), &waddr);
@@ -2908,7 +2919,8 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
         if (run_combat_pass) {
             ctx.checkpoint(cmd, Context::Pass::Combat);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, reactive ? combat_vfx_reactive_pipe_ : combat_vfx_pipe_);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              reactive ? combat_vfx_reactive_pipe_[fmt_idx] : combat_vfx_pipe_[fmt_idx]);
             const VkDeviceAddress caddr = params_bda + kSlotCombatVfx * sizeof(LightingComputeParams);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(caddr), &caddr);
@@ -3007,9 +3019,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
 bool LightingPipeline::dispatch_aa_only(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, AaPass aa,
                                         VkImage scene_color, VkImageView scene_color_view,
                                         std::uint32_t scene_w, std::uint32_t scene_h,
-                                        void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing) {
+                                        void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing,
+                                        VkFormat scene_color_format) {
     if (aa == AaPass::None || !ready() || !params_cpu_ptr || params_bda == 0) return false;
-    if (!ensure_lit_tmp(ctx, desc, scene_w, scene_h)) return false;
+    if (!ensure_lit_tmp(ctx, desc, scene_w, scene_h, scene_color_format)) return false;
     if (aa == AaPass::Smaa && !ensure_smaa_targets(cmd, ctx, desc, scene_w, scene_h)) return false;
 
     VkDescriptorSet scene_set = get_or_bind_scene_set(ctx, scene_color_view);

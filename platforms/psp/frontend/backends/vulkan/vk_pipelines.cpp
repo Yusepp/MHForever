@@ -262,7 +262,8 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
                                         static_cast<std::uint32_t>(dyn.size()), dyn.data()};
 
-    const std::array<VkFormat, 3> color_fmts = {key.hdr_3d ? hdr_color_format : color_format, mat_id_format,
+    const VkFormat ldr_fmt = key.color_10bit ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : color_format;
+    const std::array<VkFormat, 3> color_fmts = {key.hdr_3d ? hdr_color_format : ldr_fmt, mat_id_format,
                                                 obj_motion_format};
     VkPipelineRenderingCreateInfo rci{};
     rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;

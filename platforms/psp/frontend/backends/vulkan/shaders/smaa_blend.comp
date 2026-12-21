@@ -2,6 +2,7 @@
 // SMAA 1x pass 3: neighborhood blending (color + weights -> scene color).
 // Uses integer texelFetch for weights and a single texelFetch for both RGB and alpha on non-blended pixels (~80% of
 // the frame), eliminating the redundant full-res center-pixel alpha read while staying bit-exact to SMAA.hlsl.
+#define SMAA_OUT_UNTYPED
 #include "smaa_common.glsl"
 
 void main() {

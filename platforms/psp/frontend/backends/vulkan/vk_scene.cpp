@@ -145,8 +145,7 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     ensure_recording();
     end_render_pass();
 
-    const VkFormat col_fmt = (use_hdr && images.hdr_color.image != VK_NULL_HANDLE) ? VK_FORMAT_R16G16B16A16_SFLOAT
-                                                                              : VK_FORMAT_R8G8B8A8_UNORM;
+    const VkFormat col_fmt = src_col.format;
     // Half-res reflection snapshot & replay (4x lower fillrate/bandwidth, visually identical under water waves!).
     const std::uint32_t rw = std::max(1u, src_col.width / 2u);
     const std::uint32_t rh = std::max(1u, src_col.height / 2u);
@@ -535,7 +534,8 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                hdr_slot, 0u, lights_bda, light_cnt, shadow_slot,
                                shadow_slot != 0u ? shadow_from_view : nullptr, rt_slot,
                                view_mat != nullptr ? view_mat->data() : nullptr, elapsed_sec,
-                               mat_view, soft_dslot, had_water, lighting_timing, had_poison_water)) {
+                               mat_view, soft_dslot, had_water, lighting_timing, had_poison_water,
+                               rt.color.format)) {
             if (fin.rt_shadow_defer_img != VK_NULL_HANDLE) rt_shadows.mark_post_barrier_done();
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
             lit_moonlit_ = active_lighting().moonlit();
@@ -547,7 +547,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
         transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         if (active_lighting().dispatch_aa_only(recording_cmd(), ctx_, descriptors_, aa, rt.color.image, rt.color.view,
-                                               w, h, pslice.ptr, pslice.address, lighting_timing)) {
+                                               w, h, pslice.ptr, pslice.address, lighting_timing, rt.color.format)) {
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
         }
     }
@@ -582,7 +582,7 @@ bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, s
         fsr_out_color_.width != disp_w || fsr_out_color_.height != disp_h) {
         retire_image(fsr_out_color_);
         retire_image(fsr_out_depth_);
-        if (!fsr_out_color_.create(ctx_, &descriptors_, "upscaler out color", disp_w, disp_h, VK_FORMAT_R8G8B8A8_UNORM,
+        if (!fsr_out_color_.create(ctx_, &descriptors_, "upscaler out color", disp_w, disp_h, ctx_.scene_color_format(),
                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                    VK_IMAGE_ASPECT_COLOR_BIT) ||
@@ -660,14 +660,14 @@ bool VkBackend::run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, s
     vk::UpscalerDispatchInput uin{};
     uin.cmd = recording_cmd();
     uin.color = rt.color.image;
-    uin.color_format = VK_FORMAT_R8G8B8A8_UNORM;
+    uin.color_format = rt.color.format;
     uin.depth = rt.depth.image;
     uin.depth_format = VK_FORMAT_D32_SFLOAT;
     uin.motion_vectors = upscaler_.mv_image();
     uin.motion_format = VK_FORMAT_R16G16_SFLOAT;
     uin.reactive = upscaler_.reactive_image(); // 0 everywhere unless the native pass wrote object motion
     uin.output = fsr_out_color_.image;
-    uin.output_format = VK_FORMAT_R8G8B8A8_UNORM;
+    uin.output_format = fsr_out_color_.format;
     uin.render_w = render_w;
     uin.render_h = render_h;
     uin.display_w = disp_w;
@@ -854,7 +854,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         interp_rt_.width = blend_older_.width;
         interp_rt_.height = blend_older_.height;
         interp_rt_.stride = blend_older_.width;
-        if (!interp_rt_.color.create(ctx_, &descriptors_, "interp target color", pw, ph, VK_FORMAT_R8G8B8A8_UNORM,
+        if (!interp_rt_.color.create(ctx_, &descriptors_, "interp target color", pw, ph, ctx_.scene_color_format(),
                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -1619,9 +1619,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 const auto &image = mirror_addr ? images.water_planar_color : images.water_bg_color;
                 target_extent = {image.width, image.height};
             }
+            const bool target_10bit = !pass_hdr && !interp_hud_layer && ctx_.caps.color_10bit;
             if (!bind_ge_draw_state(recording_cmd(), rb.setup, blend_older_.width, blend_older_.height, soft,
                                     pass_hdr, jx_ndc, jy_ndc, lod_b,
-                                    params_addr, interp_state, water_params_addr, reflection_replay, target_extent)) {
+                                    params_addr, interp_state, water_params_addr, reflection_replay, target_extent,
+                                    false, target_10bit)) {
                 return;
             }
         }
@@ -1906,7 +1908,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             const float lod_b = use_fsr ? active_lod_bias_ : 0.0f;
             if (bind_ge_draw_state(recording_cmd(), rep.setup, blend_older_.width, blend_older_.height, false,
                                    pass_hdr, jx, jy, lod_b, unused_params, interp_state, 0u, false,
-                                   ri.renderArea.extent, /*skip_params_alloc=*/true)) {
+                                   ri.renderArea.extent, /*skip_params_alloc=*/true,
+                                   /*target_10bit=*/!pass_hdr && !interp_hud_layer && ctx_.caps.color_10bit)) {
                 recording_frame().placement_output = placement_slot;
                 VkBuffer gpu_vb = interpolator_.out_vertex_buffer(placement_slot);
                 if (last_vb != gpu_vb || last_vb_off != 0) {

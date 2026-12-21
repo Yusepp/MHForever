@@ -6,6 +6,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_shader_image_load_formatted : require
 
 // Frame generation on top of the native render clock: builds frames between the last two real native frames
 // A (older) and B (newest) at time t in (0, 1).
@@ -22,15 +23,15 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 0, binding = 1) uniform sampler u_samplers[];
 
-layout(set = 1, binding = 0, rgba8) uniform image2D u_pre[2];
-layout(set = 1, binding = 1, rgba8) uniform image2D u_final[2];
+layout(set = 1, binding = 0) uniform writeonly image2D u_pre[2];
+layout(set = 1, binding = 1) uniform image2D u_final[2];
 layout(set = 1, binding = 2, r16f) uniform image2D u_linz[2];
 layout(set = 1, binding = 3, rg16f) uniform image2D u_mv[2];
 // The motion field (keys, fill) is half the render size in each direction, one per generated frame k; all generated
 // frames of a real frame are built in the same dispatches, k = the z layer (splat: z / 2).
 layout(set = 1, binding = 4, rgba16f) uniform image2D u_fill[3]; // xy = B->A displacement, z = depth, w = 1 landed,
                                                                  // 0.5 gap filled, 0 nothing near
-layout(set = 1, binding = 5, rgba8) uniform image2D u_out[3];
+layout(set = 1, binding = 5) uniform writeonly image2D u_out[3];
 layout(set = 1, binding = 6, rg32ui) uniform uimage2D u_lo[2];   // half size: packed (half2 mv, floatBitsToUint(linz))
 
 struct MotionParams {

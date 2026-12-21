@@ -13,10 +13,14 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 0, binding = 1) uniform sampler u_samplers[];
+#ifdef SMAA_OUT_UNTYPED
+layout(set = 1, binding = 0) uniform writeonly image2D u_out;
+#else
 #ifndef SMAA_OUT_FORMAT
 #define SMAA_OUT_FORMAT rgba8
 #endif
 layout(set = 1, binding = 0, SMAA_OUT_FORMAT) uniform writeonly image2D u_out;
+#endif
 
 struct SmaaParams {
     uvec4 slots;    // x = color (LDR, gamma), y = edges, z = blend weights, w = area texture
