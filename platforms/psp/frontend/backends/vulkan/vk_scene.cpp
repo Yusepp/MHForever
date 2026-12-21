@@ -1533,6 +1533,173 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
     }
 
+    // GPU-driven frustum + water-plane culling & indirect draw compaction for water reflection passes
+    // (replays skinned + static batches via vkCmdDrawIndirectCount; MHF_VK_WATER_GPU_CULL=0 disables for A/B testing).
+    struct WaterIndirectGroup {
+        std::uint32_t rep_batch = 0;
+        std::uint32_t count = 0;
+        std::uint32_t group_id = 0;
+        std::uint32_t cmd_base = 0;
+        VkDeviceAddress params_base_addr = 0;
+    };
+    std::vector<WaterIndirectGroup> water_replay_groups;
+    std::vector<WaterIndirectGroup> water_planar_groups;
+    bool water_cull_active = false;
+    static const bool s_water_gpu_cull = [] {
+        const char *v = std::getenv("MHF_VK_WATER_GPU_CULL");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (s_water_gpu_cull && want_modern_water && interpolator_.water_cull_ready() && !blend_older_.batches.empty()) {
+        const std::size_t nb = blend_older_.batches.size();
+        std::size_t first_water_idx = nb;
+        for (std::size_t bi = 0; bi < nb; ++bi) {
+            const auto &rb = blend_older_.batches[bi];
+            if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr || rb.setup.through) continue;
+            if ((key_reg(rb.setup.key, kClearMode) & 1u) != 0u) continue;
+            const auto mcls = static_cast<MaterialClass>(rb.setup.material_id);
+            if (mcls == MaterialClass::Water || mcls == MaterialClass::ShallowWater ||
+                mcls == MaterialClass::CutoutPuddle) {
+                first_water_idx = bi;
+                break;
+            }
+        }
+        if (first_water_idx < nb) {
+            const auto refl_eligible = [&](const RecordedBatch &rb) -> bool {
+                if (!rb.use_gpu_raw || rb.v_count == 0u || rb.setup.target != blend_older_.shown_addr ||
+                    rb.setup.through || rb.setup.self_sampled || rb.setup.soft_billboard || rb.setup.is_additive_vfx) {
+                    return false;
+                }
+                if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) return false;
+                const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
+                if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) return false;
+                const auto mcls = static_cast<MaterialClass>(rb.setup.material_id);
+                if (mcls == MaterialClass::Water || mcls == MaterialClass::ShallowWater ||
+                    mcls == MaterialClass::CutoutPuddle || mcls == MaterialClass::WaterSparkle ||
+                    mcls == MaterialClass::HazeIgnore || mcls == MaterialClass::WeatherSheet ||
+                    mcls == MaterialClass::Fire) {
+                    return false;
+                }
+                return true;
+            };
+            const auto refl_compatible = [](const DrawSetup &a, const DrawSetup &b) -> bool {
+                if (a.material_id != b.material_id) return false;
+                static constexpr std::uint32_t kPipeRegs[] = {
+                    kClearMode, kTextureMapEnable, kAlphaTestEnable, kAlphaBlendEnable, kBlendMode,
+                    kBlendFixedA, kBlendFixedB, kZTestEnable, kZTest, kZWriteDisable,
+                    kScissor1, kScissor2, kMinZ, kMaxZ, kMaskRgb, kMaskAlpha, kStencilTestEnable,
+                };
+                for (const std::uint32_t reg : kPipeRegs) {
+                    if (key_reg(a.key, reg) != key_reg(b.key, reg)) return false;
+                }
+                return true;
+            };
+
+            std::vector<std::uint32_t> replay_indices;
+            std::vector<std::uint32_t> planar_indices;
+            replay_indices.reserve(nb);
+            planar_indices.reserve(nb);
+            for (std::size_t bi = first_water_idx + 1u; bi < nb; ++bi) {
+                const auto &rb = blend_older_.batches[bi];
+                if (rb.v_count != 0 && rb.setup.target == blend_older_.shown_addr &&
+                    rb.setup.through && !rb.setup.self_sampled) {
+                    break;
+                }
+                if (!refl_eligible(rb)) continue;
+                if (rb.is_static_terrain && rb.aabb.valid && native_frustum.valid &&
+                    !cull::aabb_visible(native_frustum, rb.aabb.min, rb.aabb.max)) {
+                    continue;
+                }
+                replay_indices.push_back(static_cast<std::uint32_t>(bi));
+            }
+            if (planar_mirror_addr != 0u) {
+                for (std::size_t bi = 0; bi < nb; ++bi) {
+                    const auto &rb = blend_older_.batches[bi];
+                    if (!refl_eligible(rb)) continue;
+                    if (has_water_y && rb.is_static_terrain && rb.aabb.valid) {
+                        constexpr float kWaterPad = 4.0f;
+                        const float lo_y = water_min_y - kWaterPad;
+                        const float hi_y = water_max_y + kWaterPad;
+                        if (rb.aabb.max[1] < lo_y) continue;
+                        if (native_frustum.valid) {
+                            const float ref_min[3] = {rb.aabb.min[0], 2.0f * lo_y - rb.aabb.max[1], rb.aabb.min[2]};
+                            const float ref_max[3] = {rb.aabb.max[0], 2.0f * hi_y - rb.aabb.min[1], rb.aabb.max[2]};
+                            if (!cull::aabb_visible(native_frustum, ref_min, ref_max)) continue;
+                        }
+                    }
+                    planar_indices.push_back(static_cast<std::uint32_t>(bi));
+                }
+            }
+
+            std::uint32_t w_batched = 0u;
+            std::uint32_t w_groups = 0u;
+            const auto build_groups = [&](const std::vector<std::uint32_t> &idxs,
+                                          std::vector<WaterIndirectGroup> &out_groups) -> bool {
+                std::size_t pos = 0;
+                while (pos < idxs.size()) {
+                    std::size_t end = pos + 1u;
+                    while (end < idxs.size() &&
+                           refl_compatible(blend_older_.batches[idxs[pos]].setup,
+                                           blend_older_.batches[idxs[end]].setup)) {
+                        ++end;
+                    }
+                    const std::uint32_t run = static_cast<std::uint32_t>(end - pos);
+                    if (w_batched + run > vk::GpuInterpolator::kMaxIndirectBatches ||
+                        w_groups >= vk::GpuInterpolator::kMaxIndirectGroups) {
+                        return false;
+                    }
+                    out_groups.push_back({idxs[pos], run, w_groups++, w_batched, 0u});
+                    w_batched += run;
+                    pos = end;
+                }
+                return true;
+            };
+            if (build_groups(replay_indices, water_replay_groups) &&
+                build_groups(planar_indices, water_planar_groups) && w_batched > 0u) {
+                auto wdp_slice = f.params.allocate(std::size_t(w_batched) * sizeof(vk::DrawParams), 16);
+                auto wcb_slice = f.params.allocate(std::size_t(w_batched) * sizeof(vk::WaterCullBatch), 16);
+                if (wdp_slice.ptr && wcb_slice.ptr) {
+                    auto *dp_out = reinterpret_cast<vk::DrawParams *>(wdp_slice.ptr);
+                    auto *cb_out = reinterpret_cast<vk::WaterCullBatch *>(wcb_slice.ptr);
+                    const float rjx = use_fsr ? active_jitter_ndc_[0] : 0.0f;
+                    const float rjy = use_fsr ? active_jitter_ndc_[1] : 0.0f;
+                    const float rlod = use_fsr ? active_lod_bias_ : 0.0f;
+                    const auto fill_pass = [&](const std::vector<std::uint32_t> &idxs,
+                                               std::vector<WaterIndirectGroup> &groups, bool is_mirror) {
+                        std::size_t cursor = 0;
+                        for (auto &g : groups) {
+                            g.params_base_addr = wdp_slice.address + VkDeviceAddress(g.cmd_base) * sizeof(vk::DrawParams);
+                            for (std::uint32_t k = 0; k < g.count; ++k) {
+                                const auto &rb = blend_older_.batches[idxs[cursor++]];
+                                const std::uint32_t slot_i = g.cmd_base + k;
+                                fill_ge_draw_params(rb.setup, blend_older_.width, blend_older_.height, false, pass_hdr,
+                                                    is_mirror ? 0.0f : rjx, is_mirror ? 0.0f : rjy,
+                                                    is_mirror ? 0.0f : rlod, 0u, /*reflection_replay=*/true,
+                                                    dp_out[slot_i]);
+                                vk::WaterCullBatch cb{};
+                                cb.first_vertex = rb.v_offset;
+                                cb.vertex_count = rb.v_count;
+                                cb.draw_params_idx = k;
+                                cb.group_id = g.group_id;
+                                cb.group_cmd_base = g.cmd_base;
+                                cb.is_mirror = is_mirror ? 1u : 0u;
+                                cb_out[slot_i] = cb;
+                            }
+                        }
+                    };
+                    fill_pass(replay_indices, water_replay_groups, false);
+                    fill_pass(planar_indices, water_planar_groups, true);
+                    water_cull_active = interpolator_.dispatch_water_cull(
+                        recording_cmd(), placement_slot, wcb_slice.address, w_batched, w_groups, planar_mirror_addr,
+                        static_cast<float>(blend_older_.width), static_cast<float>(blend_older_.height));
+                }
+            }
+            if (!water_cull_active) {
+                water_replay_groups.clear();
+                water_planar_groups.clear();
+            }
+        }
+    }
+
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, {{0, 0}, {pw, ph}}, 1, 0,
                        pass_hdr ? (obj_motion ? 3u : 2u) : 1u, color_atts.data(), &depth_att, nullptr};
     struct ObjMotionPass {
@@ -1769,15 +1936,62 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                            0.0f, 1.0f};
         vkCmdSetViewport(recording_cmd(), 0, 1, &vp_refl);
         interp_state.reset();
+        last_vb = VK_NULL_HANDLE;
 
-        for (auto it = first; it != blend_older_.batches.end(); ++it) {
-            const auto &later = *it;
-            if (later.v_count != 0 && later.setup.target == blend_older_.shown_addr &&
-                later.setup.through && !later.setup.self_sampled) {
-                break;
+        if (water_cull_active) {
+            const VkExtent2D refl_ext{rw, rh};
+            const float rjx = use_fsr ? active_jitter_ndc_[0] : 0.0f;
+            const float rjy = use_fsr ? active_jitter_ndc_[1] : 0.0f;
+            const float rlod = use_fsr ? active_lod_bias_ : 0.0f;
+            const bool target_10bit = !pass_hdr && !interp_hud_layer && ctx_.caps.color_10bit;
+            VkBuffer gpu_vb = interpolator_.out_vertex_buffer(placement_slot);
+            for (const auto &g : water_replay_groups) {
+                const auto &rep = blend_older_.batches[g.rep_batch];
+                VkDeviceAddress unused_params = 0u;
+                if (bind_ge_draw_state(recording_cmd(), rep.setup, blend_older_.width, blend_older_.height, false,
+                                       pass_hdr, rjx, rjy, rlod, unused_params, interp_state, 0u,
+                                       /*reflection_replay=*/true, refl_ext, /*skip_params_alloc=*/true,
+                                       target_10bit)) {
+                    recording_frame().placement_output = placement_slot;
+                    if (last_vb != gpu_vb || last_vb_off != 0) {
+                        const VkDeviceSize zero = 0;
+                        vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &gpu_vb, &zero);
+                        last_vb = gpu_vb;
+                        last_vb_off = 0;
+                    }
+                    vk::DrawPush push{g.params_base_addr, 0u};
+                    push.motion_on = 4u | (reversed_z_pass_ ? 8u : 0u);
+                    vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, pipelines_.ge_push_stages,
+                                       0, sizeof(push), &push);
+                    vkCmdDrawIndirectCount(recording_cmd(), interpolator_.water_cmd_buffer(placement_slot),
+                                           VkDeviceSize(g.cmd_base) * sizeof(VkDrawIndirectCommand),
+                                           interpolator_.water_count_buffer(placement_slot),
+                                           VkDeviceSize(g.group_id) * sizeof(std::uint32_t),
+                                           g.count, sizeof(VkDrawIndirectCommand));
+                    if (time_draw_cpu) ++draw_cpu.reflection_draws;
+                    if (prof_.enabled) ++prof_.reflection_replay_batches;
+                }
             }
-            if (!is_replay_batch(later)) continue;
-            draw_recorded_batch(later, false, false, 0, true);
+            // Any rare non-GPU-raw (flat_verts) batch still draws directly.
+            for (auto it = first; it != blend_older_.batches.end(); ++it) {
+                const auto &later = *it;
+                if (later.v_count != 0 && later.setup.target == blend_older_.shown_addr &&
+                    later.setup.through && !later.setup.self_sampled) {
+                    break;
+                }
+                if (later.use_gpu_raw || !is_replay_batch(later)) continue;
+                draw_recorded_batch(later, false, false, 0, true);
+            }
+        } else {
+            for (auto it = first; it != blend_older_.batches.end(); ++it) {
+                const auto &later = *it;
+                if (later.v_count != 0 && later.setup.target == blend_older_.shown_addr &&
+                    later.setup.through && !later.setup.self_sampled) {
+                    break;
+                }
+                if (!is_replay_batch(later)) continue;
+                draw_recorded_batch(later, false, false, 0, true);
+            }
         }
         vkCmdEndRendering(recording_cmd());
         transition_resource(images.water_bg_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1811,12 +2025,22 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                                   VK_IMAGE_ASPECT_DEPTH_BIT)) return;
         }
         if (pass_hdr) {
-            if (images.water_replay_mat.image == VK_NULL_HANDLE) return;
-            // The reflection replay wrote it just before: order the two passes' writes.
-            vk::Context::cmd_transition_image(recording_cmd(), images.water_replay_mat.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            if (images.water_replay_mat.image == VK_NULL_HANDLE ||
+                images.water_replay_mat.width != rw || images.water_replay_mat.height != rh) {
+                retire_image(images.water_replay_mat);
+                if (!images.water_replay_mat.create(ctx_, nullptr, images.name, rw, rh, VK_FORMAT_R8_UINT,
+                                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+                    return;
+            }
+            if (images.water_replay_mat.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                // The reflection replay wrote it just before: order the two passes' writes.
+                vk::Context::cmd_transition_image(recording_cmd(), images.water_replay_mat.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            }
+            transition_resource(images.water_replay_mat, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         }
         transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1848,32 +2072,81 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         VkViewport vp_mirror{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
         vkCmdSetViewport(recording_cmd(), 0, 1, &vp_mirror);
         interp_state.reset();
-        for (const auto &rb : blend_older_.batches) {
-            if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr || rb.setup.through ||
-                rb.setup.self_sampled || rb.setup.soft_billboard || rb.setup.is_additive_vfx) continue;
-            const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
-            // As the reflection replay: no sky dome or other untested layers. Where the mirror is empty the water
-            // keeps its own sky fallback, which weighs the sky physically instead of as a mirror hit.
-            if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) continue;
-            const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
-            if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater ||
-                cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
-                cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
-                continue;
-            if (has_water_y && rb.is_static_terrain && rb.aabb.valid) {
-                // Skip terrain strictly below the water plane (clipped by gl_ClipDistance[0]) or outside the
-                // conservative mirrored frustum across [water_min_y, water_max_y].
-                constexpr float kWaterPad = 4.0f;
-                const float lo_y = water_min_y - kWaterPad;
-                const float hi_y = water_max_y + kWaterPad;
-                if (rb.aabb.max[1] < lo_y) continue;
-                if (native_frustum.valid) {
-                    const float ref_min[3] = {rb.aabb.min[0], 2.0f * lo_y - rb.aabb.max[1], rb.aabb.min[2]};
-                    const float ref_max[3] = {rb.aabb.max[0], 2.0f * hi_y - rb.aabb.min[1], rb.aabb.max[2]};
-                    if (!cull::aabb_visible(native_frustum, ref_min, ref_max)) continue;
+        last_vb = VK_NULL_HANDLE;
+        if (water_cull_active) {
+            const VkExtent2D mirror_ext{rw, rh};
+            const bool target_10bit = !pass_hdr && !interp_hud_layer && ctx_.caps.color_10bit;
+            VkBuffer gpu_vb = interpolator_.out_vertex_buffer(placement_slot);
+            for (const auto &g : water_planar_groups) {
+                const auto &rep = blend_older_.batches[g.rep_batch];
+                VkDeviceAddress unused_params = 0u;
+                if (bind_ge_draw_state(recording_cmd(), rep.setup, blend_older_.width, blend_older_.height, false,
+                                       pass_hdr, 0.0f, 0.0f, 0.0f, unused_params, interp_state, 0u,
+                                       /*reflection_replay=*/true, mirror_ext, /*skip_params_alloc=*/true,
+                                       target_10bit)) {
+                    recording_frame().placement_output = placement_slot;
+                    if (last_vb != gpu_vb || last_vb_off != 0) {
+                        const VkDeviceSize zero = 0;
+                        vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &gpu_vb, &zero);
+                        last_vb = gpu_vb;
+                        last_vb_off = 0;
+                    }
+                    vk::DrawPush push{g.params_base_addr, 0u};
+                    push.motion_on = 2u | 4u | (reversed_z_pass_ ? 8u : 0u);
+                    push.motion_addr = planar_mirror_addr;
+                    vkCmdPushConstants(recording_cmd(), pipelines_.ge_layout, pipelines_.ge_push_stages,
+                                       0, sizeof(push), &push);
+                    vkCmdDrawIndirectCount(recording_cmd(), interpolator_.water_cmd_buffer(placement_slot),
+                                           VkDeviceSize(g.cmd_base) * sizeof(VkDrawIndirectCommand),
+                                           interpolator_.water_count_buffer(placement_slot),
+                                           VkDeviceSize(g.group_id) * sizeof(std::uint32_t),
+                                           g.count, sizeof(VkDrawIndirectCommand));
+                    if (time_draw_cpu) ++draw_cpu.reflection_draws;
+                    if (prof_.enabled) ++prof_.reflection_replay_batches;
                 }
             }
-            draw_recorded_batch(rb, false, false, 0, true, planar_mirror_addr);
+            for (const auto &rb : blend_older_.batches) {
+                if (rb.use_gpu_raw || rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr ||
+                    rb.setup.through || rb.setup.self_sampled || rb.setup.soft_billboard || rb.setup.is_additive_vfx) {
+                    continue;
+                }
+                const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
+                if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) continue;
+                const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+                if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater ||
+                    cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
+                    cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
+                    continue;
+                draw_recorded_batch(rb, false, false, 0, true, planar_mirror_addr);
+            }
+        } else {
+            for (const auto &rb : blend_older_.batches) {
+                if (rb.v_count == 0 || rb.setup.target != blend_older_.shown_addr || rb.setup.through ||
+                    rb.setup.self_sampled || rb.setup.soft_billboard || rb.setup.is_additive_vfx) continue;
+                const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
+                // As the reflection replay: no sky dome or other untested layers. Where the mirror is empty the water
+                // keeps its own sky fallback, which weighs the sky physically instead of as a mirror hit.
+                if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) continue;
+                const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
+                if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater ||
+                    cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
+                    cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
+                    continue;
+                if (has_water_y && rb.is_static_terrain && rb.aabb.valid) {
+                    // Skip terrain strictly below the water plane (clipped by gl_ClipDistance[0]) or outside the
+                    // conservative mirrored frustum across [water_min_y, water_max_y].
+                    constexpr float kWaterPad = 4.0f;
+                    const float lo_y = water_min_y - kWaterPad;
+                    const float hi_y = water_max_y + kWaterPad;
+                    if (rb.aabb.max[1] < lo_y) continue;
+                    if (native_frustum.valid) {
+                        const float ref_min[3] = {rb.aabb.min[0], 2.0f * lo_y - rb.aabb.max[1], rb.aabb.min[2]};
+                        const float ref_max[3] = {rb.aabb.max[0], 2.0f * hi_y - rb.aabb.min[1], rb.aabb.max[2]};
+                        if (!cull::aabb_visible(native_frustum, ref_min, ref_max)) continue;
+                    }
+                }
+                draw_recorded_batch(rb, false, false, 0, true, planar_mirror_addr);
+            }
         }
         vkCmdEndRendering(recording_cmd());
         transition_resource(images.water_planar_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

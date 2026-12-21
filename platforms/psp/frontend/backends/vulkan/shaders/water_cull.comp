@@ -1,0 +1,136 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+// GPU-driven frustum + water-plane culling & indirect draw compaction for water reflection passes
+// (both unmirrored SSR replay and mirrored planar reflection, including skinned characters/monsters/props).
+// 1 workgroup of 64 threads per batch: scans placed clip-space vertices from place_v2.comp, computes
+// exact conservative clip-plane outcodes (and water-plane clip distance for mirrored batches), and
+// appends visible VkDrawIndirectCommand entries into its state group's compacted slice.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuVertexOut {
+    float x, y, z, inv_w;
+    float u, v;
+    uint color_rgba;
+    uint spec_rgba;
+    float fog;
+    uint normal_oct;
+};
+
+struct WaterCullBatch {
+    uint first_vertex;
+    uint vertex_count;
+    uint draw_params_idx; // written to firstInstance (gl_BaseInstance in ge_draw.vert)
+    uint group_id;        // state group index into out_counts[]
+    uint group_cmd_base;  // starting offset in out_cmds[] for this group
+    uint is_mirror;       // 0 = unmirrored SSR replay, 1 = mirrored planar reflection
+    uint pad0;
+    uint pad1;
+};
+
+struct DrawIndirectCmd {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PlacedBuf {
+    GpuVertexOut items[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer WaterCullBatchBuf {
+    WaterCullBatch items[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer IndirectCmdBuf {
+    DrawIndirectCmd items[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer CountBuf {
+    uint counts[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer MirrorBuf {
+    vec4 proj;  // 1/P00, 1/P11, P10, P14
+    vec4 depth; // |GE depth scale|, GE depth centre, 1 when water_plane.comp found the plane
+    vec4 plane; // world up in +Y-down view space, w = water height along it
+};
+
+layout(push_constant) uniform WaterCullPush {
+    PlacedBuf placed;
+    WaterCullBatchBuf batches;
+    IndirectCmdBuf out_cmds;
+    CountBuf out_counts;
+    MirrorBuf mirror;
+    float target_w;
+    float target_h;
+    uint has_mirror;
+    uint pad;
+} pc;
+
+shared uint s_all_out[64];
+shared uint s_any_above[64];
+
+void main() {
+    uint bid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationIndex;
+    WaterCullBatch b = pc.batches.items[bid];
+
+    if (b.vertex_count == 0u) return;
+
+    bool mirror_mode = (b.is_mirror != 0u);
+    if (mirror_mode) {
+        if (pc.has_mirror == 0u || pc.mirror.depth.z <= 0.5) return;
+    }
+
+    vec2 inv_target = vec2(1.0 / pc.target_w, 1.0 / pc.target_h);
+    vec2 proj_xy = mirror_mode ? pc.mirror.proj.xy : vec2(1.0);
+    vec2 inv_proj_xy = mirror_mode ? (vec2(1.0) / max(proj_xy, vec2(1e-5))) : vec2(1.0);
+    vec4 plane = mirror_mode ? pc.mirror.plane : vec4(0.0);
+
+    uint local_out = 0x1Fu; // clip planes violated by ALL vertices seen by this thread
+    uint local_above = mirror_mode ? 0u : 1u;
+
+    for (uint i = tid; i < b.vertex_count; i += 64u) {
+        GpuVertexOut v = pc.placed.items[b.first_vertex + i];
+        float w = v.inv_w;
+        vec2 ndc_w = vec2(v.x, v.y) * inv_target * 2.0 - vec2(w);
+        float cx, cy, cw;
+        if (mirror_mode) {
+            vec3 e = vec3(ndc_w * proj_xy, -w);
+            float above = dot(plane.xyz, e) - plane.w;
+            if (above + 2.0 >= 0.0) local_above = 1u;
+            e -= 2.0 * above * plane.xyz;
+            cw = -e.z;
+            cx = e.x * inv_proj_xy.x;
+            cy = e.y * inv_proj_xy.y;
+        } else {
+            cw = w;
+            cx = ndc_w.x;
+            cy = ndc_w.y;
+        }
+        uint outcode = 0u;
+        if (cw <= 0.0) outcode |= 1u;
+        if (cx < -cw)  outcode |= 2u;
+        if (cx >  cw)  outcode |= 4u;
+        if (cy < -cw)  outcode |= 8u;
+        if (cy >  cw)  outcode |= 16u;
+        local_out &= outcode;
+    }
+
+    s_all_out[tid] = local_out;
+    s_any_above[tid] = local_above;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_all_out[tid] &= s_all_out[tid + stride];
+            s_any_above[tid] |= s_any_above[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u && s_any_above[0] != 0u && s_all_out[0] == 0u) {
+        uint dst = b.group_cmd_base + atomicAdd(pc.out_counts.counts[b.group_id], 1u);
+        pc.out_cmds.items[dst] = DrawIndirectCmd(b.vertex_count, 1u, b.first_vertex, b.draw_params_idx);
+    }
+}

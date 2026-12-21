@@ -72,6 +72,37 @@ bool GpuInterpolator::init(const Context &ctx) {
                 }
             }
         }
+        VkPushConstantRange wcull_pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(WaterCullPush)};
+        VkPipelineLayoutCreateInfo wcull_plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1,
+                                              &wcull_pcr};
+        auto wcull_mod = ctx.create_scoped_shader_module(shaders::kWaterCullCompSpv);
+        if (wcull_mod && vkCreatePipelineLayout(ctx.device, &wcull_plci, nullptr, &water_cull_layout_) == VK_SUCCESS) {
+            VkComputePipelineCreateInfo wcull_cpci = cpci;
+            wcull_cpci.stage.module = wcull_mod;
+            wcull_cpci.layout = water_cull_layout_;
+            if (vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &wcull_cpci, nullptr, &water_cull_pipe_) != VK_SUCCESS)
+                water_cull_pipe_ = VK_NULL_HANDLE;
+        }
+        if (water_cull_pipe_ != VK_NULL_HANDLE) {
+            const VkDeviceSize cmd_bytes = VkDeviceSize{kMaxIndirectBatches} * sizeof(VkDrawIndirectCommand);
+            const VkDeviceSize cnt_bytes = VkDeviceSize{kMaxIndirectGroups} * sizeof(std::uint32_t);
+            for (int i = 0; i < kOutSlots; ++i) {
+                if (!water_cmd_buf_[i].create(ctx, "water indirect cmds", cmd_bytes,
+                                              VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                              device_memory()) ||
+                    !water_count_buf_[i].create(ctx, "water indirect counts", cnt_bytes,
+                                                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                                device_memory()) ||
+                    water_cmd_buf_[i].address == 0 || water_count_buf_[i].address == 0) {
+                    vkDestroyPipeline(ctx.device, water_cull_pipe_, nullptr);
+                    water_cull_pipe_ = VK_NULL_HANDLE;
+                    break;
+                }
+            }
+        }
     }
 
     // Double-buffered 1x clip-space output vertex capacity (one per frame-in-flight) so consecutive native frames
@@ -109,8 +140,18 @@ void GpuInterpolator::shutdown(const Context &ctx) {
         motion_buf_[i].destroy_now(ctx);
         indirect_cmd_buf_[i].destroy_now(ctx);
         indirect_count_buf_[i].destroy_now(ctx);
+        water_cmd_buf_[i].destroy_now(ctx);
+        water_count_buf_[i].destroy_now(ctx);
     }
     plane_history_.destroy_now(ctx);
+    if (water_cull_pipe_ != VK_NULL_HANDLE) {
+        vkDestroyPipeline(ctx.device, water_cull_pipe_, nullptr);
+        water_cull_pipe_ = VK_NULL_HANDLE;
+    }
+    if (water_cull_layout_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(ctx.device, water_cull_layout_, nullptr);
+        water_cull_layout_ = VK_NULL_HANDLE;
+    }
     if (cull_pipe_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx.device, cull_pipe_, nullptr);
         cull_pipe_ = VK_NULL_HANDLE;
@@ -224,6 +265,60 @@ bool GpuInterpolator::dispatch_zone_cull(VkCommandBuffer cmd, int slot, VkDevice
     bars[0].size = VkDeviceSize{batch_count} * sizeof(VkDrawIndirectCommand);
     bars[1] = bars[0];
     bars[1].buffer = indirect_count_buf_[s].buffer;
+    bars[1].size = cnt_bytes;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 2, bars, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &dep);
+    return true;
+}
+
+bool GpuInterpolator::dispatch_water_cull(VkCommandBuffer cmd, int slot, VkDeviceAddress batches_bda,
+                                          std::uint32_t batch_count, std::uint32_t group_count,
+                                          VkDeviceAddress mirror_bda, float target_w, float target_h) {
+    if (water_cull_pipe_ == VK_NULL_HANDLE || batch_count == 0u || group_count == 0u ||
+        batch_count > kMaxIndirectBatches || group_count > kMaxIndirectGroups || batches_bda == 0u) {
+        return false;
+    }
+    const int s = slot & 1;
+    const VkDeviceSize cnt_bytes = VkDeviceSize{group_count} * sizeof(std::uint32_t);
+    vkCmdFillBuffer(cmd, water_count_buf_[s].buffer, 0, cnt_bytes, 0u);
+
+    // Order place_v2.comp / water_plane.comp writes and the count clear before water_cull.comp reads them.
+    VkMemoryBarrier2 comp_bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+    VkBufferMemoryBarrier2 clear_bar{};
+    clear_bar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    clear_bar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    clear_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    clear_bar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    clear_bar.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    clear_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    clear_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    clear_bar.buffer = water_count_buf_[s].buffer;
+    clear_bar.offset = 0;
+    clear_bar.size = cnt_bytes;
+    VkDependencyInfo pre_dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &comp_bar, 1, &clear_bar, 0, nullptr};
+    vkCmdPipelineBarrier2(cmd, &pre_dep);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, water_cull_pipe_);
+    WaterCullPush push{out_buf_[s].address, batches_bda, water_cmd_buf_[s].address, water_count_buf_[s].address,
+                       mirror_bda, target_w, target_h, mirror_bda != 0u ? 1u : 0u, 0u};
+    vkCmdPushConstants(cmd, water_cull_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, batch_count, 1u, 1u);
+
+    VkBufferMemoryBarrier2 bars[2]{};
+    bars[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    bars[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bars[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    bars[0].dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    bars[0].dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+    bars[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bars[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bars[0].buffer = water_cmd_buf_[s].buffer;
+    bars[0].offset = 0;
+    bars[0].size = VkDeviceSize{batch_count} * sizeof(VkDrawIndirectCommand);
+    bars[1] = bars[0];
+    bars[1].buffer = water_count_buf_[s].buffer;
     bars[1].size = cnt_bytes;
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 2, bars, 0, nullptr};
     vkCmdPipelineBarrier2(cmd, &dep);
