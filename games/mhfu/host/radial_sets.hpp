@@ -54,6 +54,7 @@ public:
     struct Input {
         bool allowed = false; // in a quest, with the hunter free to act and no menu up
         bool l_held = false;
+        bool face_held = false; // Cross/Circle/Square/Triangle held (vanilla L+face item/ammo bar scroll)
         bool r3_pressed = false;
         float x = 0.0f, y = 0.0f; // the right stick
         std::uint64_t now_us = 0;

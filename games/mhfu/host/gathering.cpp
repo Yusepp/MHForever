@@ -252,6 +252,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         const auto *overlay = rt.active_overlay_at(*region::mh_gathering_probe);
         if (!overlay || !std::string_view(overlay->name).ends_with("_ovl_game_task")) {
             clear_selection();
+            radial_ready_ = false;
             repeat_ = {};
             tool_repeat_ = {};
             return;
@@ -259,6 +260,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         const auto sys = m.load32(*region::mh_game_sys), manager = m.load32(*region::mh_player_manager);
         if (!m.contains(sys, 0x29) || !m.contains(manager, 0x24)) {
             clear_selection();
+            radial_ready_ = false;
             repeat_ = {};
             tool_repeat_ = {};
             return;
@@ -266,6 +268,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         const auto slot = m.load8(sys + kGameSysPlayerSlot);
         if (slot >= kPlayerSlots) {
             clear_selection();
+            radial_ready_ = false;
             repeat_ = {};
             tool_repeat_ = {};
             return;
@@ -273,6 +276,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         const auto player = m.load32(manager + kPlayerManagerPlayers + slot * 4u);
         if (!m.contains(player, 0x696)) {
             clear_selection();
+            radial_ready_ = false;
             repeat_ = {};
             tool_repeat_ = {};
             return;
@@ -540,6 +544,13 @@ void Gathering::trace_action(psp::Runtime &rt, std::uint32_t player) {
     for (std::uint32_t o = kFirst; o < kLast; ++o) traced_bytes_[o - kFirst] = m.load8(player + o);
 }
 
+const std::vector<CombineRecipe> &Gathering::ensure_combine_recipes(const psprecomp::GuestMemory &m) {
+    if constexpr (region::mh_combine_index && region::mh_combine_recipes) {
+        if (recipes_.empty()) recipes_ = read_combine_recipes(m, *region::mh_combine_index, *region::mh_combine_recipes);
+    }
+    return recipes_;
+}
+
 std::optional<int> Gathering::combine_rate(std::size_t recipe) const noexcept {
     if (!rates_known_ || recipe >= rates_.size()) return std::nullopt;
     return rates_[recipe];
@@ -580,18 +591,33 @@ void Gathering::make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint3
         if (recipe >= recipes_.size() || recipes_[recipe].result == 0u) return;
         const CombineRecipe r = recipes_[recipe];
         if (pouch_count(r.a) == 0u || pouch_count(r.b) == 0u) return;
-        // Only when the result has somewhere to go: a stack of it with room, an empty slot, or a slot an ingredient
-        // frees. The game's own menu checks the same before it combines.
+        // Only when the result has somewhere to go: not already at stack limit, and either a partial stack of it,
+        // an empty pouch slot (first 24 slots only — slot 24 is not a pouch slot), or a slot an ingredient frees.
+        constexpr std::size_t kRealPouchSlots = 24u;
         const unsigned limit = item_stack_limit(m, *region::mh_item_table, r.result);
-        const bool room = pouch_count(r.a) == 1u || pouch_count(r.b) == 1u ||
-                          std::ranges::any_of(radial_pouch_, [&](const GatheringItem &i) {
-                              return i.id == 0u || i.count == 0u || (i.id == r.result && i.count < limit);
-                          });
-        if (!room) {
+        const unsigned have_result = pouch_count(r.result);
+        bool has_space = false;
+        if (limit == 0u || have_result < limit) {
+            if (have_result > 0u) {
+                has_space = true; // existing stack still has room
+            } else if (pouch_count(r.a) == 1u || pouch_count(r.b) == 1u) {
+                has_space = true; // an ingredient stack will be freed
+            } else {
+                for (std::size_t i = 0; i < kRealPouchSlots && i < radial_pouch_.size(); ++i) {
+                    if (radial_pouch_[i].id == 0u || radial_pouch_[i].count == 0u) {
+                        has_space = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!has_space) {
             combine_outcome_ = {r.result, false, rt.now_us()};
             ++radial_version_;
             return;
         }
+        const auto system = m.load32(*region::mh_combine_system);
+        if (system == 0u) return;
         if (!scratch_) {
             const auto block = rt.allocate_kernel_block("gathering-query", 32);
             if (!block) return;
@@ -599,7 +625,7 @@ void Gathering::make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint3
         }
         m.store8(scratch_, 0);
         auto call = ctx;
-        call.gpr[4] = m.load32(*region::mh_combine_system);
+        call.gpr[4] = system;
         call.gpr[5] = scratch_;
         call.gpr[6] = player;
         call.gpr[7] = r.a;
@@ -646,12 +672,13 @@ void Gathering::update_radial(psp::Runtime &rt, psp::Context &ctx, std::uint32_t
         traced_not_ready_ = not_ready;
     }
     radial_ready_at_ = rt.now_us();
-    // The game's combination rates (one call per recipe): once, for the loadout tab, then only while the wheel is up,
-    // at once when it opens and each second after (skills and books can change them mid-quest).
-    const bool opened = radial_open && !rates_open_;
-    rates_open_ = radial_open;
+    // The game's combination rates (one call per recipe): once for the loadout tab, then only while the Combinations
+    // radial set is open (at once on open and each second after, since skills and books can change them mid-quest).
+    const bool combine_open = radial_open && radial_combine_set;
+    const bool opened = combine_open && !rates_open_;
+    rates_open_ = combine_open;
     const bool second = radial_ready_at_ - rates_at_ >= 1'000'000u;
-    if (radial_ready_ && (opened || ((!rates_known_ || radial_open) && second))) {
+    if (radial_ready_ && (opened || ((!rates_known_ || combine_open) && second))) {
         rates_at_ = radial_ready_at_;
         refresh_combine_rates(rt, ctx);
     }

@@ -32,6 +32,7 @@ public:
     // put in radial_item is used at the next update from the pouch slot holding it, through the game's own item use,
     // as if chosen on the item bar (which is put back when the action ends).
     bool radial_open = false;
+    bool radial_combine_set = false; // active radial set is Combinations (avoids 172 guest calls on other sets)
     std::uint16_t radial_item = 0;
     // A combination to make at the next update: its index in the game's recipe list plus one.
     std::uint16_t radial_combine = 0;
@@ -46,8 +47,9 @@ public:
     [[nodiscard]] bool radial_stays_open() const noexcept { return radial_ready_; }
     // How many of an item the pouch held at the last update the menu was open.
     [[nodiscard]] unsigned pouch_count(std::uint16_t id) const noexcept;
-    // The game's recipes, read on the first update in the field.
+    // The game's recipes, read lazily from main EBOOT RAM (works in Village too, not just in quests).
     [[nodiscard]] const std::vector<CombineRecipe> &combine_recipes() const noexcept { return recipes_; }
+    [[nodiscard]] const std::vector<CombineRecipe> &ensure_combine_recipes(const psprecomp::GuestMemory &m);
     // The game's own success rate (0..100) of a recipe, with the hunter's skills and books and the combo books
     // option, read when the wheel opens and each second while it is up; -1 when the game would not make it, nullopt
     // before the first read.

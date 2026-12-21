@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <numbers>
 #include <sstream>
@@ -43,13 +44,26 @@ RadialSets load_radial_sets(const std::string &path) {
 }
 
 void save_radial_sets(const std::string &path, const RadialSets &sets) {
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) return;
-    out << "# MHForever radial menu sets (set slot kind id)\n";
-    for (std::size_t s = 0; s < kRadialSets; ++s)
-        for (std::size_t i = 0; i < kRadialSlots; ++i)
-            if (const RadialSlot &slot = sets[s][i]; !slot.empty())
-                out << s << ' ' << i << ' ' << kKindNames[static_cast<std::size_t>(slot.kind)] << ' ' << slot.id << '\n';
+    if (path.empty()) return;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << "# MHForever radial menu sets (set slot kind id)\n";
+        for (std::size_t s = 0; s < kRadialSets; ++s)
+            for (std::size_t i = 0; i < kRadialSlots; ++i)
+                if (const RadialSlot &slot = sets[s][i]; !slot.empty())
+                    out << s << ' ' << i << ' ' << kKindNames[static_cast<std::size_t>(slot.kind)] << ' ' << slot.id << '\n';
+        out.flush();
+        if (!out.good()) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
 }
 
 std::optional<std::size_t> radial_slot_at(float x, float y, float deadzone) noexcept {
@@ -88,11 +102,19 @@ std::optional<std::size_t> RadialWheel::step(const Input &in) noexcept {
     if (push < kCentre) stick_armed_ = true;
     const std::optional<std::size_t> pointed = stick_armed_ ? radial_slot_at(in.x, in.y, kPointAt) : std::nullopt;
     if (!visible_) {
+        if (in.face_held) {
+            blocked_ = true;
+            close();
+            return std::nullopt;
+        }
         if (!pointed && in.now_us - since_ < kOpenDelayUs) return std::nullopt;
         visible_ = true;
         opened_at_ = in.now_us;
     }
-    if (in.r3_pressed) set_ = (set_ + 1u) % sets_;
+    if (in.r3_pressed) {
+        set_ = (set_ + 1u) % sets_;
+        chosen_.reset();
+    }
     if (pointed) chosen_ = pointed;
     else if (push < kCentre) chosen_.reset();
     return std::nullopt;
