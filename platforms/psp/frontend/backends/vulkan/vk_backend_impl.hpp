@@ -745,6 +745,7 @@ private:
         std::chrono::nanoseconds spacing{};
         std::uint64_t ready_timeline = 0;
         std::chrono::steady_clock::time_point ready_at{}; // when the GPU reached it (present_watch_main), if watched
+        std::chrono::steady_clock::time_point not_before{}; // untimed: the frame rate limit's deadline
     };
     // A completed VK_EXT_present_timing report: when an earlier present reached the display.
     struct ScanoutReport {
@@ -1104,6 +1105,11 @@ private:
     std::int64_t pace_log_ns_ = 0;                                     // the last [vk][rate] line
     std::chrono::nanoseconds native_render_cost_{3'000'000}; // smoothed native frame start -> done on the GPU
     std::chrono::nanoseconds native_render_spread_{1'000'000}; // its smoothed mean deviation
+    void note_native_render_cost(std::chrono::nanoseconds cost) noexcept {
+        if (cost <= std::chrono::nanoseconds::zero() || cost >= std::chrono::milliseconds(50)) return;
+        native_render_spread_ = (native_render_spread_ * 3 + abs(cost - native_render_cost_)) / 4;
+        native_render_cost_ = (native_render_cost_ * 7 + cost) / 8;
+    }
     // The FPS limit against the display: Auto's VRR cap and the present mode (MAILBOX when uncapped).
     void apply_display_pacing();
     // Capped, without frame generation: when the next native frame should start (the cap's deadline less its render

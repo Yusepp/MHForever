@@ -380,6 +380,11 @@ int main() {
         pacer.on_present(now);
         MHF_CHECK(pacer.present_deadline(now + 1ms) == now + 11'111us);
         MHF_CHECK(pacer.present_deadline(now + 20ms) == now + 20ms);
+        // A present just past its deadline keeps the grid, so wake-up delays do not lower the rate; a late one moves it.
+        pacer.on_present(now + 11'111us + 400us);
+        MHF_CHECK(pacer.present_deadline(now + 12ms) == now + 22'222us);
+        pacer.on_present(now + 30ms);
+        MHF_CHECK(pacer.present_deadline(now + 30ms) == now + 41'111us);
     }
     {
         // Auto: no cap on a fixed or unknown refresh; refresh - refresh^2/3600 under VRR (171 fps at 180 Hz).

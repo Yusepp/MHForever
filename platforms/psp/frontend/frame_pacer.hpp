@@ -37,6 +37,7 @@ public:
     // 180 Hz, 138 at 144 Hz), so frames stay inside the VRR range and never queue behind V-Sync.
     void set_display(bool vrr, double refresh_hz) noexcept {
         auto_cap_fps_ = vrr && refresh_hz >= 30.0 ? refresh_hz - refresh_hz * refresh_hz / 3600.0 : 0.0;
+        display_fps_ = auto_cap_fps_ > 0.0 ? auto_cap_fps_ : refresh_hz;
         update_period();
     }
 
@@ -73,10 +74,13 @@ public:
         ++sim_tick_id_;
     }
 
-    // Records a present at `now`: the next one is due a limit period later.
+    // Records a present at `now`: the next one is due a limit period later. One a little past its deadline keeps the
+    // grid, so late wake-ups and single slow frames do not add up to a rate below the limit.
     void on_present(TimePoint now) noexcept {
         ++render_seq_id_;
-        last_present_at_ = now;
+        const auto due = last_present_at_ + limit_period_;
+        const bool on_time = capped() && has_present_time_ && now >= due && now - due < present_slack_;
+        last_present_at_ = on_time ? due : now;
         has_present_time_ = true;
     }
 
@@ -89,6 +93,15 @@ public:
 
 private:
     void update_period() noexcept {
+        set_limit_period();
+        // How late a present may be and still let the next one catch up to the grid: never so late that the two would
+        // be less than a refresh apart, since the display could not show both.
+        const Duration refresh = display_fps_ > 0.0
+            ? std::chrono::duration_cast<Duration>(std::chrono::duration<double>(1.0 / display_fps_)) : limit_period_;
+        present_slack_ = std::clamp<Duration>(limit_period_ - refresh, std::chrono::milliseconds(1),
+                                              std::max<Duration>(limit_period_ / 2, std::chrono::milliseconds(1)));
+    }
+    void set_limit_period() noexcept {
         if (fps_limit_ >= kMinFpsLimit) {
             limit_period_ = std::chrono::microseconds(1'000'000LL / fps_limit_);
         } else {
@@ -100,7 +113,9 @@ private:
 
     int fps_limit_{kUncappedFps};
     double auto_cap_fps_{0.0};
+    double display_fps_{0.0}; // the most frames the display shows evenly: Auto's cap under VRR, else its refresh
     Duration limit_period_{Duration::zero()};
+    Duration present_slack_{std::chrono::milliseconds(1)};
     TimePoint tick_time_{};
     TimePoint last_present_at_{};
     bool has_tick_time_{false};

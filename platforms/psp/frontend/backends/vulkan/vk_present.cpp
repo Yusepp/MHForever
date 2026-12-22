@@ -435,6 +435,7 @@ void VkBackend::present_worker_main(std::stop_token stop) {
             grid = due;
         } else {
             grid = {};
+            std::this_thread::sleep_until(job.not_before);
         }
         auto completion = queue_present(job);
         completion.ready_at = ready_at;
@@ -539,8 +540,8 @@ void VkBackend::hand_timed_presents() {
 }
 
 bool VkBackend::may_queue_native_present_early() const noexcept {
-    return present_worker_.joinable() && !pacer_.capped() &&
-           submitted_image_ && submitted_image_->source.kind == SampleKind::NativeCamera;
+    return present_worker_.joinable() && submitted_image_ &&
+           submitted_image_->fg_spacing.count() < 0 && submitted_image_->source.kind == SampleKind::NativeCamera;
 }
 
 // The performance overlay: each present of a real or a generated frame (repeats are neither); once a second, the
@@ -593,13 +594,10 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         }
         if (complete >= pending.timeline) {
             pending.ready = true;
-            if (pending.source.kind == SampleKind::NativeCamera && pending.native_timing.start_ns) {
-                const auto cost = std::chrono::nanoseconds(steady_ns(now) - pending.native_timing.start_ns);
-                if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50)) {
-                    native_render_spread_ = (native_render_spread_ * 3 + abs(cost - native_render_cost_)) / 4;
-                    native_render_cost_ = (native_render_cost_ * 7 + cost) / 8;
-                }
-            }
+            // Without GPU timestamps (render_native_camera), the time until this thread saw the frame done.
+            if (native_gpu_queries_ == VK_NULL_HANDLE && pending.source.kind == SampleKind::NativeCamera &&
+                pending.native_timing.start_ns)
+                note_native_render_cost(std::chrono::nanoseconds(steady_ns(now) - pending.native_timing.start_ns));
             if (pending.fg_render_start_ns && !fg_timed(pending)) {
                 const auto cost = std::chrono::nanoseconds(steady_ns(now) - pending.fg_render_start_ns);
                 if (cost > std::chrono::nanoseconds::zero() && cost < std::chrono::milliseconds(50))
@@ -624,8 +622,10 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         present_completions_.pop_front();
     } else {
         if (!pending.ready && !may_queue_native_present_early()) return;
-        // Frame generation spaces its own frames; the FPS limit already paced their real frame.
-        if (pending.fg_spacing.count() < 0 && now < pacer_.present_deadline(now)) return;
+        // Frame generation spaces its own frames; the FPS limit already paced their real frame. The present worker
+        // holds a capped frame until its deadline: here the GE's display lists would block the render lock past it.
+        const auto deadline = pending.fg_spacing.count() < 0 ? pacer_.present_deadline(now) : now;
+        if (now < deadline && !present_worker_.joinable()) return;
         if (pending.fg_spacing.count() >= 0 && !fg_take_present_slot(now, pending.fg_spacing)) return;
         if (fg_display_paced()) {
             // FIFO shows each image for one refresh; only the backlog is held back here.
@@ -641,8 +641,12 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
                 now - pending.submitted_at).count();
         }
         if (ctx_.caps.present_id || swapchain_.timing.id2) pending.present_id = swapchain_.next_present_id++;
-        const PresentJob job{swapchain_.handle, swapchain_.render_finished[pending.image], pending.image,
-                             pending.present_id, swapchain_.timing};
+        const PresentJob job{.swapchain = swapchain_.handle,
+                             .render_finished = swapchain_.render_finished[pending.image],
+                             .image = pending.image,
+                             .id = pending.present_id,
+                             .timing = swapchain_.timing,
+                             .not_before = deadline};
         if (present_worker_.joinable()) {
             // Keep the submitted image pending so acquisition and recreation cannot overtake the worker.
             pending.queued_to_worker = true;
@@ -811,9 +815,8 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
         }
         if (submitted_image_->ready || may_queue_native_present_early()) {
             reason("present_deadline");
-            return submitted_image_->fg_spacing.count() >= 0
-                       ? fg_present_at_ + submitted_image_->fg_spacing
-                       : pacer_.present_deadline(now);
+            if (submitted_image_->fg_spacing.count() >= 0) return fg_present_at_ + submitted_image_->fg_spacing;
+            return present_worker_.joinable() ? now : pacer_.present_deadline(now);
         }
         reason("present_gpu");
         return now + event_poll;

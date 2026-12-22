@@ -520,6 +520,8 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             const double draw_us = elapsed_us(kGpuFrameBegin, kGpuFrameEnd);
             if (draw_us > 0.0 && draw_us < 100'000.0) {
                 native_gpu_busy_us_ = native_gpu_busy_us_ == 0.0 ? draw_us : native_gpu_busy_us_ * 0.9 + draw_us * 0.1;
+                note_native_render_cost(std::chrono::nanoseconds(
+                    static_cast<std::int64_t>((native_cpu_busy_us_ + draw_us) * 1000.0)));
             }
             if (frame_trace_)
                 std::fprintf(stderr, "[vk][native-gpu] seq=%llu draw_us=%.2f placement_us=%.2f\n",

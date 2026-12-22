@@ -25,7 +25,7 @@ drawn natively at the new camera only, with no blend across it.
   on the frames shown (`--fps auto|0|30..360`; the launcher stores Auto as 1 and Off as 0).
   - *Auto* picks for the display, from what `VK_EXT_present_timing` reports. Under VRR (G-SYNC, FreeSync:
     `refreshInterval` is `UINT64_MAX`) it caps at refresh − refresh²/3600, NVIDIA Reflex's margin (171 fps at 180 Hz,
-    138 at 144 Hz), and presents with FIFO_LATEST_READY or FIFO: each frame is shown when it is done, inside the VRR
+    138 at 144 Hz), and presents with FIFO_LATEST_READY or, where that is not offered, MAILBOX: each frame is shown when it is done, inside the VRR
     range, without tearing and without queueing behind V-Sync (Blur Busters' G-SYNC 101 setup). On a fixed or unknown
     refresh it is Off. The last known VRR state survives swapchain recreates, so Auto cannot swing between modes.
   - *Off* presents with MAILBOX: rendering runs past the refresh and each refresh shows the newest frame, without
