@@ -542,13 +542,14 @@ int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const s
         const LineMetrics m = canvas->metrics(font);
         const float base = m.baseline(r.y, r.h), inner = r.w - 30;
         float scroll = 0;
+        float caret_x = 0;
         if (edit != nullptr) {
             // Keep the caret in view.
             edit->cursor = std::min(edit->cursor, value.size());
             edit->anchor = std::min(edit->anchor, value.size());
-            const float at = canvas->measure(std::string_view(value).substr(0, edit->cursor), font);
-            if (at - edit->scroll > inner) edit->scroll = at - inner;
-            if (at - edit->scroll < 0) edit->scroll = at;
+            caret_x = canvas->measure(std::string_view(value).substr(0, edit->cursor), font);
+            if (caret_x - edit->scroll > inner) edit->scroll = caret_x - inner;
+            if (caret_x - edit->scroll < 0) edit->scroll = caret_x;
             edit->scroll = std::max(0.0f, std::min(edit->scroll, canvas->measure(value, font) - inner + 1));
             scroll = edit->scroll;
         }
@@ -566,8 +567,7 @@ int text_input(Ui &ui, Layout &layout, int parent, std::string_view key, const s
             c.text(x, base, value, font, kInk);
         }
         if (caret) {
-            const float at = canvas->measure(std::string_view(value).substr(0, edit->cursor), font);
-            c.fill({x + at, base - m.ascent, 1, m.ascent + m.descent}, 0, kInk);
+            c.fill({x + caret_x, base - m.ascent, 1, m.ascent + m.descent}, 0, kInk);
         }
         c.pop_clip();
     };
