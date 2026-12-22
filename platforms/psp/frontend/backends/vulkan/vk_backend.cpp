@@ -1533,12 +1533,14 @@ void VkBackend::draw_batch() {
                 const std::uint32_t vl_count = has_cur_view_mat_
                                                    ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                    : 0u;
-                apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count, has_cur_view_mat_ ? &cur_view_mat_ : nullptr);
+                if (!apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count,
+                                   has_cur_view_mat_ ? &cur_view_mat_ : nullptr))
+                    guest_incomplete_ = true;
                 lit_3d_this_frame_ = true;
             }
             main_3d_finished_ = true;
             // An unlit guest frame must not replace the killcam snapshot; native rendering writes it.
-            if (!captured_clean_3d_ && !guest_unlit_) {
+            if (!captured_clean_3d_ && !guest_unlit_ && !guest_incomplete_) {
                 capture_clean_3d_snapshot(rt);
             }
         }
@@ -1733,6 +1735,7 @@ void VkBackend::draw_batch() {
         auto vslice = f.vertices.allocate(vbytes, 16);
         if (!vslice.ptr) {
             if (prof_.enabled) ++prof_.dropped_vertex_batches;
+            if (is_shown_target(setup_.target)) guest_incomplete_ = true;
             clear_batch();
             return;
         }
@@ -1742,6 +1745,7 @@ void VkBackend::draw_batch() {
         VkDeviceAddress params_addr = 0;
         if (!bind_ge_draw_state(cmd, setup_, rt.width, rt.height, is_soft_particle, recording_frame().pass_hdr,
                                 0.0f, 0.0f, 0.0f, params_addr, main_pass_state_, water_params_addr)) {
+            if (is_shown_target(setup_.target)) guest_incomplete_ = true;
             clear_batch();
             return;
         }
@@ -3443,6 +3447,7 @@ void VkBackend::reset_main_raster_state() {
     captured_clean_3d_ = false;
     lit_3d_this_frame_ = false;
     guest_unlit_ = false;
+    guest_incomplete_ = false;
     main_depth_snapped_ = false;
     main_water_snapped_ = false;
     main_water_params_ = {};
@@ -3607,18 +3612,18 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             const std::uint32_t vl_count = has_cur_view_mat_
                                                ? build_view_lights(cur_view_mat_, cur_vfx_lights_, vlights)
                                                : 0u;
-            apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count);
+            if (!apply_post_3d(rt, cur_light_in_, had_hdr, vlights.data(), vl_count)) guest_incomplete_ = true;
             lit_3d_this_frame_ = true;
         }
-        if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_) capture_clean_3d_snapshot(rt);
+        if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_ && !guest_incomplete_) capture_clean_3d_snapshot(rt);
         end_render_pass();
-        copy_shown_to_vram(&rt);
-        if (!guest_unlit_ && rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        if (!guest_incomplete_) copy_shown_to_vram(&rt);
+        if (!guest_incomplete_ && !guest_unlit_ && rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             ensure_recording();
             transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
-        if (rt.color.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        if (!guest_incomplete_ && rt.color.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             last_shown_slot_ = rt.color.bindless_slot;
             last_shown_scene_ = rt.content_scene;
             // The first 3D-less frame of an area exit arrives while the native window is open; it shows the game's
@@ -3696,7 +3701,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     if (vote_before_native) lighting_.end_frame_zone_vote();
     pacer_.on_sim_tick(now);
     ++pace_sim_ticks_;
-    if (have_gpu_frame && frame_had_3d_) {
+    if (have_gpu_frame && frame_had_3d_ && !guest_incomplete_) {
         publish_native_scene(guest_flip, now);
     } else {
         discard_native_scene();
@@ -3705,7 +3710,12 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     cur_raw_batch_start_ = 0;
     const bool stall_active = test_render_stall_ms_ > 0 && last_present_wall_.time_since_epoch().count() != 0 &&
                               (now - last_present_wall_) < std::chrono::milliseconds(test_render_stall_ms_);
-    if (stall_active) {
+    if (guest_incomplete_) {
+        last_shown_slot_ = 0;
+        if (incomplete_frames_++ < 8u)
+            std::fprintf(stderr, "[vk] discarded incomplete guest scene %llu\n",
+                         static_cast<unsigned long long>(frame_number_));
+    } else if (stall_active) {
         ++pace_stall_skips_;
     } else if (native_scene_pending_) {
         // The consumer activates the scene on its next render opportunity.
@@ -3884,25 +3894,29 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                 static_cast<double>(prof_.pres_ns) * ms,
                 prof_.water_enabled_frames, static_cast<unsigned>(prof_.frames), prof_.water_batches,
                 prof_.reflection_replay_batches, prof_.reflection_replay_skinned);
-            auto report_ring = [&](const char *name, vk::MappedRingBuffer FrameSlice::*member) {
+            auto report_ring = [](auto &frames, const char *name, vk::MappedRingBuffer FrameSlice::*member) {
                 std::size_t peak = 0;
                 std::size_t capacity = 0;
                 unsigned failures = 0;
-                for (auto &frame : frames_) {
+                for (auto &frame : frames) {
                     auto &ring = frame.*member;
                     peak = std::max(peak, ring.peak);
-                    capacity = ring.capacity;
+                    capacity = std::max(capacity, ring.total_capacity());
                     failures += ring.failures;
-                    ring.peak = ring.offset;
+                    ring.peak = ring.used();
                     ring.failures = 0;
                 }
                 std::fprintf(stderr, " %s=%zu/%zu failures=%u", name, peak, capacity, failures);
             };
             std::fprintf(stderr, "[vk][rings] droppedVertexBatches=%u repeatedTransformFrames=%u",
                          prof_.dropped_vertex_batches, prof_.repeated_transform_frames);
-            report_ring("vertices", &FrameSlice::vertices);
-            report_ring("params", &FrameSlice::params);
-            report_ring("staging", &FrameSlice::staging);
+            report_ring(frames_, "vertices", &FrameSlice::vertices);
+            report_ring(frames_, "params", &FrameSlice::params);
+            report_ring(frames_, "staging", &FrameSlice::staging);
+            std::fprintf(stderr, "\n[vk][native-rings] incompleteFrames=%u", incomplete_frames_);
+            report_ring(native_frames_, "vertices", &FrameSlice::vertices);
+            report_ring(native_frames_, "params", &FrameSlice::params);
+            report_ring(native_frames_, "staging", &FrameSlice::staging);
             std::fputc('\n', stderr);
             std::fflush(stderr);
             prof_ = ProfStats{};

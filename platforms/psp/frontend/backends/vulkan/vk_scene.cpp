@@ -332,17 +332,20 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
                      render_trace_us(std::chrono::steady_clock::now()) - render_trace_us(trace_start));
 }
 
-void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr,
+static constexpr std::size_t kLightingParamBytes =
+    sizeof(vk::LightingComputeParams) * vk::LightingPipeline::kParamSlotsPerDispatch;
+
+bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr,
                               const vk::ViewPointLight *view_lights, std::uint32_t view_light_count,
                               const interpolation::Matrix *view_mat, bool force_skip_aa,
-                              vk::LightingGpuTiming lighting_timing) {
+                              vk::LightingGpuTiming lighting_timing, vk::MappedRingBuffer::Slice reserved) {
     lit_moonlit_ = false; // set again below when the lighting pass runs
     auto &sun_shadows = active_sun_shadows();
     auto &rt_shadows = active_rt_shadows();
     auto &images = scratch();
-    if (!active_lighting().ready()) return;
+    if (!active_lighting().ready()) return !use_hdr;
     if (rt.color.image == VK_NULL_HANDLE || rt.depth.image == VK_NULL_HANDLE ||
-        rt.color.bindless_slot == 0 || rt.depth.bindless_slot == 0) return;
+        rt.color.bindless_slot == 0 || rt.depth.bindless_slot == 0) return !use_hdr;
 
     const std::uint32_t mask = live_->vulkan_effects_mask.load(std::memory_order_relaxed);
     constexpr std::uint32_t kNonFxaaLightingMask = LiveSettings::kVkEffectComputeMask & ~LiveSettings::kVkEffectFxaa;
@@ -354,7 +357,8 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     const vk::AaPass aa = aa_mode == LiveSettings::kAaSmaa ? vk::AaPass::Smaa
                           : aa_mode == LiveSettings::kAaFxaa ? vk::AaPass::Fxaa
                                                              : vk::AaPass::None;
-    if (!want_lighting && aa == vk::AaPass::None) return;
+    if (use_hdr && !want_lighting) return false;
+    if (!want_lighting && aa == vk::AaPass::None) return !use_hdr;
 
     ScopedTimer prof_scope(prof_.enabled, prof_.light_ns);
 
@@ -367,19 +371,20 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                              rt.color.height == rt.height * static_cast<std::uint32_t>(scale_))
                                 ? (272u * static_cast<std::uint32_t>(scale_))
                                 : rt.color.height;
-    if (w < 64u || h < 64u) return;
+    if (w < 64u || h < 64u) return !use_hdr;
 
     ensure_recording();
     end_render_pass();
 
     FrameSlice &f = recording_frame();
     if (want_lighting) {
-        auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams) * vk::LightingPipeline::kParamSlotsPerDispatch, 16);
-        if (!pslice.ptr) return;
+        auto pslice = reserved.ptr ? reserved : f.params.allocate(kLightingParamBytes, 16);
+        if (!pslice.ptr) return !use_hdr;
 
         std::uint32_t hdr_slot = 0u;
         VkImageView mat_view = VK_NULL_HANDLE;
-        if (use_hdr && images.hdr_color.image != VK_NULL_HANDLE && images.hdr_color.bindless_slot != 0) {
+        if (use_hdr) {
+            if (!images.hdr_color.image || !images.hdr_color.bindless_slot) return false;
             transition_resource(images.hdr_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             hdr_slot = images.hdr_color.bindless_slot;
@@ -539,10 +544,12 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
             if (fin.rt_shadow_defer_img != VK_NULL_HANDLE) rt_shadows.mark_post_barrier_done();
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
             lit_moonlit_ = active_lighting().moonlit();
+        } else {
+            return !use_hdr;
         }
     } else if (aa != vk::AaPass::None) {
         auto pslice = f.params.allocate(sizeof(vk::LightingComputeParams), 16);
-        if (!pslice.ptr) return;
+        if (!pslice.ptr) return !use_hdr;
 
         transition_resource(rt.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -551,6 +558,7 @@ void VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
             rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
         }
     }
+    return true;
 }
 
 void VkBackend::fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_t render_w, std::uint32_t render_h,
@@ -902,11 +910,35 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const bool time_placement = time_draw_cpu || frame_trace_;
     const auto placement_start = time_placement ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
+    const auto discard_sample = [&](const char *reason) {
+        if (incomplete_frames_++ < 8u)
+            std::fprintf(stderr, "[vk] discarded incomplete native scene %llu (%s)\n",
+                         static_cast<unsigned long long>(blend_older_.scene), reason);
+        native_history_valid_ = false;
+        fsr_need_reset_ = true;
+        submit_recorded_without_present();
+        return false;
+    };
+
+    // Reserve the final HDR conversion and flat geometry before optional bone and shadow uploads.
+    const bool want_hdr = want_enhanced_3d_hdr();
+    const auto lighting_params = want_hdr ? f.params.allocate(kLightingParamBytes) : vk::MappedRingBuffer::Slice{};
+    if (want_hdr && !lighting_params.ptr) return discard_sample("lighting parameters");
+    VkDeviceSize flat_base_off = 0;
+    const bool flat_uploaded = !blend_older_.flat_verts.empty();
+    if (flat_uploaded) {
+        const std::size_t bytes = blend_older_.flat_verts.size() * sizeof(GpuVertex);
+        const auto vertices = f.vertices.allocate(bytes);
+        if (!vertices.ptr) return discard_sample("flat vertices");
+        std::memcpy(vertices.ptr, blend_older_.flat_verts.data(), bytes);
+        if (pace_trace_) pace_flat_bytes_ += bytes;
+        flat_base_off = vertices.offset;
+    }
+
     const auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
     if (!tslice.ptr) {
         if (prof_.enabled) ++prof_.repeated_transform_frames;
-        submit_recorded_without_present();
-        return false;
+        return discard_sample("draw transforms");
     }
     auto *transforms = reinterpret_cast<vk::DrawTransform *>(tslice.ptr);
     const interpolation::Matrix &cam_rt = native.camera_delta;
@@ -1116,7 +1148,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
     // 3. Render interpolated 3D + 2D batches into interp_rt_ via Dynamic Rendering.
     const int aa = effective_aa_mode();
-    const bool want_hdr = want_enhanced_3d_hdr();
     bool pass_hdr = want_hdr && ensure_hdr_targets(pw, ph);
 
     // Update Partitioned RT BVH (static BLAS cached once per zone; dynamic character BLAS smoothly interpolated
@@ -1663,8 +1694,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                 const auto &rb = blend_older_.batches[idxs[cursor++]];
                                 const std::uint32_t slot_i = g.cmd_base + k;
                                 fill_ge_draw_params(rb.setup, blend_older_.width, blend_older_.height, false, pass_hdr,
-                                                    is_mirror ? 0.0f : rjx, is_mirror ? 0.0f : rjy,
-                                                    is_mirror ? 0.0f : rlod, 0u, /*reflection_replay=*/true,
+                                                    is_mirror ? 0.0f : jitter_x_ndc, is_mirror ? 0.0f : jitter_y_ndc,
+                                                    is_mirror ? 0.0f : mip_lod_bias, 0u, /*reflection_replay=*/true,
                                                     dp_out[slot_i]);
                                 vk::WaterCullBatch cb{};
                                 cb.first_vertex = rb.v_offset;
@@ -1700,20 +1731,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     obj_motion_pass_ = obj_motion;
     sync_rendering_attachments(recording_cmd());
     vkCmdBeginRendering(recording_cmd(), &ri);
-
-    // Upload 2D/flat vertices once for this native frame.
-    VkDeviceSize flat_base_off = 0;
-    bool flat_uploaded = false;
-    if (!blend_older_.flat_verts.empty()) {
-        const std::size_t fb = blend_older_.flat_verts.size() * sizeof(GpuVertex);
-        auto vsl = f.vertices.allocate(fb, 16);
-        if (vsl.ptr) {
-            std::memcpy(vsl.ptr, blend_older_.flat_verts.data(), fb);
-            if (pace_trace_) pace_flat_bytes_ += fb;
-            flat_base_off = vsl.offset;
-            flat_uploaded = true;
-        }
-    }
 
     VkDescriptorSet set0 = descriptors_.set();
     vkCmdBindDescriptorSets(recording_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.ge_layout, 0, 1, &set0, 0, nullptr);
@@ -1758,6 +1775,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     interp_vl_count = build_view_lights(interp_view, blend_older_.vfx_lights, interp_vlights,
                                        &blend_older_.scene_lights);
 
+    bool draw_failed = false;
     const auto draw_recorded_batch = [&](const RecordedBatch &rb, bool clear, bool soft,
                                          VkDeviceAddress water_params_addr, bool reflection_replay,
                                          VkDeviceAddress mirror_addr = 0u) {
@@ -1782,6 +1800,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                     pass_hdr, jx_ndc, jy_ndc, lod_b,
                                     params_addr, interp_state, water_params_addr, reflection_replay, target_extent,
                                     false, target_10bit)) {
+                if (!reflection_replay) draw_failed = true;
                 return;
             }
         }
@@ -2150,9 +2169,10 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const vk::LightingGpuTiming timing{
             time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE,
             query_base + kGpuTimestampCount};
-        apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
-                      &interp_view, /*force_skip_aa=*/use_fsr, timing);
+        const bool ok = apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
+                                      &interp_view, /*force_skip_aa=*/use_fsr, timing, lighting_params);
         mark_pass(kGpuPostEnd);
+        return ok;
     };
     bool timed_water = false;
     std::size_t next_indirect_group = 0u;
@@ -2192,6 +2212,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                        g.count, sizeof(VkDrawIndirectCommand));
                 interp_saw_3d = true;
                 if (time_draw_cpu) ++draw_cpu.draws;
+            } else {
+                draw_failed = true;
             }
             it += static_cast<std::ptrdiff_t>(g.count - 1u);
             continue;
@@ -2306,7 +2328,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                              aa != LiveSettings::kAaOff));
                 if (need_boundary) {
                     vkCmdEndRendering(recording_cmd());
-                    finish_scene_lighting();
+                    if (draw_failed) return discard_sample("scene draw");
+                    if (!finish_scene_lighting()) return discard_sample("HDR conversion");
                     interp_lit = true;
                     // The 2D HUD draws into the single RGBA8 target.
                     pass_hdr = false;
@@ -2433,6 +2456,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     }
 
     vkCmdEndRendering(recording_cmd());
+    if (draw_failed) return discard_sample("scene or HUD draw");
+    if (pass_hdr && !interp_saw_3d) return discard_sample("empty HDR scene");
     hud_layer_pass_ = false;
     if (interp_hud_layer) {
         auto &hud_img = hud_targets_[static_cast<std::size_t>(native_slot_)];
@@ -2446,7 +2471,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const auto loop_end = cpu_time();
     const auto lighting_in_loop_ns = draw_cpu.lighting_ns;
     if (interp_saw_3d && !interp_lit) {
-        finish_scene_lighting();
+        if (!finish_scene_lighting()) return discard_sample("HDR conversion");
         if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
                                             fsr_jx, fsr_jy, fsr_need_reset_)) {
             interp_upscaled = true;

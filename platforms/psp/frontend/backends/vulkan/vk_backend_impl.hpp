@@ -513,10 +513,12 @@ private:
     }
     [[nodiscard]] bool raw_slot_ready(int slot) const;
     [[nodiscard]] int pick_ready_raw_slot(int exclude_a, int exclude_b) const;
-    void apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr = false,
-                       const vk::ViewPointLight *view_lights = nullptr, std::uint32_t view_light_count = 0,
-                       const interpolation::Matrix *view_mat = nullptr, bool force_skip_aa = false,
-                       vk::LightingGpuTiming lighting_timing = {});
+    // A skipped SDR effect leaves valid color. HDR needs a completed conversion before presentation.
+    [[nodiscard]] bool apply_post_3d(
+        RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr = false,
+        const vk::ViewPointLight *view_lights = nullptr, std::uint32_t view_light_count = 0,
+        const interpolation::Matrix *view_mat = nullptr, bool force_skip_aa = false,
+        vk::LightingGpuTiming lighting_timing = {}, vk::MappedRingBuffer::Slice reserved = {});
     bool run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
                               std::uint32_t disp_w, std::uint32_t disp_h, float jx, float jy, bool reset_history);
     void fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_t render_w, std::uint32_t render_h, float jx,
@@ -1301,6 +1303,8 @@ private:
     bool frame_had_3d_ = false;
     bool captured_clean_3d_ = false;
     bool lit_3d_this_frame_ = false;
+    bool guest_incomplete_ = false;
+    unsigned incomplete_frames_ = 0;
     bool guest_unlit_ = false;          // this guest frame skipped lighting because native display replaces it
     std::uint64_t killcam_native_scene_ = 0; // scene of the last native killcam snapshot
     bool killcam_clean_native_ = false;      // killcam_clean_ came from a native frame
