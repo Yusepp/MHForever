@@ -1154,6 +1154,7 @@ std::vector<std::uint32_t> g_cameras;                   // the cameras set up so
 #if defined(MHF_HAS_FRONTEND)
 constexpr std::uint32_t kRenderCameraViewOffset = 2944;
 constexpr std::uint32_t kRenderPlayerAreaOffset = 0x29Au;
+constexpr std::uint16_t kNoPlayerArea = 0xFFFFu;
 mhf::psp::Frontend *g_render_camera_frontend{};
 mhf::psp::RenderCameraInput g_render_camera_inputs{};
 
@@ -1193,8 +1194,10 @@ void publish_render_camera_inputs(Runtime &rt, Context &) {
     inputs.area = g_monster_tracker.player_area();
     if (!g_monster_tracker.in_active_quest()) {
         const auto player = local_player(memory);
-        if (!player || !memory.contains(player + kRenderPlayerAreaOffset, 2u)) return;
-        inputs.area = memory.load16(player + kRenderPlayerAreaOffset);
+        inputs.area = player && memory.contains(player + kRenderPlayerAreaOffset, 2u)
+                          ? memory.load16(player + kRenderPlayerAreaOffset) : std::uint16_t{0};
+        // The training school menu has a camera but no hunter in an area: such rooms count as one area of their own.
+        if (!inputs.area) inputs.area = kNoPlayerArea;
     }
     if (!inputs.area) return;
     static const bool trace_menu = mhf::psp::trace_enabled("menu");
