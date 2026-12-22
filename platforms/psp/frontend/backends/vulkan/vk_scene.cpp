@@ -1129,6 +1129,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // 2. GPU Compute: dual-stream per-vertex interpolation + Sutherland-Hodgman near-plane clipping!
     const std::uint32_t raw_count = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
     const VkDeviceAddress new_addr = cur_new_buf_ptr ? cur_new_buf_ptr->buffer.address : 0;
+    if (!interpolator_.reserve(ctx_, retirer_, placement_slot, raw_count, vk::after_recording(ctx_)))
+        return discard_sample("placement output");
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_,
                              query_base + kGpuPlacementBegin);
@@ -1186,7 +1188,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 continue;
             const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
             if (cls != MaterialClass::Water && cls != MaterialClass::ShallowWater) continue;
-            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) continue;
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > blend_older_.raw_verts.size()) continue;
             planar_ranges_.push_back(rb.v_offset);
             planar_ranges_.push_back(rb.v_count);
             if (rb.aabb.valid) {
@@ -1470,7 +1472,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 rb.setup.self_sampled || rb.setup.soft_billboard) {
                 return false;
             }
-            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) return false;
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > blend_older_.raw_verts.size()) return false;
             const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
             if ((R(kClearMode) & 1u) != 0u) return false;
             const auto mcls = static_cast<MaterialClass>(rb.setup.material_id);
@@ -1590,7 +1592,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                     rb.setup.through || rb.setup.self_sampled || rb.setup.soft_billboard || rb.setup.is_additive_vfx) {
                     return false;
                 }
-                if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) return false;
+                if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > blend_older_.raw_verts.size()) return false;
                 const auto R = [&](std::uint32_t reg) { return key_reg(rb.setup.key, reg); };
                 if ((R(kClearMode) & 1u) || !(R(kZTestEnable) & 1u) || (R(kZWriteDisable) & 1u)) return false;
                 const auto mcls = static_cast<MaterialClass>(rb.setup.material_id);
@@ -1805,7 +1807,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         std::uint32_t draw_vcount = rb.v_count;
         std::uint32_t first_vertex = 0;
         if (rb.use_gpu_raw) {
-            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > interpolator_.max_in_vertices()) return;
+            if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > blend_older_.raw_verts.size()) return;
             recording_frame().placement_output = placement_slot;
             VkBuffer gpu_vb = interpolator_.out_vertex_buffer(placement_slot);
             if (last_vb != gpu_vb || last_vb_off != 0) {

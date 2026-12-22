@@ -169,7 +169,12 @@ public:
     [[nodiscard]] VkBuffer out_vertex_buffer(int slot) const noexcept { return out_buf_[slot & 1].buffer; }
     // Per output vertex object motion (two packed half-float words), written when dispatched with motion.
     [[nodiscard]] VkDeviceAddress out_motion_address(int slot) const noexcept { return motion_buf_[slot & 1].address; }
-    [[nodiscard]] std::uint32_t max_in_vertices() const noexcept { return max_in_vertices_; }
+    // Makes room for `vertices` in the slot's output, so no scene is too big for the native path. The slot's earlier
+    // buffers are retired at `safe_after`. False only when the GPU is out of memory; the slot then keeps what it had.
+    [[nodiscard]] bool reserve(const Context &ctx, Retirer &retirer, int slot, std::uint32_t vertices,
+                               std::uint64_t safe_after);
+    [[nodiscard]] std::uint32_t capacity(int slot) const noexcept { return capacity_[slot & 1]; }
+    static constexpr std::uint32_t kInitialVertices = 262144u; // about 12 MiB per slot; the busiest maps use 100k
 
 private:
     static constexpr int kOutSlots = 2;
@@ -191,7 +196,7 @@ private:
     Buffer water_count_buf_[kOutSlots];
     Buffer plane_history_; // the mirror plane of the last dispatch, so one frame's stray peak cannot move it
     bool plane_history_clear_ = true;
-    std::uint32_t max_in_vertices_ = 262144u; // 256K input verts -> 512K output verts (~18.8 MB device-local per slot)
+    std::uint32_t capacity_[kOutSlots]{};
 };
 
 } // namespace mhf::psp::vk

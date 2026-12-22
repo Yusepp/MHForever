@@ -2,6 +2,11 @@
 #include "vk_shaders_spv.hpp"
 #include "../gpu_common.hpp"
 
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+#include <utility>
+
 namespace mhf::psp::vk {
 
 bool GpuInterpolator::init(const Context &ctx) {
@@ -107,17 +112,9 @@ bool GpuInterpolator::init(const Context &ctx) {
 
     // Double-buffered 1x clip-space output vertex capacity (one per frame-in-flight) so consecutive native frames
     // never overwrite each other's vertex stream and can overlap asynchronously on the GPU.
-    const VkDeviceSize out_bytes = VkDeviceSize{max_in_vertices_} * sizeof(gpu_common::GpuVertex);
-    const VkDeviceSize motion_bytes = VkDeviceSize{max_in_vertices_} * 2u * sizeof(std::uint32_t);
+    Retirer none; // nothing to retire yet
     for (int i = 0; i < kOutSlots; ++i) {
-        if (!out_buf_[i].create(ctx, "interpolated vertices", out_bytes,
-                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                device_memory()) ||
-            !motion_buf_[i].create(ctx, "interpolated motion", motion_bytes,
-                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                   device_memory()) ||
-            out_buf_[i].address == 0 || motion_buf_[i].address == 0) {
+        if (!reserve(ctx, none, i, kInitialVertices, 0)) {
             shutdown(ctx);
             return false;
         }
@@ -134,8 +131,38 @@ bool GpuInterpolator::init(const Context &ctx) {
     return true;
 }
 
+bool GpuInterpolator::reserve(const Context &ctx, Retirer &retirer, int slot, std::uint32_t vertices,
+                              std::uint64_t safe_after) {
+    const int s = slot & 1;
+    if (vertices <= capacity_[s]) return true;
+    const std::uint32_t room = std::bit_ceil(vertices);
+    Buffer out, motion;
+    if (!out.create(ctx, "interpolated vertices", VkDeviceSize{room} * sizeof(gpu_common::GpuVertex),
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                    device_memory()) ||
+        !motion.create(ctx, "interpolated motion", VkDeviceSize{room} * 2u * sizeof(std::uint32_t),
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                       device_memory()) ||
+        out.address == 0 || motion.address == 0) {
+        out.destroy_now(ctx);
+        motion.destroy_now(ctx);
+        return false;
+    }
+    if (capacity_[s] != 0) {
+        retirer.retire(out_buf_[s], safe_after);
+        retirer.retire(motion_buf_[s], safe_after);
+        std::fprintf(stderr, "[vk] native vertex output grows from %u to %u vertices\n", capacity_[s], room);
+    }
+    out_buf_[s] = std::move(out);
+    motion_buf_[s] = std::move(motion);
+    capacity_[s] = room;
+    return true;
+}
+
 void GpuInterpolator::shutdown(const Context &ctx) {
     for (int i = 0; i < kOutSlots; ++i) {
+        capacity_[i] = 0;
         out_buf_[i].destroy_now(ctx);
         motion_buf_[i].destroy_now(ctx);
         indirect_cmd_buf_[i].destroy_now(ctx);
@@ -185,7 +212,7 @@ void GpuInterpolator::dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceA
                                         VkDeviceAddress bone_palettes_bda) {
     if (!ready() || vertex_count == 0) return;
     const int s = slot & 1;
-    const std::uint32_t count = vertex_count <= max_in_vertices_ ? vertex_count : max_in_vertices_;
+    const std::uint32_t count = std::min(vertex_count, capacity_[s]); // the caller reserved this much
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
     PlacePush push{raw_verts_old_bda, raw_verts_new_bda ? raw_verts_new_bda : raw_verts_old_bda,

@@ -49,6 +49,26 @@ static void check_swapchain_pipelines(const vk::Context &ctx) {
     descriptors.shutdown(ctx);
 }
 
+// A scene over the initial size gets a bigger output, and only for its own slot.
+static void check_native_vertex_growth(const vk::Context &ctx) {
+    constexpr auto initial = vk::GpuInterpolator::kInitialVertices;
+    vk::GpuInterpolator native;
+    vk::Retirer retirer;
+    const bool ready = native.init(ctx);
+    MHF_CHECK(ready);
+    if (ready) {
+        const auto first = native.out_vertex_buffer(0), other = native.out_vertex_buffer(1);
+        MHF_CHECK(native.reserve(ctx, retirer, 0, initial, 1) && native.out_vertex_buffer(0) == first);
+        MHF_CHECK(native.reserve(ctx, retirer, 0, initial + 1, 1) && native.out_vertex_buffer(0) != first);
+        MHF_CHECK(native.capacity(0) > initial && native.out_motion_address(0) != 0);
+        MHF_CHECK(native.capacity(1) == initial && native.out_vertex_buffer(1) == other);
+        const auto grown = native.out_vertex_buffer(0);
+        MHF_CHECK(native.reserve(ctx, retirer, 0, 3, 2) && native.out_vertex_buffer(0) == grown);
+    }
+    retirer.drain(ctx);
+    native.shutdown(ctx);
+}
+
 static int check_buffers(const vk::Context &ctx) {
     constexpr std::size_t transform_bytes = 8070 * sizeof(vk::DrawTransform);
     constexpr std::size_t bone_bytes = 2589 * sizeof(vk::BonePaletteGpu);
@@ -112,6 +132,7 @@ static int check_buffers(const vk::Context &ctx) {
     MHF_CHECK(params.total_capacity() == 1024);
     MHF_CHECK(params.allocate(2048).ptr && params.failures == 0);
     params.destroy(ctx);
+    check_native_vertex_growth(ctx);
     check_swapchain_pipelines(ctx);
     return mhf::test::finish("Vulkan buffers");
 }
