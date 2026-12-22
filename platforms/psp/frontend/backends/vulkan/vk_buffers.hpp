@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace mhf::psp::vk {
 
@@ -32,6 +33,8 @@ struct MappedRingBuffer {
     std::uint64_t generation = 0;
     void reset() noexcept {
         offset = 0;
+        for (auto &page : pages_) page.used = 0;
+        extra_used_ = 0;
         ++generation;
     }
 
@@ -41,10 +44,23 @@ struct MappedRingBuffer {
         VkDeviceAddress address = 0;
     };
     [[nodiscard]] Slice allocate(std::size_t bytes, std::size_t alignment = 16);
-    // Whether [address, address + bytes) was allocated from this ring in its current generation.
-    [[nodiscard]] bool holds(VkDeviceAddress address, std::size_t bytes) const noexcept {
-        return address >= device_address && address + bytes <= device_address + offset;
-    }
+    [[nodiscard]] std::size_t used() const noexcept { return offset + extra_used_; }
+    [[nodiscard]] std::size_t total_capacity() const noexcept;
+    // Includes unused storage for stale-address diagnostics.
+    [[nodiscard]] bool owns(VkDeviceAddress address) const noexcept;
+    // Whether the range belongs to this frame's current generation, including overflow pages.
+    [[nodiscard]] bool holds(VkDeviceAddress address, std::size_t bytes) const noexcept;
+
+private:
+    // Only parameters are addressed entirely by BDA. Vertex and staging offsets refer to one VkBuffer.
+    struct Page {
+        Buffer storage;
+        std::size_t used = 0;
+    };
+    const Context *params_context_ = nullptr;
+    std::vector<Page> pages_;
+    std::size_t extra_used_ = 0;
+    [[nodiscard]] Slice allocate_page(std::size_t bytes, std::size_t alignment);
 };
 
 // An allocation kept across draws. It stays usable only while the ring that is being recorded is the one it

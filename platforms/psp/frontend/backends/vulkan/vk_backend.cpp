@@ -1229,8 +1229,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
         if (stale_ring_refs_++ < 8u) {
             const auto owner = [&]() -> const char * {
                 const auto in = [&](const vk::MappedRingBuffer &ring) {
-                    return water_params_addr >= ring.device_address &&
-                           water_params_addr < ring.device_address + ring.capacity;
+                    return ring.owns(water_params_addr);
                 };
                 if (in(frames_[0].params)) return &f == &frames_[0] ? "guest0-current" : "guest0";
                 if (in(frames_[1].params)) return &f == &frames_[1] ? "guest1-current" : "guest1";
@@ -1239,10 +1238,10 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
                 return "unknown";
             }();
             std::fprintf(stderr, "[vk][stale-ring] water params %llx outside the recording ring (scene=%llu native=%d "
-                                 "owner=%s reflection=%d offset=%zu)\n",
+                                 "owner=%s reflection=%d used=%zu)\n",
                          static_cast<unsigned long long>(water_params_addr),
                          static_cast<unsigned long long>(frame_number_), recording_native_, owner, reflection_replay,
-                         f.params.offset);
+                         f.params.used());
         }
         water_params_addr = 0u;
     }
