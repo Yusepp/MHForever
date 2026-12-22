@@ -874,13 +874,14 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     const std::uint32_t hw = std::max(full_w / 2u, 1u);
     const std::uint32_t hh = std::max(full_h / 2u, 1u);
     if (!ensure_output(ctx, desc, hw, hh)) return false;
+    const VkDescriptorSet mat_set = get_or_bind_mat_set(ctx, mat_id_view);
+    if (mat_set == VK_NULL_HANDLE) return false; // the pipeline needs all three sets
 
     refresh_rt_set(ctx, fs);
 
     const bool have_gi = gi_params_for_trace_ != 0u;
     gi_written_ = have_gi && gi_apply_;
-    const VkDescriptorSet mat_set = get_or_bind_mat_set(ctx, mat_id_view);
-    refl_written_ = gi_written_ && mat_set != VK_NULL_HANDLE && refl_out_.bindless_slot != 0u;
+    refl_written_ = gi_written_ && refl_out_.bindless_slot != 0u;
     {
         std::array<VkImageMemoryBarrier2, 3> bars{};
         std::uint32_t count = 0;
@@ -942,13 +943,8 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
     std::memcpy(params_cpu, &rp, sizeof(rp));
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
-    if (mat_set != VK_NULL_HANDLE) {
-        VkDescriptorSet sets[3] = {bindless_set, rt_sets_[fs], mat_set};
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 3, sets, 0, nullptr);
-    } else {
-        VkDescriptorSet sets[2] = {bindless_set, rt_sets_[fs]};
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 2, sets, 0, nullptr);
-    }
+    const VkDescriptorSet sets[3] = {bindless_set, rt_sets_[fs], mat_set};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout_, 0, 3, sets, 0, nullptr);
     vkCmdPushConstants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params_bda), &params_bda);
     vkCmdDispatch(cmd, (hw + 7u) / 8u, (hh + 7u) / 8u, 1u);
 

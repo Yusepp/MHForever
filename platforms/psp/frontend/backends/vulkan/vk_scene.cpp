@@ -455,11 +455,14 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                     const bool want_rt_godrays =
                         want_vk_effect(LiveSettings::kVkEffectVolumetricFog) &&
                         active_lighting().active_mist_enabled(fin);
+                    // A frame without HDR 3D has no material image: it reads "unknown" everywhere, so nothing reflects.
+                    const VkImageView rt_mat_view = mat_view != VK_NULL_HANDLE
+                        ? mat_view : active_lighting().ensure_fallback_mat_view(recording_cmd());
                     if (rt_shadows.trace(recording_cmd(), ctx_, descriptors_, descriptors_.set(), active_rt_slot(), w, h,
                                           rt.depth.bindless_slot, view_mat->data(), fin, sun_dir,
                                           active_lighting().active_is_cave(), want_rt_godrays,
                                           lights_bda, light_cnt, rtslice.ptr, rtslice.address,
-                                          /*defer_post_barrier=*/true, mat_view,
+                                          /*defer_post_barrier=*/true, rt_mat_view,
                                           active_lighting().active_weather_is_rain())) {
                         rt_slot = rt_shadows.shadow_slot();
                         fin.rt_gi_slot = rt_shadows.gi_slot();
