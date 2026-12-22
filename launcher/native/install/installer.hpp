@@ -12,6 +12,9 @@
 
 namespace mhf::launcher::install {
 
+// Stage a complete file next to the destination before replacing it.
+[[nodiscard]] bool write_file(const std::filesystem::path &path, const Bytes &data);
+
 struct InstallOptions {
     bool prepare_executable = true; // false when a usable executable is already known (developer builds)
     bool copy_image = false;        // keep a copy of the image in the data directory instead of using it in place

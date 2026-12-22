@@ -1,5 +1,6 @@
 #include "fuc_config.hpp"
 
+#include "install/installer.hpp"
 #include "iso9660.hpp"
 
 #include <algorithm>
@@ -66,9 +67,8 @@ std::string prepare(const fs::path &iso, const fs::path &stick, const Options &o
                 const fs::path target = folder / fs::path(entry.path.substr(prefix.size()));
                 fs::create_directories(target.parent_path(), ec);
                 const auto bytes = image.read_file(entry, 0, entry.size);
-                std::ofstream out(target, std::ios::binary | std::ios::trunc);
-                out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                if (!out) return "FUComplete's files could not be written to " + folder.string() + ".";
+                if (!install::write_file(target, bytes))
+                    return "FUComplete's files could not be written to " + folder.string() + ".";
                 found = true;
             }
             if (!found) return "This copy has no FUComplete files. Add the image again from the Library.";
@@ -82,9 +82,8 @@ std::string prepare(const fs::path &iso, const fs::path &stick, const Options &o
         config.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
     if (!apply(config, options)) return "FUComplete's settings file (" + config_path.string() + ") is damaged.";
-    std::ofstream out(config_path, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char *>(config.data()), static_cast<std::streamsize>(config.size()));
-    if (!out) return "FUComplete's settings could not be saved to " + config_path.string() + ".";
+    if (!install::write_file(config_path, config))
+        return "FUComplete's settings could not be saved to " + config_path.string() + ".";
     return {};
 }
 

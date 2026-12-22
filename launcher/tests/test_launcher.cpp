@@ -1,6 +1,7 @@
 // Launcher core tests (no game data needed). With MHF_TEST_ISO set to the player's ULES01213 image, also checks that
 // a real copy is identified and verified (label requires_game_data; never run in CI).
 
+#include "fdx_config.hpp"
 #include "fuc_config.hpp"
 #include "hash.hpp"
 #include "install/installer.hpp"
@@ -1264,8 +1265,29 @@ int main(int argc, char **argv) {
         std::ifstream in(fuc::save_folder(stick) / "CONFIG.BIN", std::ios::binary);
         const std::vector<std::uint8_t> written((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         CHECK(written.size() == 64 && written[0] == 0xEE && written[0x11] == 2 && written[0x17] == 0 && written[0x1C] == 0xEE);
+        in.close();
+        // A blocked staging file must leave the existing configuration intact.
+        const auto part = fuc::save_folder(stick) / "CONFIG.BIN.part";
+        fs::create_directory(part);
+        options.save_region = 1;
+        CHECK(!fuc::prepare(dir / "no_such_image.iso", stick, options).empty());
+        std::ifstream kept(fuc::save_folder(stick) / "CONFIG.BIN", std::ios::binary);
+        CHECK(std::vector<std::uint8_t>(std::istreambuf_iterator<char>(kept), {}) == written);
+        CHECK(fs::is_directory(part));
         // A first start needs FUComplete's files from the image; without a readable one the player is told so.
         CHECK(!fuc::prepare(dir / "no_such_image.iso", dir / "fuc_empty_stick", options).empty());
+    }
+
+    {
+        const auto stick = dir / "fdx_stick";
+        CHECK(fdx::prepare(stick, {}).empty());
+        const auto folder = fdx::save_folder(stick);
+        CHECK(fs::file_size(folder / "CONFIG.BIN") == fdx::kConfigSize);
+        fs::create_directory(folder / "CONFIG.BIN.part");
+        fdx::Options options;
+        options.hold_to_gather = true;
+        CHECK(!fdx::prepare(stick, options).empty());
+        CHECK(fs::is_directory(folder / "CONFIG.BIN.part"));
     }
 
     // Updater: version comparison (including pre-release vs release) and user-data protection during install.

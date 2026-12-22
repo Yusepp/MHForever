@@ -31,6 +31,7 @@ bool replace_file(const fs::path &from, const fs::path &to) {
     // rename() replaces an existing file in one step on every platform we support.
     fs::rename(from, to, ec);
     if (!ec) return true;
+    if (!fs::is_regular_file(to, ec)) return false;
     // Rare fallback (e.g. a filesystem that refuses to replace): keep the old file until the new one is in place.
     fs::path backup = to;
     backup += ".old";
@@ -45,28 +46,6 @@ bool replace_file(const fs::path &from, const fs::path &to) {
         return false;
     }
     fs::remove(backup, ec);
-    return true;
-}
-
-bool write_file(const fs::path &path, const Bytes &data) {
-    fs::path tmp = path;
-    tmp += ".part";
-    bool ok = false;
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
-        out.flush();
-        ok = static_cast<bool>(out);
-    }
-    std::error_code ec;
-    if (!ok) {
-        fs::remove(tmp, ec);
-        return false;
-    }
-    if (!replace_file(tmp, path)) {
-        fs::remove(tmp, ec);
-        return false;
-    }
     return true;
 }
 
@@ -95,8 +74,8 @@ bool copy_image_file(const fs::path &from, const fs::path &to, std::uint64_t siz
                 done += n;
                 if (progress.report && size > 0) progress.report("copying", static_cast<double>(done) / static_cast<double>(size));
             }
-            out.flush();
-            ok = ok && static_cast<bool>(out) && done == size;
+            out.close();
+            ok = ok && !in.bad() && static_cast<bool>(out) && done == size;
         }
     }
     std::error_code ec;
@@ -108,6 +87,29 @@ bool copy_image_file(const fs::path &from, const fs::path &to, std::uint64_t siz
 }
 
 } // namespace
+
+bool write_file(const fs::path &path, const Bytes &data) {
+    fs::path tmp = path;
+    tmp += ".part";
+    bool ok = false;
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.close();
+        ok = static_cast<bool>(out);
+    }
+    std::error_code ec;
+    if (!ok) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    if (!replace_file(tmp, path)) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
 
 InstallResult install_from_image(const fs::path &iso, const CatalogEntry &entry, const fs::path &data_dir,
                                  const InstallOptions &options, const Decryptor &decrypt, const Progress &progress) {

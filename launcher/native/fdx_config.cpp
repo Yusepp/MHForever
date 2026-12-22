@@ -1,5 +1,7 @@
 #include "fdx_config.hpp"
 
+#include "install/installer.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -70,9 +72,8 @@ std::string prepare(const fs::path &stick, const Options &options) {
         std::memcpy(config.data(), version, sizeof version - 1);
     }
     apply(config, options);
-    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char *>(config.data()), static_cast<std::streamsize>(config.size()));
-    if (!out) return "Could not write Freedom DX's options (" + file.string() + ").";
+    if (!install::write_file(file, config))
+        return "Could not write Freedom DX's options (" + file.string() + ").";
     return {};
 }
 
