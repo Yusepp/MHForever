@@ -254,7 +254,9 @@ void VkBackend::shutdown() {
 
 void VkBackend::destroy_device_objects() {
     if (ctx_.allocator != VK_NULL_HANDLE && trace_enabled("memory")) vk::print_memory_by_name(ctx_);
-    ctx_.wait_idle();
+    // Teardown cannot be put off: after a failed wait the objects still have to go before their device.
+    if (const auto r = ctx_.wait_idle(); r != VK_SUCCESS)
+        std::fprintf(stderr, "[vk] shutdown wait failed (%d)\n", static_cast<int>(r));
     if (test_gpu_gate_) vkDestroySemaphore(ctx_.device, test_gpu_gate_, nullptr);
     if (native_gpu_queries_) vkDestroyQueryPool(ctx_.device, native_gpu_queries_, nullptr);
     if (guest_gpu_queries_) vkDestroyQueryPool(ctx_.device, guest_gpu_queries_, nullptr);
@@ -403,19 +405,33 @@ void VkBackend::emit_cross_submit_barrier() {
     vkCmdPipelineBarrier2(f.cmd, &dep);
 }
 
-void VkBackend::ensure_recording(bool defer_cross_submit, std::source_location from) {
+bool VkBackend::wait_gpu(VkSemaphore timeline, std::uint64_t value, const char *operation) {
+    const auto result = ctx_.wait_timeline(timeline, value);
+    if (result != VK_SUCCESS) fail_graphics(operation, result);
+    return result == VK_SUCCESS;
+}
+
+bool VkBackend::waits_ok() {
+    const auto result = ctx_.wait_error.load();
+    if (result != VK_SUCCESS) fail_graphics("GPU wait", result);
+    return result == VK_SUCCESS;
+}
+
+bool VkBackend::ensure_recording(bool defer_cross_submit, std::source_location from) {
+    if (graphics_failed_ || !waits_ok()) return false;
     FrameSlice &f = recording_frame();
     if (f.recording) {
         if (!defer_cross_submit && f.cross_submit_pending) emit_cross_submit_barrier();
-        return;
+        return true;
     }
     const auto t0 = (prof_.enabled || pace_trace_) ? std::chrono::steady_clock::now()
                                                    : std::chrono::steady_clock::time_point{};
     // Native frames wait for their own slot only, unless they fall back to the shared effect resources.
     const auto wait_value = recording_native_ && !native_shares_guest_slot()
                                 ? f.timeline_value : std::max(guest_slot_signal(), f.timeline_value);
-    ctx_.wait_timeline(ctx_.graphics_timeline, wait_value);
-    if (f.async_timeline_value != 0u) ctx_.wait_timeline(ctx_.compute_timeline, f.async_timeline_value);
+    if (!wait_gpu(ctx_.graphics_timeline, wait_value, "frame slot wait") ||
+        !wait_gpu(ctx_.compute_timeline, f.async_timeline_value, "async compute slot wait"))
+        return false;
     if (pace_trace_) {
         const auto after = std::chrono::steady_clock::now();
         const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(after - t0).count();
@@ -436,7 +452,7 @@ void VkBackend::ensure_recording(bool defer_cross_submit, std::source_location f
 
     if (const VkResult r = f.begin(ctx_); r != VK_SUCCESS) {
         fail_graphics("vkBeginCommandBuffer", r);
-        return;
+        return false;
     }
     f.recording = true;
     f.cross_submit_pending = true;
@@ -456,6 +472,7 @@ void VkBackend::ensure_recording(bool defer_cross_submit, std::source_location f
         vkCmdWriteTimestamp2(f.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, guest_gpu_queries_, slot * 2u);
         guest_query_open_[slot] = true;
     }
+    return true;
 }
 
 void VkBackend::end_render_pass() {
@@ -578,7 +595,7 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
 void VkBackend::begin_target_pass(RenderTarget &rt, bool use_hdr) {
     if (rt.color.empty() || rt.depth.empty()) return;
     auto &images = scratch();
-    ensure_recording();
+    if (!ensure_recording()) return;
     if (use_hdr && !ensure_hdr_targets(rt.color.width, rt.color.height)) use_hdr = false;
     if (recording_frame().in_render_pass && recording_frame().target_addr == rt.address &&
         recording_frame().pass_hdr == use_hdr) {
@@ -660,7 +677,7 @@ void VkBackend::begin_target_pass(RenderTarget &rt, bool use_hdr) {
 }
 
 bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels) {
-    ensure_recording();
+    if (!ensure_recording()) return false;
     end_render_pass();
 
     const std::size_t bytes = static_cast<std::size_t>(w) * h * 4u;
@@ -748,7 +765,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
 
                 if (rt_addr == setup_.target) {
                     // Self-sampling: copy active target into copy_tex_ to avoid read/write hazard.
-                    ensure_recording();
+                    if (!ensure_recording()) return;
                     end_render_pass();
                     if (copy_tex_.image == VK_NULL_HANDLE || copy_tex_.width != rt.color.width || copy_tex_.height != rt.color.height) {
                         retire_image(copy_tex_);
@@ -773,7 +790,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                         setup_.self_sampled = true;
                     }
                 } else {
-                    ensure_recording();
+                    if (!ensure_recording()) return;
                     end_render_pass();
                     transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -881,7 +898,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                         ctx_, descriptors_, facts,
                         [&ge](std::uint32_t addr, std::uint32_t sz) { return ge.guest_bytes(addr, sz); },
                         [this]() -> VkCommandBuffer {
-                            ensure_recording();
+                            if (!ensure_recording()) return VK_NULL_HANDLE;
                             end_render_pass();
                             return recording_cmd();
                         },
@@ -1519,7 +1536,7 @@ void VkBackend::draw_batch() {
                 std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> vlights{};
                 if (has_cur_view_mat_) {
                     if (rt_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
-                        ensure_recording();
+                        if (!ensure_recording()) return clear_batch();
                         end_render_pass();
                         rt_shadows_.update_bvh(recording_cmd(), ctx_, effect_slot_, cur_rt_static_verts_,
                                                cur_rt_static_batches_, cur_rt_static_albedo_, cur_rt_dyn_verts_,
@@ -1634,7 +1651,7 @@ void VkBackend::draw_batch() {
         }
         if (main_water_snapped_) {
             // Starting a command buffer resets its rings: begin it before allocating, not later in begin_target_pass.
-            ensure_recording();
+            if (!ensure_recording()) return clear_batch();
             auto &params = recording_frame().params;
             water_params_addr = main_water_params_.in(params);
             if (water_params_addr == 0u) {
@@ -1674,6 +1691,7 @@ void VkBackend::draw_batch() {
                          clear, setup_.self_sampled, batch_.size());
         }
         begin_target_pass(rt, use_main_hdr);
+        if (graphics_failed_) return clear_batch();
     } else {
         rt.last_draw = frame_number_;
     }
@@ -2567,9 +2585,8 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
     RenderTarget &src_rt = sit->second;
     const std::uint32_t fmt = bytes_per_pixel == 4u ? 3u : src_rt.format;
     RenderTarget &dst_rt = ensure_target(dst_off, dst_stride > 0 ? dst_stride : src_rt.stride, fmt, dy + height);
-    if (src_rt.color.empty() || dst_rt.color.empty()) return;
+    if (src_rt.color.empty() || dst_rt.color.empty() || !ensure_recording()) return;
 
-    ensure_recording();
     end_render_pass();
     VkImageLayout src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     VkImageLayout dst_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -2642,7 +2659,7 @@ bool VkBackend::capture_killcam_image(vk::Image &source, std::uint32_t sw, std::
     const std::uint32_t cw = 480u * killcam_scale();
     const std::uint32_t ch = 272u * killcam_scale();
 
-    ensure_recording();
+    if (!ensure_recording()) return false;
     end_render_pass();
 
     if (killcam_clean_.image == VK_NULL_HANDLE || killcam_clean_.width != cw || killcam_clean_.height != ch) {
@@ -2745,7 +2762,7 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     const std::uint32_t src_w = use_clean ? killcam_clean_.width : std::min(kW, shown->width) * static_cast<std::uint32_t>(scale_);
     const std::uint32_t src_h = use_clean ? killcam_clean_.height : std::min(kH, shown->height) * static_cast<std::uint32_t>(scale_);
 
-    ensure_recording();
+    if (!ensure_recording()) return;
     end_render_pass();
 
     bool saved_hires = false;
@@ -2849,8 +2866,11 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
         tmp_img.destroy_now(ctx_, nullptr);
         return;
     }
-
-    ensure_recording();
+    if (!ensure_recording()) {
+        rb_buf.destroy_now(ctx_);
+        tmp_img.destroy_now(ctx_, nullptr);
+        return;
+    }
     end_render_pass();
 
     // If this is a full-screen or top-left strip killcam readback, pin the viewport snapshot at the killcam scale
@@ -2932,7 +2952,12 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
             return;
         }
     }
-    ctx_.wait_timeline(ctx_.graphics_timeline, sig);
+    if (!wait_gpu(ctx_.graphics_timeline, sig, "framebuffer readback wait")) {
+        // The copy may still be running: both live until shutdown drains the retirer.
+        retirer_.retire(rb_buf, sig);
+        retirer_.retire(tmp_img, nullptr, sig);
+        return;
+    }
 
     vmaInvalidateAllocation(ctx_.allocator, rb_buf.alloc, 0, VK_WHOLE_SIZE);
     if (use_clean) {
@@ -2971,7 +2996,7 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     // The readback waited for its submit above, so the GPU is done with both.
     rb_buf.destroy_now(ctx_);
     tmp_img.destroy_now(ctx_, nullptr);
-    ensure_recording();
+    (void)ensure_recording();
 }
 
 std::uint32_t VkBackend::match_killcam_hires(std::uint32_t tex_addr, std::uint32_t tex_stride,
@@ -3155,7 +3180,10 @@ void VkBackend::read_back() {
                 return;
             }
         }
-        ctx_.wait_timeline(ctx_.graphics_timeline, sig);
+        if (!wait_gpu(ctx_.graphics_timeline, sig, "framebuffer readback wait")) {
+            retirer_.retire(rb_buf, sig); // the copy may still be running
+            return;
+        }
 
         vmaInvalidateAllocation(ctx_.allocator, rb_buf.alloc, 0, VK_WHOLE_SIZE);
         const auto *rgba = static_cast<const std::uint8_t *>(rb_buf.mapped);
@@ -3170,7 +3198,7 @@ void VkBackend::read_back() {
             }
         }
         rb_buf.destroy_now(ctx_); // the submit above completed
-        ensure_recording();
+        if (!ensure_recording()) return;
     }
     have_state_ = false;
     last_state_gen_ = 0;
@@ -3358,6 +3386,7 @@ bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
 }
 
 bool VkBackend::finish_recording() {
+    if (graphics_failed_ || !waits_ok()) return false;
     end_guest_gpu_timing();
     const auto result = vkEndCommandBuffer(recording_cmd());
     recording_frame().recording = false;
@@ -3423,8 +3452,10 @@ void VkBackend::maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std:
         stage_buf.destroy_now(ctx_);
         return;
     }
-
-    ensure_recording();
+    if (!ensure_recording()) {
+        stage_buf.destroy_now(ctx_);
+        return;
+    }
     end_render_pass();
     transition_resource(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -3440,7 +3471,10 @@ void VkBackend::maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std:
         stage_buf.destroy_now(ctx_);
         return;
     }
-    ctx_.wait_timeline(ctx_.graphics_timeline, ctx_.graphics_timeline_value);
+    if (!wait_gpu(ctx_.graphics_timeline, ctx_.graphics_timeline_value, "snapshot wait")) {
+        retirer_.retire(stage_buf, ctx_.graphics_timeline_value); // the copy may still be running
+        return;
+    }
 
     vmaInvalidateAllocation(ctx_.allocator, stage_buf.alloc, 0, VK_WHOLE_SIZE);
     std::vector<std::uint32_t> rgba(static_cast<std::size_t>(w) * h);
@@ -3632,8 +3666,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         if (frame_had_3d_ && !captured_clean_3d_ && !guest_unlit_ && !guest_incomplete_) capture_clean_3d_snapshot(rt);
         end_render_pass();
         if (!guest_incomplete_) copy_shown_to_vram(&rt);
-        if (!guest_incomplete_ && !guest_unlit_ && rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            ensure_recording();
+        if (!guest_incomplete_ && !guest_unlit_ && rt.color.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+            ensure_recording()) {
             transition_resource(rt.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }

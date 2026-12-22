@@ -685,22 +685,26 @@ void Context::report_checkpoints() const {
     }
 }
 
-void Context::wait_idle() const {
-    std::scoped_lock lock(graphics_queue_mutex, compute_queue_mutex);
-    if (device != VK_NULL_HANDLE) vkDeviceWaitIdle(device);
+static VkResult note_wait(const Context &ctx, VkResult result) {
+    if (auto none = VK_SUCCESS; result != VK_SUCCESS) ctx.wait_error.compare_exchange_strong(none, result);
+    return result;
 }
 
-void Context::wait_timeline(VkSemaphore sem, std::uint64_t value) const {
-    if (value == 0 || sem == VK_NULL_HANDLE) return;
+VkResult Context::wait_idle() const {
+    std::scoped_lock lock(graphics_queue_mutex, compute_queue_mutex);
+    return device != VK_NULL_HANDLE ? note_wait(*this, vkDeviceWaitIdle(device)) : VK_SUCCESS;
+}
+
+VkResult Context::wait_timeline(VkSemaphore sem, std::uint64_t value) const {
+    if (value == 0 || sem == VK_NULL_HANDLE) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &sem, &value};
-    if (const VkResult r = vkWaitSemaphores(device, &wi, UINT64_MAX); r != VK_SUCCESS) {
-        std::fprintf(stderr, "[vk] vkWaitSemaphores failed (%d)\n", static_cast<int>(r));
-    }
+    return note_wait(*this, vkWaitSemaphores(device, &wi, UINT64_MAX));
 }
 
 std::uint64_t Context::query_timeline(VkSemaphore sem) const {
     std::uint64_t v = 0;
-    if (sem != VK_NULL_HANDLE) vkGetSemaphoreCounterValue(device, sem, &v);
+    // A failed query confirms no completed work.
+    if (sem != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(device, sem, &v) != VK_SUCCESS) return 0;
     return v;
 }
 

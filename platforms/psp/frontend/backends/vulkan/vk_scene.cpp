@@ -65,17 +65,13 @@ int VkBackend::pick_ready_raw_slot(int exclude_a, int exclude_b) const {
     return -1;
 }
 
-bool VkBackend::prepare_snap_raw(SnapRawBuf &dst, std::size_t rbytes, bool non_blocking) {
+bool VkBackend::prepare_snap_raw(SnapRawBuf &dst, std::size_t rbytes) {
     if (rbytes == 0) return false;
     if (dst.last_gpu_timeline != 0) {
-        if (non_blocking) {
-            std::uint64_t completed = 0u;
-            if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS ||
-                completed < dst.last_gpu_timeline) {
-                return false;
-            }
-        } else {
-            ctx_.wait_timeline(ctx_.graphics_timeline, dst.last_gpu_timeline);
+        std::uint64_t completed = 0u;
+        if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS ||
+            completed < dst.last_gpu_timeline) {
+            return false;
         }
     }
     if (dst.buffer.size < rbytes) {
@@ -91,10 +87,10 @@ bool VkBackend::prepare_snap_raw(SnapRawBuf &dst, std::size_t rbytes, bool non_b
 }
 
 bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts,
-                                const std::vector<vk::SkinGpuVertex> &skin_verts, bool non_blocking) {
+                                const std::vector<vk::SkinGpuVertex> &skin_verts) {
     const std::size_t rbytes = verts.size() * sizeof(vk::RawGpuVertex);
     const std::size_t sbytes = skin_verts.size() * sizeof(vk::SkinGpuVertex);
-    if (!prepare_snap_raw(dst, rbytes + sbytes, non_blocking)) return false;
+    if (!prepare_snap_raw(dst, rbytes + sbytes)) return false;
     std::memcpy(dst.buffer.mapped, verts.data(), rbytes);
     if (sbytes > 0u) {
         std::memcpy(static_cast<std::uint8_t *>(dst.buffer.mapped) + rbytes, skin_verts.data(), sbytes);
@@ -108,8 +104,7 @@ bool VkBackend::upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVer
 
 void VkBackend::snapshot_soft_depth(RenderTarget &rt) {
     auto &images = scratch();
-    if (rt.depth.image == VK_NULL_HANDLE) return;
-    ensure_recording();
+    if (rt.depth.image == VK_NULL_HANDLE || !ensure_recording()) return;
     end_render_pass();
     if (images.soft_depth_copy.image == VK_NULL_HANDLE ||
         images.soft_depth_copy.width != rt.depth.width || images.soft_depth_copy.height != rt.depth.height) {
@@ -141,8 +136,7 @@ bool VkBackend::snapshot_water_bg(RenderTarget &rt, bool use_hdr) {
     auto &images = scratch();
     if (rt.depth.image == VK_NULL_HANDLE) return false;
     vk::Image &src_col = (use_hdr && images.hdr_color.image != VK_NULL_HANDLE) ? images.hdr_color : rt.color;
-    if (src_col.image == VK_NULL_HANDLE) return false;
-    ensure_recording();
+    if (src_col.image == VK_NULL_HANDLE || !ensure_recording()) return false;
     end_render_pass();
 
     const VkFormat col_fmt = src_col.format;
@@ -304,7 +298,7 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
     }
     const auto trace_start = native && native_admission_trace_ ? std::chrono::steady_clock::now()
                                                                : std::chrono::steady_clock::time_point{};
-    ensure_recording();
+    if (!ensure_recording()) return;
     end_render_pass();
     FrameSlice &f = recording_frame();
     const std::size_t vbytes = verts.size() * sizeof(vk::ShadowVertex);
@@ -373,7 +367,7 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                 : rt.color.height;
     if (w < 64u || h < 64u) return !use_hdr;
 
-    ensure_recording();
+    if (!ensure_recording()) return false;
     end_render_pass();
 
     FrameSlice &f = recording_frame();
@@ -764,7 +758,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
     // Defer the cross-submit barrier past place_v2, water_plane and update_bvh so frame N+1's geometry
     // placement and dynamic BVH build overlap frame N's post-processing, SMAA and swapchain blit.
-    ensure_recording(/*defer_cross_submit=*/true);
+    if (!ensure_recording(/*defer_cross_submit=*/true)) return false;
     end_render_pass();
     struct HudLayerScope {
         bool &pass;

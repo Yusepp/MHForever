@@ -889,8 +889,9 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
     const std::array existing{gtao_tex_.image, gtao_blur_tex_.image, bloom_tex_.image,
                               bloom_blur_tex_.image, ssgi_tex_.image, ssgi_blur_tex_.image, ssgi_source_tex_.image,
                               exposure_tex_.image};
-    if (std::ranges::any_of(existing, [](VkImage image) { return image != VK_NULL_HANDLE; }))
-        ctx.wait_idle();
+    if (std::ranges::any_of(existing, [](VkImage image) { return image != VK_NULL_HANDLE; }) &&
+        ctx.wait_idle() != VK_SUCCESS)
+        return false;
     scene_set_views_.fill(VK_NULL_HANDLE);
     if (needs_recreate(exposure_tex_, 1u, 1u)) {
         exposure_initialized_ = false;
@@ -941,7 +942,8 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
 bool LightingPipeline::ensure_mist_target(const Context &ctx, BindlessDescriptors &desc,
                                           std::uint32_t hw, std::uint32_t hh) {
     if (!mist_tex_.empty() && mist_tex_.width == hw && mist_tex_.height == hh) return true;
-    if (!mist_tex_.empty()) ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value);
+    if (!mist_tex_.empty() && ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value) != VK_SUCCESS)
+        return false;
     mist_tex_.destroy_now(ctx, &desc);
     if (!mist_tex_.create(ctx, &desc, "lighting ground mist", hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT,
                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
@@ -958,7 +960,7 @@ bool LightingPipeline::ensure_lit_tmp(const Context &ctx, BindlessDescriptors &d
         return true;
     }
     // lit_tmp_set_ is rewritten in place (resolution/format change only), so no submitted frame may still use it.
-    if (lit_tmp_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
+    if (lit_tmp_tex_.image != VK_NULL_HANDLE && ctx.wait_idle() != VK_SUCCESS) return false;
     lit_tmp_tex_.destroy_now(ctx, &desc);
     if (!lit_tmp_tex_.create(ctx, &desc, "lighting composite", full_w, full_h, format,
                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -974,7 +976,7 @@ bool TemporalHistory::ensure(const Context &ctx, BindlessDescriptors &desc, cons
                              std::uint32_t h, VkFormat format) {
     if (images[0].image != VK_NULL_HANDLE && images[0].width == w && images[0].height == h) return true;
     // The storage sets are rewritten in place (size change only), so no submitted frame may still use them.
-    if (images[0].image != VK_NULL_HANDLE) ctx.wait_idle();
+    if (images[0].image != VK_NULL_HANDLE && ctx.wait_idle() != VK_SUCCESS) return false;
     valid = false;
     for (std::size_t i = 0; i < images.size(); ++i) {
         Image &img = images[i];
@@ -1031,7 +1033,9 @@ bool LightingPipeline::ensure_smaa_targets(VkCommandBuffer cmd, const Context &c
         return true;
     }
     // The SMAA storage sets are rewritten in place (resolution change only), so no submitted frame may still use them.
-    if (smaa_edges_tex_.image != VK_NULL_HANDLE || smaa_weights_tex_.image != VK_NULL_HANDLE) ctx.wait_idle();
+    if ((smaa_edges_tex_.image != VK_NULL_HANDLE || smaa_weights_tex_.image != VK_NULL_HANDLE) &&
+        ctx.wait_idle() != VK_SUCCESS)
+        return false;
     for (auto [t, set, name, fmt] : {std::tuple{&smaa_edges_tex_, smaa_edges_set_, "smaa edges", VK_FORMAT_R8G8_UNORM},
                                      std::tuple{&smaa_weights_tex_, smaa_weights_set_, "smaa weights", VK_FORMAT_R8G8B8A8_UNORM}}) {
         t->destroy_now(ctx, &desc);
@@ -1105,7 +1109,9 @@ void LightingPipeline::run_smaa(VkCommandBuffer cmd, BindlessDescriptors &desc, 
 bool LightingPipeline::ensure_snow_targets(const Context &ctx, BindlessDescriptors &desc) {
     if (snow_tex_[0].image != VK_NULL_HANDLE && snow_tex_[1].image != VK_NULL_HANDLE) return true;
     // One half survived a failed creation; its storage set is rewritten in place below.
-    if (snow_tex_[0].image != VK_NULL_HANDLE || snow_tex_[1].image != VK_NULL_HANDLE) ctx.wait_idle();
+    if ((snow_tex_[0].image != VK_NULL_HANDLE || snow_tex_[1].image != VK_NULL_HANDLE) &&
+        ctx.wait_idle() != VK_SUCCESS)
+        return false;
     snow_valid_ = false;
     snow_idx_ = 0;
     for (std::size_t i = 0; i < snow_tex_.size(); ++i) {

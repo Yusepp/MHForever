@@ -325,7 +325,8 @@ void VkUpscaler::destroy_mv_image(const Context &ctx) {
 bool VkUpscaler::ensure_mv_image(const Context &ctx, std::uint32_t w, std::uint32_t h) {
     if (!mv_image_.empty() && mv_image_.width == w && mv_image_.height == h) return true;
     // mv_set_ is rewritten in place (resolution change only), so wait for submitted graphics work to finish.
-    if (!mv_image_.empty()) ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value);
+    if (!mv_image_.empty() && ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value) != VK_SUCCESS)
+        return false;
     destroy_mv_image(ctx);
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (!mv_image_.create(ctx, nullptr, "upscaler motion vectors", w, h, VK_FORMAT_R16G16_SFLOAT, usage,
@@ -404,9 +405,8 @@ std::uint32_t VkUpscaler::available_mask() const noexcept {
     return mask;
 }
 
-void VkUpscaler::destroy_context(const Context &ctx) {
+void VkUpscaler::destroy_context() {
     if (ffx_ctx_ && fn_destroy_) {
-        ctx.wait_idle();
         auto pfn_destroy = reinterpret_cast<PfnFfxDestroyContext>(fn_destroy_);
         pfn_destroy(&ffx_ctx_, nullptr);
     }
@@ -420,7 +420,7 @@ void VkUpscaler::destroy_context(const Context &ctx) {
 }
 
 void VkUpscaler::shutdown(const Context &ctx) {
-    destroy_context(ctx);
+    destroy_context();
     destroy_mv_image(ctx);
     if (mv_pipe_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx.device, mv_pipe_, nullptr);
@@ -475,7 +475,8 @@ bool VkUpscaler::ensure_context(const Context &ctx, std::uint32_t render_w, std:
         return true;
     }
 
-    destroy_context(ctx);
+    if (ffx_ctx_ && ctx.wait_idle() != VK_SUCCESS) return false;
+    destroy_context();
 
 #if !defined(_WIN32)
     // HelixSR's FSR 4, loaded the first time

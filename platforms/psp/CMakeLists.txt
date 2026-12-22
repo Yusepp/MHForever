@@ -99,6 +99,13 @@ if(MHF_BUILD_TESTS)
         mhf_target_warnings(test_vk_buffers)
         add_test(NAME psp_vk_buffers COMMAND test_vk_buffers)
         set_tests_properties(psp_vk_buffers PROPERTIES SKIP_RETURN_CODE 77)
+        add_executable(test_vk_failures tests/test_vk_failures.cpp)
+        target_include_directories(test_vk_failures PRIVATE gpu ${PROJECT_SOURCE_DIR}/tests/support)
+        target_link_libraries(test_vk_failures PRIVATE mhf_psp_backend_vulkan mhf_vulkan_deps mhf_core_host)
+        mhf_target_warnings(test_vk_failures)
+        add_test(NAME psp_vk_failures COMMAND test_vk_failures)
+        # An owner destroyed without retire or destroy_now is a leak even when every check passes.
+        set_tests_properties(psp_vk_failures PROPERTIES SKIP_RETURN_CODE 77 FAIL_REGULAR_EXPRESSION "\\[vk\\] leak")
     endif()
 
     add_executable(test_game_overlay tests/test_game_overlay.cpp)

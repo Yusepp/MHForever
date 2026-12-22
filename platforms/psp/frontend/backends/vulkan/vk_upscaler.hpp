@@ -138,7 +138,7 @@ public:
     bool dispatch(const UpscalerDispatchInput &in);
 
 private:
-    void destroy_context(const Context &ctx);
+    void destroy_context(); // only while the GPU is idle
     bool ensure_mv_image(const Context &ctx, std::uint32_t w, std::uint32_t h);
     void destroy_mv_image(const Context &ctx);
 

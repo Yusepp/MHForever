@@ -7,6 +7,7 @@
 #include <vk_mem_alloc.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -88,8 +89,11 @@ struct Context {
     enum class Pass { Geometry, Probes, Rays, Denoise, Mist, Composite, Fire, FireBlend, Weather, Combat, OverlayEnd, Upscale, Hud, Present };
     void checkpoint(VkCommandBuffer cmd, Pass pass) const;
     void report_checkpoints() const;
-    void wait_idle() const;
-    void wait_timeline(VkSemaphore sem, std::uint64_t value) const;
+    // After a failed wait the GPU may still use what the caller waited for: it must not be reset, read or destroyed.
+    // The first failure also stays in wait_error, so the renderer stops even when a subsystem only reports false.
+    [[nodiscard]] VkResult wait_idle() const;
+    [[nodiscard]] VkResult wait_timeline(VkSemaphore sem, std::uint64_t value) const;
+    mutable std::atomic<VkResult> wait_error{VK_SUCCESS};
     [[nodiscard]] std::uint64_t query_timeline(VkSemaphore sem) const;
     void save_pipeline_cache() const;
 

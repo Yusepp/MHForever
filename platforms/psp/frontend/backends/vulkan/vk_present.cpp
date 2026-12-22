@@ -34,7 +34,10 @@ VkResult VkBackend::wait_present_backlog() {
 bool VkBackend::recreate_swapchain(int width, int height) {
     swapchain_dirty_ = true;
     submit_recorded_without_present();
-    if (graphics_failed_ || !swapchain_.recreate(ctx_, width, height)) return false;
+    if (graphics_failed_ || !swapchain_.recreate(ctx_, width, height)) {
+        (void)waits_ok(); // a failed wait stops the renderer; any other failure is retried
+        return false;
+    }
     if (!pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format)) {
         std::fprintf(stderr, "[vk] could not rebuild presentation pipelines for format %d\n",
                      static_cast<int>(swapchain_.format));
@@ -58,7 +61,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
         submit_recorded_without_present();
         return false;
     }
-    ensure_recording();
+    if (!ensure_recording()) return false;
     end_render_pass();
 
     const auto [pw, ph] = window_size();
@@ -83,8 +86,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     if (swapchain_.handle == VK_NULL_HANDLE || swapchain_dirty_ ||
         static_cast<std::uint32_t>(pw) != swapchain_.extent.width ||
         static_cast<std::uint32_t>(ph) != swapchain_.extent.height) {
-        if (!recreate_swapchain(pw, ph)) return false;
-        ensure_recording();
+        if (!recreate_swapchain(pw, ph) || !ensure_recording()) return false;
     }
 
     // Overlay GPU work is confined to this presentation command buffer, including uploads.

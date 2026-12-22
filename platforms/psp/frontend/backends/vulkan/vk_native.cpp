@@ -393,7 +393,7 @@ bool VkBackend::activate_native_scene() {
     const auto publication = std::exchange(native_scene_pending_, std::nullopt);
     const bool ready = recording_on_native_worker_
                            ? native_raw_ready_
-                           : upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts, blend_newer_.skin_verts, true);
+                           : upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts, blend_newer_.skin_verts);
     if (!ready) {
         blend_newer_.clear();
         native_camera_window_.reset();
@@ -1046,7 +1046,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
                           ctx_.query_timeline(ctx_.graphics_timeline) < native_raw_.last_gpu_timeline;
     native_raw_scene_ = scene;
     native_raw_ready_ = false;
-    if (!prepare_snap_raw(dst, bytes, true)) return true;
+    if (!prepare_snap_raw(dst, bytes)) return true;
     dst.skin_address = skin_bytes > 0u ? (dst.buffer.address + raw_bytes) : 0u;
 
     // Keep the CPU inputs on the worker while the GE may replace the publication.

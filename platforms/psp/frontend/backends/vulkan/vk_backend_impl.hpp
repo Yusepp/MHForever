@@ -308,8 +308,12 @@ private:
     void collect_retired(std::uint64_t completed);
     void trim_game_texture_cache(bool force_test = false);
 
-    void ensure_recording(bool defer_cross_submit = false,
-                          std::source_location from = std::source_location::current());
+    // False once the renderer has stopped: there is no command buffer to record into.
+    [[nodiscard]] bool ensure_recording(bool defer_cross_submit = false,
+                                        std::source_location from = std::source_location::current());
+    // Stop the renderer when a wait fails; waits_ok also catches the waits of lighting and the upscaler.
+    [[nodiscard]] bool wait_gpu(VkSemaphore timeline, std::uint64_t value, const char *operation);
+    [[nodiscard]] bool waits_ok();
     void emit_cross_submit_barrier();
     bool flush_pre_and_async_submits(FrameSlice &f);
     [[nodiscard]] FrameSlice &recording_frame() noexcept {
@@ -695,9 +699,9 @@ private:
         VkDeviceAddress skin_address = 0;
         std::uint64_t last_gpu_timeline = 0;
     };
-    bool prepare_snap_raw(SnapRawBuf &dst, std::size_t bytes, bool non_blocking);
+    bool prepare_snap_raw(SnapRawBuf &dst, std::size_t bytes);
     bool upload_snap_raw(SnapRawBuf &dst, const std::vector<vk::RawGpuVertex> &verts,
-                         const std::vector<vk::SkinGpuVertex> &skin_verts, bool non_blocking = false);
+                         const std::vector<vk::SkinGpuVertex> &skin_verts);
 
     SDL_Window *window_ = nullptr;
     int scale_ = 4;

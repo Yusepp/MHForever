@@ -198,7 +198,7 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     for (auto &h : fg_hist_) info(h.lo);
     fg_set_index_ ^= 1u;
     // Wait if a rapid resize is reusing a set that a recent submission still references.
-    ctx_.wait_timeline(ctx_.graphics_timeline, fg_set_timeline_[fg_set_index_]);
+    if (!wait_gpu(ctx_.graphics_timeline, fg_set_timeline_[fg_set_index_], "frame generation resize wait")) return false;
     fg_set_ = fg_sets_[fg_set_index_];
     VkWriteDescriptorSet w[kFgBindings]{};
     for (std::uint32_t i = 0, first = 0; i < kFgBindings; ++i) {
@@ -460,15 +460,14 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         // Recreated once every image of the old swapchain has been presented.
         swapchain_dirty_ = true;
         if (submitted_image_ || !fg_queue_.empty() || pw <= 0 || ph <= 0) return rollback_pacing();
-        if (!recreate_swapchain(pw, ph)) return rollback_pacing();
-        ensure_recording();
+        if (!recreate_swapchain(pw, ph) || !ensure_recording()) return rollback_pacing();
     }
     upload_overlay_if_needed();
 
     // Wait on the oldest present bundle first so its acquire semaphores, command pool and timestamp queries are free.
     const std::size_t present_idx = fg_present_next_ % fg_present_cmds_.size();
     auto &blits = fg_present_cmds_[present_idx];
-    ctx_.wait_timeline(ctx_.graphics_timeline, blits.timeline);
+    if (!wait_gpu(ctx_.graphics_timeline, blits.timeline, "frame generation present wait")) return rollback_pacing();
 
     // Acquire every image first: the number acquired is the number of frames shown.
     std::array<std::uint32_t, kFgBundle> images{};
@@ -553,6 +552,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // The real frame and its generated ones go to the GPU in a batch of their own; only the blits into the swapchain
     // images wait for those images (under FIFO an acquired image can still be on screen), so real frames are never
     // held to the display's cadence.
+    if (!waits_ok()) return false;
     end_render_pass();
     end_guest_gpu_timing();
     if (const VkResult r = vkEndCommandBuffer(recording_cmd()); r != VK_SUCCESS) {

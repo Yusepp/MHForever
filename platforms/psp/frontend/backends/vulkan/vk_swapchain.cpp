@@ -296,7 +296,7 @@ void Swapchain::destroy(const Context &ctx) {
 }
 
 bool Swapchain::recreate(const Context &ctx, int width, int height) {
-    ctx.wait_idle();
+    if (ctx.wait_idle() != VK_SUCCESS) return false;
     return create(ctx, width, height);
 }
 
