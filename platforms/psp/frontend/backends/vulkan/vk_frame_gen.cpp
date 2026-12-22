@@ -446,7 +446,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         fg_real_due_ns_ = std::max(fg_real_due_ns_, native_frame_timing_.start_ns - period) + period;
     }
     const std::int64_t content_a = fg_last_sample_ns_; // A, for the trace
-    std::uint32_t frames = fg_plan_bundle(phases);
+    const std::uint32_t frames = fg_plan_bundle(phases);
     // Auto with real frames faster than the refresh: this one's content time is not shown; its picture still serves
     // as the next pair's A. A queue the display fell far behind on is not added to either.
     if (frames == 0u || fg_queue_.size() >= 2u * phases.size()) {
@@ -482,9 +482,12 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
             const VkSemaphore sem = blits.image_available[count];
             const VkResult acq =
                 vkAcquireNextImageKHR(ctx_.device, swapchain_.handle, 0u, sem, VK_NULL_HANDLE, &images[count]);
-            if (acq == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
-            else if (acq == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
-            if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) break;
+            if (acq == VK_SUBOPTIMAL_KHR || acq == VK_ERROR_OUT_OF_DATE_KHR) swapchain_dirty_ = true;
+            if (acq == VK_NOT_READY || acq == VK_TIMEOUT || acq == VK_ERROR_OUT_OF_DATE_KHR) break;
+            if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+                fail_graphics("frame generation swapchain acquire", acq);
+                return rollback_pacing();
+            }
             acquired[count] = sem;
         }
     }
@@ -500,7 +503,6 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
             for (std::uint32_t k = 0; k < count; ++k) phases[k] = static_cast<float>(k + 1u) / static_cast<float>(count);
         phases[count - 1u] = 1.0f;
         fg_auto_content_ns_ = fg_last_sample_ns_;
-        frames = count;
     }
     std::uint32_t generated = 0;
     while (generated < count && phases[generated] < 0.999f) ++generated;
