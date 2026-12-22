@@ -1,4 +1,5 @@
 #include "backends/vulkan/vk_buffers.hpp"
+#include "backends/vulkan/vk_descriptors.hpp"
 #include "backends/vulkan/vk_interpolate.hpp"
 #include "backends/vulkan/vk_lighting.hpp"
 #include "backends/vulkan/vk_pipelines.hpp"
@@ -9,6 +10,44 @@
 #include <memory>
 
 namespace vk = mhf::psp::vk;
+
+// Fail the second fullscreen pipeline, after the first one has already been created.
+static PFN_vkCreateGraphicsPipelines create_pipelines;
+static unsigned attempts;
+static VKAPI_ATTR VkResult VKAPI_CALL fail_overlay(VkDevice device, VkPipelineCache cache, std::uint32_t count,
+                                                  const VkGraphicsPipelineCreateInfo *infos,
+                                                  const VkAllocationCallbacks *allocator, VkPipeline *pipes) {
+    if (++attempts == 2) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    return create_pipelines(device, cache, count, infos, allocator, pipes);
+}
+
+static void check_swapchain_pipelines(const vk::Context &ctx) {
+    vk::BindlessDescriptors descriptors;
+    vk::Pipelines pipelines;
+    constexpr auto format = VK_FORMAT_R8G8B8A8_UNORM;
+    const bool ready = descriptors.init(ctx) && pipelines.init(ctx, descriptors.layout(), format);
+    MHF_CHECK(ready);
+    if (ready) {
+        const auto present = pipelines.present_pipe;
+        const auto overlay = pipelines.overlay_pipe;
+        {
+            struct Restore {
+                ~Restore() noexcept { vkCreateGraphicsPipelines = create_pipelines; }
+            } restore;
+            create_pipelines = vkCreateGraphicsPipelines;
+            vkCreateGraphicsPipelines = fail_overlay;
+            MHF_CHECK(pipelines.rebuild_swapchain_pipelines(ctx, format));
+            MHF_CHECK(attempts == 0);
+            attempts = 0;
+            MHF_CHECK(!pipelines.rebuild_swapchain_pipelines(ctx, VK_FORMAT_B8G8R8A8_UNORM));
+            MHF_CHECK(attempts == 2);
+            MHF_CHECK(pipelines.present_pipe == present && pipelines.overlay_pipe == overlay);
+        }
+        MHF_CHECK(pipelines.rebuild_swapchain_pipelines(ctx, VK_FORMAT_B8G8R8A8_UNORM));
+    }
+    pipelines.shutdown(ctx);
+    descriptors.shutdown(ctx);
+}
 
 static int check_buffers(const vk::Context &ctx) {
     constexpr std::size_t transform_bytes = 8070 * sizeof(vk::DrawTransform);
@@ -61,6 +100,7 @@ static int check_buffers(const vk::Context &ctx) {
     MHF_CHECK(!params.allocate(16).ptr);
     MHF_CHECK(params.total_capacity() == 1024 && params.failures == 1);
     params.destroy(ctx);
+    check_swapchain_pipelines(ctx);
     return mhf::test::finish("Vulkan buffers");
 }
 

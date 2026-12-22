@@ -118,8 +118,8 @@ bool Pipelines::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, 
 }
 
 bool Pipelines::rebuild_swapchain_pipelines(const Context &ctx, VkFormat swap_fmt) {
-    if (present_pipe) { vkDestroyPipeline(ctx.device, present_pipe, nullptr); present_pipe = VK_NULL_HANDLE; }
-    if (overlay_pipe) { vkDestroyPipeline(ctx.device, overlay_pipe, nullptr); overlay_pipe = VK_NULL_HANDLE; }
+    // Viewport and scissor are dynamic. A resize alone does not change the pipelines.
+    if (present_pipe && overlay_pipe && present_format == swap_fmt) return true;
 
     auto p_vs = ctx.create_scoped_shader_module(shaders::kPresentVertSpv);
     auto p_fs = ctx.create_scoped_shader_module(shaders::kPresentFragSpv);
@@ -127,9 +127,21 @@ bool Pipelines::rebuild_swapchain_pipelines(const Context &ctx, VkFormat swap_fm
     if (!p_vs || !p_fs || !o_fs) {
         return false;
     }
-    present_pipe = create_fullscreen_pipe(ctx, present_layout, p_vs, p_fs, swap_fmt, false);
-    overlay_pipe = create_fullscreen_pipe(ctx, present_layout, p_vs, o_fs, swap_fmt, true);
-    return present_pipe != VK_NULL_HANDLE && overlay_pipe != VK_NULL_HANDLE;
+    const auto present = create_fullscreen_pipe(ctx, present_layout, p_vs, p_fs, swap_fmt, false);
+    if (!present) return false;
+    const auto overlay = create_fullscreen_pipe(ctx, present_layout, p_vs, o_fs, swap_fmt, true);
+    if (!overlay) {
+        vkDestroyPipeline(ctx.device, present, nullptr);
+        return false;
+    }
+
+    // Swapchain recreation waited for the old pipelines. Publish only a complete pair.
+    if (present_pipe) vkDestroyPipeline(ctx.device, present_pipe, nullptr);
+    if (overlay_pipe) vkDestroyPipeline(ctx.device, overlay_pipe, nullptr);
+    present_pipe = present;
+    overlay_pipe = overlay;
+    present_format = swap_fmt;
+    return true;
 }
 
 VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {

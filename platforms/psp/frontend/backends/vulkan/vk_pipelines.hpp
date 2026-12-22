@@ -128,6 +128,7 @@ struct Pipelines {
     VkPipelineLayout ge_layout = VK_NULL_HANDLE;
     VkShaderStageFlags ge_push_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    VkFormat present_format = VK_FORMAT_UNDEFINED;
     VkPipeline present_pipe = VK_NULL_HANDLE;
     VkPipeline overlay_pipe = VK_NULL_HANDLE;
     VkPipeline blur_pipe = VK_NULL_HANDLE;
@@ -153,7 +154,7 @@ struct Pipelines {
 
     bool init(const Context &ctx, VkDescriptorSetLayout bindless_layout, VkFormat swap_fmt);
     void shutdown(const Context &ctx);
-    bool rebuild_swapchain_pipelines(const Context &ctx, VkFormat swap_fmt);
+    [[nodiscard]] bool rebuild_swapchain_pipelines(const Context &ctx, VkFormat swap_fmt);
 
     [[nodiscard]] VkPipeline get_ge_pipeline(const Context &ctx, GePipelineKey key);
 };
