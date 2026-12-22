@@ -1078,22 +1078,23 @@ private:
     bool setup_rt_world_identity_ = false;
     bool setup_skip_batch_verts_ = false;
 
-    // Cross-frame cache of decoded world-space vertices for static 3D terrain/prop draws (GE thread only).
+    // Cross-frame cache of decoded vertices for static 3D terrain/prop draws (GE thread only).
     struct StaticDrawEntry {
-        std::vector<vk::RawGpuVertex> verts;
+        std::vector<vk::RawGpuVertex> verts; // position and normal before the world matrix
         std::vector<std::uint32_t> rt_albedo;
         std::uint32_t rt_tex_mean = 0u;
         std::uint8_t rt_material_id = 0u;
-        float world_sum[3]{};
-        std::uint32_t world_points = 0u;
-        float aabb_min[3]{1e20f, 1e20f, 1e20f};
-        float aabb_max[3]{-1e20f, -1e20f, -1e20f};
-        bool has_aabb = false;
+        std::uint64_t last_scene = 0u; // when it was last drawn
     };
     static constexpr std::size_t kMaxStaticCacheVerts = 500000u;
     std::unordered_map<std::uint64_t, StaticDrawEntry> static_draw_cache_;
     std::size_t static_draw_cache_verts_ = 0u;
-    std::uint64_t cur_static_cache_key_ = 0u;
+    // Keys missed lately, by their low bits. Only a key missed twice is worth storing: hundreds of draws per scene
+    // change every time (scrolling texture coordinates, lighting) and would fill the cache in under a second.
+    std::vector<std::uint64_t> static_draw_missed_ = std::vector<std::uint64_t>(1u << 16u);
+    void make_static_draw_room(std::size_t verts);
+    std::uint64_t cur_static_cache_key_ = 0u; // of the draw being decoded, when it is worth storing
+    std::vector<vk::RawGpuVertex> cur_static_verts_; // its vertices for the cache
     std::size_t cur_static_raw_start_ = 0u;
     std::size_t cur_static_rt_albedo_start_ = 0u;
     std::uint64_t static_cache_hits_ = 0u;

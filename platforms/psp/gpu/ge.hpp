@@ -22,6 +22,10 @@ namespace mhf::psp::gpu {
 struct Matrix43 {
     std::array<float, 12> m{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}; // column-major 4x3 (as uploaded)
 };
+inline void mul43(const Matrix43 &m, const float in[3], float out[3], float w = 1.0f) {
+    for (std::size_t i = 0; i < 3u; ++i)
+        out[i] = in[0] * m.m[i] + in[1] * m.m[3u + i] + in[2] * m.m[6u + i] + w * m.m[9u + i];
+}
 struct Matrix44 {
     std::array<float, 16> m{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 };
@@ -39,7 +43,7 @@ struct Vertex {
     float normal[3]{};
     bool has_normal{};
     std::uint32_t source{};
-    // Bind-pose skinning inputs (populated only when weight_count > 0 for GPU quaternion-SLERP skinning).
+    // Position and normal as in the vertex buffer (bind pose for skinned draws: weight_count > 0).
     std::uint8_t weight_count{};
     float bind_pos[3]{};
     float bind_normal[3]{};

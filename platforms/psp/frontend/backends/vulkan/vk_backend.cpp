@@ -1963,6 +1963,19 @@ void VkBackend::draw_batch() {
     clear_batch();
 }
 
+void VkBackend::make_static_draw_room(std::size_t verts) {
+    if (static_draw_cache_verts_ + verts <= kMaxStaticCacheVerts) return;
+    // Wiping everything would decode the whole view again in one display list, a hitch of half a scene.
+    std::erase_if(static_draw_cache_, [&](const auto &item) {
+        const bool old = item.second.last_scene + 30u < frame_number_;
+        if (old) static_draw_cache_verts_ -= item.second.verts.size();
+        return old;
+    });
+    if (static_draw_cache_verts_ + verts <= kMaxStaticCacheVerts * 3u / 4u) return;
+    static_draw_cache_.clear(); // all of it in use: do not search it again for every draw
+    static_draw_cache_verts_ = 0u;
+}
+
 // Ends the static RT chunk of the draw just emitted (called when the next draw starts and at the end of the frame,
 // never on a batch flush, whose place depends on what reached the screen): the zone cache keys chunks by their
 // vertices, so one draw's whole mesh, unclipped, must be the same chunk every frame it is drawn.
@@ -1973,27 +1986,11 @@ void VkBackend::close_rt_static_batch() {
         if (setup_skip_batch_verts_ && !setup_.is_skinned && !setup_.is_additive_vfx && cur_draw_eligible_ &&
             cur_snap_.raw_verts.size() > cur_static_raw_start_) {
             const std::size_t n = cur_snap_.raw_verts.size() - cur_static_raw_start_;
-            if (n >= 3u && n <= kMaxStaticCacheVerts / 4u) {
-                if (static_draw_cache_verts_ + n > kMaxStaticCacheVerts) {
-                    static_draw_cache_.clear();
-                    static_draw_cache_verts_ = 0u;
-                }
+            if (n >= 3u && n == cur_static_verts_.size() && n <= kMaxStaticCacheVerts / 4u) {
+                make_static_draw_room(n);
                 StaticDrawEntry entry{};
-                entry.verts.assign(cur_snap_.raw_verts.begin() + static_cast<std::ptrdiff_t>(cur_static_raw_start_),
-                                   cur_snap_.raw_verts.end());
-                for (const auto &rv : entry.verts) {
-                    entry.world_sum[0] += rv.world_pos[0];
-                    entry.world_sum[1] += rv.world_pos[1];
-                    entry.world_sum[2] += rv.world_pos[2];
-                    entry.aabb_min[0] = std::min(entry.aabb_min[0], rv.world_pos[0]);
-                    entry.aabb_min[1] = std::min(entry.aabb_min[1], rv.world_pos[1]);
-                    entry.aabb_min[2] = std::min(entry.aabb_min[2], rv.world_pos[2]);
-                    entry.aabb_max[0] = std::max(entry.aabb_max[0], rv.world_pos[0]);
-                    entry.aabb_max[1] = std::max(entry.aabb_max[1], rv.world_pos[1]);
-                    entry.aabb_max[2] = std::max(entry.aabb_max[2], rv.world_pos[2]);
-                }
-                entry.world_points = static_cast<std::uint32_t>(n);
-                entry.has_aabb = true;
+                entry.last_scene = frame_number_;
+                entry.verts = cur_static_verts_;
                 if (cur_rt_static_albedo_.size() > cur_static_rt_albedo_start_) {
                     entry.rt_albedo.assign(
                         cur_rt_static_albedo_.begin() + static_cast<std::ptrdiff_t>(cur_static_rt_albedo_start_),
@@ -2004,7 +2001,6 @@ void VkBackend::close_rt_static_batch() {
                 if (auto [it, inserted] = static_draw_cache_.emplace(key, std::move(entry)); inserted) {
                     static_draw_cache_verts_ += n;
                 }
-                ++static_cache_misses_;
             }
         }
     }
@@ -2105,7 +2101,13 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     cur_snap_.draw_bones.push_back(bp);
     cur_snap_.draw_skin_start.push_back(static_cast<std::uint32_t>(cur_snap_.skin_verts.size()));
     cur_draw_eligible_ = next_eligible;
-    cur_static_cache_key_ = draw.static_cache_key;
+    cur_static_cache_key_ = 0u;
+    cur_static_verts_.clear();
+    if (const auto key = draw.static_cache_key; key != 0u) {
+        ++static_cache_misses_;
+        if (std::exchange(static_draw_missed_[key & (static_draw_missed_.size() - 1u)], key) == key)
+            cur_static_cache_key_ = key;
+    }
     cur_static_raw_start_ = cur_snap_.raw_verts.size();
     cur_static_rt_albedo_start_ = cur_rt_static_albedo_.size();
 }
@@ -2120,6 +2122,7 @@ bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw,
     close_rt_static_batch();
     const auto it = static_draw_cache_.find(key);
     if (it == static_draw_cache_.end() || it->second.verts.empty()) return false;
+    it->second.last_scene = frame_number_;
     const StaticDrawEntry &entry = it->second;
 
     draw_started(draw);
@@ -2129,37 +2132,34 @@ bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw,
     const std::size_t n = entry.verts.size();
     const std::size_t raw_base = cur_snap_.raw_verts.size();
     cur_snap_.raw_verts.resize(raw_base + n);
-    std::memcpy(cur_snap_.raw_verts.data() + raw_base, entry.verts.data(), n * sizeof(vk::RawGpuVertex));
-
+    vk::RawGpuVertex *const dst = cur_snap_.raw_verts.data() + raw_base;
+    const std::uint32_t draw_idx = cur_draw_index_;
     const bool fog_on = (ge.reg(kFogEnable) & 1u) != 0u;
     const float fog1 = fog_on ? gpu::float24(ge.reg(0xCDu)) : 0.0f;
     const float fog2 = fog_on ? gpu::float24(ge.reg(0xCEu)) : 0.0f;
     const auto &vm = ge.view_matrix().m;
-    const std::uint32_t draw_idx = cur_draw_index_;
-    vk::RawGpuVertex *dst = cur_snap_.raw_verts.data() + raw_base;
-    if (fog_on) {
-        for (std::size_t i = 0u; i < n; ++i) {
-            dst[i].draw_idx = draw_idx;
-            const float vz = vm[2] * dst[i].world_pos[0] + vm[5] * dst[i].world_pos[1] +
-                             vm[8] * dst[i].world_pos[2] + vm[11];
-            dst[i].fog = std::clamp((vz + fog1) * fog2, 0.0f, 1.0f);
-        }
-    } else {
-        for (std::size_t i = 0u; i < n; ++i) {
-            dst[i].draw_idx = draw_idx;
-            dst[i].fog = 1.0f;
-        }
-    }
-
     auto &sum = cur_snap_.summaries.back();
-    sum.world_sum[0] += entry.world_sum[0];
-    sum.world_sum[1] += entry.world_sum[1];
-    sum.world_sum[2] += entry.world_sum[2];
-    sum.world_points += entry.world_points;
-    if (setup_track_aabb_ && entry.has_aabb) {
-        cur_batch_aabb_.expand(entry.aabb_min[0], entry.aabb_min[1], entry.aabb_min[2]);
-        cur_batch_aabb_.expand(entry.aabb_max[0], entry.aabb_max[1], entry.aabb_max[2]);
+    for (std::size_t i = 0u; i < n; ++i) {
+        // The same operations as Ge::transform, so a cached draw is the same to the bit.
+        vk::RawGpuVertex v = entry.verts[i];
+        gpu::mul43(ge.world_matrix(), entry.verts[i].world_pos, v.world_pos);
+        float normal[3];
+        gpu::mul43(ge.world_matrix(), entry.verts[i].world_normal, normal, 0.0f);
+        const float length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            v.world_normal[axis] = length > 1e-6f ? normal[axis] * (1.0f / length) : 0.0f;
+            sum.world_sum[axis] += v.world_pos[axis];
+        }
+        v.draw_idx = draw_idx;
+        v.fog = 1.0f;
+        if (fog_on) {
+            const float vz = vm[2] * v.world_pos[0] + vm[5] * v.world_pos[1] + vm[8] * v.world_pos[2] + vm[11];
+            v.fog = std::clamp((vz + fog1) * fog2, 0.0f, 1.0f);
+        }
+        if (setup_track_aabb_) cur_batch_aabb_.expand(v.world_pos[0], v.world_pos[1], v.world_pos[2]);
+        dst[i] = v;
     }
+    sum.world_points += static_cast<std::uint32_t>(n);
     cur_snap_.draw_raw_count.back() += static_cast<std::uint32_t>(n);
     batch_skipped_verts_ += static_cast<std::uint32_t>(n);
 
@@ -2175,8 +2175,7 @@ bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw,
             const std::size_t rt_base = cur_rt_static_verts_.size();
             cur_rt_static_verts_.resize(rt_base + v_add);
             for (std::size_t i = 0u; i < v_add; ++i) {
-                cur_rt_static_verts_[rt_base + i] = {entry.verts[i].world_pos[0], entry.verts[i].world_pos[1],
-                                                     entry.verts[i].world_pos[2]};
+                cur_rt_static_verts_[rt_base + i] = {dst[i].world_pos[0], dst[i].world_pos[1], dst[i].world_pos[2]};
             }
             if (entry.rt_albedo.size() >= tri_add && entry.rt_tex_mean == setup_.tex_mean &&
                 entry.rt_material_id == setup_.material_id) {
@@ -2206,7 +2205,7 @@ bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw,
         if (max_add > 0u) {
             cur_shadow_verts_.resize(shadow_begin + max_add);
             for (std::size_t i = 0u; i < max_add; ++i) {
-                const auto &rv = entry.verts[i];
+                const auto &rv = dst[i];
                 cur_shadow_verts_[shadow_begin + i] = {rv.world_pos[0], rv.world_pos[1], rv.world_pos[2], rv.uv[0],
                                                        rv.uv[1]};
             }
@@ -2268,6 +2267,11 @@ bool VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
             rv.world_normal[2] = v.normal[2];
         }
         cur_snap_.raw_verts.push_back(rv);
+        if (cur_static_cache_key_ != 0u) {
+            std::copy(v.bind_pos, v.bind_pos + 3, rv.world_pos);
+            std::copy(v.bind_normal, v.bind_normal + 3, rv.world_normal);
+            cur_static_verts_.push_back(rv);
+        }
         if (v.weight_count > 0u) {
             vk::SkinGpuVertex sv{};
             sv.bind_pos[0] = v.bind_pos[0];

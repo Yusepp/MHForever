@@ -84,13 +84,6 @@ std::uint32_t encode16(std::uint32_t c, std::uint32_t format) {
     }
 }
 
-void mul43(const Matrix43 &m, const float in[3], float out[3], float w = 1.0f) {
-    for (int i = 0; i < 3; ++i) {
-        out[i] = in[0] * m.m[static_cast<std::size_t>(i)] + in[1] * m.m[static_cast<std::size_t>(3 + i)] +
-                 in[2] * m.m[static_cast<std::size_t>(6 + i)] + w * m.m[static_cast<std::size_t>(9 + i)];
-    }
-}
-
 void mul44(const Matrix44 &m, const float in[4], float out[4]) {
     for (int i = 0; i < 4; ++i) {
         out[i] = in[0] * m.m[static_cast<std::size_t>(i)] + in[1] * m.m[static_cast<std::size_t>(4 + i)] +
@@ -647,16 +640,16 @@ Vertex Ge::transform(const DecodedVertex &in, bool need_clip) const {
         }
         return out;
     }
-    // Skinning.
     const bool lighting_on = (regs_[kLightingEnable] & 1u) != 0;
     const bool need_normal = in.has_normal;
+    std::copy(in.pos, in.pos + 3, out.bind_pos);
+    if (need_normal) std::copy(in.normal, in.normal + 3, out.bind_normal);
+    // Skinning.
     float model[3] = {in.pos[0], in.pos[1], in.pos[2]};
     float normal[3] = {in.normal[0], in.normal[1], in.normal[2]};
     if (((vt >> 9u) & 3u) != 0) {
         const unsigned count = ((vt >> 14u) & 7u) + 1u;
         out.weight_count = static_cast<std::uint8_t>(count);
-        std::copy(in.pos, in.pos + 3, out.bind_pos);
-        if (need_normal) std::copy(in.normal, in.normal + 3, out.bind_normal);
         std::copy(in.weights, in.weights + count, out.weights);
         float p[3] = {0, 0, 0}, nn[3] = {0, 0, 0};
         for (unsigned i = 0; i < count; ++i) {
@@ -799,7 +792,9 @@ std::uint64_t Ge::compute_static_draw_key(std::uint32_t vaddr, std::uint32_t iad
     meta.uv[1] = vp_setup_.tex_scale_v;
     meta.uv[2] = vp_setup_.tex_offset_u;
     meta.uv[3] = vp_setup_.tex_offset_v;
-    std::copy(world_.m.begin(), world_.m.end(), meta.world);
+    // In quests the game folds the camera into every world matrix: an unlit mesh is the same whatever its matrix (the
+    // backend applies it), but lighting works out colours in world space.
+    if (lighting_on) std::copy(world_.m.begin(), world_.m.end(), meta.world);
     meta.light_hash = lhash;
     std::uint64_t h = XXH3_64bits(&meta, sizeof(meta));
     if ((meta.map_mode & 3u) == 1u) {
