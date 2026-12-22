@@ -531,9 +531,8 @@ bool save_bc7_cache(const fs::path &source_path, const Image &image, const fs::p
         for (const auto &lvl : image.levels) {
             out.write(reinterpret_cast<const char *>(lvl.data()), static_cast<std::streamsize>(lvl.size()));
         }
-        out.flush();
+        out.close();
         if (!out.good()) {
-            out.close();
             fs::remove(tmp_path, ec);
             return false;
         }

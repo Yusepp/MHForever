@@ -1911,6 +1911,10 @@ void save_controls(const Frontend::Impl &impl) {
     temp += ".tmp";
     {
         std::ofstream out(temp, std::ios::trunc);
+        if (!out) {
+            std::fprintf(stderr, "[frontend] could not open the temporary controls file\n");
+            return;
+        }
         out << "keymap=" << host::format_keymap(impl.keys) << "\npadmap=" << host::format_padmap(impl.pad) << "\n";
         out << "music-volume=" << impl.music_volume << "\nsfx-volume=" << impl.sfx_volume << "\n";
         if (impl.song_spot) out << "horn-songs-place=" << overlay::format_song_spot(*impl.song_spot) << "\n";
@@ -1956,8 +1960,9 @@ void save_controls(const Frontend::Impl &impl) {
             else out << (o.value != 0 ? "true" : "false") << "\n";
         }
         if (impl.room_known) out << "room=" << impl.room << "\n" << "server=" << impl.server << "\n"; // the launcher offers them next time
+        out.close();
         if (!out) {
-            out.close();
+            std::fprintf(stderr, "[frontend] could not write the controls file\n");
             std::filesystem::remove(temp, ec);
             return;
         }
