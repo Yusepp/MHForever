@@ -382,6 +382,11 @@ bool VkBackend::activate_native_scene() {
         native_pair_deferred_ = native_pair_launched_;
         return false;
     }
+    // Frame generation samples a little behind (fg_sample_ns): the active scene still covers that until the pending one
+    // starts.
+    if (const auto now = std::chrono::steady_clock::now();
+        frame_gen_active() && native_camera_window_ && now < native_camera_window_->expires &&
+        fg_sample_ns(steady_ns(now)) < steady_ns(native_scene_pending_->window.start)) return false;
     const int slot = recording_on_native_worker_ ? -1
                                                 : pick_ready_raw_slot(native_camera_window_ ? raw_old_slot_ : -1, -1);
     if (recording_on_native_worker_ ? native_raw_scene_ != blend_newer_.scene : slot < 0) return false;
@@ -428,6 +433,9 @@ bool VkBackend::activate_native_scene() {
     blend_newer_.clear();
     native_camera_window_ = publication->window;
     auto &retained = *native_camera_window_;
+    // Drawable once its pairing job is done, about a millisecond after its launch.
+    if (const auto late = steady_ns(native_pair_launched_) + 1'500'000 - steady_ns(retained.start); late < 12'000'000)
+        native_handover_ns_ = std::max<std::int64_t>({late, native_handover_ns_ + (late - native_handover_ns_) / 64, 0});
     const auto guest_flip = publication->guest_flip;
     const auto &scene = blend_older_;
     if (recording_on_native_worker_) {
@@ -484,6 +492,20 @@ bool VkBackend::activate_native_scene() {
     return true;
 }
 
+
+std::int64_t VkBackend::fg_sample_ns(std::int64_t start) const noexcept {
+    // Stay the hand-over time behind: samples between a scene's end and the next one's arrival would repeat the end and
+    // then leap.
+    const auto latest = start - native_handover_ns_;
+    if (native_fg_ < 2 || fg_last_sample_ns_ == 0) return latest;
+    // xN shows its frames evenly whatever the real frames' start times, so their content advances evenly too: by the
+    // mean interval, drifting toward the start times (less a margin for late ones).
+    const auto period = std::max<std::int64_t>(native_rate_period_ns_, fg_real_cap_period().count());
+    const auto even = fg_last_sample_ns_ + period;
+    const auto off = latest - 1'500'000 - even;
+    if (std::abs(off) >= period / 2) return latest;
+    return std::min(latest, even + std::clamp(off / 8, -period / 32, period / 32));
+}
 
 void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) {
     if (!native_camera_window_ || now >= native_camera_window_->expires || now < present_retry_ ||
@@ -561,26 +583,23 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         native_gpu_sample_seq_[native_slot_] = 0;
     }
     auto &window = *native_camera_window_;
-    // A fresh scene and its follow-up samples have different queue delays. Align
-    // their visual time to the slower path without sampling ahead of the scene.
-    const bool first = blend_older_.scene != last_native_queued_scene_;
-    const auto slower = std::max(native_queue_delay_[0], native_queue_delay_[1]);
-    const auto delay = native_queue_delay_[0].count() && native_queue_delay_[1].count()
-                           ? std::min(slower - native_queue_delay_[first], std::chrono::microseconds(8000))
-                           : std::chrono::microseconds::zero();
-    auto sample_time = std::clamp(now - delay, window.start, window.end);
-    // With two real frames in flight, a late CPU start often precedes a short one. The present
-    // worker spaces both bundles alike. Absorb part of the lateness within the current camera
-    // window, without predicting past now or carrying a stall into the next scene.
-    if (native_fg_ >= 2 && fg_ready_.full() && fg_last_sample_ns_ && !window.endpoint_only) {
-        const auto period = static_cast<std::int64_t>(fg_ready_.mean());
-        const auto late = steady_ns(sample_time) - fg_last_sample_ns_ - period;
-        if (late > 0 && late < period) {
-            const auto trim = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::nanoseconds(late * 3 / 4));
-            sample_time = std::max(window.start, sample_time - trim);
-        }
+    const auto start_ns = steady_ns(now), gpu_ns = native_gpu_cost_ns();
+    const bool gpu_idle = ctx_.query_timeline(ctx_.graphics_timeline) >= native_frame_signal();
+    native_gpu_free_ns_ = gpu_idle ? start_ns : std::clamp(native_gpu_free_ns_, start_ns, start_ns + gpu_ns);
+    std::int64_t sample_ns = start_ns; // never later: that content may not exist yet
+    if (frame_gen_active()) {
+        sample_ns = fg_sample_ns(start_ns);
+    } else {
+        // Sample for when the frame will show (native_show_lead_ns_): the GPU spaces the frames, or the cap does.
+        const auto recorded_ns = start_ns + static_cast<std::int64_t>(native_cpu_busy_us_ * 1000.0);
+        const auto lead_ns = std::max(std::max(recorded_ns, native_gpu_free_ns_) + gpu_ns,
+                                      steady_ns(pacer_.present_deadline(now))) - start_ns;
+        native_show_lead_ns_ = std::max(lead_ns, native_show_lead_ns_ + (lead_ns - native_show_lead_ns_) / 64);
+        sample_ns -= std::min<std::int64_t>(native_show_lead_ns_ - lead_ns, 8'000'000);
     }
+    const auto sample_time = std::clamp(std::chrono::steady_clock::time_point(std::chrono::nanoseconds(sample_ns)),
+                                        window.start, window.end);
+    const auto delay = now - sample_time;
     native_frame_timing_ = {0, steady_ns(now), steady_ns(sample_time)};
     {
         // The real frame rate for the log and the refresh for the menu (a long gap is a pause, not a rate).
@@ -681,7 +700,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                          now >= window.end, sample.visual_time_sec,
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
                              now - window.start).count()),
-                         static_cast<long long>(delay.count()),
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(delay).count()),
                          (*view)[2], (*view)[6], (*view)[10], (*view)[12], (*view)[13], (*view)[14],
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::steady_clock::now() - cpu_start).count()),
@@ -843,14 +862,13 @@ bool VkBackend::try_yield_vertex_decode() {
     native_ge_yield_due_ = now + std::chrono::microseconds(500);
     // Guest work comes first: the GE waits for a native frame only when the GPU would otherwise run dry. With one
     // still on it, the next waits for the GE to finish its list (a handoff per list held the GE back so long that
-    // the game slowed to a few scenes a second).
-    if (!gpu_frame_slot_ready(true) || ctx_.query_timeline(ctx_.graphics_timeline) < native_frame_signal())
-        return false;
+    // the game slowed to a few scenes a second). Waiting until the GPU had already run dry cost a frame per list.
+    if (!gpu_frame_slot_ready(true) || native_gpu_start_due(now) > now) return false;
     const auto [width, height] = window_size();
     if (width <= 0 || height <= 0 || static_cast<std::uint32_t>(width) != swapchain_.extent.width ||
         static_cast<std::uint32_t>(height) != swapchain_.extent.height) return false;
     if (fg_backlogged()) return false;
-    if (submitted_image_) {
+    if (submitted_image_ && !frame_gen_active()) { // frame generation renders beside its presents
         if (!submitted_image_->queued_to_worker) return false;
         std::lock_guard lock(present_worker_mutex_);
         if (present_completions_.empty() || present_completions_.front().result != VK_SUCCESS) return false;

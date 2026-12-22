@@ -247,7 +247,7 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
             return false;
         }
     }
-    log_swapchain(*this, prefer_fifo      ? "frame generation Auto: FIFO"
+    log_swapchain(*this, prefer_fifo      ? "frame generation: every frame shown"
                          : prefer_mailbox ? "no cap: as fast as the GPU allows"
                                           : "capped: each frame shown when done");
     return true;

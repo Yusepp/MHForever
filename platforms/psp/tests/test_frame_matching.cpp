@@ -5,6 +5,7 @@
 #include "bone_slerp.hpp"
 #include "frustum_cull.hpp"
 #include "frame_matching.hpp"
+#include "frame_gen_clock.hpp"
 #include "frame_pacer.hpp"
 
 #include "check.hpp"
@@ -424,6 +425,37 @@ int main() {
         MHF_CHECK(pacer.generated_cap_fps() == 60.0);
         pacer.set_fps_limit(240);
         MHF_CHECK(std::abs(pacer.generated_cap_fps() - 116.0) < 0.01);
+    }
+    {
+        // Auto frame generation: with real frames 10 to 20 ms apart and a 120 Hz display, every shown frame advances
+        // the content evenly, the display does not run out, and the queue stays short.
+        constexpr std::int64_t kPeriod = 8'333'333, kMs = 1'000'000;
+        FrameGenClock clock;
+        clock.restart_at(1000 * kMs);
+        std::int64_t start = 1000 * kMs, shown_until = 0, content = 0, latency = 0;
+        std::uint32_t random = 1, dry = 0, uneven = 0;
+        std::array<float, 7> phases{};
+        for (int i = 0; i < 4000; ++i) {
+            random = random * 1664525u + 1013904223u;
+            const std::int64_t a = start;
+            start += 10 * kMs + static_cast<std::int64_t>(random >> 16u) * 10 * kMs / 65536;
+            const std::int64_t submit = start + 3 * kMs, ready = submit + 9 * kMs;
+            const auto waiting = static_cast<std::size_t>(std::max<std::int64_t>(shown_until - submit, 0) / kPeriod);
+            const std::uint32_t count = clock.plan(a, start, kPeriod, submit, waiting, phases);
+            if (i > 200 && ready > shown_until) ++dry;
+            for (std::uint32_t k = 0; k < count; ++k) {
+                const auto next = a + static_cast<std::int64_t>(static_cast<double>(phases[k]) * static_cast<double>(start - a));
+                if (i > 200 && std::abs(next - content - kPeriod) > kPeriod / 20) ++uneven;
+                content = next;
+            }
+            clock.on_ready(ready, count, kPeriod);
+            shown_until = std::max(shown_until, ready) + count * kPeriod;
+            latency = std::max(latency, i > 200 ? shown_until - content : 0);
+        }
+        MHF_CHECK(uneven == 0u);
+        MHF_CHECK(dry <= 4u);
+        MHF_CHECK(latency < 60 * kMs);
+        std::printf("auto clock: dry %u uneven %u latency %lld us\n", dry, uneven, static_cast<long long>(latency / 1000));
     }
 
     return mhf::test::finish("frame_matching");

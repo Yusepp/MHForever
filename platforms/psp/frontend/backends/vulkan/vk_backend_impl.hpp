@@ -5,6 +5,7 @@
 #include "bone_slerp.hpp"
 #include "frustum_cull.hpp"
 #include "mhf/psp/trace.hpp"
+#include "frame_gen_clock.hpp"
 #include "frame_pacer.hpp"
 #include "vk_buffers.hpp"
 #include "vk_context.hpp"
@@ -408,9 +409,9 @@ private:
     // newest input.
     [[nodiscard]] bool fg_backlogged() const noexcept {
         if (!frame_gen_active()) return false;
-        // Auto emits frames at the content rate, so the queue holds steady by itself (the planner drops content past
-        // kFgAutoQueue); its bound is only a safety net. A tight one would hold each real frame until whole refreshes
-        // drained and so lock real frames to a fraction of the refresh.
+        // Auto emits frames at the content rate and its clock keeps the queue short (FrameGenClock); its bound is only
+        // a safety net. A tight one would hold each real frame until whole refreshes drained and so lock real frames
+        // to a fraction of the refresh.
         // xN: as FSR 3.1's swapchain, one bundle waits for the display while the next real frame renders (a bound
         // of one bundle held each real frame until the one before started to show, leaving the GPU idle).
         const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : 2u * static_cast<std::size_t>(native_fg_);
@@ -419,8 +420,9 @@ private:
         if (period <= std::chrono::nanoseconds::zero()) return false;
         // The cap paces real frames on a grid (fg_present_bundle).
         if (std::chrono::steady_clock::now() < fg_real_due()) return true;
-        // A GPU that cannot reach the cap has no time to spare: waiting would only leave it idle.
-        if (fg_render_cost_ + kFgRenderMargin >= period) return false;
+        // A GPU that cannot reach the cap has no time to spare: waiting would only leave it idle. Auto's clock already
+        // keeps its queue as short as the real frames allow.
+        if (native_fg_ == 1 || fg_render_cost_ + kFgRenderMargin >= period) return false;
         std::chrono::nanoseconds queued{};
         for (const auto &image : fg_queue_)
             queued += image.fg_spacing.count() > 0 ? image.fg_spacing : std::chrono::nanoseconds(fg_shown_period_ns());
@@ -437,12 +439,14 @@ private:
     }
     static constexpr std::chrono::microseconds kFgRenderMargin{1000}; // wake-up and timing noise
     static constexpr std::chrono::microseconds kFgGridSlack{1000}; // late presents within this keep the grid
-    static constexpr std::size_t kFgAutoQueue = 2; // Auto: frames that may wait for the display when a bundle is added
+    static constexpr std::size_t kFgAutoQueue = 2; // Auto: frames that may wait for the display beyond a full bundle
     [[nodiscard]] bool fg_display_paced() const noexcept {
         return native_fg_ == 1 && swapchain_.present_mode == VK_PRESENT_MODE_FIFO_KHR &&
                fg_shown_period_ns() == fg_refresh_ns();
     }
     VkResult wait_present_backlog();
+    [[nodiscard]] VkResult present_backlog(VkSwapchainKHR swapchain, const vk::Swapchain::Timing &timing,
+                                           std::uint64_t next_id) const;
     [[nodiscard]] bool recreate_swapchain(int width, int height);
     [[nodiscard]] bool fg_render_ahead() const noexcept { return frame_gen_active() && !fg_backlogged(); }
 
@@ -522,10 +526,8 @@ private:
     }
     // What the GPU must have finished before the next native frame records: the last use of its slot and of its
     // placement output (the frame before last), so one native frame can be on the GPU while the next records.
-    // Auto is the exception: its frames go out at the display's pace and their blits share the one graphics queue,
-    // so a real frame queued ahead of them makes them miss their refresh. It keeps one native frame on the GPU.
     [[nodiscard]] std::uint64_t native_wait_signal() const noexcept {
-        const auto own = std::max(native_fg_ == 1 ? native_frame_signal() : native_reuse_signal(),
+        const auto own = std::max(native_reuse_signal(),
                                   placement_output_until_[static_cast<std::size_t>(native_placement_slot())]);
         return native_shares_guest_slot() ? std::max(own, guest_slot_signal()) : own;
     }
@@ -740,6 +742,7 @@ private:
         bool queued_to_worker = false;
         NativeFrameTiming native_timing{};   // render start and content time (native frames)
         std::chrono::nanoseconds fg_spacing{-1}; // frame generation: time after the previous present (< 0: none)
+        std::uint32_t fg_bundle_frames = 0;       // Auto, a bundle's first image until it is ready: the bundle's size
         std::int64_t fg_render_start_ns = 0;      // frame generation, a bundle's first image: its real frame's start
         std::uint64_t present_id = 0;             // its VK_KHR_present_id, given when handed to a present
         std::int64_t content_ns = 0;                    // frame generation: the content time it shows (traces)
@@ -752,12 +755,13 @@ private:
         std::uint32_t image;
         std::uint64_t id;
         vk::Swapchain::Timing timing;
-        // Frame generation xN: presented one spacing after the timed present before it, once the GPU reached
+        // Frame generation: presented one spacing after the timed present before it, once the GPU reached
         // ready_timeline (0: untimed, at once).
         std::chrono::nanoseconds spacing{};
         std::uint64_t ready_timeline = 0;
         std::chrono::steady_clock::time_point ready_at{}; // when the GPU reached it (present_watch_main), if watched
         std::chrono::steady_clock::time_point not_before{}; // untimed: the frame rate limit's deadline
+        bool display_paced = false; // Auto at the full refresh: FIFO spaces the frames, the worker holds the backlog
     };
     // A completed VK_EXT_present_timing report: when an earlier present reached the display.
     struct ScanoutReport {
@@ -889,8 +893,28 @@ private:
     }
     std::jthread native_render_worker_;
     std::chrono::microseconds render_lead_{3000};
-    std::array<std::chrono::microseconds, 2> native_queue_delay_{};
-    std::uint64_t last_native_queued_scene_{};
+    // When the GPU should finish the native frames submitted to it, and the longest recent time from a frame's start
+    // to it being shown: each frame samples the camera that long before it shows, so motion stays even when the game's
+    // display lists make one start late and the next right after it.
+    std::int64_t native_gpu_free_ns_ = 0;
+    std::int64_t native_show_lead_ns_ = 0;
+    std::int64_t native_handover_ns_ = 0; // the longest recent time from a scene's start to it being drawable
+    [[nodiscard]] std::int64_t native_gpu_cost_ns() const noexcept {
+        return static_cast<std::int64_t>((native_gpu_busy_us_ + (frame_gen_active() ? fg_gpu_busy_us_ : 0.0)) * 1000.0);
+    }
+    void note_native_submit() noexcept {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        native_gpu_free_ns_ = std::max<std::int64_t>(native_gpu_free_ns_, std::chrono::nanoseconds(now).count()) +
+                              native_gpu_cost_ns();
+    }
+    // The next native frame's commands should reach the GPU just before it runs out of work: recording any earlier
+    // only makes the picture older. Now, when nothing native is on the GPU.
+    [[nodiscard]] std::chrono::steady_clock::time_point native_gpu_start_due(std::chrono::steady_clock::time_point now) const {
+        if (ctx_.query_timeline(ctx_.graphics_timeline) >= native_frame_signal()) return now;
+        const auto record = std::chrono::nanoseconds(static_cast<std::int64_t>(native_cpu_busy_us_ * 1000.0));
+        return std::max(now, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(native_gpu_free_ns_)) -
+                                 record - std::chrono::microseconds(1500)); // wake-up and scene hand-over
+    }
     std::chrono::steady_clock::time_point present_retry_{};
     bool graphics_failed_ = false;
     std::uint32_t quest_presents_{};
@@ -1156,7 +1180,7 @@ private:
     } fg_ready_{};
     std::int64_t fg_last_sample_ns_ = 0;   // content time of the newest real frame
     std::chrono::nanoseconds fg_render_cost_{8'000'000}; // smoothed real frame start -> its bundle done on the GPU
-    std::int64_t fg_auto_content_ns_ = 0;  // Auto: content time of the last frame queued
+    FrameGenClock fg_auto_clock_{};        // Auto: the content time of each shown frame
     // The blits of a bundle into its swapchain images, apart from the native slot: they wait for those images, and the
     // slot must not (under FIFO an acquired image can stay on screen for a while).
     struct FrameGenPresentCmd {
@@ -1180,6 +1204,7 @@ private:
     std::uint32_t fg_set_index_ = 0;
     VkQueryPool fg_queries_ = VK_NULL_HANDLE; // begin/end of the generation (pace trace)
     std::array<bool, 4> fg_query_written_{}; // per fg_present_cmds_ slot
+    double fg_gpu_busy_us_ = 0.0;         // smoothed GPU time of a bundle's generation
     double fg_gpu_us_sum_ = 0.0;
     std::uint32_t fg_gpu_samples_ = 0;
     bool init_frame_gen();
@@ -1201,11 +1226,13 @@ private:
     bool fg_present_bundle(std::uint64_t scene);
     bool fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing);
     void fg_note_ready(std::chrono::steady_clock::time_point ready) noexcept;
+    // The content time a real frame started at `start` draws.
+    [[nodiscard]] std::int64_t fg_sample_ns(std::int64_t start) const noexcept;
+    void fg_note_auto_ready(std::chrono::steady_clock::time_point now);
     [[nodiscard]] std::chrono::nanoseconds fg_xn_spacing(std::uint32_t frames) const noexcept;
-    // Frames the display does not space itself are timed by the present worker, so a busy render lock (GE flip,
-    // staging) cannot delay them.
+    // The present worker shows every frame, so a busy render lock (GE lists, staging) cannot delay one.
     [[nodiscard]] bool fg_timed(const SubmittedImage &image) const noexcept {
-        return native_fg_ >= 1 && image.fg_spacing.count() >= 0 && !fg_display_paced() && present_worker_.joinable();
+        return native_fg_ >= 1 && image.fg_spacing.count() >= 0 && present_worker_.joinable();
     }
     void reset_frame_gen() noexcept;
     void set_frame_gen_mode(int mode);

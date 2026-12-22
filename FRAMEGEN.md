@@ -56,12 +56,15 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
   depth/motion atomics), fills disocclusions from the side that sees them, and blends A and B
   where both agree on depth. At a moving edge, measured motion from B back to A takes priority over an older
   prediction at similar depth. This keeps the old silhouette from covering newly visible scenery.
-- **×N**: N frames per real frame, evenly spaced at real interval / N, with a feedback trim from how late or early the
-  GPU was for each slot. The present worker thread times them (it waits for the GPU and the slot itself), so a busy
-  game tick cannot delay them; a frame more than 1 ms late restarts the spacing instead of catching up. It never makes
-  more frames than the screen shows: past the refresh they were dropped unevenly, which looked like judder.
-- **Auto**: one frame per screen refresh (FIFO; timed by the present worker under a lower cap) on a content clock, whatever the real frame rate: up to six
-  generated frames per real frame (real frames up to 6.25 refreshes apart), made three at a time into the same images.
+- **×N**: N frames per real frame, evenly spaced at real interval / N. The real frames sample the game evenly too, by
+  their mean interval, whatever moment each one starts. It never makes more frames than the screen shows: past the
+  refresh they were dropped unevenly, which looked like judder.
+- **Auto**: one frame per screen refresh (or per period of a lower cap) on a content clock (`frame_gen_clock.hpp`),
+  whatever the real frame rate: up to six generated frames per real frame, made three at a time into the same images.
+  Every frame advances the content by the same amount; the clock runs up to 3% fast or slow to keep just enough frames
+  waiting that the next real one is ready in time.
+- The present worker thread shows every frame, so a busy game tick cannot delay one. The next real frame starts just
+  before the GPU runs out of work, and the game's display lists give way for it.
 - An object's motion past the previous tick's pose goes on along the same path. Over more than two ticks it is unknown,
   and the new frame is shown alone.
 - Moved pictures are sampled with Catmull-Rom: bilinear made generated frames softer than real ones, a flicker.

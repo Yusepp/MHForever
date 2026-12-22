@@ -367,40 +367,31 @@ std::uint32_t VkBackend::fg_plan_bundle(std::array<float, kFgBundle> &phases) {
         for (std::uint32_t k = 0; k < frames; ++k) phases[k] = static_cast<float>(k + 1u) / static_cast<float>(frames);
         return frames;
     }
-    // Auto: one frame per refresh (or per period of a lower cap: `refresh` below), each that much content time after
-    // the one before, so motion advances evenly whatever the real rate (the shown content trails B by less than one
-    // real interval). B itself is shown only when
-    // a refresh lands on it; with real frames faster than the refresh some are never shown.
-    const std::int64_t refresh = fg_shown_period_ns();
-    if (!fg_pair_valid_ || tb <= ta || fg_auto_content_ns_ == 0) {
-        fg_auto_content_ns_ = tb;
+    // Auto: one frame per refresh (or per period of a lower cap), each that much content time after the one before, so
+    // motion advances evenly whatever the real rate. B itself is shown only when a refresh lands on it.
+    if (!fg_pair_valid_ || tb <= ta || !fg_auto_clock_.started()) {
+        fg_auto_clock_.restart_at(tb);
+        fg_auto_clock_.add_pending(1);
         phases[0] = 1.0f;
         return 1u;
     }
-    // Content older than A can no longer be shown: start again from A.
-    fg_auto_content_ns_ = std::max(fg_auto_content_ns_, ta - refresh);
-    // Latency: the queue normally holds what covers the display until the next real frame. Only a queue past that
-    // (more than a real interval plus kFgAutoQueue refreshes) skips one refresh of content so it shrinks; counting
-    // frames alone would skip on nearly every bundle when real frames are slow, and motion would jump.
-    if (static_cast<std::int64_t>(fg_queue_.size()) * refresh >
-        fg_real_period_.count() + static_cast<std::int64_t>(kFgAutoQueue) * refresh)
-        fg_auto_content_ns_ += refresh;
-    const double span = static_cast<double>(tb - ta);
-    std::uint32_t count = 0, generated = 0;
-    // Within a quarter refresh of B, B is shown.
-    while (count < phases.size() && fg_auto_content_ns_ + refresh <= tb + refresh / 4) {
-        fg_auto_content_ns_ += refresh;
-        float t = static_cast<float>(std::clamp(static_cast<double>(fg_auto_content_ns_ - ta) / span, 0.0, 1.0));
-        if (generated + 1u == phases.size()) t = 1.0f; // the bundle is full: B ends it
-        if (t >= 0.999f) {
-            phases[count++] = 1.0f;
-            fg_auto_content_ns_ = tb;
-            break;
-        }
-        phases[count++] = t;
-        ++generated;
-    }
-    return count;
+    return fg_auto_clock_.plan(ta, tb, fg_shown_period_ns(), steady_ns(std::chrono::steady_clock::now()),
+                               fg_queue_.size() + (submitted_image_ ? 1u : 0u), phases);
+}
+
+void VkBackend::fg_note_auto_ready(std::chrono::steady_clock::time_point now) {
+    // The first frame of each Auto bundle, in order: its completion tells the content clock how early it was.
+    if (native_fg_ != 1) return;
+    const auto completed = ctx_.query_timeline(ctx_.graphics_timeline);
+    const auto note = [&](SubmittedImage &image) {
+        if (image.fg_bundle_frames == 0u) return true;
+        if (image.timeline > completed) return false;
+        fg_auto_clock_.on_ready(steady_ns(now), std::exchange(image.fg_bundle_frames, 0u), fg_shown_period_ns());
+        return true;
+    };
+    if (submitted_image_ && !note(*submitted_image_)) return;
+    for (auto &image : fg_queue_)
+        if (!note(image)) return;
 }
 
 void VkBackend::fg_note_ready(std::chrono::steady_clock::time_point ready) noexcept {
@@ -438,11 +429,11 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // Snapshot pacing/content-time so returning false before acquiring any swapchain image never advances them.
     const std::int64_t saved_real_due_ns = fg_real_due_ns_;
     const std::int64_t saved_last_sample_ns = fg_last_sample_ns_;
-    const std::int64_t saved_auto_content_ns = fg_auto_content_ns_;
+    const FrameGenClock saved_auto_clock = fg_auto_clock_;
     auto rollback_pacing = [&]() noexcept {
         fg_real_due_ns_ = saved_real_due_ns;
         fg_last_sample_ns_ = saved_last_sample_ns;
-        fg_auto_content_ns_ = saved_auto_content_ns;
+        fg_auto_clock_ = saved_auto_clock;
         return false;
     };
     // Show the frames between the last two real frames (and the newest one when its time comes).
@@ -455,6 +446,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // Auto with real frames faster than the refresh: this one's content time is not shown; its picture still serves
     // as the next pair's A. A queue the display fell far behind on is not added to either.
     if (frames == 0u || fg_queue_.size() >= 2u * phases.size()) {
+        if (native_fg_ == 1) fg_auto_clock_.add_pending(-static_cast<std::int64_t>(frames));
         native_frame_timing_ = {};
         return true;
     }
@@ -506,21 +498,24 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         if (native_fg_ >= 2)
             for (std::uint32_t k = 0; k < count; ++k) phases[k] = static_cast<float>(k + 1u) / static_cast<float>(count);
         phases[count - 1u] = 1.0f;
-        fg_auto_content_ns_ = fg_last_sample_ns_;
+        fg_auto_clock_.restart_at(fg_last_sample_ns_);
+        fg_auto_clock_.add_pending(static_cast<std::int64_t>(count) - frames);
     }
     std::uint32_t generated = 0;
     while (generated < count && phases[generated] < 0.999f) ++generated;
 
-    // GPU time of generation and blits, two queries per present bundle, read back once blits.timeline completes.
+    // GPU time of generation, two queries per present bundle, read back once blits.timeline completes.
     const std::uint32_t query = 2u * static_cast<std::uint32_t>(present_idx);
-    const bool time_gpu = pace_trace_ && fg_queries_ != VK_NULL_HANDLE && recording_native_;
+    const bool time_gpu = fg_queries_ != VK_NULL_HANDLE && recording_native_;
     if (time_gpu) {
         std::array<std::uint64_t, 2> ticks{};
         if (fg_query_written_[present_idx] &&
             vkGetQueryPoolResults(ctx_.device, fg_queries_, query, 2u, sizeof(ticks), ticks.data(),
                                   sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            fg_gpu_us_sum_ += static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) * native_gpu_ns_per_tick_ / 1000.0;
-            if (++fg_gpu_samples_ == 120u) {
+            const double us = static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) * native_gpu_ns_per_tick_ / 1000.0;
+            fg_gpu_busy_us_ = fg_gpu_busy_us_ == 0.0 ? us : fg_gpu_busy_us_ * 0.9 + us * 0.1;
+            if (pace_trace_) fg_gpu_us_sum_ += us;
+            if (pace_trace_ && ++fg_gpu_samples_ == 120u) {
                 std::fprintf(stderr, "[vk][frame-gen-gpu] avg_us=%.1f real_period_us=%lld\n",
                              fg_gpu_us_sum_ / fg_gpu_samples_,
                              static_cast<long long>(fg_real_period_.count() / 1000));
@@ -559,6 +554,8 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // held to the display's cadence.
     if (!waits_ok()) return false;
     end_render_pass();
+    if (time_gpu)
+        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query + 1u);
     end_guest_gpu_timing();
     if (const VkResult r = vkEndCommandBuffer(recording_cmd()); r != VK_SUCCESS) {
         fail_graphics("vkEndCommandBuffer", r);
@@ -586,8 +583,6 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         record_swapchain_blit(images[k], slot, 1.0f, 1.0f, true);
     }
     pending_hud_slot_ = 0u;
-    if (time_gpu)
-        vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query + 1u);
     end_render_pass();
     if (const VkResult r = vkEndCommandBuffer(recording_cmd()); r != VK_SUCCESS) {
         std::swap(slice.cmd, blits.cmd);
@@ -633,6 +628,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         std::lock_guard lock(ctx_.graphics_queue_mutex);
         if (!submit_graphics(si, sig, &render_si, rendered)) return false;
     }
+    note_native_submit();
     blits.timeline = sig;
     fg_set_timeline_[fg_set_index_] = sig;
     advance_submission_slots();
@@ -654,7 +650,10 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         const bool real = k >= generated;
         SubmittedImage image{images[k], sig, frame_number_, pacer_.sim_tick_id(), submitted,
                              {real ? SampleKind::NativeCamera : SampleKind::Interpolated, scene}, ++submit_sequence_};
-        if (k == 0u) image.fg_render_start_ns = native_frame_timing_.start_ns;
+        if (k == 0u) {
+            image.fg_render_start_ns = native_frame_timing_.start_ns;
+            image.fg_bundle_frames = count;
+        }
         if (real) image.native_timing = std::exchange(native_frame_timing_, {});
         // The first image follows the previous real frame's last one by one spacing as well.
         image.fg_spacing = count == 1u && native_fg_ >= 2 ? std::chrono::nanoseconds::zero() : spacing;
@@ -670,9 +669,10 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
 void VkBackend::set_frame_gen_mode(int mode) {
     // Auto or x2..x4, generated on top of the native render clock's real frames.
     reset_frame_gen();
-    // x2..x4 are timed by the present worker (MAILBOX, no queue); Auto fills each refresh exactly, so it presents
-    // with FIFO (always supported) and holds the backlog at two.
+    // FIFO (always supported) shows every frame: at the full refresh MAILBOX would drop one of two that land in the
+    // same refresh. The present worker spaces the frames, so no queue builds up.
     native_fg_ = mode >= 1 ? std::min(mode, 4) : 0;
+    native_rate_period_ns_ = 0; // the new mode renders real frames at another rate
     // Off keeps no frame generation memory (about 130 MB at 1080p); the next real frame with it on makes it again.
     if (native_fg_ == 0) release_frame_gen_images();
     // Three bundles at once (one presenting, one waiting for the display, one on the GPU; fg_backlogged) need about
@@ -681,8 +681,8 @@ void VkBackend::set_frame_gen_mode(int mode) {
     const std::uint32_t images = native_fg_ == 0 ? 0u
                                  : native_fg_ == 1 ? static_cast<std::uint32_t>(kFgBundle)
                                                    : 3u * static_cast<std::uint32_t>(native_fg_) - 1u;
-    if (swapchain_.prefer_fifo != (native_fg_ == 1) || swapchain_.frame_gen_images != images) {
-        swapchain_.prefer_fifo = native_fg_ == 1;
+    if (swapchain_.prefer_fifo != (native_fg_ != 0) || swapchain_.frame_gen_images != images) {
+        swapchain_.prefer_fifo = native_fg_ != 0;
         swapchain_.frame_gen_images = images;
         swapchain_dirty_ = true;
     }
@@ -692,7 +692,11 @@ void VkBackend::set_frame_gen_mode(int mode) {
 void VkBackend::reset_frame_gen() noexcept {
     fg_cur_valid_ = fg_pair_valid_ = fg_pre_captured_ = false;
     fg_last_real_ = {};
-    fg_last_sample_ns_ = fg_auto_content_ns_ = 0;
+    fg_last_sample_ns_ = 0;
+    fg_auto_clock_ = {};
+    // Bundles still queued were planned by the old clock.
+    if (submitted_image_) submitted_image_->fg_bundle_frames = 0u;
+    for (auto &image : fg_queue_) image.fg_bundle_frames = 0u;
     fg_ready_ = {};
 }
 

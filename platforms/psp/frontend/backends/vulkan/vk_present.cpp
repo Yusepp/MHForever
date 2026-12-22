@@ -16,16 +16,18 @@ VkResult VkBackend::wait_present_backlog() {
         swapchain_.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
         return VK_SUCCESS;
     }
+    if (swapchain_dirty_ || swapchain_.handle == VK_NULL_HANDLE) return VK_SUCCESS;
+    return present_backlog(swapchain_.handle, swapchain_.timing, swapchain_.next_present_id);
+}
+
+VkResult VkBackend::present_backlog(VkSwapchainKHR swapchain, const vk::Swapchain::Timing &timing,
+                                    std::uint64_t next_id) const {
     // Done when at most two presents are queued beyond the one on screen; never blocks.
 #ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
-    if (!swapchain_dirty_ && swapchain_.handle != VK_NULL_HANDLE &&
-        (swapchain_.timing.id2 ? swapchain_.timing.wait2 : ctx_.caps.present_wait && vkWaitForPresentKHR) &&
-        swapchain_.next_present_id > 2u) {
-        const VkPresentWait2InfoKHR wait2{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr,
-                                          swapchain_.next_present_id - 2u, 0u};
-        return swapchain_.timing.id2
-                   ? vkWaitForPresent2KHR(ctx_.device, swapchain_.handle, &wait2)
-                   : vkWaitForPresentKHR(ctx_.device, swapchain_.handle, swapchain_.next_present_id - 2u, 0u);
+    if ((timing.id2 ? timing.wait2 : ctx_.caps.present_wait && vkWaitForPresentKHR) && next_id > 2u) {
+        const VkPresentWait2InfoKHR wait2{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, nullptr, next_id - 2u, 0u};
+        return timing.id2 ? vkWaitForPresent2KHR(ctx_.device, swapchain, &wait2)
+                          : vkWaitForPresentKHR(ctx_.device, swapchain, next_id - 2u, 0u);
     }
 #endif
     return VK_SUCCESS;
@@ -320,6 +322,7 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
         if (!submit_graphics(si, sig)) return false;
     }
     if (source.kind == SampleKind::NativeCamera) {
+        note_native_submit();
         if (test_texture_trim_pending_) trim_game_texture_cache(true);
         if (test_pack_trim_pending_ && frame_number_ % 30u == 0u &&
             pack_streamer_.trim_vram(ctx_, descriptors_, frame_number_, leased_scene_textures(), true)) {
@@ -433,6 +436,13 @@ void VkBackend::present_worker_main(std::stop_token stop) {
             if (ready_at > due + kFgGridSlack) due = ready_at;
             std::this_thread::sleep_until(due);
             grid = due;
+            // Auto at the full refresh: FIFO shows each frame for one refresh, so only the backlog is held back.
+            const auto shown_in_time = [&] {
+                std::lock_guard queue(ctx_.graphics_queue_mutex); // the swapchain is externally synchronized
+                return present_backlog(job.swapchain, job.timing, job.id) != VK_TIMEOUT;
+            };
+            for (int i = 0; job.display_paced && i < 200 && !stop.stop_requested() && !shown_in_time(); ++i)
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
         } else {
             grid = {};
             std::this_thread::sleep_until(job.not_before);
@@ -493,6 +503,11 @@ std::uint64_t VkBackend::native_gpu_wait_value() const {
     if (submitted_image_ && !submitted_image_->ready && !submitted_image_->queued_to_worker &&
         submitted_image_->timeline > completed)
         value = submitted_image_->timeline;
+    for (const auto &image : fg_queue_) { // Auto's clock times each bundle (fg_note_auto_ready)
+        if (image.fg_bundle_frames == 0u || image.timeline <= completed) continue;
+        value = value == 0u ? image.timeline : std::min(value, image.timeline);
+        break;
+    }
     if (native_worker_has_scene()) {
         const std::uint64_t slot = native_wait_signal();
         if (slot > completed) value = value == 0u ? slot : std::min(value, slot);
@@ -528,7 +543,7 @@ void VkBackend::hand_timed_presents() {
         if (!lock.owns_lock()) lock.lock();
         (present_watch_.joinable() ? present_watch_jobs_ : present_jobs_)
             .push_back({swapchain_.handle, swapchain_.render_finished[image.image], image.image, image.present_id,
-                        swapchain_.timing, image.fg_spacing, image.timeline});
+                        swapchain_.timing, image.fg_spacing, image.timeline, {}, {}, fg_display_paced()});
         return true;
     };
     if (submitted_image_ && !hand(*submitted_image_)) return;
@@ -577,6 +592,7 @@ void VkBackend::record_perf_present(SampleKind kind, std::uint64_t render, std::
 }
 
 void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
+    fg_note_auto_ready(now);
     if (!submitted_image_ && !fg_queue_.empty()) {
         submitted_image_ = fg_queue_.front();
         fg_queue_.pop_front();
@@ -704,17 +720,6 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
     if (completion.scanout_count != 0u) record_scanouts(completion);
     record_perf_present(image.source.kind, image.timeline, completion.returned_at);
     last_present_wall_ = completion.returned_at;
-    if (image.source.kind == SampleKind::NativeCamera) {
-        const bool first = image.source.scene != last_native_queued_scene_;
-        last_native_queued_scene_ = image.source.scene;
-        const auto visual_ready = image.early_present ? std::max(last_present_wall_, now) : last_present_wall_;
-        const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(visual_ready - image.submitted_at);
-        if ((!image.early_present || image.ready) &&
-            delay > std::chrono::microseconds::zero() && delay <= std::chrono::milliseconds(30)) {
-            auto &estimate = native_queue_delay_[first];
-            estimate = estimate.count() == 0 ? delay : (estimate * 7 + delay) / 8;
-        }
-    }
     apply_display_pacing(); // follows the display's VRR state and refresh as present timing reports them
     pacer_.on_present(last_present_wall_);
     if (pace_trace_) {
@@ -841,14 +846,14 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
                            (can_render || native_render_worker_.joinable() ||
                             pick_ready_raw_slot(active_slot, -1) >= 0);
         reason(ready || present_retry_ > now + event_poll ? "present_retry" : "gpu_reuse");
-        return std::max(ready ? now : now + event_poll, present_retry_);
+        return std::max({ready ? now : now + event_poll, present_retry_, frame_gen_active() ? native_gpu_start_due(now) : now});
     }
     if (native_camera_window_) {
         const auto &window = *native_camera_window_;
         if (now < window.expires) {
             const auto slot_ready = gpu_frame_slot_ready(true) ? now : now + event_poll;
             reason(slot_ready == now || present_retry_ > slot_ready ? "present_retry" : "gpu_reuse");
-            const auto start = native_render_start_due(now);
+            const auto start = frame_gen_active() ? native_gpu_start_due(now) : native_render_start_due(now);
             if (start > slot_ready && start > present_retry_) reason("render_start");
             return std::min(window.expires, std::max({slot_ready, present_retry_, start}));
         }
@@ -882,6 +887,8 @@ void VkBackend::service_display(bool native_only) {
     }
     if (now < native_test_deadline_ &&
         (native_scene_pending_ || (native_camera_window_ && now < native_camera_window_->expires))) return;
+    // Generated frames show a while after they are done anyway: rendering earlier than the GPU needs only ages them.
+    if (frame_gen_active() && (native_scene_pending_ || native_camera_window_) && now < native_gpu_start_due(now)) return;
     if (native_scene_pending_) {
         if (now >= present_retry_ && gpu_frame_slot_ready(true) && activate_native_scene()) {
             render_native_camera(std::chrono::steady_clock::now());
