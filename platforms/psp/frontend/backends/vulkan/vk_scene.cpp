@@ -1024,7 +1024,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             pack_3x4(used_world_to_eye_new, tr.mv_new);
             tr.pair_info[2] = 1u;
             if (pair->has_bone_slerp && bone_palettes && bone_palette_idx < bone_palette_cap) {
-                vk::BonePaletteGpu &gp = bone_palettes[bone_palette_idx];
+                // Built here and copied once: the upload memory is write-combined, so reading it back is very slow.
+                vk::BonePaletteGpu palette{};
                 const float back_prev = std::min(native_back + obj_motion_dphase, 1.0f);
                 const bool need_prev = want_obj_motion && obj_motion_dphase > 0.0f;
                 bool ok = true;
@@ -1034,23 +1035,20 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                         ok = false;
                         break;
                     }
-                    mul_cam_row3x4(cam_rt, eye_b, gp.curr[b]);
+                    mul_cam_row3x4(cam_rt, eye_b, palette.curr[b]);
                     if (need_prev) {
                         float prev_b[12]{};
                         if (bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], back_prev, prev_b)) {
-                            mul_cam_row3x4(cam_rt, prev_b, gp.prev[b]);
+                            mul_cam_row3x4(cam_rt, prev_b, palette.prev[b]);
                         } else {
-                            std::copy_n(gp.curr[b], 12, gp.prev[b]);
+                            std::copy_n(palette.curr[b], 12, palette.prev[b]);
                         }
                     } else {
-                        std::copy_n(gp.curr[b], 12, gp.prev[b]);
+                        std::copy_n(palette.curr[b], 12, palette.prev[b]);
                     }
                 }
                 if (ok) {
-                    for (std::uint8_t b = pair->bone_count; b < 8u; ++b) {
-                        std::fill_n(gp.curr[b], 12, 0.0f);
-                        std::fill_n(gp.prev[b], 12, 0.0f);
-                    }
+                    std::memcpy(&bone_palettes[bone_palette_idx], &palette, sizeof(palette));
                     tr.pair_info[2] = 1u | 2u | (bone_palette_idx << 8u);
                     tr.pair_info[3] = pair->skin_start;
                     ++bone_palette_idx;
@@ -1086,7 +1084,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const bool zoomed = use_camera && native.current_projection &&
             std::equal(older.projection.begin(), older.projection.end(), native.current_projection->begin(),
                        [](float a, float b) { return std::fabs(a - b) <= 0.0001f * std::max(1.0f, std::fabs(b)); });
-        std::copy_n(zoomed ? native.sampled_projection.data() : older.projection.data(), 16, tr.proj);
+        const float *projection = zoomed ? native.sampled_projection.data() : older.projection.data();
+        std::copy_n(projection, 16, tr.proj);
         tr.pair_info[0] = pd.old_start;
         tr.pair_info[1] = pd.new_start;
         if (!used_bone_slerp) tr.pair_info[3] = pd.max_deform_bits;
@@ -1112,7 +1111,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             if (has_cam_pos && (!has_exact_terrain_view || vc > exact_terrain_vcount)) {
                 has_exact_terrain_view = true;
                 exact_terrain_view = used_world_to_eye;
-                std::copy_n(tr.proj, 16, exact_terrain_proj); // tr.proj holds the sampled zoom projection when there is one
+                std::copy_n(projection, 16, exact_terrain_proj);
                 exact_terrain_vz_scale = vp[2];
                 exact_terrain_vz_center = vp[5];
                 exact_terrain_vcount = vc;
