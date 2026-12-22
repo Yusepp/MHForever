@@ -91,15 +91,6 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
 
     // Overlay GPU work is confined to this presentation command buffer, including uploads.
     upload_overlay_if_needed();
-    if (overlay_visible_ && overlay_continuous_) {
-        build_menu_blur(tex_slot, uv_max_x, uv_max_y);
-        if (blur_src_slot_ != 0) {
-            tex_slot = blur_src_slot_;
-            uv_max_x = 1.0f;
-            uv_max_y = 1.0f;
-            linear_filter = true;
-        }
-    }
 
     std::uint32_t img_idx = 0;
     const auto acq_t0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -135,6 +126,18 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
 
 void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_slot, float uv_max_x, float uv_max_y,
                                       bool linear_filter) {
+    // The game runs on behind the in-game menu, blurred with its HUD.
+    bool draw_hud = pending_hud_slot_ != 0u;
+    if (overlay_visible_ && overlay_continuous_) {
+        build_menu_blur(tex_slot, uv_max_x, uv_max_y);
+        if (blur_src_slot_ != 0) {
+            tex_slot = blur_src_slot_;
+            uv_max_x = uv_max_y = 1.0f;
+            linear_filter = true;
+            draw_hud = false;
+        }
+    }
+
     VkCommandBuffer cmd = recording_cmd();
     VkImage swap_img = swapchain_.images[img_idx];
     vk::Context::cmd_transition_image(cmd, swap_img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -191,7 +194,7 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
     // Composite separate 2D HUD layer (premultiplied alpha) after upscaling and frame generation.
-    if (pending_hud_slot_ != 0u) {
+    if (draw_hud) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.overlay_pipe);
         vk::PresentPush hp{{pending_hud_uv_[0], pending_hud_uv_[1]}, pending_hud_slot_,
                            vk::BindlessDescriptors::sampler_index(linear_filter, false, true, true, 1), 1.0f};
@@ -841,7 +844,7 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
         }
         return now;
     }
-    if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
+    if (menu_redraws_guest_frame()) {
         return std::max({last_menu_draw_ + std::chrono::milliseconds(16), present_retry_, pacer_.present_deadline(now)});
     }
     return std::nullopt;
@@ -894,7 +897,7 @@ void VkBackend::service_display(bool native_only) {
     }
     if (native_scene_pending_ || submitted_image_ || !fg_queue_.empty()) return;
     if (native_only) return;
-    if (overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0) {
+    if (menu_redraws_guest_frame()) {
         show_to_swapchain(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_,
                           {SampleKind::Overlay, last_shown_scene_}, true);
         last_menu_draw_ = now;

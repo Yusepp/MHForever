@@ -19,7 +19,7 @@ The original hardware renderer lived in `platforms/psp/frontend/gl_backend.cpp` 
   4. `kShadowFacingVertex` / `kShadowFacingFragment` — Sun-facing shading & air-clear geometry pass against scene depth.
   5. `kShadowApplyFragment` — 3×3 scenery blur + depth-aware bilateral upsample.
   6. `kPresentVertex` / `kPresentFragment` & `kOverlayFragment` — Letterboxed/widescreen final presentation + premultiplied RGBA system dialogs, in-game menu, hunting horn songs, sharpness bar, and gathering hints.
-  7. `kBlurVertex` / `kBlurFragment` — Two-pass separable 5-tap Gaussian blur for the paused in-game menu backdrop.
+  7. `kBlurVertex` / `kBlurFragment` — Two-pass separable 5-tap Gaussian blur for the in-game menu backdrop (the game runs on behind it, native frames and HUD included).
 - **Non-GL Logic Currently Embedded Inside `gl_backend.cpp` (~65% of the file):**
   - Texture pack lookup, hash matching, KTX2/PNG background decoding, and HD text glyph sheet polling.
   - HUD scaling (`size_hud`), widescreen 2D/weather heuristics (`overlay_stretch`, `figure_draws_`).

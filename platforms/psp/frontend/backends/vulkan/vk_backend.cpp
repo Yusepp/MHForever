@@ -3265,7 +3265,7 @@ void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv
     if (blur_a_.empty() || blur_b_.empty()) return;
 
     auto run_pass = [&](vk::Image &dst, std::uint32_t in_slot, float u_scale, float v_scale,
-                        float dx, float dy, float dim) {
+                        float dx, float dy, float dim, std::uint32_t hud_slot) {
         transition_resource(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         VkRenderingAttachmentInfo att{};
@@ -3285,7 +3285,8 @@ void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.blur_pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.blur_layout, 0, 1, &set0, 0, nullptr);
         vk::BlurPush bp{{0.0f, 0.0f}, {u_scale, v_scale}, {dx, dy}, dim, in_slot,
-                        vk::BindlessDescriptors::sampler_index(true, false, true, true, 1)};
+                        vk::BindlessDescriptors::sampler_index(true, false, true, true, 1), hud_slot,
+                        {pending_hud_uv_[0] / uv_max_x, pending_hud_uv_[1] / uv_max_y}};
         vkCmdPushConstants(cmd, pipelines_.blur_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(bp), &bp);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -3294,8 +3295,9 @@ void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv
                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     };
 
-    run_pass(blur_a_, src_slot, uv_max_x, uv_max_y, uv_max_x / static_cast<float>(kBw), 0.0f, 1.0f);
-    run_pass(blur_b_, blur_a_.bindless_slot, 1.0f, 1.0f, 0.0f, 1.0f / static_cast<float>(kBh), 0.55f);
+    run_pass(blur_a_, src_slot, uv_max_x, uv_max_y, uv_max_x / static_cast<float>(kBw), 0.0f, 1.0f,
+             pending_hud_slot_);
+    run_pass(blur_b_, blur_a_.bindless_slot, 1.0f, 1.0f, 0.0f, 1.0f / static_cast<float>(kBh), 0.55f, 0u);
     blur_src_slot_ = blur_b_.bindless_slot;
 }
 

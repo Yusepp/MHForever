@@ -11,14 +11,22 @@ layout(push_constant) uniform BlurPush {
     float dim;
     uint tex_idx;
     uint sampler_idx;
+    uint hud_idx;   // a separate HUD layer over the picture (premultiplied), 0 = none
+    vec2 hud_scale; // from the picture's coordinates to the HUD layer's
 } pc;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 
 vec3 tap(vec2 uv) {
-    return texture(sampler2D(u_textures[pc.tex_idx],
-                             u_samplers[pc.sampler_idx]), uv).rgb;
+    vec3 c = texture(sampler2D(u_textures[pc.tex_idx],
+                               u_samplers[pc.sampler_idx]), uv).rgb;
+    if (pc.hud_idx != 0u) {
+        vec4 hud = texture(sampler2D(u_textures[pc.hud_idx],
+                                     u_samplers[pc.sampler_idx]), uv * pc.hud_scale);
+        c = c * (1.0 - hud.a) + hud.rgb;
+    }
+    return c;
 }
 
 void main() {

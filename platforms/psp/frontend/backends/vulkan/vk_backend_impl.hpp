@@ -1250,6 +1250,10 @@ private:
     bool overlay_continuous_ = false;
     float overlay_aspect_ = 0.0f;
     std::chrono::steady_clock::time_point last_menu_draw_{};
+    // Without a native scene (2D and loading screens) the in-game menu redraws over the last guest frame.
+    [[nodiscard]] bool menu_redraws_guest_frame() const noexcept {
+        return overlay_visible_ && overlay_continuous_ && last_shown_slot_ != 0 && !last_shown_unlit_;
+    }
 
     // Quest HUD detection + HUD sizing + widescreen 2D aspect preservation (drives Better Sharpness,
     // Gathering Assistance, Hunting Horn Songs, and pixel-aligned Key Quest Markers).
@@ -1317,10 +1321,10 @@ private:
     bool killcam_clean_native_ = false;      // killcam_clean_ came from a native frame
     bool native_last_publish_ok_ = false; // the latest guest scene was admitted for native display
     // Guest frames that native rendering will replace: the previous scene was admitted, this one has no
-    // framebuffer feedback (killcam, self-sampling) and no host overlay covers it, so it will not be shown.
+    // framebuffer feedback (killcam, self-sampling), so it will not be shown.
     [[nodiscard]] bool native_presents_guest_scenes() const noexcept {
         return native_last_publish_ok_ &&
-               !cur_snap_.unblendable && !(overlay_visible_ && overlay_continuous_) && native_camera_window_.has_value() &&
+               !cur_snap_.unblendable && native_camera_window_.has_value() &&
                std::chrono::steady_clock::now() < native_camera_window_->expires;
     }
     vk::LightingFrameInput cur_light_in_{};

@@ -62,7 +62,7 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
   screen's refresh the extra frames are never shown: the menu then says so and points to Auto.
 - **Auto**: one frame per screen refresh (FIFO) on a content clock, whatever the real frame rate: up to six
   generated frames per real frame (real frames up to 6.25 refreshes apart), made three at a time into the same images.
-- No generation across a camera cut, area change, pause, menu or killcam.
+- No generation across a camera cut, area change, 2D screen or killcam. The in-game menu is drawn over the generated frames.
 
 ## 3. Upscalers
 

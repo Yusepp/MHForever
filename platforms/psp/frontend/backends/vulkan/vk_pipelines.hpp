@@ -64,7 +64,10 @@ struct BlurPush {
     float dim{1.0f};
     std::uint32_t tex_idx{0};
     std::uint32_t sampler_idx{0};
+    std::uint32_t hud_idx{0};
+    float hud_scale[2]{1.0f, 1.0f};
 };
+static_assert(sizeof(BlurPush) == 48);
 
 struct DrawPush {
     VkDeviceAddress params_addr{0};
