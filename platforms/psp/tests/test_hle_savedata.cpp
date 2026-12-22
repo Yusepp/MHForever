@@ -127,6 +127,19 @@ int main() {
     prepare(rt, kAutoLoad, {}, &key);
     MHF_CHECK(mhf::psp::hle::execute_savedata(rt, kParams) == 0 && loaded(rt) == payload);
 
+#if defined(__linux__)
+    // A small write to a full device can succeed until close flushes the stream.
+    const auto temp = folder / "MHP2NDG.BIN.tmp";
+    fs::create_symlink("/dev/full", temp);
+    prepare(rt, kAutoSave, {1, 2, 3}, nullptr);
+    MHF_CHECK(mhf::psp::hle::execute_savedata(rt, kParams) == 0x80110385u);
+    const auto original = folder / "MHP2NDG.BIN";
+    MHF_CHECK(!fs::is_symlink(original) && read_file(original) == payload);
+    MHF_CHECK(!fs::exists(temp));
+    if (fs::is_symlink(original)) fs::remove(original);
+    fs::remove(temp);
+#endif
+
     // And an encrypted save over a plain one works the same way round.
     prepare(rt, kAutoSave, second, &key);
     MHF_CHECK(mhf::psp::hle::execute_savedata(rt, kParams) == 0);

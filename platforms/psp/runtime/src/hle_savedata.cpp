@@ -121,16 +121,19 @@ std::optional<std::vector<std::uint8_t>> read_host(const fs::path &path) {
 }
 
 bool write_host(const fs::path &path, const std::vector<std::uint8_t> &data) {
-    const fs::path tmp = path.string() + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        f.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
-        if (!f) return false;
-    }
+    fs::path tmp = path;
+    tmp += ".tmp";
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+    f.close(); // Buffered writes can fail here, even when write succeeded.
     std::error_code ec;
-    fs::rename(tmp, path, ec); // replace atomically so a crash never leaves half a save
-    return !ec;
+    if (f) {
+        fs::rename(tmp, path, ec);
+        if (!ec) return true;
+    }
+    fs::remove(tmp, ec);
+    return false;
 }
 
 // Host file time → microseconds since the Unix epoch.
