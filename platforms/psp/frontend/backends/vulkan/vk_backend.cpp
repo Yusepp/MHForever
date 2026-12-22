@@ -3585,21 +3585,18 @@ void VkBackend::apply_live_fps() {
 
 void VkBackend::apply_display_pacing() {
     const auto &t = swapchain_.timing;
-    // A new swapchain may not know yet (Gamescope reports with the first presents): keep the last answer meanwhile,
-    // so Auto does not swing between present modes on each recreate.
-    if (t.vrr != -1) display_vrr_ = t.vrr;
-    const bool vrr = display_vrr_ == 1;
+    const bool vrr = t.vrr == 1;
     pacer_.set_display(vrr, t.refresh_ns ? 1e9 / static_cast<double>(t.refresh_ns) : 0.0);
     // Uncapped, and Auto without VRR: MAILBOX renders past the refresh and shows the newest frame, without tearing.
-    // Auto under VRR and a set cap: FIFO_LATEST_READY / FIFO, the frame shown as soon as it is done, inside VRR.
+    // Auto under VRR and a set cap: FIFO_LATEST_READY where offered, else MAILBOX too (no new swapchain then).
     const int setting = pacer_.fps_limit();
     const bool mailbox = setting == FramePacer::kUncappedFps || (setting == FramePacer::kAutoFps && !vrr);
     if (swapchain_.prefer_mailbox != mailbox) {
         swapchain_.prefer_mailbox = mailbox;
-        swapchain_dirty_ = true;
+        if (ctx_.caps.present_fifo_latest_ready) swapchain_dirty_ = true;
         std::fprintf(stderr, "[vk][pace-mode] limit=%d vrr=%s cap=%.1f fps -> %s\n", setting,
-                     display_vrr_ == 1 ? "yes" : display_vrr_ == 0 ? "no" : "unknown", pacer_.cap_fps(),
-                     mailbox ? "mailbox" : "fifo");
+                     t.vrr == 1 ? "yes" : t.vrr == 0 ? "no" : "unknown", pacer_.cap_fps(),
+                     mailbox ? "mailbox" : "fifo_latest_ready or mailbox");
     }
 }
 

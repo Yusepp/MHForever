@@ -96,7 +96,9 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
     if (caps.maxImageCount > 0 && img_count > caps.maxImageCount) img_count = caps.maxImageCount;
 
     // Ask the surface whether it can report when images reach the display.
-    Timing next_timing{};
+    // A new swapchain may learn the refresh only with its first presents (Gamescope): keep the last answer until then,
+    // so the limit and frame generation do not lose the display on each recreate.
+    Timing next_timing{.refresh_ns = timing.refresh_ns, .vrr = timing.vrr, .logged_refresh_ns = timing.logged_refresh_ns};
     if (ctx.caps.present_timing) {
         VkPresentTimingSurfaceCapabilitiesEXT tcaps{}; tcaps.sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT; tcaps.pNext = nullptr;
         VkSurfaceCapabilitiesPresentWait2KHR wait2caps{}; wait2caps.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR; wait2caps.pNext = &tcaps;
@@ -209,9 +211,9 @@ bool Swapchain::create(const Context &ctx, int width, int height) {
         }
         VkSwapchainTimingPropertiesEXT props{}; props.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT; props.pNext = nullptr;
         if (vkGetSwapchainTimingPropertiesEXT(ctx.device, handle, &props, &counter) == VK_SUCCESS) {
-            timing.refresh_ns = props.refreshDuration;
-            timing.vrr = vrr_from_interval(props.refreshInterval);
-            timing.logged_refresh_ns = timing.refresh_ns;
+            timing.counter = counter;
+            if (props.refreshDuration != 0u) timing.refresh_ns = timing.logged_refresh_ns = props.refreshDuration;
+            if (const int vrr = vrr_from_interval(props.refreshInterval); vrr != -1) timing.vrr = vrr;
         }
         std::fprintf(stderr, "[vk][present-timing] enabled=%d stages=0x%x domain=%d refresh_ns=%llu steady_offset_ns=%lld\n",
                      timing.enabled, timing.stages, static_cast<int>(timing.domain),

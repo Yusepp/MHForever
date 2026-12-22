@@ -760,14 +760,14 @@ private:
         std::array<ScanoutReport, 8> scanouts{};
         std::uint32_t scanout_count = 0;
         std::chrono::steady_clock::time_point ready_at{}; // timed jobs: the GPU was done (or the job began)
-        std::optional<std::uint64_t> refresh_ns{};        // the swapchain's refresh, when its timing changed
+        std::uint64_t timing_counter = 0;                 // Swapchain::Timing::counter after this present
+        std::uint64_t refresh_ns = 0;                     // the swapchain's refresh when its timing changed, else 0
         int vrr = -1;                                     // with refresh_ns: 1 variable, 0 fixed, -1 unknown
     };
     PresentCompletion queue_present(const PresentJob &job);
     std::chrono::steady_clock::time_point wait_present_gpu(const PresentJob &job);
     void hand_timed_presents();
     void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
-    std::uint64_t present_timing_counter_ = 0; // present worker: the swapchain timing-properties counter last read
     // Display feedback from present-timing reports (real display stages only): render start -> display latency and
     // the refresh interval, for frame generation and the pace summary.
     NativeFrameTiming native_frame_timing_{};             // the native frame awaiting presentation
@@ -1106,7 +1106,6 @@ private:
     std::chrono::nanoseconds native_render_spread_{1'000'000}; // its smoothed mean deviation
     // The FPS limit against the display: Auto's VRR cap and the present mode (MAILBOX when uncapped).
     void apply_display_pacing();
-    int display_vrr_ = -1; // the last VRR state present timing reported (1/0): kept across swapchain recreates
     // Capped, without frame generation: when the next native frame should start (the cap's deadline less its render
     // time, within the camera window); otherwise now.
     [[nodiscard]] std::chrono::steady_clock::time_point native_render_start_due(std::chrono::steady_clock::time_point now) const {

@@ -370,6 +370,7 @@ VkBackend::PresentCompletion VkBackend::queue_present(const PresentJob &job) {
             result, returned, std::chrono::duration_cast<std::chrono::microseconds>(returned - started),
             native_lock_trace_ ? std::chrono::duration_cast<std::chrono::microseconds>(started - requested)
                                : std::chrono::microseconds::zero()};
+        completion.timing_counter = job.timing.counter;
         if (job.timing.enabled && job.id != 0u) read_scanout_reports(job, completion);
         return completion;
     }
@@ -393,9 +394,9 @@ void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &c
         props.pPresentationTimings = reports.data();
         const auto result = vkGetPastPresentationTimingEXT(ctx_.device, &info, &props);
         if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
-        if (props.timingPropertiesCounter != present_timing_counter_) {
+        if (props.timingPropertiesCounter != completion.timing_counter) {
             // The refresh can arrive after the swapchain is made (Gamescope sends it with the first presents).
-            present_timing_counter_ = props.timingPropertiesCounter;
+            completion.timing_counter = props.timingPropertiesCounter;
             VkSwapchainTimingPropertiesEXT timing{VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT, nullptr, 0, 0};
             std::uint64_t counter = 0;
             if (vkGetSwapchainTimingPropertiesEXT(ctx_.device, job.swapchain, &timing, &counter) == VK_SUCCESS) {
@@ -681,13 +682,15 @@ void VkBackend::present_ready_image(std::chrono::steady_clock::time_point now) {
         timing.present_id = image.present_id;
         native_timing_ring_[native_timing_next_++ % native_timing_ring_.size()] = timing;
     }
+    swapchain_.timing.counter = completion.timing_counter;
     if (completion.refresh_ns) {
         auto &t = swapchain_.timing;
-        t.refresh_ns = *completion.refresh_ns;
+        t.refresh_ns = completion.refresh_ns;
         // The measured refresh wobbles by a few hundred nanoseconds: log a real change (over 0.5%) or a VRR switch.
         const auto moved = t.refresh_ns > t.logged_refresh_ns ? t.refresh_ns - t.logged_refresh_ns : t.logged_refresh_ns - t.refresh_ns;
-        if (completion.vrr != t.vrr || moved * 200u > t.logged_refresh_ns) {
-            t.vrr = completion.vrr;
+        const int vrr = completion.vrr != -1 ? completion.vrr : t.vrr;
+        if (vrr != t.vrr || moved * 200u > t.logged_refresh_ns) {
+            t.vrr = vrr;
             t.logged_refresh_ns = t.refresh_ns;
             std::fprintf(stderr, "[vk][present-timing] refresh %.2f Hz vrr=%s\n",
                          t.refresh_ns ? 1e9 / static_cast<double>(t.refresh_ns) : 0.0,

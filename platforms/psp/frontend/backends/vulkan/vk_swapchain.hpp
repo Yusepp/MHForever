@@ -34,6 +34,7 @@ struct Swapchain {
         std::uint64_t refresh_ns = 0;        // 0 when unknown; under VRR the shortest refresh
         int vrr = -1;                        // the display's refresh: 1 variable, 0 fixed, -1 unknown
         std::uint64_t logged_refresh_ns = 0; // the last refresh written to the log
+        std::uint64_t counter = 0;           // this swapchain's timing-properties counter when they were last read
         std::int64_t steady_offset_ns = 0;   // report time minus std::chrono::steady_clock, from calibration
     } timing;
 
