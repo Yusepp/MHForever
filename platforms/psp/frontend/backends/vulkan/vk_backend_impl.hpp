@@ -992,8 +992,6 @@ private:
     std::uint32_t pending_hud_slot_ = 0u;
     float pending_hud_uv_[2]{1.0f, 1.0f};
     std::uint32_t fsr_jitter_idx_ = 0;
-    float active_jitter_ndc_[2]{0.0f, 0.0f};
-    float active_lod_bias_ = 0.0f;
     // Object motion: the previous native frame's scene and phase, and the attachment this frame's FSR reads.
     std::uint64_t native_motion_scene_ = 0;
     float native_motion_phase_ = 1.0f;

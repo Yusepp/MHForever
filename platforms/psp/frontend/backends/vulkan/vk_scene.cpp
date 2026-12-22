@@ -885,17 +885,14 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     native_motion_phase_ = native_paired ? phase : 1.0f;
 
     float fsr_jx = 0.0f, fsr_jy = 0.0f;
+    float jitter_x_ndc = 0.0f, jitter_y_ndc = 0.0f, mip_lod_bias = 0.0f;
     if (use_fsr) {
         upscaler_.jitter_offset(fsr_jitter_idx_++, fsr_render_w, disp_w, fsr_jx, fsr_jy);
         const float vp_w = static_cast<float>(fsr_render_w) * static_cast<float>(blend_older_.width) / 480.0f;
         const float vp_h = static_cast<float>(fsr_render_h) * static_cast<float>(blend_older_.height) / 272.0f;
-        active_jitter_ndc_[0] = fsr_jx * 2.0f / vp_w;
-        active_jitter_ndc_[1] = fsr_jy * 2.0f / vp_h;
-        active_lod_bias_ = vk::VkUpscaler::mip_lod_bias(fsr_render_w, disp_w);
-    } else {
-        active_jitter_ndc_[0] = 0.0f;
-        active_jitter_ndc_[1] = 0.0f;
-        active_lod_bias_ = 0.0f;
+        jitter_x_ndc = fsr_jx * 2.0f / vp_w;
+        jitter_y_ndc = fsr_jy * 2.0f / vp_h;
+        mip_lod_bias = vk::VkUpscaler::mip_lod_bias(fsr_render_w, disp_w);
     }
 
     // 1. Build per-draw interpolated DrawTransform array from precomputed per-frame invariants.
@@ -1501,16 +1498,13 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 auto *dp_out = reinterpret_cast<vk::DrawParams *>(dp_slice.ptr);
                 auto *cb_out = reinterpret_cast<vk::ZoneCullBatch *>(cb_slice.ptr);
                 std::memcpy(fr_slice.ptr, native_frustum.planes, sizeof(native_frustum.planes));
-                const float jx = use_fsr ? active_jitter_ndc_[0] : 0.0f;
-                const float jy = use_fsr ? active_jitter_ndc_[1] : 0.0f;
-                const float lod_b = use_fsr ? active_lod_bias_ : 0.0f;
                 for (auto &g : indirect_groups) {
                     g.params_base_addr = dp_slice.address + VkDeviceAddress(g.cmd_base) * sizeof(vk::DrawParams);
                     for (std::uint32_t k = 0; k < g.count; ++k) {
                         const auto &rb = blend_older_.batches[g.first_batch + k];
                         const std::uint32_t slot_i = g.cmd_base + k;
                         fill_ge_draw_params(rb.setup, blend_older_.width, blend_older_.height, false, pass_hdr,
-                                            jx, jy, lod_b, 0u, false, dp_out[slot_i]);
+                                            jitter_x_ndc, jitter_y_ndc, mip_lod_bias, 0u, false, dp_out[slot_i]);
                         vk::ZoneCullBatch cb{};
                         if (rb.aabb.valid) {
                             std::copy_n(rb.aabb.min, 3, cb.aabb_min);
@@ -1660,9 +1654,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 if (wdp_slice.ptr && wcb_slice.ptr) {
                     auto *dp_out = reinterpret_cast<vk::DrawParams *>(wdp_slice.ptr);
                     auto *cb_out = reinterpret_cast<vk::WaterCullBatch *>(wcb_slice.ptr);
-                    const float rjx = use_fsr ? active_jitter_ndc_[0] : 0.0f;
-                    const float rjy = use_fsr ? active_jitter_ndc_[1] : 0.0f;
-                    const float rlod = use_fsr ? active_lod_bias_ : 0.0f;
                     const auto fill_pass = [&](const std::vector<std::uint32_t> &idxs,
                                                std::vector<WaterIndirectGroup> &groups, bool is_mirror) {
                         std::size_t cursor = 0;
@@ -1776,9 +1767,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
         VkDeviceAddress params_addr = 0;
         const bool apply_fsr_jitter = use_fsr && !clear && !rb.setup.through && mirror_addr == 0u;
-        const float jx_ndc = apply_fsr_jitter ? active_jitter_ndc_[0] : 0.0f;
-        const float jy_ndc = apply_fsr_jitter ? active_jitter_ndc_[1] : 0.0f;
-        const float lod_b = apply_fsr_jitter ? active_lod_bias_ : 0.0f;
+        const float jx_ndc = apply_fsr_jitter ? jitter_x_ndc : 0.0f;
+        const float jy_ndc = apply_fsr_jitter ? jitter_y_ndc : 0.0f;
+        const float lod_b = apply_fsr_jitter ? mip_lod_bias : 0.0f;
         {
             ScopedTimer timer(time_draw_cpu && !reflection_replay, draw_cpu.state_ns);
             VkExtent2D target_extent = ri.renderArea.extent;
@@ -1940,16 +1931,13 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
         if (water_cull_active) {
             const VkExtent2D refl_ext{rw, rh};
-            const float rjx = use_fsr ? active_jitter_ndc_[0] : 0.0f;
-            const float rjy = use_fsr ? active_jitter_ndc_[1] : 0.0f;
-            const float rlod = use_fsr ? active_lod_bias_ : 0.0f;
             const bool target_10bit = !pass_hdr && !interp_hud_layer && ctx_.caps.color_10bit;
             VkBuffer gpu_vb = interpolator_.out_vertex_buffer(placement_slot);
             for (const auto &g : water_replay_groups) {
                 const auto &rep = blend_older_.batches[g.rep_batch];
                 VkDeviceAddress unused_params = 0u;
                 if (bind_ge_draw_state(recording_cmd(), rep.setup, blend_older_.width, blend_older_.height, false,
-                                       pass_hdr, rjx, rjy, rlod, unused_params, interp_state, 0u,
+                                       pass_hdr, jitter_x_ndc, jitter_y_ndc, mip_lod_bias, unused_params, interp_state, 0u,
                                        /*reflection_replay=*/true, refl_ext, /*skip_params_alloc=*/true,
                                        target_10bit)) {
                     recording_frame().placement_output = placement_slot;
@@ -2176,11 +2164,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             const IndirectGroup &g = indirect_groups[next_indirect_group++];
             const auto &rep = *it;
             VkDeviceAddress unused_params = 0u;
-            const float jx = use_fsr ? active_jitter_ndc_[0] : 0.0f;
-            const float jy = use_fsr ? active_jitter_ndc_[1] : 0.0f;
-            const float lod_b = use_fsr ? active_lod_bias_ : 0.0f;
             if (bind_ge_draw_state(recording_cmd(), rep.setup, blend_older_.width, blend_older_.height, false,
-                                   pass_hdr, jx, jy, lod_b, unused_params, interp_state, 0u, false,
+                                   pass_hdr, jitter_x_ndc, jitter_y_ndc, mip_lod_bias, unused_params, interp_state, 0u, false,
                                    ri.renderArea.extent, /*skip_params_alloc=*/true,
                                    /*target_10bit=*/!pass_hdr && !interp_hud_layer && ctx_.caps.color_10bit)) {
                 recording_frame().placement_output = placement_slot;
@@ -2331,9 +2316,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                                         fsr_jx, fsr_jy, fsr_need_reset_)) {
                         interp_upscaled = true;
                         fsr_need_reset_ = false;
-                        active_jitter_ndc_[0] = 0.0f;
-                        active_jitter_ndc_[1] = 0.0f;
-                        active_lod_bias_ = 0.0f;
+                        jitter_x_ndc = 0.0f;
+                        jitter_y_ndc = 0.0f;
+                        mip_lod_bias = 0.0f;
                         capture_native_killcam();
                         ri.renderArea = {{0, 0}, {disp_w, disp_h}};
                         vp_full = {0.0f, 0.0f,
@@ -2460,9 +2445,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     mark_pass(kGpuSceneEnd);
     const auto loop_end = cpu_time();
     const auto lighting_in_loop_ns = draw_cpu.lighting_ns;
-    active_jitter_ndc_[0] = 0.0f;
-    active_jitter_ndc_[1] = 0.0f;
-    active_lod_bias_ = 0.0f;
     if (interp_saw_3d && !interp_lit) {
         finish_scene_lighting();
         if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
