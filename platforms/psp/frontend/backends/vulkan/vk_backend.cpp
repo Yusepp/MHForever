@@ -2914,9 +2914,11 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     vkCmdCopyImageToBuffer(recording_cmd(), tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            rb_buf.buffer, 1, &region);
 
-    end_guest_gpu_timing();
-    vkEndCommandBuffer(recording_cmd());
-    recording_frame().recording = false;
+    if (!finish_recording()) {
+        rb_buf.destroy_now(ctx_);
+        tmp_img.destroy_now(ctx_, nullptr);
+        return;
+    }
     const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
     VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, recording_cmd(), 0};
     VkSemaphoreSubmitInfo ssi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline, sig,
@@ -3136,9 +3138,10 @@ void VkBackend::read_back() {
         vkCmdCopyImageToBuffer(recording_cmd(), rt.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                rb_buf.buffer, 1, &region);
 
-        end_guest_gpu_timing();
-        vkEndCommandBuffer(recording_cmd());
-        recording_frame().recording = false;
+        if (!finish_recording()) {
+            rb_buf.destroy_now(ctx_);
+            return;
+        }
 
         const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
         VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, recording_cmd(), 0};
@@ -3354,12 +3357,19 @@ bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
     return true;
 }
 
+bool VkBackend::finish_recording() {
+    end_guest_gpu_timing();
+    const auto result = vkEndCommandBuffer(recording_cmd());
+    recording_frame().recording = false;
+    if (result == VK_SUCCESS) return true;
+    fail_graphics("vkEndCommandBuffer", result);
+    return false;
+}
+
 void VkBackend::submit_recorded_without_present() {
     if (graphics_failed_ || !recording_frame().recording) return;
     end_render_pass();
-    end_guest_gpu_timing();
-    vkEndCommandBuffer(recording_cmd());
-    recording_frame().recording = false;
+    if (!finish_recording()) return;
 
     FrameSlice &f = recording_frame();
     if (!flush_pre_and_async_submits(f)) return;
@@ -3426,6 +3436,10 @@ void VkBackend::maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std:
     transition_resource(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     submit_recorded_without_present();
+    if (graphics_failed_) {
+        stage_buf.destroy_now(ctx_);
+        return;
+    }
     ctx_.wait_timeline(ctx_.graphics_timeline, ctx_.graphics_timeline_value);
 
     vmaInvalidateAllocation(ctx_.allocator, stage_buf.alloc, 0, VK_WHOLE_SIZE);

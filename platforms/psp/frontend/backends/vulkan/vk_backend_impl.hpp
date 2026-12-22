@@ -436,6 +436,7 @@ private:
     }
     bool submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal, const VkSubmitInfo2 *before = nullptr,
                          std::uint64_t before_signal = 0);
+    [[nodiscard]] bool finish_recording();
     void fail_graphics(const char *operation, VkResult result);
     void present_ordinary(std::uint32_t slot, float uv_x, float uv_y, bool linear, PresentSource source);
     void apply_live_scale();
