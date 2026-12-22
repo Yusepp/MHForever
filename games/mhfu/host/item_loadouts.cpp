@@ -385,7 +385,7 @@ bool write_file_atomic(const std::string &path, const std::string &content) {
         std::ofstream out(tmp, std::ios::trunc);
         if (!out) return false;
         out << content;
-        out.flush();
+        out.close();
         if (!out.good()) {
             std::error_code ec;
             std::filesystem::remove(tmp, ec);

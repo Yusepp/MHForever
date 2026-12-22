@@ -74,7 +74,7 @@ void Wishlist::changed() {
         if (!out) return;
         out << "# MHForever smithy wishlist (type id)\n";
         for (const Wish &wish : wishes_) out << unsigned{wish.type} << ' ' << wish.id << '\n';
-        out.flush();
+        out.close();
         if (!out.good()) {
             std::error_code ec;
             std::filesystem::remove(tmp, ec);

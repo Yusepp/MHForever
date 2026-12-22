@@ -54,7 +54,7 @@ void save_radial_sets(const std::string &path, const RadialSets &sets) {
             for (std::size_t i = 0; i < kRadialSlots; ++i)
                 if (const RadialSlot &slot = sets[s][i]; !slot.empty())
                     out << s << ' ' << i << ' ' << kKindNames[static_cast<std::size_t>(slot.kind)] << ' ' << slot.id << '\n';
-        out.flush();
+        out.close();
         if (!out.good()) {
             std::error_code ec;
             std::filesystem::remove(tmp, ec);
