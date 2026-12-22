@@ -98,8 +98,10 @@ void main() {
     if (motion_mode == 2u) {
         // Back to eye space (+Y down, as ge_draw_water.frag), mirror in the water plane, project again with the
         // game's own depth mapping. Geometry below the water is clipped: it cannot be reflected.
+        // The projection spans the visible 480x272, not the target's 512 stride.
         MirrorBuf m = MirrorBuf(pc.motion);
-        vec3 e = vec3(ndc_no_jitter_w * m.proj.xy, -w);
+        vec2 visible_ndc_w = (ndc_no_jitter_w + w) * p.target_size / vec2(480.0, 272.0) - w;
+        vec3 e = vec3(visible_ndc_w * m.proj.xy, -w);
         float above = dot(m.plane.xyz, e) - m.plane.w;
         gl_ClipDistance[0] = m.depth.z > 0.5 ? above + 2.0 : -1.0;
         e -= 2.0 * above * m.plane.xyz;

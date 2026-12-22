@@ -1226,8 +1226,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                     std::memcpy(rsl.ptr, planar_ranges_.data(), planar_ranges_.size() * sizeof(std::uint32_t));
                     if (interpolator_.dispatch_water_plane(recording_cmd(), placement_slot, rsl.address,
                                                            static_cast<std::uint32_t>(planar_ranges_.size() / 2u),
-                                                           msl.address, static_cast<float>(blend_older_.width),
-                                                           static_cast<float>(blend_older_.height))) {
+                                                           msl.address, 480.0f, 272.0f)) {
                         planar_mirror_addr = msl.address;
                     }
                 }
@@ -1713,7 +1712,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                     fill_pass(planar_indices, water_planar_groups, true);
                     water_cull_active = interpolator_.dispatch_water_cull(
                         recording_cmd(), placement_slot, wcb_slice.address, w_batched, w_groups, planar_mirror_addr,
-                        static_cast<float>(blend_older_.width), static_cast<float>(blend_older_.height));
+                        480.0f, 272.0f);
                 }
             }
             if (!water_cull_active) {
