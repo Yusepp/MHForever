@@ -64,6 +64,7 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
   generated frames per real frame (real frames up to 6.25 refreshes apart), made three at a time into the same images.
 - An object's motion past the previous tick's pose goes on along the same path. Over more than two ticks it is unknown,
   and the new frame is shown alone.
+- Moved pictures are sampled with Catmull-Rom: bilinear made generated frames softer than real ones, a flicker.
 - No generation across a camera cut, area change, 2D screen or killcam. The in-game menu is drawn over the generated frames.
 
 ## 3. Upscalers
