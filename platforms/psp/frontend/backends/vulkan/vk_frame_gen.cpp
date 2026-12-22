@@ -460,10 +460,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         // Recreated once every image of the old swapchain has been presented.
         swapchain_dirty_ = true;
         if (submitted_image_ || !fg_queue_.empty() || pw <= 0 || ph <= 0) return rollback_pacing();
-        submit_recorded_without_present();
-        if (!swapchain_.recreate(ctx_, pw, ph)) return rollback_pacing();
-        if (!pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format)) return rollback_pacing();
-        swapchain_dirty_ = false;
+        if (!recreate_swapchain(pw, ph)) return rollback_pacing();
         ensure_recording();
     }
     upload_overlay_if_needed();

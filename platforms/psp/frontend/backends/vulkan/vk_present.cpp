@@ -31,6 +31,19 @@ VkResult VkBackend::wait_present_backlog() {
     return VK_SUCCESS;
 }
 
+bool VkBackend::recreate_swapchain(int width, int height) {
+    swapchain_dirty_ = true;
+    submit_recorded_without_present();
+    if (graphics_failed_ || !swapchain_.recreate(ctx_, width, height)) return false;
+    if (!pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format)) {
+        std::fprintf(stderr, "[vk] could not rebuild presentation pipelines for format %d\n",
+                     static_cast<int>(swapchain_.format));
+        return false;
+    }
+    swapchain_dirty_ = false;
+    return true;
+}
+
 bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float uv_max_y, bool linear_filter,
                                   PresentSource source, bool non_blocking) {
     // Ensure a separate-HUD bindless slot never leaks onto the next unrelated present on early return.
@@ -70,16 +83,7 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
     if (swapchain_.handle == VK_NULL_HANDLE || swapchain_dirty_ ||
         static_cast<std::uint32_t>(pw) != swapchain_.extent.width ||
         static_cast<std::uint32_t>(ph) != swapchain_.extent.height) {
-        // Submit already-recorded 3D work & layout transitions before recreating the swapchain
-        // so tracked vk::Image::layout values stay 100% synchronized with GPU state!
-        submit_recorded_without_present();
-        if (swapchain_.recreate(ctx_, pw, ph)) {
-            pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format);
-            swapchain_dirty_ = false;
-        } else {
-            swapchain_dirty_ = true;
-            return false;
-        }
+        if (!recreate_swapchain(pw, ph)) return false;
         ensure_recording();
     }
 
@@ -111,13 +115,8 @@ bool VkBackend::show_to_swapchain(std::uint32_t tex_slot, float uv_max_x, float 
         return false;
     }
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
-        submit_recorded_without_present();
-        if (swapchain_.recreate(ctx_, pw, ph)) {
-            pipelines_.rebuild_swapchain_pipelines(ctx_, swapchain_.format);
-            swapchain_dirty_ = false;
-        } else {
-            swapchain_dirty_ = true;
-        }
+        // This frame has no acquired image. A failed rebuild stays dirty for the next frame.
+        (void)recreate_swapchain(pw, ph);
         return false;
     }
     if (acq == VK_SUBOPTIMAL_KHR) {

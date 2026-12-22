@@ -427,6 +427,7 @@ private:
         return native_fg_ == 1 && swapchain_.present_mode == VK_PRESENT_MODE_FIFO_KHR;
     }
     VkResult wait_present_backlog();
+    [[nodiscard]] bool recreate_swapchain(int width, int height);
     [[nodiscard]] bool fg_render_ahead() const noexcept { return frame_gen_active() && !fg_backlogged(); }
 
     void service_display(bool native_only = false);
