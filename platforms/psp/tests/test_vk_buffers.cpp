@@ -1,0 +1,81 @@
+#include "backends/vulkan/vk_buffers.hpp"
+#include "backends/vulkan/vk_interpolate.hpp"
+#include "backends/vulkan/vk_lighting.hpp"
+#include "backends/vulkan/vk_pipelines.hpp"
+#include "check.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <memory>
+
+namespace vk = mhf::psp::vk;
+
+static int check_buffers(const vk::Context &ctx) {
+    constexpr std::size_t transform_bytes = 8070 * sizeof(vk::DrawTransform);
+    constexpr std::size_t bone_bytes = 2589 * sizeof(vk::BonePaletteGpu);
+    constexpr std::size_t lighting_bytes = sizeof(vk::LightingComputeParams) * vk::LightingPipeline::kParamSlotsPerDispatch;
+    constexpr std::size_t hud_bytes = sizeof(vk::DrawParams);
+    vk::MappedRingBuffer params;
+    constexpr std::size_t mib = 1024 * 1024;
+    if (!params.create(ctx, "test parameters", 4 * mib, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) return EXIT_FAILURE;
+    // A dense skinned scene fills the original buffer.
+    const auto transforms = params.allocate(transform_bytes);
+    const auto bones = params.allocate(bone_bytes);
+    const auto draws = params.allocate(params.capacity - params.used());
+    MHF_CHECK(transforms.ptr && bones.ptr && draws.ptr);
+    const auto lighting = params.allocate(lighting_bytes);
+    MHF_CHECK(lighting.ptr && params.holds(lighting.address, lighting_bytes));
+    if (lighting.ptr) lighting.ptr[0] = 42;
+    const auto larger = params.allocate(5 * mib);
+    MHF_CHECK(larger.ptr && params.holds(larger.address, 5 * mib));
+    const auto hud = params.allocate(hud_bytes);
+    MHF_CHECK(hud.ptr && params.holds(hud.address, hud_bytes));
+    MHF_CHECK(params.holds(bones.address, bone_bytes));
+    MHF_CHECK(lighting.ptr && lighting.ptr[0] == 42);
+    MHF_CHECK(hud.address != lighting.address);
+    MHF_CHECK(params.used() == 9 * mib + lighting_bytes + hud_bytes);
+    const auto capacity = params.total_capacity();
+    MHF_CHECK(capacity >= params.peak && params.peak == params.used());
+    MHF_CHECK(params.failures == 0);
+    const vk::RingRef ref{&params, params.generation, lighting.address};
+    MHF_CHECK(ref.in(params) == lighting.address);
+    params.reset();
+    MHF_CHECK(params.owns(lighting.address));
+    MHF_CHECK(!params.holds(lighting.address, lighting_bytes));
+    MHF_CHECK(ref.in(params) == 0);
+    MHF_CHECK(params.allocate(4 * mib).address == transforms.address);
+    MHF_CHECK(params.allocate(lighting_bytes).address == lighting.address);
+    MHF_CHECK(params.allocate(5 * mib).address == larger.address);
+    MHF_CHECK(params.total_capacity() == capacity);
+    MHF_CHECK(!params.allocate(16, 0).ptr);
+    MHF_CHECK(!params.allocate(SIZE_MAX).ptr);
+    MHF_CHECK(params.failures == 2);
+    const vk::RingRef current{&params, params.generation, lighting.address};
+    params.destroy(ctx);
+    MHF_CHECK(current.in(params) == 0);
+    MHF_CHECK(!params.owns(lighting.address));
+
+    // Offset-based uploads must always refer to the original VkBuffer.
+    if (!params.create(ctx, "test vertices", 1024, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) return EXIT_FAILURE;
+    MHF_CHECK(params.allocate(1024).ptr);
+    MHF_CHECK(!params.allocate(16).ptr);
+    MHF_CHECK(params.total_capacity() == 1024 && params.failures == 1);
+    params.destroy(ctx);
+    return mhf::test::finish("Vulkan buffers");
+}
+
+int main() {
+    if (!SDL_Init(SDL_INIT_VIDEO)) return 77;
+    struct Quit {
+        ~Quit() noexcept { SDL_Quit(); }
+    } quit;
+    const auto destroy_window = [](SDL_Window *window) noexcept { SDL_DestroyWindow(window); };
+    std::unique_ptr<SDL_Window, decltype(destroy_window)> window(
+        SDL_CreateWindow("Vulkan buffers", 64, 64, SDL_WINDOW_HIDDEN | SDL_WINDOW_VULKAN));
+    if (!window) return 77;
+
+    vk::Context ctx;
+    const int result = ctx.init(window.get()) ? check_buffers(ctx) : 77;
+    ctx.shutdown();
+    return result;
+}
