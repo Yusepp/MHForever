@@ -14,7 +14,7 @@ struct Swapchain {
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D extent{0, 0};
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
-    bool prefer_fifo = false; // frame generation Auto: every image shown for one refresh, none replaced
+    bool prefer_fifo = false; // frame generation (VkBackend::fg_wants_fifo): every image shown, none replaced
     // Uncapped: MAILBOX first, so the game renders as fast as the GPU allows and each refresh shows the newest frame.
     // FIFO_LATEST_READY (offered by NVIDIA, not by RADV) would hold it at the refresh rate.
     bool prefer_mailbox = false;

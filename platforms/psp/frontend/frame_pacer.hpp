@@ -37,6 +37,7 @@ public:
     // 180 Hz, 138 at 144 Hz), so frames stay inside the VRR range and never queue behind V-Sync.
     void set_display(bool vrr, double refresh_hz) noexcept {
         auto_cap_fps_ = vrr && refresh_hz >= 30.0 ? refresh_hz - refresh_hz * refresh_hz / 3600.0 : 0.0;
+        refresh_fps_ = refresh_hz;
         display_fps_ = auto_cap_fps_ > 0.0 ? auto_cap_fps_ : refresh_hz;
         update_period();
     }
@@ -51,9 +52,12 @@ public:
     // The cap on the frames shown with frame generation: the limit, and never more than the display shows (its
     // refresh, or Auto's cap under VRR). Frames past that are dropped unevenly, so motion judders and their cost is
     // wasted. 0 = none (no limit and an unknown refresh).
-    [[nodiscard]] double generated_cap_fps() const noexcept {
-        const double cap = cap_fps();
-        return cap > 0.0 && display_fps_ > 0.0 ? std::min(cap, display_fps_) : std::max(cap, display_fps_);
+    // `every_refresh`: the display itself spaces the frames, one each refresh, so only a set limit is below that. The
+    // VRR cap there would leave a refresh without a new frame several times a second.
+    [[nodiscard]] double generated_cap_fps(bool every_refresh) const noexcept {
+        const double cap = every_refresh && fps_limit_ == kAutoFps ? 0.0 : cap_fps();
+        const double display = every_refresh ? refresh_fps_ : display_fps_;
+        return cap > 0.0 && display > 0.0 ? std::min(cap, display) : std::max(cap, display);
     }
 
     // When to start rendering the next frame so it is done just as the cap lets it show: the deadline less the
@@ -122,6 +126,7 @@ private:
     int fps_limit_{kUncappedFps};
     double auto_cap_fps_{0.0};
     double display_fps_{0.0}; // the most frames the display shows evenly: Auto's cap under VRR, else its refresh
+    double refresh_fps_ = 0.0; // the display's refresh, 0 = unknown
     Duration limit_period_{Duration::zero()};
     Duration present_slack_{std::chrono::milliseconds(1)};
     TimePoint tick_time_{};

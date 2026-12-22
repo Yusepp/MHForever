@@ -880,8 +880,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // A frame drawn unpaired showed its scene's newest endpoint, phase 1.
     // The temporal filter alone does not pay for the extra 3D target (+0.34 ms): it reprojects with the camera only.
     const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();
-    // Past the previous scene's pose (a frame drawn in the scene before, a late one) the motion goes on along the same
-    // path. Over more than two scenes that says nothing, and frame generation shows the new frame alone.
+    // Past the previous scene's pose (a frame drawn in the scene before) the objects were on that scene's own path
+    // (native_prior_pairs_). Over more than two scenes nothing is known, and frame generation shows the new frame alone.
     float obj_motion_dphase = 0.0f;
     fg_motion_known_ = true;
     if (want_obj_motion && native_paired) {
@@ -1002,6 +1002,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
     };
 
+    // The last native frame's blend weight toward the previous scene; past 1 it was drawn in that scene, between it and
+    // the one before: there each object's weight on its own path is `before_tick`.
+    const float back_prev = native_back + obj_motion_dphase;
+    const float before_tick = back_prev - 1.0f;
+    const auto cam_prior = interpolation::multiply(cam_rt, native_pair_camera_);
+
     for (std::size_t i = 0; i < ndraws; ++i) {
         const PreparedDraw &pd = prepared_draws_[i];
         if (!pd.active) continue; // zero vertices in raw_verts -> never read by place_v2.comp!
@@ -1020,7 +1026,14 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const NativePair *pair = use_camera && native_paired ? native_pair(pd) : nullptr;
         tr.pair_info[2] = 0u;
         bool used_bone_slerp = false;
-        if (pair && pair->has_vertex_pair) {
+        if (pair && pair->eye_fixed) {
+            used_world_to_eye = older.view;
+            pack_3x4(used_world_to_eye, tr.mv_old);
+            pack_3x4(used_world_to_eye, tr.mv_new);
+            interpolation::Matrix curr_from_prev{};
+            if (native_prev_from_curr_ && interpolation::affine_inverse(*native_prev_from_curr_, curr_from_prev))
+                pack_3x4(curr_from_prev, tr.mv_prev);
+        } else if (pair && pair->has_vertex_pair) {
             used_world_to_eye_new = interpolation::multiply(cam_rt, pair->prev_view);
             used_has_new = true;
             pack_3x4(used_world_to_eye, tr.mv_old);
@@ -1029,8 +1042,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             if (pair->has_bone_slerp && bone_palettes && bone_palette_idx < bone_palette_cap) {
                 // Built here and copied once: the upload memory is write-combined, so reading it back is very slow.
                 vk::BonePaletteGpu palette{};
-                const float back_prev = native_back + obj_motion_dphase; // past 1 on, as the rigid and vertex pairs
                 const bool need_prev = want_obj_motion && obj_motion_dphase > 0.0f;
+                const NativePair *prior = before_tick > 0.0f ? native_prior_pair(*pair) : nullptr;
+                const bool on_prior = prior && prior->has_bone_slerp && prior->bone_count == pair->bone_count;
+                // Without a pair of its own the last frame held it at its scene's pose.
+                const float held_prev = before_tick > 0.0f && !prior ? 1.0f : back_prev;
                 bool ok = true;
                 for (std::uint8_t b = 0; b < pair->bone_count; ++b) {
                     float eye_b[12]{};
@@ -1041,7 +1057,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                     mul_cam_row3x4(cam_rt, eye_b, palette.curr[b]);
                     if (need_prev) {
                         float prev_b[12]{};
-                        if (bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], back_prev, prev_b)) {
+                        if (on_prior && bones::slerp_bone_row_major(prior->bones_old[b], prior->bones_new[b],
+                                                                    before_tick, prev_b)) {
+                            mul_cam_row3x4(cam_prior, prev_b, palette.prev[b]);
+                        } else if (bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], held_prev,
+                                                               prev_b)) {
                             mul_cam_row3x4(cam_rt, prev_b, palette.prev[b]);
                         } else {
                             std::copy_n(palette.curr[b], 12, palette.prev[b]);
@@ -1069,14 +1089,24 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             interpolation::Matrix eye_to_world{};
             if (obj_motion_dphase > 0.0f && interpolation::affine_inverse(used_world_to_eye, eye_to_world)) {
                 // The same object one frame earlier, under the current camera.
-                const float back_prev = native_back + obj_motion_dphase;
-                const auto object_prev = pair->has_rigid
-                    ? interpolation::multiply(interpolation::rigid_at(pair->rm, back_prev), older.view)
-                    : interpolation::multiply(
-                          interpolation::blend_affine(pair->eye_old, pair->eye_new, back_prev),
-                          pair->inv_world_old);
-                pack_3x4(interpolation::multiply(interpolation::multiply(cam_rt, object_prev), eye_to_world),
-                         tr.mv_prev);
+                const NativePair *prior =
+                    before_tick > 0.0f && pair->has_inv_world_old ? native_prior_pair(*pair) : nullptr;
+                interpolation::Matrix prev_to_eye;
+                if (prior) {
+                    const auto eye = prior->has_rigid
+                        ? interpolation::multiply(interpolation::rigid_at(prior->rm, before_tick), prior->eye_old)
+                        : interpolation::blend_affine(prior->eye_old, prior->eye_new, before_tick);
+                    prev_to_eye = interpolation::multiply(interpolation::multiply(cam_prior, eye), pair->inv_world_old);
+                } else {
+                    const float held_prev = std::min(back_prev, 1.0f); // unpaired there: held at its scene's pose
+                    prev_to_eye = interpolation::multiply(
+                        cam_rt, pair->has_rigid
+                                    ? interpolation::multiply(interpolation::rigid_at(pair->rm, held_prev), older.view)
+                                    : interpolation::multiply(
+                                          interpolation::blend_affine(pair->eye_old, pair->eye_new, held_prev),
+                                          pair->inv_world_old));
+                }
+                pack_3x4(interpolation::multiply(prev_to_eye, eye_to_world), tr.mv_prev);
             }
         } else if (use_camera) {
             copy_camera_view(tr);

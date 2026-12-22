@@ -416,15 +416,17 @@ int main() {
     {
         // Frame generation shows no more than the display does: its VRR cap or its refresh, or a lower limit.
         FramePacer pacer(FramePacer::kUncappedFps);
-        MHF_CHECK(pacer.generated_cap_fps() == 0.0);
+        MHF_CHECK(pacer.generated_cap_fps(false) == 0.0 && pacer.generated_cap_fps(true) == 0.0);
         pacer.set_display(false, 60.0);
-        MHF_CHECK(pacer.generated_cap_fps() == 60.0 && !pacer.capped());
+        MHF_CHECK(pacer.generated_cap_fps(false) == 60.0 && pacer.generated_cap_fps(true) == 60.0 && !pacer.capped());
         pacer.set_display(true, 120.0);
-        MHF_CHECK(std::abs(pacer.generated_cap_fps() - 116.0) < 0.01);
+        // One frame each refresh (Auto) fills the refresh; frames the display follows (xN) stay in the VRR range.
+        for (const int limit : {FramePacer::kUncappedFps, FramePacer::kAutoFps, 240}) {
+            pacer.set_fps_limit(limit);
+            MHF_CHECK(std::abs(pacer.generated_cap_fps(false) - 116.0) < 0.01 && pacer.generated_cap_fps(true) == 120.0);
+        }
         pacer.set_fps_limit(60);
-        MHF_CHECK(pacer.generated_cap_fps() == 60.0);
-        pacer.set_fps_limit(240);
-        MHF_CHECK(std::abs(pacer.generated_cap_fps() - 116.0) < 0.01);
+        MHF_CHECK(pacer.generated_cap_fps(false) == 60.0 && pacer.generated_cap_fps(true) == 60.0);
     }
     {
         // Auto frame generation: with real frames 10 to 20 ms apart and a 120 Hz display, every shown frame advances
@@ -441,7 +443,7 @@ int main() {
             start += 10 * kMs + static_cast<std::int64_t>(random >> 16u) * 10 * kMs / 65536;
             const std::int64_t submit = start + 3 * kMs, ready = submit + 9 * kMs;
             const auto waiting = static_cast<std::size_t>(std::max<std::int64_t>(shown_until - submit, 0) / kPeriod);
-            const std::uint32_t count = clock.plan(a, start, kPeriod, submit, waiting, phases);
+            const std::uint32_t count = clock.plan(a, start, kPeriod, submit, waiting, 0, phases);
             if (i > 200 && ready > shown_until) ++dry;
             for (std::uint32_t k = 0; k < count; ++k) {
                 const auto next = a + static_cast<std::int64_t>(static_cast<double>(phases[k]) * static_cast<double>(start - a));
@@ -456,6 +458,89 @@ int main() {
         MHF_CHECK(dry <= 4u);
         MHF_CHECK(latency < 60 * kMs);
         std::printf("auto clock: dry %u uneven %u latency %lld us\n", dry, uneven, static_cast<long long>(latency / 1000));
+    }
+
+    {
+        // xN: frames ready 6 to 12 ms after their content, and now and then a slow one, still reach the screen evenly.
+        constexpr std::int64_t kMs = 1'000'000, kStep = 8'620'000;
+        FrameShowClock clock;
+        std::int64_t shown = 0, content = 1000 * kMs, latency = 0;
+        std::uint32_t random = 1, uneven = 0, early = 0;
+        for (int i = 0; i < 20000; ++i, content += kStep) {
+            random = random * 1664525u + 1013904223u;
+            const std::int64_t ready = content + 6 * kMs + static_cast<std::int64_t>(random >> 16u) * 6 * kMs / 65536 +
+                                       (i % 1000 == 999 ? 8 * kMs : 0);
+            const auto due = std::max(clock.due(content, ready, 8'333'333), ready);
+            if (i > 1000) {
+                uneven += std::abs(due - shown - kStep) > kMs;
+                early += due - shown < 8'000'000;
+                latency += (due - content) / 19000;
+            }
+            shown = due;
+        }
+        std::printf("show clock: uneven %u early %u latency %lld us\n", uneven, early, static_cast<long long>(latency / 1000));
+        MHF_CHECK(uneven <= 200u && early == 0u); // of 19000
+        MHF_CHECK(latency < 18 * kMs);
+        // On a fixed refresh the content steps by whole refreshes: a late frame is caught up with all the same.
+        FrameShowClock fixed;
+        for (int i = 0; i < 400; ++i) shown = fixed.due(kMs + i * 8'333'333LL, 6 * kMs + i * 8'333'333LL + (i == 200 ? 12 * kMs : 0), 0);
+        MHF_CHECK(shown - 399 * 8'333'333LL < 9 * kMs);
+        // A pause starts it again, without waiting for the old delay.
+        MHF_CHECK(clock.due(content + 1000 * kMs, content + 1005 * kMs, 8'333'333) == content + 1005 * kMs);
+    }
+    {
+        // x2 through FIFO: three frames too many in the queue drain without a refresh ever going without one.
+        constexpr std::int64_t kRefresh = 8'333'333;
+        DisplayQueue queue;
+        std::int64_t wait = 4 * kRefresh, least = wait;
+        for (int i = 0; i < 1200; ++i) {
+            queue.add(wait);
+            queue.add(wait);
+            wait -= queue.slip(kRefresh, 2 * kRefresh);
+            least = std::min(least, wait);
+        }
+        MHF_CHECK(wait < kRefresh + 1'000'000 && least > kRefresh - 1'000'000);
+    }
+    {
+        // Auto: the same, by showing its frames a little further apart. Its clock cannot see that queue by itself.
+        constexpr std::int64_t kMs = 1'000'000, kRefresh = 8'333'333, kReal = 12 * kMs;
+        FrameGenClock clock;
+        DisplayQueue queue;
+        clock.restart_at(1000 * kMs);
+        std::array<float, 7> phases{};
+        std::int64_t shown_until = 1000 * kMs + 5 * kRefresh, wait = 0;
+        bool dry = false;
+        for (std::int64_t i = 0; i < 1500; ++i) {
+            const std::int64_t a = 1000 * kMs + i * kReal, ready = a + kReal + 9 * kMs;
+            const auto count = clock.plan(a, a + kReal, kRefresh, a + kReal, 0, queue.slip(kRefresh + FrameGenClock::kMarginNs, kRefresh),
+                                          phases);
+            clock.on_ready(ready, count, kRefresh);
+            for (std::uint32_t k = 0; k < count; ++k) {
+                dry |= i > 10 && shown_until < ready;
+                shown_until = std::max(shown_until, ready) + kRefresh;
+                queue.add(wait = shown_until - ready);
+            }
+        }
+        MHF_CHECK(!dry);
+        MHF_CHECK(wait < 3 * kRefresh);
+        std::printf("auto queue: wait %lld us\n", static_cast<long long>(wait / 1000));
+    }
+    {
+        // x2 at 116 fps: a fixed 120 Hz shows each frame for one refresh or two, real VRR for as long as its spacing.
+        constexpr std::int64_t kRefresh = 8'333'333, kStep = 8'620'000;
+        FixedRefreshCheck steps, follows;
+        std::int64_t last = 0;
+        std::uint32_t random = 1;
+        for (int i = 1; i <= 600; ++i) {
+            random = random * 1664525u + 1013904223u;
+            const std::int64_t jitter = static_cast<std::int64_t>(random >> 16u) * 300'000 / 65536 - 150'000;
+            const std::int64_t shown = (i * kStep + jitter + kRefresh - 1) / kRefresh * kRefresh;
+            steps.add(shown - last, kRefresh);
+            last = shown;
+            follows.add(kStep + jitter, kRefresh);
+        }
+        MHF_CHECK(steps.fixed());
+        MHF_CHECK(!follows.fixed());
     }
 
     return mhf::test::finish("frame_matching");

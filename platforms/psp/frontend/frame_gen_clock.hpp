@@ -18,9 +18,10 @@ public:
 
     // The next frames between real frames A and B (content times `a` < `b`), as positions from A (0) to B (1).
     // `now` and `queued`: the frames still waiting for the display, which may be more than this clock expects.
+    // `slip`: how much further apart to show them, to drain what waits in the display itself (DisplayQueue).
     template <std::size_t N>
     std::uint32_t plan(std::int64_t a, std::int64_t b, std::int64_t period, std::int64_t now, std::size_t queued,
-                       std::array<float, N> &phases) noexcept {
+                       std::int64_t slip, std::array<float, N> &phases) noexcept {
         const auto waiting = static_cast<std::int64_t>(queued) - pending_;
         if (covered_until_ != 0 && now + waiting * period > covered_until_) {
             spare_ns_ += now + waiting * period - covered_until_; // the display fell behind
@@ -31,7 +32,8 @@ public:
             content_ns_ += spare_ns_;
             spare_ns_ = 0;
         }
-        const std::int64_t step = period + std::clamp(spare_ns_ / 32, -period * 3 / 100, period * 3 / 100);
+        const std::int64_t catch_up = std::clamp(spare_ns_ / 32, -period * 3 / 100, period * 3 / 100);
+        const std::int64_t step = period + (slip > 0 ? std::max(catch_up, slip) : catch_up);
         content_ns_ = std::max(content_ns_, a - step); // content older than A can no longer be shown
         std::uint32_t count = 0;
         while (count < N && content_ns_ + step <= b + period / 32) {
@@ -43,7 +45,7 @@ public:
             phases[N - 1u] = 1.0f;
             content_ns_ = b;
         }
-        spare_ns_ -= static_cast<std::int64_t>(count) * (step - period);
+        spare_ns_ -= static_cast<std::int64_t>(count) * catch_up;
         pending_ += count;
         return count;
     }
@@ -70,6 +72,75 @@ private:
     std::int64_t covered_until_ = 0; // when the display has shown every frame that is ready
     std::int64_t spare_ns_ = 0;      // the least time a real frame was early, beyond the margin
     std::int64_t pending_ = 0;       // frames planned and not ready yet
+};
+
+// When each xN frame is shown: its content time plus one delay for all, so motion on screen advances as evenly as the
+// content does. The delay settles where about one frame in fifty is late: one slow frame hardly moves it.
+class FrameShowClock {
+public:
+    // `min_step`: the display's shortest frame, 0 where it queues them. A pause or a jump in the content starts again at `ready`.
+    std::int64_t due(std::int64_t content, std::int64_t ready, std::int64_t min_step) noexcept {
+        const std::int64_t step = content - content_ns_;
+        const bool restart = content_ns_ == 0 || step <= 0 || step > 100'000'000 || ready > due_ns_ + 100'000'000;
+        content_ns_ = content;
+        if (restart) {
+            delay_ns_ = ready - content;
+            return due_ns_ = ready;
+        }
+        const std::int64_t late = ready - content - delay_ns_;
+        delay_ns_ += late > 0 ? late / 4 : -step / 400;
+        // After a late frame the next ones run up to a sixteenth short until they are back on time.
+        due_ns_ = std::max({ready, content + delay_ns_, due_ns_ + std::max(min_step, step - step / 16)});
+        return due_ns_;
+    }
+    void reset() noexcept { *this = {}; }
+
+private:
+    std::int64_t content_ns_ = 0, due_ns_ = 0; // of the last frame
+    std::int64_t delay_ns_ = 0;                // from content to screen
+};
+
+// How long frames wait in the display's FIFO. Made exactly as fast as they are shown, a queue once there never
+// drains and only adds input delay: xN's real frames then start a little later each time, and Auto shows its frames a
+// little further apart, until the wait is one refresh (and Auto's margin).
+class DisplayQueue {
+public:
+    void add(std::int64_t wait) noexcept { waits_[count_++ % waits_.size()] = wait; }
+    // How much later the next frame is, at most 1/64 of its `period`, which nobody sees.
+    // `least`: the wait to keep.
+    [[nodiscard]] std::int64_t slip(std::int64_t least, std::int64_t period) const noexcept {
+        if (count_ < waits_.size()) return 0;
+        const std::int64_t extra = *std::min_element(waits_.begin(), waits_.end()) - least;
+        return std::clamp<std::int64_t>(extra / 32, 0, period / 64);
+    }
+    void reset() noexcept { count_ = 0; }
+
+private:
+    std::array<std::int64_t, 16> waits_{};
+    std::size_t count_ = 0;
+};
+
+// Whether a display that reports VRR steps at its refresh all the same, as Gamescope's often does. Frames a little
+// further apart than the refresh then stay up for one refresh or two; under real VRR they show at their own spacing.
+class FixedRefreshCheck {
+public:
+    // The time between two shown frames, whose own spacing must not be a multiple of the refresh.
+    void add(std::int64_t gap, std::int64_t refresh) noexcept {
+        if (refresh <= 0 || gap <= 0 || gap > 4 * refresh) return; // a pause
+        const std::int64_t steps = std::max<std::int64_t>((gap + refresh / 2) / refresh, 1);
+        const std::int64_t off = gap - steps * refresh;
+        on_refresh_ += off <= refresh / 100 && off >= -refresh / 100;
+        if (++count_ < kWindow) return;
+        fixed_ = fixed_ || on_refresh_ > kWindow / 2;
+        count_ = on_refresh_ = 0;
+    }
+    // Stays set: frames shown one each refresh cannot tell the two apart.
+    [[nodiscard]] bool fixed() const noexcept { return fixed_; }
+
+private:
+    static constexpr int kWindow = 120;
+    int count_ = 0, on_refresh_ = 0;
+    bool fixed_ = false;
 };
 
 } // namespace mhf::psp

@@ -1157,6 +1157,7 @@ constexpr std::uint32_t kRenderPlayerAreaOffset = 0x29Au;
 constexpr std::uint16_t kNoPlayerArea = 0xFFFFu;
 mhf::psp::Frontend *g_render_camera_frontend{};
 mhf::psp::RenderCameraInput g_render_camera_inputs{};
+std::uint64_t g_camera_steered_flip = 0; // the update in which the camera last had the pad
 
 void capture_render_camera_inputs(Runtime &rt, Context &ctx) {
     if (!region::mh_render_camera_ptr) return;
@@ -1191,6 +1192,7 @@ void publish_render_camera_inputs(Runtime &rt, Context &) {
     inputs.has_look_at = inputs.has_look_at && inputs.camera == camera && inputs.flip == flip;
     inputs.camera = camera;
     inputs.flip = flip;
+    inputs.steered = g_camera_steered_flip == flip;
     inputs.area = g_monster_tracker.player_area();
     if (!g_monster_tracker.in_active_quest()) {
         const auto player = local_player(memory);
@@ -1652,6 +1654,7 @@ void keep_camera_aspect(Runtime &rt, float aspect) {
 }
 
 void on_camera_buttons_copied(Runtime &rt, Context &ctx) {
+    if (ctx.gpr[kRegA0] == 1u) g_camera_steered_flip = mhf::psp::display_state(rt).frames + 1u;
     g_camera_has_pad = g_analog_camera.load() && ctx.gpr[kRegA0] == 1u; // off: the stick is the d-pad, as on the PSP
     // The mouse's motion since the last frame. It is read every frame, so motion while a menu or a scene had the pad is
     // dropped rather than turning the camera all at once afterwards.

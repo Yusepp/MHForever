@@ -62,6 +62,9 @@ const uint kClear = 2u;        // field size
 const uint kSplat = 3u;        // field size, z & 1 = 0 for B, 1 for A
 const uint kFill = 4u;         // field size
 const uint kResolve = 5u;      // display size
+const uint kClaim = 6u;        // field size
+
+const uint kClaimLayer = 3u;   // the key layer past the generated frames: per texel of A, B's nearest surface there
 
 layout(push_constant) uniform FrameGenPush {
     MotionParamsBuf params;
@@ -148,6 +151,33 @@ void capture(ivec2 ip) {
     imageStore(u_lo[pc.cur], fp, uvec4(packHalf2x16(lo.xy), floatBitsToUint(lo.z), 0u, 0u));
 }
 
+// Marks where in A each surface of B was: A's other surfaces are hidden in B.
+void claim(ivec2 ip) {
+    uvec2 lo = imageLoad(u_lo[pc.cur], ip).xy;
+    if (uintBitsToFloat(lo.y) >= kSky) return;
+    vec2 pos = vec2(ip) + unpackHalf2x16(lo.x) * vec2(field_size());
+    uint64_t key = (uint64_t(lo.y) << 32) | uint64_t(lo.x);
+    ivec2 base = ivec2(floor(pos));
+    for (int k = 0; k < 4; ++k) {
+        ivec2 q = base + ivec2(k & 1, k >> 1);
+        if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(field_size())))) atomicMin(pc.keys.v[key_index(q)], key);
+    }
+}
+
+// B's surface at a texel of A: its motion, depth and whether there is one.
+vec3 load_claim(ivec2 fp, out bool claimed) {
+    uvec2 fs = field_size();
+    uint64_t key = pc.keys.v[(kClaimLayer * fs.y + uint(fp.y)) * fs.x + uint(fp.x)];
+    claimed = key != kNoKey;
+    return vec3(unpackHalf2x16(uint(key)), uintBitsToFloat(uint(key >> 32)));
+}
+
+// The same surface moves the same way; a foot and the ground behind it are too close to tell apart by depth.
+bool same_motion(vec2 a, vec2 b) {
+    vec2 size = vec2(pc.render_size);
+    return length((a - b) * size) <= 2.0 + 0.1 * length(b * size);
+}
+
 // Where the nearest of a 2x2 block of B (frame 0) or A (frame 1) pixels is at time t, as a field position, and its
 // B->A displacement. A's own motion points back to the frame before it; continuing at the same speed, B is the same
 // step forward.
@@ -158,9 +188,12 @@ void splat(ivec2 ip, uint frame) {
     if (z >= kSky) return; // the sky is drawn from the fill and resolve, not splatted over nearer surfaces
     vec2 v = unpackHalf2x16(lo.x);
     vec2 uv = (vec2(ip) + 0.5) / vec2(field_size());
-    // A can predict a second silhouette on a turn. If B sees background behind that
-    // prediction, the foreground moved elsewhere. A nearer occluder can legitimately hide it.
+    // B shows where most of A's surfaces went; A only predicts it, and a second silhouette beside the real one where
+    // it is wrong. So A adds just what B hides: not what B's motion leads back to, nor what B sees background behind.
     if (frame == 1u) {
+        bool claimed;
+        float seen = load_claim(ip, claimed).z;
+        if (claimed && abs(seen - z) <= 0.04 * z + 4.0) return;
         vec2 predicted = uv - v;
         if (all(greaterThanEqual(predicted, vec2(0.0))) && all(lessThan(predicted, vec2(1.0)))) {
             ivec2 q = ivec2(predicted * vec2(field_size()));
@@ -265,9 +298,10 @@ void resolve(ivec2 ip) {
     ivec2 rp = clamp(ivec2(uv * vec2(pc.render_size)), ivec2(0), ivec2(pc.render_size) - 1);
     // A field texel spans 2x2 render pixels and carries its nearest surface, so at a silhouette its motion belongs to
     // only some of them: of the four texels around this pixel, take the nearest surface that A or B sees where that
-    // motion leads, else the one that comes closest.
+    // motion leads (the same depth, moving the same way), else the one that comes closest.
     vec4 f = vec4(0.0);
     float best_zb = kSky, best_za = kSky;
+    bool ok_a = false, ok_b = false;
     {
         ivec2 f0 = ivec2(floor(uv * vec2(field_size()) - 0.5));
         float best_err = 3.0e38, best_z = 3.0e38;
@@ -280,15 +314,27 @@ void resolve(ivec2 ip) {
             float za = inside(ca_uv) ? load_linz(a, ca_uv) : kSky;
             float eb = inside(cb_uv) ? abs(zb - c.z) : 3.0e38;
             float ea = inside(ca_uv) ? abs(za - c.z) : 3.0e38;
-            float err = min(eb, ea) / tol;
-            bool seen = err <= 1.0;
+            bool claimed, in_b = eb <= tol, in_a = ea <= tol;
+            if (in_b) {
+                ivec2 q = clamp(ivec2(cb_uv * vec2(pc.render_size)), ivec2(0), ivec2(pc.render_size) - 1);
+                in_b = same_motion(imageLoad(u_mv[b], q).xy, c.xy);
+            }
+            if (in_a) {
+                ivec2 q = clamp(ivec2(ca_uv * vec2(field_size())), ivec2(0), ivec2(field_size()) - 1);
+                vec2 moved = load_claim(q, claimed).xy;
+                in_a = !claimed || same_motion(moved, c.xy);
+            }
+            bool seen = in_a || in_b;
+            float err = seen ? min(in_b ? eb : 3.0e38, in_a ? ea : 3.0e38) / tol : 2.0 + min(eb, ea) / tol;
             bool better = seen ? (best_err > 1.0 || c.z < best_z) : (best_err > 1.0 && err < best_err);
             if (better) {
                 f = c;
-                best_err = seen ? min(err, 1.0) : err;
+                best_err = err;
                 best_z = c.z;
                 best_zb = zb;
                 best_za = za;
+                ok_b = in_b;
+                ok_a = in_a;
             }
         }
     }
@@ -306,14 +352,11 @@ void resolve(ivec2 ip) {
     if (f.w == 0.0) {
         color = inside(uv_a) && inside(uv_b) ? mix(ca, cb, g_t) : (inside(uv_b) ? cb : ca);
     } else {
-        // Each frame counts where it sees the surface this pixel shows at time t (reuse depths from the 4-tap search).
-        float z = f.z, tol = 0.04 * z + 4.0;
-        bool ok_b = inside(uv_b) && abs(best_zb - z) <= tol;
-        bool ok_a = inside(uv_a) && abs(best_za - z) <= tol;
+        // Each frame counts where it sees the surface this pixel shows at time t.
         if (ok_a && ok_b) color = mix(ca, cb, g_t);
         else if (ok_b) color = cb;
         else if (ok_a) color = ca;
-        else color = abs(best_zb - z) <= abs(best_za - z) ? cb : ca;
+        else color = abs(best_zb - f.z) <= abs(best_za - f.z) ? cb : ca;
     }
     if (hud) color = clamp(final_b.rgb + (color - pre_b.rgb) * see, 0.0, 1.0);
     imageStore(u_out[g_k], ip, vec4(color, 1.0));
@@ -326,7 +369,7 @@ void main() {
         return;
     }
     bool display = pc.mode == kCaptureFinal || pc.mode == kResolve;
-    bool field = pc.mode >= kClear && pc.mode <= kFill;
+    bool field = (pc.mode >= kClear && pc.mode <= kFill) || pc.mode == kClaim;
     uvec2 size = display ? pc.disp_size : field ? field_size() : pc.render_size;
     if (ip.x >= int(size.x) || ip.y >= int(size.y)) return;
     g_k = pc.mode == kSplat ? gl_GlobalInvocationID.z / 2u : gl_GlobalInvocationID.z;
@@ -334,7 +377,12 @@ void main() {
     switch (pc.mode) {
     case kCaptureFinal: imageStore(u_final[pc.cur], ip, vec4(texelFetch(u_textures[pc.src_slot], ip, 0).rgb, 1.0)); break;
     case kClear:
+        if (g_k == pc.outs) g_k = kClaimLayer;
         pc.keys.v[key_index(ip)] = kNoKey;
+        break;
+    case kClaim:
+        g_k = kClaimLayer;
+        claim(ip);
         break;
     case kSplat: splat(ip, gl_GlobalInvocationID.z & 1u); break;
     case kFill: fill(ip); break;

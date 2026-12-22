@@ -282,7 +282,7 @@ void VkBackend::destroy_device_objects() {
     vram_rb_buf_.destroy_now(ctx_);
     destroy_frame_gen();
     for (auto &slot : raw_ring_) slot.buffer.destroy_now(ctx_);
-    for (SnapRawBuf *raw : {&native_raw_, &native_raw_staging_, &native_raw_prev_}) raw->buffer.destroy_now(ctx_);
+    for (SnapRawBuf *raw : {&native_raw_, &native_raw_staging_, &native_raw_spare_, &native_raw_prev_}) raw->buffer.destroy_now(ctx_);
 
     pack_streamer_.shutdown(ctx_, descriptors_);
     native_shadows_.rt.shutdown(ctx_, descriptors_);
@@ -3602,6 +3602,10 @@ void VkBackend::apply_display_pacing() {
                      t.vrr == 1 ? "yes" : t.vrr == 0 ? "no" : "unknown", pacer_.cap_fps(),
                      mailbox ? "mailbox" : "fifo_latest_ready or mailbox");
     }
+    if (frame_gen_active() && swapchain_.prefer_fifo != fg_wants_fifo()) {
+        swapchain_.prefer_fifo = fg_wants_fifo();
+        swapchain_dirty_ = true;
+    }
 }
 
 void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32_t pixel_format,
@@ -3860,6 +3864,15 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         };
         // Spread (p95 distance from the median) of display minus content time.
         const auto content_spread = abs_p95(pace_content_us_);
+        // How far each content step on screen is from the time it was shown for.
+        auto &steps = pace_step_error_us_;
+        for (auto &x : steps) x = std::abs(x);
+        const auto step_at = [&steps](double q) -> std::int32_t {
+            if (steps.empty()) return 0;
+            const auto nth = steps.begin() + static_cast<std::ptrdiff_t>(q * static_cast<double>(steps.size() - 1u));
+            std::nth_element(steps.begin(), nth, steps.end());
+            return *nth;
+        };
         const char *fallback = nullptr;
         unsigned fallback_count = 0;
         for (const auto &[name, count] : pace_fallbacks_) {
@@ -3875,7 +3888,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu "
                      "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
-                     "content_spread_us=%u display_latency_us=%lld "
+                     "content_spread_us=%u step_error_p50_us=%d step_error_p95_us=%d step_error_p99_us=%d "
+                     "steps=%zu steps_back=%u steps_held=%u display_latency_us=%lld "
                      "wait_shared=%u wait_native=%u wait_other=%u guest_gpu_ms=%.1f "
                      "pair_eligible=%u pair_matched=%u pair_vertex=%u pair_bone=%u pair_late=%u "
                      "raw_verts_peak=%zu\n",
@@ -3896,7 +3910,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_raw_bytes_, pace_flat_bytes_, pace_area_,
                      gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
-                     content_spread, static_cast<long long>(native_display_latency_ns_ / 1000),
+                     content_spread, step_at(0.50), step_at(0.95), step_at(0.99), steps.size(), pace_steps_back_,
+                     pace_steps_held_, static_cast<long long>(native_display_latency_ns_ / 1000),
                      pace_wait_shared_, pace_wait_native_, pace_wait_other_, guest_gpu_ms_,
                      pace_pair_eligible_, pace_pair_matched_, pace_pair_vertex_, pace_pair_bone_, pace_pair_late_,
                      pace_raw_verts_peak_);
@@ -3905,6 +3920,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
         guest_gpu_ms_ = 0.0;
         pace_wait_shared_ = pace_wait_native_ = pace_wait_other_ = 0;
         pace_content_us_.clear();
+        steps.clear();
+        pace_steps_back_ = pace_steps_held_ = 0;
         pace_unlit_guest_ = 0;
         std::fflush(stderr);
         pace_gaps_us_.clear();

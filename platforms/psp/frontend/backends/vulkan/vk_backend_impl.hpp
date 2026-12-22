@@ -404,9 +404,6 @@ private:
     display_wakeup_for(const char **wait_reason, bool render_ahead) const;
     // Frame generation: real native frames render without waiting for the generated frames' presents, but never more
     // than two bundles ahead (Auto: at most a few refreshes queued, so real frames stay free of the display's cadence).
-    // Under a frame-rate limit the GPU has time to spare, so the next one also starts just in time: once the frames
-    // still queued cover no more than its measured render time, so it is done as the queue runs dry and shows the
-    // newest input.
     [[nodiscard]] bool fg_backlogged() const noexcept {
         if (!frame_gen_active()) return false;
         // Auto emits frames at the content rate and its clock keeps the queue short (FrameGenClock); its bound is only
@@ -416,33 +413,33 @@ private:
         // of one bundle held each real frame until the one before started to show, leaving the GPU idle).
         const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : 2u * static_cast<std::size_t>(native_fg_);
         if (fg_queue_.size() >= bound) return true;
-        const auto period = fg_real_cap_period();
-        if (period <= std::chrono::nanoseconds::zero()) return false;
-        // The cap paces real frames on a grid (fg_present_bundle).
-        if (std::chrono::steady_clock::now() < fg_real_due()) return true;
-        // A GPU that cannot reach the cap has no time to spare: waiting would only leave it idle. Auto's clock already
-        // keeps its queue as short as the real frames allow.
-        if (native_fg_ == 1 || fg_render_cost_ + kFgRenderMargin >= period) return false;
-        std::chrono::nanoseconds queued{};
-        for (const auto &image : fg_queue_)
-            queued += image.fg_spacing.count() > 0 ? image.fg_spacing : std::chrono::nanoseconds(fg_shown_period_ns());
-        return queued > fg_render_cost_ + kFgRenderMargin;
+        // The cap paces real frames on an even grid (fg_present_bundle).
+        return fg_real_cap_period() > std::chrono::nanoseconds::zero() &&
+               std::chrono::steady_clock::now() < fg_real_due();
     }
     // The cap counts shown frames: xN shows N per real frame, so its real frames are N cap periods apart; Auto needs
     // no more than one real frame per shown one. Zero: no cap.
     [[nodiscard]] std::chrono::nanoseconds fg_real_cap_period() const noexcept {
-        const double cap = pacer_.generated_cap_fps();
+        const double cap = pacer_.generated_cap_fps(fg_every_refresh());
         return std::chrono::nanoseconds(cap > 0.0 ? static_cast<std::int64_t>(1e9 * std::max(native_fg_, 1) / cap) : 0);
     }
     [[nodiscard]] std::chrono::steady_clock::time_point fg_real_due() const noexcept {
         return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(fg_real_due_ns_));
     }
-    static constexpr std::chrono::microseconds kFgRenderMargin{1000}; // wake-up and timing noise
     static constexpr std::chrono::microseconds kFgGridSlack{1000}; // late presents within this keep the grid
     static constexpr std::size_t kFgAutoQueue = 2; // Auto: frames that may wait for the display beyond a full bundle
     [[nodiscard]] bool fg_display_paced() const noexcept {
         return native_fg_ == 1 && swapchain_.present_mode == VK_PRESENT_MODE_FIFO_KHR &&
                fg_shown_period_ns() == fg_refresh_ns();
+    }
+    // The display takes one frame each refresh: Auto is planned for that, and a fixed refresh allows nothing else.
+    [[nodiscard]] bool fg_every_refresh() const noexcept { return native_fg_ == 1 || fg_refresh_check_.fixed(); }
+    // FIFO shows every frame, but under Gamescope a VRR display may then stay on its fixed refresh instead of following
+    // the frames. So FIFO is for Auto at the full refresh, and for displays without VRR, where MAILBOX would drop one
+    // of two frames that land in the same refresh.
+    [[nodiscard]] bool fg_wants_fifo() const noexcept {
+        return native_fg_ != 0 &&
+               (swapchain_.timing.vrr != 1 || fg_refresh_check_.fixed() || (native_fg_ == 1 && fg_shown_period_ns() == fg_refresh_ns()));
     }
     VkResult wait_present_backlog();
     [[nodiscard]] VkResult present_backlog(VkSwapchainKHR swapchain, const vk::Swapchain::Timing &timing,
@@ -479,7 +476,7 @@ private:
     };
     bool render_scene_sample(float phase, NativeRenderSample &native);
     void publish_native_scene(std::uint64_t guest_flip, std::chrono::steady_clock::time_point now);
-    bool activate_native_scene();
+    bool activate_native_scene(bool superseded = false);
     void discard_native_scene() noexcept;
     [[nodiscard]] vk::BindlessDescriptors::TextureSlots leased_scene_textures() const noexcept;
     void trace_native_object_motion(const NativeRenderSample &sample) const;
@@ -728,6 +725,7 @@ private:
     struct NativeFrameTiming {
         std::uint64_t present_id = 0;
         std::int64_t start_ns = 0, sample_ns = 0;
+        double tick = 0.0; // the content in game ticks: the scene before it plus the phase
     };
     struct SubmittedImage {
         std::uint32_t image;
@@ -743,9 +741,10 @@ private:
         NativeFrameTiming native_timing{};   // render start and content time (native frames)
         std::chrono::nanoseconds fg_spacing{-1}; // frame generation: time after the previous present (< 0: none)
         std::uint32_t fg_bundle_frames = 0;       // Auto, a bundle's first image until it is ready: the bundle's size
-        std::int64_t fg_render_start_ns = 0;      // frame generation, a bundle's first image: its real frame's start
+        bool fg_bundle_first = false;             // frame generation: a bundle's first image
         std::uint64_t present_id = 0;             // its VK_KHR_present_id, given when handed to a present
-        std::int64_t content_ns = 0;                    // frame generation: the content time it shows (traces)
+        std::int64_t content_ns = 0;              // native and generated frames: the content time it shows (traces)
+        double content_tick = 0.0;                // and that in game ticks
     };
     std::optional<SubmittedImage> submitted_image_;
     std::deque<SubmittedImage> fg_queue_; // frame generation: rendered images waiting for their present time
@@ -758,6 +757,8 @@ private:
         // Frame generation: presented one spacing after the timed present before it, once the GPU reached
         // ready_timeline (0: untimed, at once).
         std::chrono::nanoseconds spacing{};
+        std::int64_t content_ns = 0; // xN: shown at an even delay from this instead (FrameShowClock),
+        std::int64_t min_step_ns = 0; // and at least this long after the frame before
         std::uint64_t ready_timeline = 0;
         std::chrono::steady_clock::time_point ready_at{}; // when the GPU reached it (present_watch_main), if watched
         std::chrono::steady_clock::time_point not_before{}; // untimed: the frame rate limit's deadline
@@ -796,6 +797,36 @@ private:
     std::int64_t native_refresh_probe_ns_ = 0;    // shortest interval in the current window of reports
     unsigned native_refresh_samples_ = 0;
     std::vector<std::int32_t> pace_content_us_;
+    // How evenly motion advances on screen: each shown frame's content step, in game ticks, against its time on screen.
+    struct ShownContent {
+        std::uint64_t present_id = 0;
+        std::int64_t content_ns = 0;
+        double tick = 0.0;
+    };
+    std::array<ShownContent, 64> pace_content_ring_{}; // presented, awaiting a display report
+    std::size_t pace_content_next_ = 0;
+    ShownContent pace_shown_{};     // the last one on screen
+    std::int64_t pace_shown_ns_ = 0;
+    std::vector<std::int32_t> pace_step_error_us_;
+    std::uint32_t pace_steps_back_ = 0, pace_steps_held_ = 0;
+    void record_shown_content(std::uint64_t id, std::int64_t shown_ns) {
+        const auto shown = std::find_if(pace_content_ring_.begin(), pace_content_ring_.end(),
+                                        [id](const ShownContent &c) { return c.present_id == id; });
+        if (id == 0u || shown == pace_content_ring_.end()) return;
+        pace_content_us_.push_back(static_cast<std::int32_t>((shown_ns - shown->content_ns) / 1000));
+        const double step = shown->tick - pace_shown_.tick;
+        // A longer step is a scene change or a pause; the ids restart with each swapchain.
+        if (id > pace_shown_.present_id && std::abs(step) < 4.0) {
+            const auto tick_us = static_cast<double>(pacer_.tick_period_us());
+            pace_step_error_us_.push_back(static_cast<std::int32_t>(
+                step * tick_us - static_cast<double>(shown_ns - pace_shown_ns_) / 1000.0));
+            pace_steps_back_ += step < -0.001;
+            pace_steps_held_ += std::abs(step) <= 0.001;
+        }
+        pace_shown_ = *shown;
+        pace_shown_ns_ = shown_ns;
+        shown->present_id = 0;
+    }
     static std::int64_t steady_ns(std::chrono::steady_clock::time_point t) noexcept {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
     }
@@ -806,13 +837,24 @@ private:
             if (latency > 0 && latency < 60'000'000)
                 native_display_latency_ns_ = native_display_latency_ns_ ? (native_display_latency_ns_ * 7 + latency) / 8
                                                                         : latency;
-            if (pace_trace_) pace_content_us_.push_back(static_cast<std::int32_t>((shown_ns - frame.sample_ns) / 1000));
             frame.present_id = 0;
             return;
         }
     }
     void record_perf_present(SampleKind kind, std::uint64_t render, std::chrono::steady_clock::time_point at);
     // Scanout intervals feed the pace summary; MHF_PACE_TRACE=2 also logs each report.
+    void note_fg_scanout(std::uint64_t id, std::int64_t shown_ns) {
+        if (auto &presented = fg_presented_[id % fg_presented_.size()]; id != 0u && presented.id == id) {
+            fg_display_queue_.add(shown_ns - presented.at_ns);
+            presented = {};
+        }
+        // Only xN under MAILBOX shows frames off the refresh.
+        const std::int64_t gap = shown_ns - std::exchange(fg_last_scanout_ns_, shown_ns);
+        if (native_fg_ < 2 || swapchain_.timing.vrr != 1 || swapchain_.prefer_fifo || fg_refresh_check_.fixed()) return;
+        fg_refresh_check_.add(gap, fg_refresh_ns());
+        if (fg_refresh_check_.fixed()) // apply_display_pacing, next, switches to FIFO
+            std::fprintf(stderr, "[vk][frame-gen] the display reports VRR but steps at its refresh: one frame each refresh\n");
+    }
     void record_scanouts(const PresentCompletion &completion) {
         for (std::uint32_t i = 0; i < std::min<std::uint32_t>(completion.scanout_count, completion.scanouts.size()); ++i) {
             const auto &report = completion.scanouts[i];
@@ -836,11 +878,13 @@ private:
                 }
                 native_vblank_ns_ = shown_ns;
                 record_native_display(report, shown_ns);
+                if (pace_trace_) record_shown_content(report.id, shown_ns);
             }
             if (pace_trace_ && pace_last_scanout_ns_ != 0u && report.time_ns > pace_last_scanout_ns_)
                 pace_scanout_gaps_us_.push_back(static_cast<std::uint32_t>(
                     std::min<std::uint64_t>((report.time_ns - pace_last_scanout_ns_) / 1000u, UINT32_MAX)));
             pace_last_scanout_ns_ = report.time_ns;
+            note_fg_scanout(report.id, shown_ns);
             if (frame_trace_)
                 std::fprintf(stderr, "[vk][scanout] present_id=%llu stage=0x%x time_ns=%llu\n",
                              static_cast<unsigned long long>(report.id), report.stage,
@@ -898,6 +942,7 @@ private:
     // display lists make one start late and the next right after it.
     std::int64_t native_gpu_free_ns_ = 0;
     std::int64_t native_show_lead_ns_ = 0;
+    std::int64_t native_last_sample_ns_ = 0;
     std::int64_t native_handover_ns_ = 0; // the longest recent time from a scene's start to it being drawable
     [[nodiscard]] std::int64_t native_gpu_cost_ns() const noexcept {
         return static_cast<std::int64_t>((native_gpu_busy_us_ + (frame_gen_active() ? fg_gpu_busy_us_ : 0.0)) * 1000.0);
@@ -994,6 +1039,8 @@ private:
     // blend_newer_ is the one pending scene; blend_older_ stays paired with the active camera.
     std::optional<NativeScenePublication> native_scene_pending_;
     std::optional<NativeCameraWindow> native_camera_window_;
+    [[nodiscard]] std::optional<RenderCameraInput> newest_turn(const NativeCameraWindow &window) const;
+    const bool early_turn_ = std::getenv("MHF_TEST_LATE_CAMERA") == nullptr; // to compare against
     // Per native slot: the game textures its submitted frame draws, held until the GPU is done with it.
     std::array<vk::BindlessDescriptors::TextureSlots, kFramesInFlight> submitted_native_textures_{};
     std::array<std::uint64_t, kFramesInFlight> native_texture_timeline_{};
@@ -1180,7 +1227,12 @@ private:
         }
     } fg_ready_{};
     std::int64_t fg_last_sample_ns_ = 0;   // content time of the newest real frame
-    std::chrono::nanoseconds fg_render_cost_{8'000'000}; // smoothed real frame start -> its bundle done on the GPU
+    double fg_last_tick_ = 0.0;            // and in game ticks
+    FixedRefreshCheck fg_refresh_check_{};
+    std::int64_t fg_last_scanout_ns_ = 0;
+    DisplayQueue fg_display_queue_{};
+    struct FgPresented { std::uint64_t id = 0; std::int64_t at_ns = 0; };
+    std::array<FgPresented, 32> fg_presented_{}; // by present id, until their scanout reports
     FrameGenClock fg_auto_clock_{};        // Auto: the content time of each shown frame
     // The blits of a bundle into its swapchain images, apart from the native slot: they wait for those images, and the
     // slot must not (under FIFO an acquired image can stay on screen for a while).
@@ -1425,6 +1477,7 @@ private:
     SnapRawBuf raw_ring_[3];
     SnapRawBuf native_raw_;
     SnapRawBuf native_raw_staging_;
+    SnapRawBuf native_raw_spare_; // staged into while the GPU, behind, still reads the oldest scene
     InterpSnapshot native_stage_inputs_;
     std::uint64_t native_raw_scene_{};
     bool native_raw_ready_{};
@@ -1463,11 +1516,14 @@ private:
     // space.
     struct NativePair {
         std::uint32_t draw = 0;      // index in the current scene
+        std::uint32_t prior_draw = 0; // its partner's index in the previous scene
+        std::uint32_t prior = PreparedDraw::kUnpaired; // the partner's own pair, in native_prior_pairs_
         std::uint32_t new_start = 0; // with has_vertex_pair
         bool has_rigid = false;      // rm holds the motion from eye_old to eye_new
         bool has_vertex_pair = false;
         bool has_bone_slerp = false; // pre-decomposed eye-space bones for GPU quaternion-SLERP skinning
         bool has_inv_world_old = false;
+        bool eye_fixed = false;   // given in eye space and the same in both scenes (an area's tint): it stays with the camera
         bool unique_skin = false; // the only skinned instance of its mesh in both scenes
         std::uint8_t bone_count = 0;
         std::uint32_t skin_start = 0;
@@ -1482,9 +1538,16 @@ private:
     std::vector<PreparedDraw> prepared_draws_;
     std::vector<PreparedDraw> pending_native_draws_;
     std::vector<NativePair> native_pairs_;        // the active scene's pairs; prepared_draws_ index them
+    std::vector<NativePair> native_prior_pairs_;  // the scene's before it: where a frame drawn before the tick had them
+    interpolation::Matrix native_pair_camera_{interpolation::identity()}; // that scene's eye space to the active one's
+    interpolation::Matrix native_pair_result_camera_{interpolation::identity()}; // written by native_pair_job_
     std::vector<NativePair> native_pair_results_; // written by native_pair_job_, copied into native_pairs_
     [[nodiscard]] const NativePair *native_pair(const PreparedDraw &draw) const noexcept {
         return draw.pair < native_pairs_.size() ? &native_pairs_[draw.pair] : nullptr;
+    }
+    [[nodiscard]] const NativePair *native_prior_pair(const NativePair &pair) const noexcept {
+        return pair.prior < native_prior_pairs_.size() && !native_prior_pairs_[pair.prior].eye_fixed
+                   ? &native_prior_pairs_[pair.prior] : nullptr;
     }
     std::chrono::steady_clock::time_point native_pair_launched_{}, native_pair_deferred_{};
     // Persistent single-slot worker for pair_native_draws (replaces 30 Hz std::async OS thread spawn/join).

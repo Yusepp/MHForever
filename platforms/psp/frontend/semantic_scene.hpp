@@ -163,6 +163,7 @@ struct RenderCameraInput {
     std::array<float, 3> eye{}, target{}, up{};
     std::array<float, 16> view{}, projection{};
     bool has_look_at{};
+    bool steered{}; // the player turns this camera around its target
 };
 
 } // namespace mhf::psp
