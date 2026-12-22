@@ -287,9 +287,10 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
         info.pColorBlendState = &blend;
         vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &info, nullptr, &pipe);
     };
-    const auto make_overlay_variants = [&](VkGraphicsPipelineCreateInfo gpci, VkPipelineRenderingCreateInfo &rci,
+    const auto make_overlay_variants = [&](VkGraphicsPipelineCreateInfo gpci, VkPipelineRenderingCreateInfo rci,
                                            std::array<VkPipeline, 2> &pipes,
                                            std::array<VkPipeline, 2> &reactive_pipes) {
+        gpci.pNext = &rci;
         const VkFormat fmts[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32};
         const std::size_t n = ctx.caps.color_10bit ? 2u : 1u;
         for (std::size_t i = 0; i < n; ++i) {
