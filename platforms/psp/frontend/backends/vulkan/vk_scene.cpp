@@ -318,7 +318,7 @@ void VkBackend::render_sun_shadow_pass(const interpolation::Matrix &view_mat, co
     float sun_dir[3]{};
     active_lighting().resolve_sun_dir_world(light_in, sun_dir);
     sun_shadows.render(recording_cmd(), ctx_, descriptors_, view_mat.data(), sun_dir, verts, batches,
-                       f.vertices.buffer, vsl.offset, psl.ptr, psl.address, nb,
+                       vsl.buffer, vsl.offset, psl.ptr, psl.address, nb,
                        want_vk_effect(LiveSettings::kVkEffectSoftShadows));
     if (native && native_admission_trace_)
         std::fprintf(stderr, "[vk][native-shadow-record] scene=%llu batches=%zu bytes=%zu record_us=%lld\n",
@@ -918,6 +918,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const bool want_hdr = want_enhanced_3d_hdr();
     const auto lighting_params = want_hdr ? f.params.allocate(kLightingParamBytes) : vk::MappedRingBuffer::Slice{};
     if (want_hdr && !lighting_params.ptr) return discard_sample("lighting parameters");
+    VkBuffer flat_vb = VK_NULL_HANDLE;
     VkDeviceSize flat_base_off = 0;
     const bool flat_uploaded = !blend_older_.flat_verts.empty();
     if (flat_uploaded) {
@@ -926,6 +927,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         if (!vertices.ptr) return discard_sample("flat vertices");
         std::memcpy(vertices.ptr, blend_older_.flat_verts.data(), bytes);
         if (pace_trace_) pace_flat_bytes_ += bytes;
+        flat_vb = vertices.buffer;
         flat_base_off = vertices.offset;
     }
 
@@ -1817,9 +1819,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             draw_vcount = rb.v_count;
         } else {
             if (!flat_uploaded) return;
-            if (last_vb != f.vertices.buffer || last_vb_off != flat_base_off) {
-                vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &f.vertices.buffer, &flat_base_off);
-                last_vb = f.vertices.buffer;
+            if (last_vb != flat_vb || last_vb_off != flat_base_off) {
+                vkCmdBindVertexBuffers(recording_cmd(), 0, 1, &flat_vb, &flat_base_off);
+                last_vb = flat_vb;
                 last_vb_off = flat_base_off;
             }
             first_vertex = rb.v_offset;

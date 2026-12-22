@@ -31,15 +31,13 @@ struct MappedRingBuffer {
     void destroy(const Context &ctx);
     // Each reset starts a generation: data allocated before it may already be overwritten.
     std::uint64_t generation = 0;
-    void reset() noexcept {
-        offset = 0;
-        for (auto &page : pages_) page.used = 0;
-        extra_used_ = 0;
-        ++generation;
-    }
+    // Only once the GPU has finished with the previous generation. Also frees pages idle for kIdleResets resets.
+    void reset() noexcept;
+    static constexpr unsigned kIdleResets = 256;
 
     struct Slice {
         std::uint8_t *ptr = nullptr;
+        VkBuffer buffer = VK_NULL_HANDLE; // offset is into this buffer: the base ring or an overflow page
         std::size_t offset = 0;
         VkDeviceAddress address = 0;
     };
@@ -52,12 +50,13 @@ struct MappedRingBuffer {
     [[nodiscard]] bool holds(VkDeviceAddress address, std::size_t bytes) const noexcept;
 
 private:
-    // Only parameters are addressed entirely by BDA. Vertex and staging offsets refer to one VkBuffer.
     struct Page {
         Buffer storage;
         std::size_t used = 0;
+        unsigned idle = 0;
     };
-    const Context *params_context_ = nullptr;
+    const Context *context_ = nullptr;
+    VkBufferUsageFlags usage_ = 0;
     std::vector<Page> pages_;
     std::size_t extra_used_ = 0;
     [[nodiscard]] Slice allocate_page(std::size_t bytes, std::size_t alignment);

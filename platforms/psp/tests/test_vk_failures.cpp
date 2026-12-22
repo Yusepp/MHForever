@@ -1,5 +1,6 @@
-// The Vulkan backend under injected errors, driven through its public interface. It must stop when a GPU wait fails:
-// a failed wait does not prove that submitted work finished, so nothing it protected may be reset, read or replaced.
+// The Vulkan backend under injected errors and exhausted per-frame storage, driven through its public interface. It
+// must stop when a GPU wait fails: a failed wait does not prove that submitted work finished, so nothing it protected
+// may be reset, read or replaced.
 
 #include "backends/vulkan/vk_backend.hpp"
 #include "backends/vulkan/vk_context.hpp"
@@ -12,8 +13,10 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -23,6 +26,9 @@ namespace gpu = mhf::psp::gpu;
 constexpr VkResult kInjected = VK_ERROR_OUT_OF_HOST_MEMORY;
 constexpr std::uint32_t kRam = 0x08800000u;
 constexpr std::uint32_t kList = kRam, kVertices = kRam + 0x1000u, kReadback = kRam + 0x10000u;
+constexpr std::uint32_t kTextures = kRam + 0x100000u, kManyVertices = kRam + 0x100000u;
+
+constexpr std::uint32_t cmd(std::uint32_t op, std::uint32_t data) { return op << 24u | (data & 0xFFFFFFu); }
 
 // Replaces the volk entry points used around a wait, and counts what runs after the injected failure.
 struct Faults {
@@ -117,15 +123,21 @@ struct Fixture {
         };
         const std::array<Vertex, 2> vertices{{{abgr, 0, 0, 0, 0}, {abgr, 64, 64, 0, 0}}};
         std::memcpy(memory.raw_pointer(kVertices, sizeof(vertices)), vertices.data(), sizeof(vertices));
-        const auto cmd = [](std::uint32_t op, std::uint32_t data) { return op << 24u | (data & 0xFFFFFFu); };
-        const std::array list{
-            cmd(0x9C, 0), cmd(0x9D, 512u | 0x04u << 16u), cmd(0xD2, 3), // framebuffer, stride, 8888
-            cmd(0xD4, 0), cmd(0xD5, 479u | 271u << 10u),              // scissor
+        run(ge, {
             cmd(0xD3, 1u | 7u << 8u),                                 // clear colour, alpha and depth
             cmd(0x12, 1u << 23u | 2u << 7u | 7u << 2u),               // through, 16-bit positions, 8888 colour
             cmd(0x10, kVertices >> 24u << 16u), cmd(0x01, kVertices), cmd(0x04, 6u << 16u | 2u), // one sprite
-            cmd(0x0F, 0), cmd(0x0C, 0)};
-        std::memcpy(memory.raw_pointer(kList, sizeof(list)), list.data(), sizeof(list));
+        });
+    }
+    // Runs a display list that draws to the framebuffer at VRAM 0.
+    void run(gpu::Ge &ge, std::initializer_list<std::uint32_t> commands) {
+        std::vector<std::uint32_t> list{
+            cmd(0x9C, 0), cmd(0x9D, 512u | 0x04u << 16u), cmd(0xD2, 3), // framebuffer, stride, 8888
+            cmd(0xD4, 0), cmd(0xD5, 479u | 271u << 10u),              // scissor
+        };
+        list.insert(list.end(), commands);
+        list.insert(list.end(), {cmd(0x0F, 0), cmd(0x0C, 0)});
+        std::memcpy(memory.raw_pointer(kList, list.size() * 4u), list.data(), list.size() * 4u);
         (void)ge.run(kList, 0, [](bool, std::uint32_t) {});
     }
     void read_back() {
@@ -196,6 +208,78 @@ void check_resize(SDL_Window *window) {
     f.backend.reset();
 }
 
+// More texture bytes in one frame than the staging ring holds: every texture must still reach the screen.
+void check_many_textures(SDL_Window *window) {
+    Fixture f(window);
+    if (!f.backend) return;
+    gpu::Ge ge(f.memory);
+    ge.set_backend(f.backend.get());
+    constexpr std::uint32_t kCount = 20u, kSize = 512u; // 512x512 8888: 1 MiB each
+    const auto colour = [](std::uint32_t i) { return 0xFF000000u | (i + 1u) * 0x050301u; };
+    struct Vertex {
+        std::int16_t u, v, x, y, z;
+    };
+    for (int frame = 0; frame < 3; ++frame) {
+        f.fill(ge, 0xFF000000u);
+        for (std::uint32_t i = 0; i < kCount; ++i) {
+            const auto texel = colour(i + static_cast<std::uint32_t>(frame) * kCount);
+            const std::uint32_t address = kTextures + i * kSize * kSize * 4u;
+            auto *texels = f.memory.raw_pointer(address, kSize * kSize * 4u);
+            for (std::uint32_t t = 0; t < kSize * kSize; ++t) std::memcpy(texels + t * 4u, &texel, 4u);
+            const std::array<Vertex, 2> vertices{{{0, 0, 0, 0, 0}, {64, 64, 64, 64, 0}}};
+            std::memcpy(f.memory.raw_pointer(kVertices, sizeof(vertices)), vertices.data(), sizeof(vertices));
+            f.run(ge, {
+                cmd(0xD3, 0), cmd(0x1E, 1), cmd(0xC2, 0), cmd(0xC3, 3), // textured, linear layout, 8888
+                cmd(0xA0, address), cmd(0xA8, kSize | address >> 24u << 16u), cmd(0xB8, 9u | 9u << 8u),
+                cmd(0xC9, 3u | 1u << 8u), cmd(0xCB, 0), // the texture replaces the vertex colour
+                cmd(0x12, 1u << 23u | 2u << 7u | 2u), cmd(0x10, kVertices >> 24u << 16u), cmd(0x01, kVertices),
+                cmd(0x04, 6u << 16u | 2u),
+            });
+            f.backend->flush();
+            // Only the last one is read back: reading each would split the frame into small submissions.
+            if (i + 1u == kCount) {
+                f.read_back();
+                MHF_CHECK((f.ram_pixel() & 0xFFFFFFu) == (texel & 0xFFFFFFu));
+            }
+        }
+        f.present();
+    }
+    MHF_CHECK(!f.failed());
+    ge.set_backend(nullptr);
+}
+
+// More vertices in one frame than the vertex ring holds: the last draw must still land.
+void check_many_vertices(SDL_Window *window) {
+    Fixture f(window);
+    if (!f.backend) return;
+    gpu::Ge ge(f.memory);
+    ge.set_backend(f.backend.get());
+    struct Vertex {
+        std::uint32_t color;
+        std::int16_t x, y, z, pad;
+    };
+    constexpr std::uint32_t kCount = 60000u;
+    auto *out = f.memory.raw_pointer(kManyVertices, kCount * sizeof(Vertex));
+    for (int frame = 0; frame < 3; ++frame) {
+        f.fill(ge, 0xFF000000u);
+        for (std::uint32_t draw = 0; draw < 4; ++draw) {
+            for (std::uint32_t i = 0; i < kCount; ++i) {
+                const auto at = static_cast<std::int16_t>(i % 2u * 2u);
+                const Vertex v{0xFF000000u | (draw + 1u) * 0x203040u, at, at, 0, 0};
+                std::memcpy(out + i * sizeof(v), &v, sizeof(v));
+            }
+            f.run(ge, {cmd(0xD3, 0), cmd(0x1E, 0), cmd(0x12, 1u << 23u | 2u << 7u | 7u << 2u),
+                       cmd(0x10, kManyVertices >> 24u << 16u), cmd(0x01, kManyVertices), cmd(0x04, 6u << 16u | kCount)});
+            f.backend->flush();
+        }
+        f.read_back();
+        MHF_CHECK((f.ram_pixel() & 0xFFFFFFu) == 4u * 0x203040u);
+        f.present();
+    }
+    MHF_CHECK(!f.failed());
+    ge.set_backend(nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -212,5 +296,7 @@ int main() {
     check_slot_reuse(window.get());
     check_readback(window.get());
     check_resize(window.get());
+    check_many_textures(window.get());
+    check_many_vertices(window.get());
     return mhf::test::finish("Vulkan failures");
 }

@@ -128,6 +128,7 @@ platforms/psp/frontend/
   1. **Command pool + primary command buffer** (reset with one `vkResetCommandPool` call per frame — zero per-command allocation).
   2. **Vertex ring buffer** (`VMA_MEMORY_USAGE_AUTO`, `HOST_ACCESS_SEQUENTIAL_WRITE_BIT | MAPPED_BIT`, e.g., 16 MB): `GpuVertex` data is `memcpy`'d directly into persistently mapped memory (ReBAR/host-visible VRAM on discrete GPUs, zero-copy unified memory on Steam Deck/APUs!).
   3. **Draw-Params ring buffer** (`DrawParams` SSBO, 64-byte aligned, accessed via `uint64_t draw_params_bda` in push constants): holds `uv_xform`, `tex_index`, `sampler_index`, `env_color`, `fog_color`, `alpha_ref_mask`, `zrange`, `target_size`, and packed flags.
+  - A ring that fills up spills into overflow pages, freed after 256 unused resets. A slice names the buffer its offset is into, so bind `slice.buffer`, not the ring's.
 - **Push Constants (≤ 128 bytes, guaranteed everywhere):**
   ```glsl
   layout(push_constant) uniform Push {

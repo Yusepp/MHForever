@@ -682,7 +682,7 @@ bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t
 
     const std::size_t bytes = static_cast<std::size_t>(w) * h * 4u;
     auto &frame = recording_frame();
-    VkBuffer source = frame.staging.buffer;
+    VkBuffer source = VK_NULL_HANDLE;
     vk::MappedRingBuffer::Slice slice;
     // A window-sized menu or HUD can exceed the whole ring (about 32 MiB at 4K), or just
     // what remains after the performance panel and game textures. Reuse this slot's spill
@@ -704,6 +704,7 @@ bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t
         frame.overlay_staging_used = true;
     } else {
         slice = frame.staging.allocate(bytes, 16);
+        source = slice.buffer;
     }
     if (!slice.ptr) return false;
 
@@ -1769,7 +1770,7 @@ void VkBackend::draw_batch() {
         }
 
         const VkDeviceSize voff = vslice.offset;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &f.vertices.buffer, &voff);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vslice.buffer, &voff);
 
         vk::DrawPush push{params_addr, 0u};
         vkCmdPushConstants(cmd, pipelines_.ge_layout, pipelines_.ge_push_stages, 0, sizeof(push), &push);

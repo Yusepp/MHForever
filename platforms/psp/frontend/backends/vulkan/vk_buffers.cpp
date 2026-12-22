@@ -16,7 +16,8 @@ bool MappedRingBuffer::create(const Context &ctx, const char *name, std::size_t 
     buffer = storage.buffer;
     mapped = static_cast<std::uint8_t *>(storage.mapped);
     device_address = storage.address;
-    params_context_ = usage == VK_BUFFER_USAGE_STORAGE_BUFFER_BIT ? &ctx : nullptr;
+    context_ = &ctx;
+    usage_ = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     capacity = bytes;
     offset = 0;
     if (mapped == nullptr || device_address == 0) {
@@ -29,7 +30,7 @@ bool MappedRingBuffer::create(const Context &ctx, const char *name, std::size_t 
 void MappedRingBuffer::destroy(const Context &ctx) {
     for (auto &page : pages_) page.storage.destroy_now(ctx);
     pages_.clear();
-    params_context_ = nullptr;
+    context_ = nullptr;
     reset();
     peak = failures = 0;
     storage.destroy_now(ctx);
@@ -37,6 +38,18 @@ void MappedRingBuffer::destroy(const Context &ctx) {
     mapped = nullptr;
     device_address = 0;
     capacity = 0;
+}
+
+void MappedRingBuffer::reset() noexcept {
+    offset = 0;
+    for (auto &page : pages_) {
+        page.idle = page.used == 0 ? page.idle + 1u : 0u;
+        page.used = 0;
+        if (page.idle >= kIdleResets) page.storage.destroy_now(*context_);
+    }
+    std::erase_if(pages_, [](const Page &page) { return page.storage.empty(); });
+    extra_used_ = 0;
+    ++generation;
 }
 
 MappedRingBuffer::Slice MappedRingBuffer::allocate(std::size_t bytes, std::size_t alignment) {
@@ -48,13 +61,13 @@ MappedRingBuffer::Slice MappedRingBuffer::allocate(std::size_t bytes, std::size_
     }
     const std::size_t aligned = (offset + alignment - 1u) & ~(alignment - 1u);
     if (aligned > capacity || bytes > capacity - aligned) {
-        if (params_context_) return allocate_page(bytes, alignment);
+        if (context_) return allocate_page(bytes, alignment);
         ++failures;
         return {};
     }
     offset = aligned + bytes;
     peak = std::max(peak, used());
-    return {mapped + aligned, aligned, device_address + aligned};
+    return {mapped + aligned, buffer, aligned, device_address + aligned};
 }
 
 MappedRingBuffer::Slice MappedRingBuffer::allocate_page(std::size_t bytes, std::size_t alignment) {
@@ -66,7 +79,8 @@ MappedRingBuffer::Slice MappedRingBuffer::allocate_page(std::size_t bytes, std::
         extra_used_ += start + bytes - page.used;
         page.used = start + bytes;
         peak = std::max(peak, used());
-        return {static_cast<std::uint8_t *>(page.storage.mapped) + start, start, page.storage.address + start};
+        return {static_cast<std::uint8_t *>(page.storage.mapped) + start, page.storage.buffer, start,
+                page.storage.address + start};
     }
 
     constexpr std::size_t min_page = 1024u * 1024u;
@@ -78,10 +92,9 @@ MappedRingBuffer::Slice MappedRingBuffer::allocate_page(std::size_t bytes, std::
     const auto page_bytes = std::bit_ceil(std::max(bytes, min_page));
     auto &page = pages_.emplace_back();
     auto &block = page.storage;
-    if (!block.create(*params_context_, "frame params overflow", page_bytes,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, upload_memory()) ||
+    if (!block.create(*context_, "frame ring overflow", page_bytes, usage_, upload_memory()) ||
         !block.mapped || !block.address) {
-        block.destroy_now(*params_context_);
+        block.destroy_now(*context_);
         pages_.pop_back();
         ++failures;
         return {};
@@ -89,7 +102,7 @@ MappedRingBuffer::Slice MappedRingBuffer::allocate_page(std::size_t bytes, std::
     page.used = bytes;
     extra_used_ += bytes;
     peak = std::max(peak, used());
-    return {static_cast<std::uint8_t *>(block.mapped), 0, block.address};
+    return {static_cast<std::uint8_t *>(block.mapped), block.buffer, 0, block.address};
 }
 
 std::size_t MappedRingBuffer::total_capacity() const noexcept {

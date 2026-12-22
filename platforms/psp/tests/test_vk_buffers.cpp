@@ -94,11 +94,23 @@ static int check_buffers(const vk::Context &ctx) {
     MHF_CHECK(current.in(params) == 0);
     MHF_CHECK(!params.owns(lighting.address));
 
-    // Offset-based uploads must always refer to the original VkBuffer.
+    // Offset-based uploads carry the buffer their offset is into, for the ring and for overflow pages.
     if (!params.create(ctx, "test vertices", 1024, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) return EXIT_FAILURE;
-    MHF_CHECK(params.allocate(1024).ptr);
-    MHF_CHECK(!params.allocate(16).ptr);
-    MHF_CHECK(params.total_capacity() == 1024 && params.failures == 1);
+    const auto exact = params.allocate(1024);
+    MHF_CHECK(exact.ptr && exact.buffer == params.buffer && exact.offset == 0);
+    const auto spilled = params.allocate(16);
+    MHF_CHECK(spilled.ptr && spilled.buffer && spilled.buffer != params.buffer && spilled.offset == 0);
+    const auto next = params.allocate(16);
+    MHF_CHECK(next.buffer == spilled.buffer && next.offset == 16);
+    MHF_CHECK(params.total_capacity() == 1024 + mib && params.failures == 0);
+    // A page stays while frames use it, and goes once they have not for a while.
+    for (unsigned i = 0; i < 2 * vk::MappedRingBuffer::kIdleResets; ++i) {
+        params.reset();
+        MHF_CHECK(params.allocate(1024).ptr && params.allocate(16).buffer == spilled.buffer);
+    }
+    for (unsigned i = 0; i <= vk::MappedRingBuffer::kIdleResets; ++i) params.reset();
+    MHF_CHECK(params.total_capacity() == 1024);
+    MHF_CHECK(params.allocate(2048).ptr && params.failures == 0);
     params.destroy(ctx);
     check_swapchain_pipelines(ctx);
     return mhf::test::finish("Vulkan buffers");
