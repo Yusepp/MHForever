@@ -1027,14 +1027,19 @@ bool Launcher::write_game_friends(const Json &entries) {
         ++lines;
     }
     std::error_code ec;
-    const fs::path file = game_friends_file(), temp = file.string() + ".tmp";
-    {
-        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
-        f << out;
-        if (!f) return false;
+    const fs::path file = game_friends_file();
+    fs::path temp = file;
+    temp += ".tmp";
+    std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f << out;
+    f.close();
+    if (f) {
+        fs::rename(temp, file, ec);
+        if (!ec) return true;
     }
-    fs::rename(temp, file, ec); // in one step: the game never reads half a file (Windows refuses while it reads)
-    return !ec;
+    fs::remove(temp, ec);
+    return false;
 }
 
 std::vector<std::pair<std::string, std::string>> Launcher::take_friend_actions() {

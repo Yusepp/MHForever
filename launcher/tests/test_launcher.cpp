@@ -955,6 +955,15 @@ int main(int argc, char **argv) {
         CHECK(line1 == "friend\t" + std::string(64, 'c') + "\tplaying\tsocom.cc\tK7QF29XM\tRathian");
         CHECK(line2.rfind("invite\t", 0) == 0 && !std::getline(in, line3));
         in.close();
+#if defined(__linux__)
+        const auto temp = l.game_friends_file().string() + ".tmp";
+        fs::create_symlink("/dev/full", temp);
+        CHECK(!l.write_game_friends(entries));
+        CHECK(!fs::is_symlink(l.game_friends_file()));
+        CHECK(!fs::exists(temp));
+        fs::remove(temp);
+        if (fs::is_symlink(l.game_friends_file())) fs::remove(l.game_friends_file());
+#endif
         std::ofstream(l.friend_actions_file()) << "invite " << std::string(64, 'c') << "\nrm -rf /\ndismiss nothex\n";
         const auto actions = l.take_friend_actions();
         CHECK(actions.size() == 1 && actions[0].first == "invite");
