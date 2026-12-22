@@ -763,7 +763,11 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::next_wakeup() co
 
 std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup(const char **wait_reason) const {
     auto wake = display_wakeup_for(wait_reason, false);
-    if (submitted_image_ && fg_render_ahead()) {
+    if (frame_gen_active() && wake && fg_real_cap_period().count() > 0 && std::chrono::steady_clock::now() < fg_real_due()) {
+        // The cap holds the next real frame until its time: wake for it exactly, neither spinning nor polling past it.
+        if (submitted_image_) wake = std::min(*wake, fg_real_due());
+        else if (fg_queue_.empty()) wake = std::max(*wake, fg_real_due());
+    } else if (submitted_image_ && fg_render_ahead()) {
         const char *ahead_reason = nullptr;
         if (const auto ahead = display_wakeup_for(&ahead_reason, true); ahead && (!wake || *ahead < *wake)) {
             if (wait_reason) *wait_reason = ahead_reason;

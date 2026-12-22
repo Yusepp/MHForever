@@ -583,13 +583,12 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     }
     native_frame_timing_ = {0, steady_ns(now), steady_ns(sample_time)};
     {
-        // The real frame rate and the refresh, for the frame generation menu (a long gap is a pause, not a rate).
+        // The real frame rate for the log and the refresh for the menu (a long gap is a pause, not a rate).
         const auto start = steady_ns(now);
         const auto dt = start - native_rate_last_ns_;
         native_rate_last_ns_ = start;
         if (dt >= 2'000'000 && dt <= 100'000'000) {
             native_rate_period_ns_ = native_rate_period_ns_ == 0 ? dt : (native_rate_period_ns_ * 15 + dt) / 16;
-            live_->native_fps.store(static_cast<int>(1'000'000'000LL / native_rate_period_ns_), std::memory_order_relaxed);
             live_->display_hz.store(static_cast<int>((1'000'000'000LL + fg_refresh_ns() / 2) / fg_refresh_ns()),
                                     std::memory_order_relaxed);
         }

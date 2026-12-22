@@ -415,20 +415,32 @@ private:
         // of one bundle held each real frame until the one before started to show, leaving the GPU idle).
         const std::size_t bound = native_fg_ == 1 ? kFgBundle + kFgAutoQueue : 2u * static_cast<std::size_t>(native_fg_);
         if (fg_queue_.size() >= bound) return true;
-        if (pacer_.fps_limit() <= 0) return false;
-        // The FPS limit paces real frames on a grid (fg_present_bundle): xN at N limit periods, so the frames shown
-        // stay at the limit; Auto still fills every refresh, its real frames held to the limit.
-        if (steady_ns(std::chrono::steady_clock::now()) < fg_real_due_ns_) return true;
+        const auto period = fg_real_cap_period();
+        if (period <= std::chrono::nanoseconds::zero()) return false;
+        // The cap paces real frames on a grid (fg_present_bundle).
+        if (std::chrono::steady_clock::now() < fg_real_due()) return true;
+        // A GPU that cannot reach the cap has no time to spare: waiting would only leave it idle.
+        if (fg_render_cost_ + kFgRenderMargin >= period) return false;
         std::chrono::nanoseconds queued{};
         for (const auto &image : fg_queue_)
-            queued += image.fg_spacing.count() > 0 ? image.fg_spacing : std::chrono::nanoseconds(fg_refresh_ns());
+            queued += image.fg_spacing.count() > 0 ? image.fg_spacing : std::chrono::nanoseconds(fg_shown_period_ns());
         return queued > fg_render_cost_ + kFgRenderMargin;
+    }
+    // The cap counts shown frames: xN shows N per real frame, so its real frames are N cap periods apart; Auto needs
+    // no more than one real frame per shown one. Zero: no cap.
+    [[nodiscard]] std::chrono::nanoseconds fg_real_cap_period() const noexcept {
+        const double cap = pacer_.generated_cap_fps();
+        return std::chrono::nanoseconds(cap > 0.0 ? static_cast<std::int64_t>(1e9 * std::max(native_fg_, 1) / cap) : 0);
+    }
+    [[nodiscard]] std::chrono::steady_clock::time_point fg_real_due() const noexcept {
+        return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(fg_real_due_ns_));
     }
     static constexpr std::chrono::microseconds kFgRenderMargin{1000}; // wake-up and timing noise
     static constexpr std::chrono::microseconds kFgGridSlack{1000}; // late presents within this keep the grid
     static constexpr std::size_t kFgAutoQueue = 2; // Auto: frames that may wait for the display when a bundle is added
     [[nodiscard]] bool fg_display_paced() const noexcept {
-        return native_fg_ == 1 && swapchain_.present_mode == VK_PRESENT_MODE_FIFO_KHR;
+        return native_fg_ == 1 && swapchain_.present_mode == VK_PRESENT_MODE_FIFO_KHR &&
+               fg_shown_period_ns() == fg_refresh_ns();
     }
     VkResult wait_present_backlog();
     [[nodiscard]] bool recreate_swapchain(int width, int height);
@@ -1183,13 +1195,16 @@ private:
     void fg_generate(const float *phases, std::uint32_t outs);
     std::uint32_t fg_plan_bundle(std::array<float, kFgBundle> &phases);
     [[nodiscard]] std::int64_t fg_refresh_ns() const noexcept;
+    // Auto: how long each shown frame stays on screen (a refresh, or the cap's period where that is longer).
+    [[nodiscard]] std::int64_t fg_shown_period_ns() const noexcept;
     bool fg_present_bundle(std::uint64_t scene);
     bool fg_take_present_slot(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds spacing);
     void fg_note_ready(std::chrono::steady_clock::time_point ready) noexcept;
     [[nodiscard]] std::chrono::nanoseconds fg_xn_spacing(std::uint32_t frames) const noexcept;
-    // xN frames are timed by the present worker, so a busy render lock (GE flip, staging) cannot delay them.
+    // Frames the display does not space itself are timed by the present worker, so a busy render lock (GE flip,
+    // staging) cannot delay them.
     [[nodiscard]] bool fg_timed(const SubmittedImage &image) const noexcept {
-        return native_fg_ >= 2 && image.fg_spacing.count() >= 0 && present_worker_.joinable();
+        return native_fg_ >= 1 && image.fg_spacing.count() >= 0 && !fg_display_paced() && present_worker_.joinable();
     }
     void reset_frame_gen() noexcept;
     void set_frame_gen_mode(int mode);

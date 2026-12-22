@@ -48,6 +48,14 @@ public:
     }
     [[nodiscard]] bool capped() const noexcept { return limit_period_ > Duration::zero(); }
 
+    // The cap on the frames shown with frame generation: the limit, and never more than the display shows (its
+    // refresh, or Auto's cap under VRR). Frames past that are dropped unevenly, so motion judders and their cost is
+    // wasted. 0 = none (no limit and an unknown refresh).
+    [[nodiscard]] double generated_cap_fps() const noexcept {
+        const double cap = cap_fps();
+        return cap > 0.0 && display_fps_ > 0.0 ? std::min(cap, display_fps_) : std::max(cap, display_fps_);
+    }
+
     // When to start rendering the next frame so it is done just as the cap lets it show: the deadline less the
     // measured render time. Sampling the camera that late, rather than rendering early and holding the finished frame,
     // keeps the shown frame as new as possible (the latency NVIDIA Reflex removes). Uncapped: now.

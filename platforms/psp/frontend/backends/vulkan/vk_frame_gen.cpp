@@ -348,6 +348,14 @@ std::int64_t VkBackend::fg_refresh_ns() const noexcept {
     return native_refresh_ns_ > 0 ? native_refresh_ns_ : 16'666'667;
 }
 
+std::int64_t VkBackend::fg_shown_period_ns() const noexcept {
+    const double cap = pacer_.generated_cap_fps();
+    const std::int64_t refresh = fg_refresh_ns();
+    // Within half a percent the cap is the refresh itself.
+    const auto period = cap > 0.0 ? static_cast<std::int64_t>(1e9 / cap) : refresh;
+    return period > refresh + refresh / 200 ? period : refresh;
+}
+
 std::uint32_t VkBackend::fg_plan_bundle(std::array<float, kFgBundle> &phases) {
     // The content time each shown frame stands for, between A (the real frame before) and B (this one).
     const std::int64_t ta = fg_last_sample_ns_, tb = native_frame_timing_.sample_ns;
@@ -359,10 +367,11 @@ std::uint32_t VkBackend::fg_plan_bundle(std::array<float, kFgBundle> &phases) {
         for (std::uint32_t k = 0; k < frames; ++k) phases[k] = static_cast<float>(k + 1u) / static_cast<float>(frames);
         return frames;
     }
-    // Auto: one frame per refresh, each a refresh of content time after the one before, so motion advances evenly
-    // whatever the real rate (the shown content trails B by less than one real interval). B itself is shown only when
+    // Auto: one frame per refresh (or per period of a lower cap: `refresh` below), each that much content time after
+    // the one before, so motion advances evenly whatever the real rate (the shown content trails B by less than one
+    // real interval). B itself is shown only when
     // a refresh lands on it; with real frames faster than the refresh some are never shown.
-    const std::int64_t refresh = fg_refresh_ns();
+    const std::int64_t refresh = fg_shown_period_ns();
     if (!fg_pair_valid_ || tb <= ta || fg_auto_content_ns_ == 0) {
         fg_auto_content_ns_ = tb;
         phases[0] = 1.0f;
@@ -438,11 +447,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     };
     // Show the frames between the last two real frames (and the newest one when its time comes).
     std::array<float, kFgBundle> phases{};
-    if (const double limit = pacer_.cap_fps(); limit > 0.0) {
-        // The limit counts shown frames: xN shows N per real frame, so its real frames are N limit periods apart.
-        // Auto shows one frame per refresh whatever the real rate, so there the limit paces real frames.
-        const std::int64_t shown_per_real = native_fg_ >= 2 ? native_fg_ : 1;
-        const auto period = static_cast<std::int64_t>(1e9 * static_cast<double>(shown_per_real) / limit);
+    if (const std::int64_t period = fg_real_cap_period().count(); period > 0) {
         fg_real_due_ns_ = std::max(fg_real_due_ns_, native_frame_timing_.start_ns - period) + period;
     }
     const std::int64_t content_a = fg_last_sample_ns_; // A, for the trace
@@ -636,14 +641,14 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     // it on screen, and each is shown over its own real interval. More than two bundles waiting means the display fell
     // behind: the old frames go out at once.
     const auto waiting = fg_queue_.size() + (submitted_image_ ? 1u : 0u);
-    const bool behind = waiting > 2u * count;
+    const bool behind = native_fg_ >= 2 && waiting > 2u * count; // Auto's planner drops content instead
     if (behind)
         for (auto &queued : fg_queue_) queued.fg_spacing = std::chrono::nanoseconds::zero();
     // xN: a little under the real interval split evenly (fg_xn_spacing), so a late bundle, not the display, is what
-    // waits (it restarts the grid). Auto: one refresh each; under FIFO the display spaces them.
+    // waits (it restarts the grid). Auto: one shown period each; at the full refresh under FIFO the display spaces them.
     auto spacing = native_fg_ >= 2 ? fg_xn_spacing(count)
                  : fg_display_paced() ? std::chrono::nanoseconds::zero()
-                                      : std::chrono::nanoseconds(fg_refresh_ns());
+                                      : std::chrono::nanoseconds(fg_shown_period_ns());
     const auto submitted = std::chrono::steady_clock::now();
     for (std::uint32_t k = 0; k < count; ++k) {
         const bool real = k >= generated;
@@ -665,7 +670,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
 void VkBackend::set_frame_gen_mode(int mode) {
     // Auto or x2..x4, generated on top of the native render clock's real frames.
     reset_frame_gen();
-    // x2..x4 present without vsync so they can run past the refresh; Auto fills each refresh exactly, so it presents
+    // x2..x4 are timed by the present worker (MAILBOX, no queue); Auto fills each refresh exactly, so it presents
     // with FIFO (always supported) and holds the backlog at two.
     native_fg_ = mode >= 1 ? std::min(mode, 4) : 0;
     // Off keeps no frame generation memory (about 130 MB at 1080p); the next real frame with it on makes it again.

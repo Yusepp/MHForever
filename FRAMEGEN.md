@@ -38,9 +38,9 @@ drawn natively at the new camera only, with no blend across it.
   - Logs: `[vk][swapchain]` (present mode and why, the modes offered, refresh, VRR), `[vk][pace-mode]` (Auto's
     choice), `[vk][present-timing] refresh ... vrr=` (changes) and `[vk][rate]` every 10 s (native fps, display Hz,
     present mode, limit, cap in force, render time, and whether the cap or the refresh holds the rate).
-  - With frame generation ×N the native worker renders a real frame every N limit periods, so ×2 at 120 fps renders
-    60 real frames and shows 120. Frame generation Auto always fills each refresh; under it the limit caps real
-    frames.
+  - With frame generation the limit counts every frame shown, and the display is a limit too: the refresh, or Auto's
+    cap under VRR (`FramePacer::generated_cap_fps`). ×N renders a real frame every N periods of it, so ×2 at 120 fps
+    renders 60 real frames; Auto shows one frame per period.
 
 ## 2. Frame generation (images between real frames)
 
@@ -58,9 +58,9 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
   prediction at similar depth. This keeps the old silhouette from covering newly visible scenery.
 - **×N**: N frames per real frame, evenly spaced at real interval / N, with a feedback trim from how late or early the
   GPU was for each slot. The present worker thread times them (it waits for the GPU and the slot itself), so a busy
-  game tick cannot delay them; a frame more than 1 ms late restarts the spacing instead of catching up. Above the
-  screen's refresh the extra frames are never shown: the menu then says so and points to Auto.
-- **Auto**: one frame per screen refresh (FIFO) on a content clock, whatever the real frame rate: up to six
+  game tick cannot delay them; a frame more than 1 ms late restarts the spacing instead of catching up. It never makes
+  more frames than the screen shows: past the refresh they were dropped unevenly, which looked like judder.
+- **Auto**: one frame per screen refresh (FIFO; timed by the present worker under a lower cap) on a content clock, whatever the real frame rate: up to six
   generated frames per real frame (real frames up to 6.25 refreshes apart), made three at a time into the same images.
 - No generation across a camera cut, area change, 2D screen or killcam. The in-game menu is drawn over the generated frames.
 

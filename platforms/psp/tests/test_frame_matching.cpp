@@ -407,6 +407,19 @@ int main() {
         pacer.set_fps_limit(120);
         MHF_CHECK(pacer.capped() && pacer.cap_fps() == 120.0);
     }
+    {
+        // Frame generation shows no more than the display does: its VRR cap or its refresh, or a lower limit.
+        FramePacer pacer(FramePacer::kUncappedFps);
+        MHF_CHECK(pacer.generated_cap_fps() == 0.0);
+        pacer.set_display(false, 60.0);
+        MHF_CHECK(pacer.generated_cap_fps() == 60.0 && !pacer.capped());
+        pacer.set_display(true, 120.0);
+        MHF_CHECK(std::abs(pacer.generated_cap_fps() - 116.0) < 0.01);
+        pacer.set_fps_limit(60);
+        MHF_CHECK(pacer.generated_cap_fps() == 60.0);
+        pacer.set_fps_limit(240);
+        MHF_CHECK(std::abs(pacer.generated_cap_fps() - 116.0) < 0.01);
+    }
 
     return mhf::test::finish("frame_matching");
 }
