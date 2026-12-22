@@ -62,6 +62,8 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
   more frames than the screen shows: past the refresh they were dropped unevenly, which looked like judder.
 - **Auto**: one frame per screen refresh (FIFO; timed by the present worker under a lower cap) on a content clock, whatever the real frame rate: up to six
   generated frames per real frame (real frames up to 6.25 refreshes apart), made three at a time into the same images.
+- An object's motion past the previous tick's pose goes on along the same path. Over more than two ticks it is unknown,
+  and the new frame is shown alone.
 - No generation across a camera cut, area change, 2D screen or killcam. The in-game menu is drawn over the generated frames.
 
 ## 3. Upscalers

@@ -298,7 +298,7 @@ bool VkBackend::fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t
     std::memcpy(slice.ptr, &mvp, sizeof(mvp));
 
     // The new frame goes into the other history slot; the pair is usable when the camera continued from the last one.
-    fg_pair_valid_ = fg_cur_valid_ && native_prev_from_curr_.has_value();
+    fg_pair_valid_ = fg_cur_valid_ && native_prev_from_curr_.has_value() && fg_motion_known_;
     fg_cur_ ^= 1u;
     fg_cur_valid_ = false;
     transition_resource(color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,

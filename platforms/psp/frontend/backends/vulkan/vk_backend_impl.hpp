@@ -1017,6 +1017,7 @@ private:
     // Object motion: the previous native frame's scene and phase, and the attachment this frame's FSR reads.
     std::uint64_t native_motion_scene_ = 0;
     float native_motion_phase_ = 1.0f;
+    bool fg_motion_known_ = true; // the objects' motion since the last native frame is known
     std::uint32_t obj_motion_slot_ = 0;
     bool fsr_need_reset_ = true;
     // Native frames reproject FSR history with the camera change since the previous native frame,

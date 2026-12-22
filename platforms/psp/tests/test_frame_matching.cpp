@@ -310,6 +310,11 @@ int main() {
         const DecomposedBone d1 = decompose_4x3(m1);
         MHF_CHECK(d0.valid && d1.valid);
         float out[12]{};
+        // Past the older pose the motion goes on (object motion of a frame drawn in the scene before): not held at it.
+        float at_end[12]{}, past_end[12]{};
+        MHF_CHECK(slerp_bone_row_major(d0, d1, 1.0f, at_end) && slerp_bone_row_major(d0, d1, 1.4f, past_end));
+        MHF_CHECK(std::abs(past_end[3] - (d0.t[0] + 1.4f * (d1.t[0] - d0.t[0]))) < 1e-3f);
+        MHF_CHECK(std::abs(past_end[1] - at_end[1]) > 1e-3f || std::abs(past_end[0] - at_end[0]) > 1e-3f);
         MHF_CHECK(slerp_bone_row_major(d0, d1, 0.5f, out));
         // Midpoint scale is 1.5, translation is (20, 30, 40), point (1, 0, 0) rotates 45 deg around Y at radius 1.5.
         const float px = out[0] * 1.0f + out[3];

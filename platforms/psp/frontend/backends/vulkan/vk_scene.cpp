@@ -880,11 +880,14 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // A frame drawn unpaired showed its scene's newest endpoint, phase 1.
     // The temporal filter alone does not pay for the extra 3D target (+0.34 ms): it reprojects with the camera only.
     const bool want_obj_motion = (use_fsr || frame_gen_active()) && native_prev_from_curr_.has_value();
+    // Past the previous scene's pose (a frame drawn in the scene before, a late one) the motion goes on along the same
+    // path. Over more than two scenes that says nothing, and frame generation shows the new frame alone.
     float obj_motion_dphase = 0.0f;
+    fg_motion_known_ = true;
     if (want_obj_motion && native_paired) {
-        const std::uint64_t scenes = blend_older_.scene - native_motion_scene_;
-        if (scenes <= 1u)
-            obj_motion_dphase = std::clamp(phase + static_cast<float>(scenes) - native_motion_phase_, 0.0f, 1.0f);
+        const float step = phase + static_cast<float>(blend_older_.scene - native_motion_scene_) - native_motion_phase_;
+        fg_motion_known_ = step <= 2.0f;
+        if (fg_motion_known_) obj_motion_dphase = std::max(step, 0.0f);
     }
     native_motion_scene_ = blend_older_.scene;
     native_motion_phase_ = native_paired ? phase : 1.0f;
@@ -1026,7 +1029,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             if (pair->has_bone_slerp && bone_palettes && bone_palette_idx < bone_palette_cap) {
                 // Built here and copied once: the upload memory is write-combined, so reading it back is very slow.
                 vk::BonePaletteGpu palette{};
-                const float back_prev = std::min(native_back + obj_motion_dphase, 1.0f);
+                const float back_prev = native_back + obj_motion_dphase; // past 1 on, as the rigid and vertex pairs
                 const bool need_prev = want_obj_motion && obj_motion_dphase > 0.0f;
                 bool ok = true;
                 for (std::uint8_t b = 0; b < pair->bone_count; ++b) {
@@ -1070,7 +1073,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 const auto object_prev = pair->has_rigid
                     ? interpolation::multiply(interpolation::rigid_at(pair->rm, back_prev), older.view)
                     : interpolation::multiply(
-                          interpolation::blend_affine(pair->eye_old, pair->eye_new, std::min(back_prev, 1.0f)),
+                          interpolation::blend_affine(pair->eye_old, pair->eye_new, back_prev),
                           pair->inv_world_old);
                 pack_3x4(interpolation::multiply(interpolation::multiply(cam_rt, object_prev), eye_to_world),
                          tr.mv_prev);
