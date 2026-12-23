@@ -1125,11 +1125,11 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
     setup_is_rt_static_ = want_rt && is_static_world_3d;
     setup_is_static_terrain_ = is_static_world_3d && setup_rt_world_identity_;
     const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
-    const bool is_open_water = mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater;
+    const bool is_water = mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater ||
+                          mat_cls == MaterialClass::CutoutPuddle;
     setup_is_scenery_ = is_static_world_3d;
-    setup_track_aabb_ = setup_is_scenery_ ||
-                        (!setup_.through && !setup_.is_skinned && (RS(kClearMode) & 1u) == 0 &&
-                         is_shown_target(setup_.target) && is_open_water && setup_rt_world_identity_);
+    setup_track_aabb_ = setup_is_scenery_ || (!setup_.through && !setup_.is_skinned && (RS(kClearMode) & 1u) == 0 &&
+                                              is_shown_target(setup_.target) && is_water);
     setup_rt_world_identity_ = setup_is_rt_static_ && setup_rt_world_identity_;
     setup_is_shadow_caster_ = !want_rt && sun_shadows_.ready() && want_vk_effect(LiveSettings::kVkEffectSunShadows) &&
                               !active_lighting().active_is_cave() && opaque_3d;
@@ -1419,6 +1419,15 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
             scissor.extent = {(sx2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_),
                               (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(scale_)};
         }
+    }
+    if (cache.area.extent.width != 0u) {
+        const auto clip = [](std::int32_t &offset, std::uint32_t &extent, std::int32_t from, std::uint32_t size) {
+            const auto end = std::min(offset + static_cast<std::int32_t>(extent), from + static_cast<std::int32_t>(size));
+            offset = std::max(offset, from);
+            extent = static_cast<std::uint32_t>(std::max(end - offset, 0));
+        };
+        clip(scissor.offset.x, scissor.extent.width, cache.area.offset.x, cache.area.extent.width);
+        clip(scissor.offset.y, scissor.extent.height, cache.area.offset.y, cache.area.extent.height);
     }
     if (!cache.has_scissor || scissor.offset.x != cache.scissor.offset.x || scissor.offset.y != cache.scissor.offset.y ||
         scissor.extent.width != cache.scissor.extent.width || scissor.extent.height != cache.scissor.extent.height) {

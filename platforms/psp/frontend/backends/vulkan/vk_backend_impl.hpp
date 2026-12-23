@@ -596,6 +596,7 @@ private:
         VkColorComponentFlags write_mask = 0;
         VkColorComponentFlags mat_write_mask = 0;
         bool motion_write = false;
+        VkRect2D area{}; // drawing stays inside it, unless empty
         void reset() noexcept { *this = PassStateCache{}; }
     };
     PassStateCache main_pass_state_{};

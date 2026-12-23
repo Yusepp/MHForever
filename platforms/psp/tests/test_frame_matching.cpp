@@ -357,6 +357,16 @@ int main() {
         MHF_CHECK(!aabb_visible(fr, behind_min, behind_max));
         MHF_CHECK(!aabb_visible(fr, left_min, left_max));
         MHF_CHECK(!aabb_visible(fr, far_min, far_max));
+
+        // The screen area of a box: in front of the eye, passing it (a lake the camera stands over), and behind it.
+        const auto ahead = screen_bounds(proj, in_min, in_max);
+        MHF_CHECK(std::fabs(ahead.min[0] + 0.4f) < 1e-5f && std::fabs(ahead.max[1] - 0.4f) < 1e-5f);
+        const float lake_min[3] = {-50.0f, -2.0f, -80.0f}, lake_max[3] = {50.0f, -2.0f, 80.0f};
+        const auto lake = screen_bounds(proj, lake_min, lake_max);
+        MHF_CHECK(lake.min[0] < -1.0f && lake.max[0] > 1.0f && lake.min[1] < -1.0f);
+        MHF_CHECK(std::fabs(lake.max[1] + 2.0f / 80.0f) < 1e-5f); // its far shore is the horizon side
+        const auto behind = screen_bounds(proj, behind_min, behind_max);
+        MHF_CHECK(behind.min[0] > behind.max[0]);
     }
 
     // FramePacer: FPS limits, the presentation counter and stall immunity (sim ticks advance without presents).

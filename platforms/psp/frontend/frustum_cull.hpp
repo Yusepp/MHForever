@@ -97,4 +97,42 @@ inline bool aabb_visible(const Frustum &f, const float bmin[3], const float bmax
     return true;
 }
 
+// What of the screen the box can cover, in the projection's -1..1 (y up); min > max when all of it is behind the eye.
+struct ScreenBounds {
+    float min[2]{std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
+    float max[2]{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
+};
+
+// `clip` is the column-major matrix from the box's space to clip space.
+inline ScreenBounds screen_bounds(const float clip[16], const float bmin[3], const float bmax[3]) noexcept {
+    constexpr float kNear = 1e-2f;
+    float corner[8][3]; // x, y, w
+    for (int i = 0; i < 8; ++i) {
+        const float x = (i & 1) ? bmax[0] : bmin[0], y = (i & 2) ? bmax[1] : bmin[1], z = (i & 4) ? bmax[2] : bmin[2];
+        constexpr int kRows[3] = {0, 1, 3};
+        for (int k = 0; k < 3; ++k) {
+            const int r = kRows[k];
+            corner[i][k] = clip[r] * x + clip[4 + r] * y + clip[8 + r] * z + clip[12 + r];
+        }
+    }
+    ScreenBounds out;
+    const auto add = [&out](float x, float y, float w) noexcept {
+        out.min[0] = std::min(out.min[0], x / w);
+        out.min[1] = std::min(out.min[1], y / w);
+        out.max[0] = std::max(out.max[0], x / w);
+        out.max[1] = std::max(out.max[1], y / w);
+    };
+    for (int i = 0; i < 8; ++i) {
+        const float *a = corner[i];
+        if (a[2] >= kNear) add(a[0], a[1], a[2]);
+        for (int axis = 1; axis < 8; axis <<= 1) { // where an edge passes the eye
+            const float *b = corner[i | axis];
+            if ((i & axis) != 0 || (a[2] >= kNear) == (b[2] >= kNear)) continue;
+            const float t = (kNear - a[2]) / (b[2] - a[2]);
+            add(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, kNear);
+        }
+    }
+    return out;
+}
+
 } // namespace mhf::psp::cull

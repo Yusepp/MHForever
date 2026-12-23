@@ -1174,10 +1174,13 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const auto off_screen = [&](const RecordedBatch &rb) {
         return rb.placement < frusta.size() && !cull::aabb_visible(frusta[rb.placement], rb.aabb.min, rb.aabb.max);
     };
+    // The part of the screen the open water can cover, 0..1 across the visible picture; empty (x0 > x1) without any.
+    struct { float x0 = 1.0f, y0 = 1.0f, x1 = 0.0f, y1 = 0.0f; } water_area;
+    unsigned water_visible = 0;
     // Dispatch water_plane.comp right after place_v2 (before RT BVH/GI) so its compute barrier never stalls
     // async probe GI or mid-frame 3D rasterization on water scenes.
-    const bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
-                                   !active_lighting().active_is_snowy_peak();
+    bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
+                             !active_lighting().active_is_snowy_peak();
     VkDeviceAddress planar_mirror_addr = 0;
     bool has_water_y = false;
     float water_min_y = 0.0f;
@@ -1186,13 +1189,36 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         planar_ranges_.clear();
         bool all_water_aabbs = true;
         for (const auto &rb : blend_older_.batches) {
-            if (!rb.use_gpu_raw || rb.v_count == 0 || rb.setup.through || rb.setup.target != blend_older_.shown_addr)
-                continue;
+            if (rb.v_count == 0 || rb.setup.through || rb.setup.target != blend_older_.shown_addr) continue;
             const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
-            if (cls != MaterialClass::Water && cls != MaterialClass::ShallowWater) continue;
+            const bool open_water = cls == MaterialClass::Water || cls == MaterialClass::ShallowWater;
+            if (!open_water && cls != MaterialClass::CutoutPuddle) continue;
+            const bool visible = !off_screen(rb);
+            water_visible += visible;
+            if (!open_water || !rb.use_gpu_raw) continue;
             if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > blend_older_.raw_verts.size()) continue;
             planar_ranges_.push_back(rb.v_offset);
             planar_ranges_.push_back(rb.v_count);
+            if (visible) {
+                cull::ScreenBounds bounds{{0.0f, 0.0f}, {1.0f, 1.0f}}; // the whole screen
+                if (rb.placement < frusta.size() && frusta[rb.placement].valid) {
+                    const auto &view = placed_views_[rb.placement];
+                    bounds = cull::screen_bounds(interpolation::multiply(*view.projection, view.to_eye).data(),
+                                                 rb.aabb.min, rb.aabb.max);
+                    const auto &vp = blend_older_.viewports[prepared_.shared[rb.placement]];
+                    const auto across = [](float &low, float &high, float scale, float center, float size) {
+                        const float a = (low * scale + center) / size, b = (high * scale + center) / size;
+                        low = std::min(a, b);
+                        high = std::max(a, b);
+                    };
+                    across(bounds.min[0], bounds.max[0], vp[0], vp[3] - vp[6], 480.0f);
+                    across(bounds.min[1], bounds.max[1], vp[1], vp[4] - vp[7], 272.0f);
+                }
+                water_area.x0 = std::min(water_area.x0, std::max(bounds.min[0], 0.0f));
+                water_area.y0 = std::min(water_area.y0, std::max(bounds.min[1], 0.0f));
+                water_area.x1 = std::max(water_area.x1, std::min(bounds.max[0], 1.0f));
+                water_area.y1 = std::max(water_area.y1, std::min(bounds.max[1], 1.0f));
+            }
             if (rb.in_world && rb.aabb.valid) {
                 water_min_y = has_water_y ? std::min(water_min_y, rb.aabb.min[1]) : rb.aabb.min[1];
                 water_max_y = has_water_y ? std::max(water_max_y, rb.aabb.max[1]) : rb.aabb.max[1];
@@ -1202,7 +1228,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             }
         }
         if (!all_water_aabbs) has_water_y = false;
-        if (!planar_ranges_.empty()) {
+        want_modern_water = water_visible != 0;
+        if (!planar_ranges_.empty() && water_area.x0 < water_area.x1 && water_area.y0 < water_area.y1) {
             const float *v = interp_view.data();
             const float ux = v[4], uy = -v[5], uz = v[6]; // world up in the +Y-down view space of ge_draw_water.frag
             const float ul = std::sqrt(ux * ux + uy * uy + uz * uz);
@@ -2012,13 +2039,24 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         mirror_depth.clearValue.depthStencil = {0.0f, 0u};
         auto mirror_pass = ri;
         mirror_pass.colorAttachmentCount = pass_hdr ? 2u : 1u; // replay pipelines carry no object motion
-        mirror_pass.renderArea = {{0, 0}, {rw, rh}};
+        // The water samples the mirror at its own place on the screen, shifted by its ripples: 0.05 of the picture
+        // times the tilt of a wave's normal, which stays under 90 degrees (ge_draw_water.frag).
+        constexpr float kRipple = 0.05f * 1.5f;
+        const auto edge = [](float at, std::uint32_t size) {
+            return static_cast<std::int32_t>(std::clamp(at, 0.0f, 1.0f) * static_cast<float>(size));
+        };
+        const std::int32_t mx0 = std::max(edge(water_area.x0 - kRipple, rw) - 1, 0);
+        const std::int32_t my0 = std::max(edge(water_area.y0 - kRipple, rh) - 1, 0);
+        const auto mx1 = std::min(static_cast<std::uint32_t>(edge(water_area.x1 + kRipple, rw)) + 2u, rw);
+        const auto my1 = std::min(static_cast<std::uint32_t>(edge(water_area.y1 + kRipple, rh)) + 2u, rh);
+        mirror_pass.renderArea = {{mx0, my0}, {mx1 - static_cast<std::uint32_t>(mx0), my1 - static_cast<std::uint32_t>(my0)}};
         mirror_pass.pColorAttachments = mirror_colors.data();
         mirror_pass.pDepthAttachment = &mirror_depth;
         vkCmdBeginRendering(recording_cmd(), &mirror_pass);
         VkViewport vp_mirror{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
         vkCmdSetViewport(recording_cmd(), 0, 1, &vp_mirror);
         interp_state.reset();
+        interp_state.area = mirror_pass.renderArea;
         last_vb = VK_NULL_HANDLE;
         if (water_cull_active) {
             const VkExtent2D mirror_ext{rw, rh};
