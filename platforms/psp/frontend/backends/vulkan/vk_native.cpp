@@ -611,10 +611,11 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                 const auto scene_end = elapsed_us(kGpuFrameBegin, kGpuSceneEnd);
                 const bool post_in_scene = post_end >= 0.0 && scene_end >= post_end;
                 std::fprintf(stderr, "[vk][native-gpu-passes] seq=%llu shadow_us=%.2f scene_span_us=%.2f "
-                                     "water_us=%.2f soft_depth_us=%.2f post_us=%.2f post_in_scene=%d scene_tail_us=%.2f\n",
+                                     "water_us=%.2f soft_depth_us=%.2f post_us=%.2f upscale_us=%.2f post_in_scene=%d scene_tail_us=%.2f\n",
                              seq, elapsed_us(kGpuShadowBegin, kGpuSceneBegin), elapsed_us(kGpuSceneBegin, kGpuSceneEnd),
                              elapsed_us(kGpuWaterBegin, kGpuWaterEnd), elapsed_us(kGpuSoftDepthBegin, kGpuSoftDepthEnd),
-                             elapsed_us(kGpuPostBegin, kGpuPostEnd), post_in_scene,
+                             elapsed_us(kGpuPostBegin, kGpuPostEnd), elapsed_us(kGpuUpscaleBegin, kGpuUpscaleEnd),
+                             post_in_scene,
                              post_in_scene ? scene_end - post_end : -1.0);
             }
             if (native_lighting_timing_) {

@@ -2200,6 +2200,13 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         mark_pass(kGpuPostEnd);
         return ok;
     };
+    const auto upscale = [&] {
+        mark_pass(kGpuUpscaleBegin);
+        const bool ok = run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h, fsr_jx, fsr_jy,
+                                             fsr_need_reset_);
+        mark_pass(kGpuUpscaleEnd);
+        return ok;
+    };
     bool timed_water = false;
     std::size_t next_indirect_group = 0u;
     const auto loop_begin = cpu_time();
@@ -2361,8 +2368,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                     pass_hdr = false;
                     obj_motion_pass_ = false;
                     ri.colorAttachmentCount = 1u;
-                    if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
-                                                        fsr_jx, fsr_jy, fsr_need_reset_)) {
+                    if (use_fsr && upscale()) {
                         interp_upscaled = true;
                         fsr_need_reset_ = false;
                         jitter_x_ndc = 0.0f;
@@ -2498,8 +2504,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const auto lighting_in_loop_ns = draw_cpu.lighting_ns;
     if (interp_saw_3d && !interp_lit) {
         if (!finish_scene_lighting()) return discard_sample("HDR conversion");
-        if (use_fsr && run_fsr_upscale_pass(interp_rt_, fsr_render_w, fsr_render_h, disp_w, disp_h,
-                                            fsr_jx, fsr_jy, fsr_need_reset_)) {
+        if (use_fsr && upscale()) {
             interp_upscaled = true;
             fsr_need_reset_ = false;
         }

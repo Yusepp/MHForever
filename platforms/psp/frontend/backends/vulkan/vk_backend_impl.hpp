@@ -140,7 +140,7 @@ enum NativeGpuTimestamp : std::uint32_t {
     kGpuFrameBegin, kGpuFrameEnd, kGpuPlacementBegin, kGpuPlacementEnd,
     kGpuShadowBegin, kGpuSceneBegin, kGpuSceneEnd,
     kGpuWaterBegin, kGpuWaterEnd, kGpuSoftDepthBegin, kGpuSoftDepthEnd,
-    kGpuPostBegin, kGpuPostEnd, kGpuTimestampCount
+    kGpuPostBegin, kGpuPostEnd, kGpuUpscaleBegin, kGpuUpscaleEnd, kGpuTimestampCount
 };
 
 struct FrameSlice {
