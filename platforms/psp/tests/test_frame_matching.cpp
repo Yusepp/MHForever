@@ -522,6 +522,20 @@ int main() {
         FrameShowClock fixed;
         for (int i = 0; i < 400; ++i) shown = fixed.due(kMs + i * 8'333'333LL, 6 * kMs + i * 8'333'333LL + (i == 200 ? 12 * kMs : 0), 0);
         MHF_CHECK(shown - 399 * 8'333'333LL < 9 * kMs);
+        // A held combat sample resumes with two long content steps from the same GPU batch.
+        // The hold already occupied screen time. Resume at the normal cadence.
+        for (const std::int64_t minimum : {0LL, 8'333'333LL}) {
+            FrameShowClock recovery;
+            constexpr auto cadence = 5 * kMs;
+            MHF_CHECK(recovery.due(100 * kMs, 120 * kMs, minimum, cadence) == 120 * kMs);
+            MHF_CHECK(recovery.due(100 * kMs, 130 * kMs, minimum, cadence) == 130 * kMs);
+            const auto first = recovery.due(122 * kMs, 139 * kMs, minimum, cadence);
+            const auto second = recovery.due(144 * kMs, 139 * kMs + 7'000, minimum, cadence);
+            MHF_CHECK(first == 139 * kMs);
+            MHF_CHECK(second == first + std::max(minimum, cadence));
+            const auto normal = recovery.due(149 * kMs, 150 * kMs, minimum, cadence);
+            MHF_CHECK(normal >= second + minimum && normal < 160 * kMs);
+        }
         // A pause starts it again, without waiting for the old delay.
         MHF_CHECK(clock.due(content + 1000 * kMs, content + 1005 * kMs, 8'333'333) == content + 1005 * kMs);
     }

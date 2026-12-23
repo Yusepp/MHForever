@@ -444,7 +444,7 @@ void VkBackend::present_worker_main(std::stop_token stop) {
             auto due = grid.time_since_epoch().count() != 0 ? grid + job.spacing : ready_at;
             if (job.content_ns != 0)
                 due = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(show_clock.due(
-                    job.content_ns, steady_ns(ready_at), job.min_step_ns)));
+                    job.content_ns, steady_ns(ready_at), job.min_step_ns, job.spacing.count())));
             else if (ready_at > due + kFgGridSlack) due = ready_at;
             deadline = due;
             std::this_thread::sleep_until(due);

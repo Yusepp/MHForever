@@ -79,14 +79,25 @@ class FrameShowClock {
 public:
     // `min_step`: the display's shortest frame, 0 where it queues them. A pause or a jump in the content starts again
     // at `ready`.
-    std::int64_t due(std::int64_t content, std::int64_t ready, std::int64_t min_step) noexcept {
+    std::int64_t due(std::int64_t content, std::int64_t ready, std::int64_t min_step,
+                     std::int64_t nominal_step = 0) noexcept {
         const std::int64_t step = content - content_ns_;
-        const bool restart = content_ns_ == 0 || step <= 0 || step > 100'000'000 || ready > due_ns_ + 100'000'000;
+        const bool first = content_ns_ == 0;
+        const bool restart = first || step <= 0 || step > 100'000'000 || ready > due_ns_ + 100'000'000;
         content_ns_ = content;
         if (restart) {
+            recovering_hold_ = step == 0 && !first;
             delay_ns_ = ready - content;
             return due_ns_ = ready;
         }
+        // When a held sample advances again, the gap in content time includes time already
+        // spent showing the hold. Keep the queue moving at its nominal cadence through that gap.
+        if (recovering_hold_ && nominal_step > 0 && step / 2 > nominal_step) {
+            due_ns_ = std::max(ready, due_ns_ + std::max(min_step, nominal_step));
+            delay_ns_ = due_ns_ - content;
+            return due_ns_;
+        }
+        recovering_hold_ = false;
         const std::int64_t late = ready - content - delay_ns_;
         delay_ns_ += late > 0 ? late / 4 : -step / 400;
         // After a late frame the next ones run up to a sixteenth short until they are back on time.
@@ -97,6 +108,7 @@ public:
 
 private:
     std::int64_t content_ns_ = 0, due_ns_ = 0; // of the last frame
+    bool recovering_hold_ = false;
     std::int64_t delay_ns_ = 0;                // from content to screen
 };
 
