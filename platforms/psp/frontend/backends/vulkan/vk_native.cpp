@@ -205,23 +205,10 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
         }
         const bool vertex_pair = current.skinned && old < previous.draw_raw_count.size() &&
                                  previous.draw_raw_count[old] == count;
-        // Scenery that stood still already follows the sampled camera; its origin shows it cheaply.
-        if (!vertex_pair) {
-            const auto &from = prior.eye_translation;
-            bool still = true;
-            for (std::size_t row = 0; still && row < 3u; ++row) {
-                const float predicted = camera[row] * from[0] + camera[4u + row] * from[1] +
-                                        camera[8u + row] * from[2] + camera[12u + row];
-                still = std::fabs(predicted - current.eye_translation[row]) <= 1e-2f;
-            }
-            if (still) continue;
-        }
         const auto prev_view = interpolation::multiply(camera, prior.view);
         const auto eye_new = interpolation::multiply(prev_view, prior.world);
         const auto eye_old = interpolation::multiply(current.view, current.world);
-        if (!vertex_pair && std::ranges::equal(eye_old, eye_new, [](float a, float b) {
-                return std::fabs(a - b) <= 1e-3f * std::max(1.0f, std::fabs(b));
-            })) continue;
+        if (!vertex_pair && interpolation::same_pose(eye_old, eye_new)) continue;
         auto &pair = native_pair_results_.emplace_back();
         pair.draw = static_cast<std::uint32_t>(i);
         pair.prior_draw = static_cast<std::uint32_t>(old);

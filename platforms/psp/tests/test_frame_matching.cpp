@@ -213,6 +213,27 @@ int main() {
         MHF_CHECK(std::fabs(m.camera_angle_degrees) < 0.05f && std::fabs(m.camera_distance - 22.0f) < 0.5f);
     }
 
+    // A rigid weapon can turn about a stationary grip. Camera motion alone should not move it twice.
+    {
+        const auto grip = at(12.0f, 4.0f, -1000.0f);
+        const auto view = camera(15.0f, 4.0f, 2.0f);
+        const auto start = multiply(view, grip);
+        const auto end = multiply(view, multiply(grip, camera(60.0f, 0, 0)));
+        MHF_CHECK(same_pose(start, multiply(view, grip)));
+        MHF_CHECK(!same_pose(start, end));
+        RigidMotion turn{};
+        MHF_CHECK(rigid_between(start, end, turn));
+        const auto mid = follow_rigid(start, turn, 0.5f);
+        MHF_CHECK(std::fabs(rotation_angle_degrees(start, mid) - 30.0f) < 0.01f);
+        for (int i = 12; i < 15; ++i) MHF_CHECK(std::fabs(mid[i] - start[i]) < 0.01f);
+        MHF_CHECK(!same_pose(grip, at(12.0f, 4.0f, -998.0f)));
+        MHF_CHECK(same_pose(grip, at(12.0f, 4.0f, -999.5f)));
+        auto scaled = grip;
+        scaled[5] = 1.25f;
+        MHF_CHECK(!same_pose(grip, scaled));
+        MHF_CHECK(same_pose(grip, at(12.0f, 4.0f, -999.999f)));
+    }
+
     // Following the camera's turn part of the way: half of a 10-degree turn is a 5-degree turn.
     {
         const RigidMotion motion = rigid_motion(camera(10.0f, 0, 0));
