@@ -1347,6 +1347,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         rt_shadows.update_bvh(f.async_bvh_cmd, ctx_, active_rt_slot(), blend_older_.rt_static_verts,
                               blend_older_.rt_static_batches, blend_older_.rt_static_albedo, blend_older_.rt_dyn_verts,
                               interp_view.data(), static_to_trace.data(), check_static, placed);
+        frame_work_.rt_static_triangles = rt_shadows.take_static_triangles_built();
         if (gislice.ptr) {
             ctx_.checkpoint(f.async_cmd, vk::Context::Pass::Probes);
             rt_shadows.update_gi(f.async_cmd, ctx_, descriptors_, descriptors_.set(), active_rt_slot(), gi_w, gi_h,

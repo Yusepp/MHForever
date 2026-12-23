@@ -366,8 +366,8 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
         if (native_camera_window_)
             native_camera_window_->expires = std::min(native_camera_window_->expires,
                                                       std::max(native_camera_window_->end, now));
-        if (reason && pace_trace_) count_pace_fallback(reason);
-        if (reason && pace_trace_ && guest_flip % 30u == 0u) {
+        if (pace_trace_) count_pace_fallback(reason);
+        if (pace_trace_ && guest_flip % 30u == 0u) {
             std::fprintf(stderr, "[vk][native-camera-check] flip=%llu world_list=%llu skipped=%s\n",
                          static_cast<unsigned long long>(guest_flip),
                          static_cast<unsigned long long>(world_list_flip_), reason);
@@ -433,8 +433,9 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
                      std::hypot(previous.eye[0] - previous.target[0], previous.eye[1] - previous.target[1],
                                 previous.eye[2] - previous.target[2]));
     }
-    if (!endpoint_ok || !scene_ok || !interpolation::affine_inverse(current.view, window.inverse_current))
-        return reject(nullptr);
+    if (!endpoint_ok) return reject("camera_mismatch");
+    if (!scene_ok) return reject("no_camera_draw");
+    if (!interpolation::affine_inverse(current.view, window.inverse_current)) return reject("camera_singular");
     window.endpoint_only = !continuous;
     if (continuous) {
         interpolation::RigidMotion motion{};
@@ -900,7 +901,6 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             frame_work_.batches = static_cast<std::uint32_t>(blend_older_.batches.size());
             frame_work_.raw_verts = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
             frame_work_.rt_triangles = rt_place_triangles_;
-            frame_work_.rt_static_triangles = active_rt_shadows().take_static_triangles_built();
             frame_work_.pack_bytes = static_cast<std::uint32_t>(pack_streamer_.take_uploaded_bytes());
             frame_work_.pipelines = std::exchange(pipelines_.compiled, 0u);
             frame_work_.pipeline_us = std::exchange(pipelines_.compile_us, 0u);
