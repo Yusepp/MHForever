@@ -3785,6 +3785,11 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     if (have_gpu_frame && frame_had_3d_ && !guest_incomplete_) {
         publish_native_scene(guest_flip, now);
     } else {
+        // These ticks bypass publish_native_scene and its rejection counters.
+        if (pace_trace_) {
+            const char *reason = guest_incomplete_ ? "incomplete" : (have_gpu_frame ? "no_3d" : "no_gpu_frame");
+            count_pace_fallback(reason);
+        }
         discard_native_scene();
     }
     cur_snap_.clear();
