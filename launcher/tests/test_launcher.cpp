@@ -327,8 +327,8 @@ int main(int argc, char **argv) {
         mouse["mouseCameraSpeed"] = 0;
         l.set_settings(mouse);
         CHECK(l.state()["settings"]["mouseCameraSpeed"].as_number() == 25);
-        // Texture pack filtering: mipmaps off and anisotropy 16x by default; anisotropy snaps to 1, 2, 4, 8 or 16.
-        CHECK(!l.state()["settings"]["packMipmaps"].as_bool(true));
+        // Texture pack filtering: mipmaps on and anisotropy 16x by default; anisotropy snaps to 1, 2, 4, 8 or 16.
+        CHECK(l.state()["settings"]["packMipmaps"].as_bool());
         CHECK(l.state()["settings"]["anisotropy"].as_number() == 16);
         Json filtering;
         filtering["packMipmaps"] = true;
@@ -344,6 +344,7 @@ int main(int argc, char **argv) {
         CHECK(l.state()["settings"]["anisotropy"].as_number() == 16);
         filtering["packMipmaps"] = false;
         l.set_settings(filtering);
+        CHECK(!l.state()["settings"]["packMipmaps"].as_bool(true));
         // Projected shadows: off, whole map, low quality and darkness 50 by default; quality 0..2, darkness 0..100.
         CHECK(!l.state()["settings"]["projectedShadows"].as_bool(true));
         CHECK(l.state()["settings"]["wholeMapShadows"].as_bool(false));

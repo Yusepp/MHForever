@@ -32,7 +32,7 @@ Json make_default_settings() {
     s["fsrQuality"] = 2; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
     s["fullscreen"] = false;
     s["smoothTextures"] = false;
-    s["packMipmaps"] = false; // texture packs: mip levels made for images that ship none (softer far away, no shimmer)
+    s["packMipmaps"] = true; // texture packs: mip levels made for images that ship none (softer far away, no shimmer)
     s["anisotropy"] = 16;     // texture packs: anisotropic filtering, 1 (off), 2, 4, 8 or 16
     s["projectedShadows"] = false; // projected shadows from the game's light (the in-game menu changes them too)
     s["wholeMapShadows"] = true;   // the scenery casts as well as the hunter and monsters

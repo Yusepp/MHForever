@@ -108,12 +108,12 @@ and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
   the pack's size plus 64 MB free, shows its progress and can be cancelled) or **Use it where it is** (nothing copied; if the
   folder moves, the game is started without it). A switch turns it off and on; *Remove* forgets a pack used where it is
   and, after a confirmation, deletes MHForever's copy. The game gets `--texture-pack <folder>` and chooses the ini for its
-  own release. With a pack chosen, two filtering choices follow it (2026-11-11): **Mipmaps** (`packMipmaps`, off by
-  default: images are drawn as PPSSPP draws them, sharp far away with some shimmer; on, mip levels are made for images
-  that ship none, softer far away without shimmer; passed as `--pack-mipmaps`; GPUs that read BC7 always make them) and
-  **Anisotropic filtering** (`anisotropy`: Off, 2x, 4x, 8x or 16x, 16x by default; passed as `--anisotropy N` when not 16). Both go to the game
-  with the pack only; the in-game menu's Graphics tab has both (a change of Mipmaps shows at the next start) and the
-  launcher keeps what was chosen there (`option.packMipmaps`, `option.anisotropy` in the controls file).
+  own release. With a pack chosen, two filtering choices follow it (2026-11-11): **Mipmaps** (`packMipmaps`, on by
+  default: images that ship no mip levels use levels made for them, softer far away without shimmer; off, they are drawn
+  as PPSSPP draws them, sharp far away with some shimmer; passed as `--pack-mipmaps`) and **Anisotropic filtering**
+  (`anisotropy`: Off, 2x, 4x, 8x or 16x, 16x by default; passed as `--anisotropy N` when not 16). Both go to the game
+  with the pack only; the in-game menu's Graphics tab changes both while playing and the launcher keeps what was chosen
+  there (`option.packMipmaps`, `option.anisotropy` in the controls file).
 - **Text font (2026-11-14)**: Game settings → Display → **Text font** takes a TrueType or OpenType file of the player's for
   that copy (`set_text_font`: the file is checked by its first bytes, copied to `<data>/fonts/<DISC_ID>` and kept as
   `textFont` / `textFontName` in `gameSettings.<DISC_ID>`); **Default** goes back to Liberation Sans with Kaneda's HD
