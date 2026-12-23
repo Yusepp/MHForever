@@ -1176,7 +1176,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     };
     // The part of the screen the open water can cover, 0..1 across the visible picture; empty (x0 > x1) without any.
     struct { float x0 = 1.0f, y0 = 1.0f, x1 = 0.0f, y1 = 0.0f; } water_area;
-    unsigned water_visible = 0;
+    unsigned water_batches = 0, water_visible = 0;
     // Dispatch water_plane.comp right after place_v2 (before RT BVH/GI) so its compute barrier never stalls
     // async probe GI or mid-frame 3D rasterization on water scenes.
     bool want_modern_water = want_vk_effect(LiveSettings::kVkEffectWaterReflections) &&
@@ -1194,6 +1194,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             const bool open_water = cls == MaterialClass::Water || cls == MaterialClass::ShallowWater;
             if (!open_water && cls != MaterialClass::CutoutPuddle) continue;
             const bool visible = !off_screen(rb);
+            ++water_batches;
             water_visible += visible;
             if (!open_water || !rb.use_gpu_raw) continue;
             if (static_cast<std::uint64_t>(rb.v_offset) + rb.v_count > blend_older_.raw_verts.size()) continue;
@@ -1260,6 +1261,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
     }
     mark_pass(kGpuShadowBegin);
+    const auto rt_start = time_placement ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
         // The dynamic BLAS (characters, and small rigid weapons and props whether they move or not) is placed on the GPU
         // from the same transforms as place_v2.comp, so shadows never part from what casts them.
@@ -1363,6 +1365,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         if (isolated_sun) native_shadows_.sun_scene = blend_older_.scene;
     }
 
+    const auto rt_elapsed = time_placement ? std::chrono::steady_clock::now() - rt_start
+                                          : std::chrono::steady_clock::duration{};
     const auto cpu_time = [&] {
         return time_draw_cpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     };
@@ -1978,6 +1982,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // water snapshot. The water samples it where the screen-space trace cannot see, e.g. treetops off the top of the
     // screen when the camera looks down. The plane is the median height of the scene's open water.
     bool planar_ready = false;
+    float mirror_share = 0.0f; // of the picture, drawn
     const auto render_planar_reflection = [&] {
         ScopedTimer timer(time_draw_cpu, draw_cpu.reflection_ns);
         if (planar_mirror_addr == 0) return;
@@ -2050,6 +2055,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const auto mx1 = std::min(static_cast<std::uint32_t>(edge(water_area.x1 + kRipple, rw)) + 2u, rw);
         const auto my1 = std::min(static_cast<std::uint32_t>(edge(water_area.y1 + kRipple, rh)) + 2u, rh);
         mirror_pass.renderArea = {{mx0, my0}, {mx1 - static_cast<std::uint32_t>(mx0), my1 - static_cast<std::uint32_t>(my0)}};
+        mirror_share = static_cast<float>(mirror_pass.renderArea.extent.width) *
+                       static_cast<float>(mirror_pass.renderArea.extent.height) / static_cast<float>(rw * rh);
         mirror_pass.pColorAttachments = mirror_colors.data();
         mirror_pass.pDepthAttachment = &mirror_depth;
         vkCmdBeginRendering(recording_cmd(), &mirror_pass);
@@ -2454,6 +2461,22 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     mark_pass(kGpuSceneEnd);
     const auto loop_end = cpu_time();
     const auto lighting_in_loop_ns = draw_cpu.lighting_ns;
+    if (frame_trace_) {
+        unsigned scenery = 0, placeable = 0, culled = 0;
+        for (const auto &rb : blend_older_.batches) {
+            scenery += rb.is_scenery;
+            placeable += rb.placement != UINT32_MAX;
+            culled += off_screen(rb);
+        }
+        std::fprintf(stderr, "[vk][native-work] scene=%llu draws=%zu shared_transforms=%zu paired_transforms=%zu "
+                             "transform_kb=%zu palettes=%zu batches=%zu scenery=%u cullable=%u culled=%u indirect_groups=%zu "
+                             "water=%u water_visible=%u mirror_share=%.2f rt_dynamic_tris=%u rt_record_us=%.2f\n",
+                     static_cast<unsigned long long>(blend_older_.scene), ndraws, shared_transforms, native_pairs_.size(),
+                     (transform_count * sizeof(vk::DrawTransform) + ndraws * sizeof(std::uint32_t)) / 1024u,
+                     blend_older_.bone_palettes.size(), blend_older_.batches.size(), scenery, placeable, culled,
+                     indirect_groups.size(), water_batches, water_visible, static_cast<double>(mirror_share),
+                     rt_place_triangles_, std::chrono::duration<double, std::micro>(rt_elapsed).count());
+    }
     if (interp_saw_3d && !interp_lit) {
         if (!finish_scene_lighting()) return discard_sample("HDR conversion");
         if (use_fsr && upscale()) {
