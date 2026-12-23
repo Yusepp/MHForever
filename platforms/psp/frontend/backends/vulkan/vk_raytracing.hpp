@@ -154,6 +154,7 @@ public:
         zone_candidates_.clear();
         candidate_count_ = 0;
         ++zone_static_gen_;
+        active_static_slot_ = -1; // the old zone's BLAS
         empty_static_frames_ = 0u;
         has_last_cam_ = false;
         ++gi_epoch_; // the probes' irradiance belongs to the old zone
@@ -271,6 +272,7 @@ private:
     std::uint64_t zone_static_gen_ = 1u;
     std::uint32_t empty_static_frames_ = 0u;
     std::uint32_t static_built_ = 0u;
+    std::uint64_t static_built_frame_ = 0u; // static_frame_ of the newest build
     float last_cam_world_[3]{};
     bool has_last_cam_ = false;
 

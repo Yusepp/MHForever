@@ -472,13 +472,18 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
     }
     }
 
-    // 1. Static zone BLAS: rebuild into a guaranteed GPU-idle slot ONLY when a brand-new chunk enters the zone!
+    // 1. Static zone BLAS: rebuilt into a guaranteed GPU-idle slot when chunks joined the zone. A walk brings new ones
+    // on most game frames, and every build covers the whole zone, so they wait for each other: only probe GI and
+    // reflections see this BLAS. A zone that grew by half is built at once, so a new one fills up quickly.
+    constexpr std::uint64_t kFramesBetweenBuilds = 8u;
     bool have_static = false;
     VkDeviceAddress static_addr = 0;
     if (zone_static_verts_.size() >= 3u) {
-        if (active_static_slot_ >= 0 &&
-            static_blas_[active_static_slot_].cached_gen == zone_static_gen_ &&
-            static_blas_[active_static_slot_].as != VK_NULL_HANDLE) {
+        const BlasSlot *active = active_static_slot_ >= 0 && static_blas_[active_static_slot_].as != VK_NULL_HANDLE
+                                     ? &static_blas_[active_static_slot_] : nullptr;
+        if (active && (active->cached_gen == zone_static_gen_ ||
+                       (static_frame_ < static_built_frame_ + kFramesBetweenBuilds &&
+                        zone_static_verts_.size() / 3u < active->cached_tris * 3u / 2u))) {
             static_blas_[active_static_slot_].last_used_seq = use_seq_;
             static_addr = static_blas_[active_static_slot_].device_addr;
             have_static = true;
@@ -501,6 +506,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                                VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR, 8u * 1024u * 1024u) &&
                     upload_albedo(ctx, static_blas_[free_slot])) {
                     static_built_ += triangles;
+                    static_built_frame_ = static_frame_;
                     static_blas_[free_slot].cached_gen = zone_static_gen_;
                     static_blas_[free_slot].last_used_seq = use_seq_;
                     active_static_slot_ = free_slot;
