@@ -138,6 +138,15 @@ static int check_buffers(const vk::Context &ctx) {
 }
 
 int main() {
+    // Every anisotropy choice has its own sampler, below the comparison sampler; without mip levels there is one.
+    using Descriptors = mhf::psp::vk::BindlessDescriptors;
+    std::uint32_t last = Descriptors::sampler_index(true, false, true, true, 16);
+    MHF_CHECK(last == Descriptors::sampler_index(true, false, true, true, 1));
+    for (const int anisotropy : {1, 2, 4, 8, 16}) {
+        const auto index = Descriptors::sampler_index(true, true, true, true, anisotropy);
+        MHF_CHECK(index > last && index < Descriptors::kShadowCompareSampler);
+        last = index;
+    }
     if (!SDL_Init(SDL_INIT_VIDEO)) return 77;
     struct Quit {
         ~Quit() noexcept { SDL_Quit(); }

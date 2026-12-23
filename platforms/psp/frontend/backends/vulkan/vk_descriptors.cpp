@@ -2,30 +2,27 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 
 namespace mhf::psp::vk {
 
 std::uint32_t BindlessDescriptors::sampler_index(bool linear, bool mips, bool clamp_s, bool clamp_t, int anisotropy) noexcept {
-    std::uint32_t aniso_tier = 0u;
-    if (mips) {
-        if (anisotropy >= 16) aniso_tier = 3u;
-        else if (anisotropy >= 8) aniso_tier = 2u;
-        else if (anisotropy >= 4) aniso_tier = 1u;
-    }
-    return (linear ? 1u : 0u) | (mips ? 2u : 0u) | (clamp_s ? 4u : 0u) | (clamp_t ? 8u : 0u) | (aniso_tier << 4u);
+    // 1, 2, 4, 8 and 16 are levels 1 to 5.
+    const std::uint32_t level = mips ? std::bit_width(static_cast<std::uint32_t>(std::clamp(anisotropy, 1, 16))) : 0u;
+    return (linear ? 1u : 0u) | (clamp_s ? 2u : 0u) | (clamp_t ? 4u : 0u) | (level << 3u);
 }
 
 bool BindlessDescriptors::init(const Context &ctx) {
-    // 1. Pre-create all immutable samplers: the 64 encoded ones, then the shadow comparison sampler.
+    // 1. Pre-create all immutable samplers: the 48 encoded ones, then the shadow comparison sampler.
     samplers_.resize(kSamplerCount, VK_NULL_HANDLE);
-    constexpr float kAnisoLevels[4] = {1.0f, 4.0f, 8.0f, 16.0f};
     for (std::uint32_t i = 0; i < kShadowCompareSampler; ++i) {
         const bool linear = (i & 1u) != 0u;
-        const bool mips = (i & 2u) != 0u;
-        const bool clamp_s = (i & 4u) != 0u;
-        const bool clamp_t = (i & 8u) != 0u;
-        const float aniso = std::min(kAnisoLevels[(i >> 4u) & 3u], ctx.caps.max_anisotropy);
+        const bool clamp_s = (i & 2u) != 0u;
+        const bool clamp_t = (i & 4u) != 0u;
+        const std::uint32_t level = i >> 3u;
+        const bool mips = level != 0u;
+        const float aniso = mips ? std::min(static_cast<float>(1u << (level - 1u)), ctx.caps.max_anisotropy) : 1.0f;
 
         VkSamplerCreateInfo sci{};
         sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -35,7 +32,7 @@ bool BindlessDescriptors::init(const Context &ctx) {
         sci.addressModeU = clamp_s ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
         sci.addressModeV = clamp_t ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
         sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        sci.anisotropyEnable = (mips && aniso > 1.0f) ? VK_TRUE : VK_FALSE;
+        sci.anisotropyEnable = aniso > 1.0f ? VK_TRUE : VK_FALSE;
         sci.maxAnisotropy = aniso;
         sci.maxLod = mips ? VK_LOD_CLAMP_NONE : 0.0f;
         if (vkCreateSampler(ctx.device, &sci, nullptr, &samplers_[i]) != VK_SUCCESS) {

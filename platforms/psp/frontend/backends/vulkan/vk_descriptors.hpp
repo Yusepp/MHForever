@@ -18,11 +18,12 @@ class BindlessDescriptors {
 public:
     static constexpr std::uint32_t kMaxTextures = 16384u;
     using TextureSlots = std::bitset<kMaxTextures>;
-    // Sampler index encoding: bit 0 = linear, bit 1 = mipmap, bit 2 = clamp_s, bit 3 = clamp_t, bits 4..5 = aniso tier (0=1x, 1=4x, 2=8x, 3=16x)
-    static constexpr std::uint32_t kSamplerCount = 65u;
-    // After the 64 encoded samplers: depth comparison (LESS_OR_EQUAL, bilinear where the depth format allows it,
+    // Sampler index encoding: bit 0 = linear, bit 1 = clamp_s, bit 2 = clamp_t, from bit 3 the mip levels:
+    // 0 = none, 1 = mipmaps, 2..5 = mipmaps with 2x, 4x, 8x, 16x anisotropic filtering.
+    static constexpr std::uint32_t kSamplerCount = 49u;
+    // After the 48 encoded samplers: depth comparison (LESS_OR_EQUAL, bilinear where the depth format allows it,
     // white border) for hardware PCF on the sun shadow map. sun_shadow_common.glsl mirrors this index.
-    static constexpr std::uint32_t kShadowCompareSampler = 64u;
+    static constexpr std::uint32_t kShadowCompareSampler = 48u;
 
     BindlessDescriptors() = default;
     BindlessDescriptors(const BindlessDescriptors &) = delete;
