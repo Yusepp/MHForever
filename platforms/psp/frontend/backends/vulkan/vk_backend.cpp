@@ -45,7 +45,7 @@ bool VkBackend::init() {
     if (!descriptors_.init(ctx_)) return false;
     if (!pipelines_.init(ctx_, descriptors_.layout(), swapchain_.format)) return false;
     pack_streamer_.init(ctx_, retirer_, live_->texture_pack_folder, live_->texture_pack_game,
-                        live_->builtin_textures_folder, live_->texture_pack_mipmaps.load());
+                        live_->builtin_textures_folder);
     lighting_.init(ctx_, descriptors_.layout(), retirer_, live_);
     sun_shadows_.init(ctx_, descriptors_.layout(), descriptors_);
     rt_shadows_.init(ctx_, descriptors_.layout(), retirer_);
@@ -894,7 +894,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                     if (prof_.enabled) ++prof_.pack_queries;
                     const textures::TextureFacts facts = build_facts();
                     textures::Filter pfilter = textures::Filter::Auto;
-                    bool has_mips = false;
+                    bool has_mips = false, made_mips = false;
                     bool pending = false;
                     const std::uint32_t slot = pack_streamer_.lookup_or_queue(
                         ctx_, descriptors_, facts,
@@ -904,10 +904,11 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                             end_render_pass();
                             return recording_cmd();
                         },
-                        frame_number_, has_mips, pfilter, pending);
+                        frame_number_, has_mips, made_mips, pfilter, pending);
                     PackCacheEntry entry{};
                     entry.slot = slot;
                     entry.has_mips = has_mips;
+                    entry.made_mips = made_mips;
                     entry.linear_override = (pfilter == textures::Filter::Linear);
                     entry.pending = pending;
                     entry.last_try_frame = frame_number_;
@@ -921,7 +922,9 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                     if (!need_query) pack_streamer_.touch(pack_slot, frame_number_);
                     setup_.pack_active = true;
                     setup_.tex_slot = pack_slot;
-                    setup_.texture_mips = pit->second.has_mips;
+                    setup_.texture_mips =
+                        pit->second.has_mips &&
+                        (!pit->second.made_mips || live_->texture_pack_mipmaps.load(std::memory_order_relaxed));
                     setup_.linear_override = pit->second.linear_override;
                 }
             }

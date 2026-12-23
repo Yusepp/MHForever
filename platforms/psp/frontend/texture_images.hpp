@@ -20,12 +20,13 @@
 
 namespace mhf::psp::textures {
 
-// An image in RGBA8 or BC7, with the mip levels its files had (level 0 first, each half the size of the one before).
+// An image in RGBA8 or BC7, with its mip levels (level 0 first, each half the size of the one before).
 struct Image {
     enum class Format : std::uint8_t { Rgba8 = 0, Bc7 = 1 };
     std::uint32_t width = 0, height = 0;
     Format format = Format::Rgba8;
     std::vector<std::vector<std::uint8_t>> levels;
+    bool made_mips = false; // the levels after the first were made here, not shipped by the pack
     [[nodiscard]] std::size_t bytes() const {
         std::size_t n = 0;
         for (const auto &l : levels) n += l.size();

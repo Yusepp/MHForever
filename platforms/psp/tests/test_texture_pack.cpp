@@ -357,7 +357,7 @@ int main() {
         const fs::path cache_dir = dir.path / "bc7_cache";
         Image chain;
         MHF_CHECK(build_bc7_mip_chain(grad.data(), 8u, 8u, chain));
-        MHF_CHECK(chain.format == Image::Format::Bc7 && chain.levels.size() == 4u);
+        MHF_CHECK(chain.format == Image::Format::Bc7 && chain.levels.size() == 4u && chain.made_mips);
         MHF_CHECK(chain.levels[0].size() == 64u && chain.levels[1].size() == 16u &&
                   chain.levels[2].size() == 16u && chain.levels[3].size() == 16u);
         MHF_CHECK(!try_load_bc7_cache(src_file, chain, cache_dir));
@@ -365,7 +365,7 @@ int main() {
 
         Image loaded;
         MHF_CHECK(try_load_bc7_cache(src_file, loaded, cache_dir));
-        MHF_CHECK(loaded.format == Image::Format::Bc7 && loaded.width == 8u && loaded.height == 8u);
+        MHF_CHECK(loaded.format == Image::Format::Bc7 && loaded.width == 8u && loaded.height == 8u && loaded.made_mips);
         MHF_CHECK(loaded.levels == chain.levels);
 
         // Modifying source size invalidates the cache entry.

@@ -21,6 +21,7 @@ namespace mhf::psp::vk {
 // Entries live in an unordered_map whose nodes never move, so slot_map_ can point at them.
 struct PackGpuImage {
     Image image;
+    bool made_mips = false; // the player's pack shipped one level: the Mipmaps switch decides whether the rest is used
     std::size_t vram_bytes = 0;
     std::uint64_t last_used = 0;
 };
@@ -29,7 +30,7 @@ class PackStreamer {
 public:
     // Evicted images and upload staging go to `retirer`, which must outlive this object.
     bool init(const Context &ctx, Retirer &retirer, const std::string &pack_folder, const std::string &game_id,
-              const std::string &builtin_folder, bool generate_mips);
+              const std::string &builtin_folder);
     void shutdown(const Context &ctx, BindlessDescriptors &desc);
 
     [[nodiscard]] bool active() const noexcept { return pack_ != nullptr || builtin_pack_ != nullptr; }
@@ -42,7 +43,7 @@ public:
                                                 const textures::TextureFacts &facts,
                                                 const textures::MemoryReader &reader,
                                                 const std::function<VkCommandBuffer()> &begin_upload_cmd,
-                                                std::uint64_t frame_num, bool &has_mips,
+                                                std::uint64_t frame_num, bool &has_mips, bool &made_mips,
                                                 textures::Filter &filter_out,
                                                 bool &pending_out);
 
@@ -63,7 +64,6 @@ private:
     std::unique_ptr<textures::Pack> pack_;
     std::unique_ptr<textures::Pack> builtin_pack_;
     std::unique_ptr<textures::Loader> loader_;
-    bool generate_mips_ = false;
 
     std::uint64_t last_upload_frame_ = UINT64_MAX;
     std::uint32_t uploads_this_frame_ = 0;

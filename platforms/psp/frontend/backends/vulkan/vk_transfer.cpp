@@ -10,9 +10,8 @@
 namespace mhf::psp::vk {
 
 bool PackStreamer::init(const Context &ctx, Retirer &retirer, const std::string &pack_folder,
-                        const std::string &game_id, const std::string &builtin_folder, bool generate_mips) {
+                        const std::string &game_id, const std::string &builtin_folder) {
     retirer_ = &retirer;
-    generate_mips_ = generate_mips;
     std::string err;
     if (!pack_folder.empty()) {
         const auto located = textures::Pack::locate(textures::from_utf8(pack_folder), game_id);
@@ -65,7 +64,7 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
     const bool is_bc7 = (img.format == textures::Image::Format::Bc7 && ctx.caps.bc_compression);
     const VkFormat vk_fmt = is_bc7 ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
     const std::uint32_t file_mips = static_cast<std::uint32_t>(img.levels.size());
-    const bool gen_mips = !is_bc7 && generate_mips_ && file_mips == 1u && img.width > 1u && img.height > 1u;
+    const bool gen_mips = !is_bc7 && file_mips == 1u && img.width > 1u && img.height > 1u;
     const std::uint32_t mip_levels = gen_mips
         ? (static_cast<std::uint32_t>(std::floor(std::log2(static_cast<double>(std::max(img.width, img.height))))) + 1u)
         : file_mips;
@@ -160,7 +159,7 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
                                             const textures::TextureFacts &facts,
                                             const textures::MemoryReader &reader,
                                             const std::function<VkCommandBuffer()> &begin_upload_cmd,
-                                            std::uint64_t frame_num, bool &has_mips,
+                                            std::uint64_t frame_num, bool &has_mips, bool &made_mips,
                                             textures::Filter &filter_out,
                                             bool &pending_out) {
     pending_out = false;
@@ -190,6 +189,7 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
     if (auto it = uploaded_.find(id); it != uploaded_.end()) {
         it->second.last_used = frame_num;
         has_mips = it->second.image.mip_levels > 1u;
+        made_mips = it->second.made_mips;
         return it->second.image.bindless_slot;
     }
 
@@ -214,6 +214,9 @@ std::uint32_t PackStreamer::lookup_or_queue(const Context &ctx, BindlessDescript
             gpu_img.last_used = frame_num;
             total_vram_bytes_ += gpu_img.vram_bytes;
             has_mips = gpu_img.image.mip_levels > 1u;
+            // The shipped HD text is far larger than it is drawn, so it always uses its levels.
+            gpu_img.made_mips = chosen == pack_.get() && (decoded->made_mips || decoded->levels.size() == 1u);
+            made_mips = gpu_img.made_mips;
             const std::uint32_t slot = gpu_img.image.bindless_slot;
             auto [it, inserted] = uploaded_.emplace(id, std::move(gpu_img));
             if (inserted) {

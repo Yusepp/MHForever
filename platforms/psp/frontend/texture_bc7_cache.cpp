@@ -378,6 +378,7 @@ bool build_bc7_mip_chain(const std::uint8_t *rgba_level0, std::uint32_t w, std::
     out_image.format = Image::Format::Bc7;
     out_image.levels.clear();
     out_image.levels.reserve(mips);
+    out_image.made_mips = mips > 1u;
 
     if (prebuilt_level0_bc7 && prebuilt_level0_bc7->size() == bc7_level_bytes(w, h)) {
         out_image.levels.push_back(std::move(*prebuilt_level0_bc7));
@@ -468,6 +469,7 @@ bool try_load_bc7_cache(const fs::path &source_path, Image &out_image, const fs:
     loaded.height = hdr.height;
     loaded.format = Image::Format::Bc7;
     loaded.levels.resize(hdr.mip_count);
+    loaded.made_mips = hdr.mip_count > 1u; // the cache only keeps chains made by build_bc7_mip_chain
     for (std::uint32_t i = 0; i < hdr.mip_count; ++i) {
         const std::uint32_t lw = std::max(1u, hdr.width >> i);
         const std::uint32_t lh = std::max(1u, hdr.height >> i);

@@ -385,7 +385,8 @@ its folder (`--texture-pack`, or `MHF_TEXTURE_PACK`).
   Universal (UASTC/ETC1S, zstd) and PNG through stb_image. Where the GPU reads BC7, an image of one level becomes BC7 with
   its mip levels made on the CPU (`texture_bc7_cache.cpp`), and the result is kept in `~/.cache/MHForever/texcache`
   (`%LOCALAPPDATA%\MHForever\texcache` on Windows; `MHF_TEX_CACHE_DIR` moves it) for the next time. Elsewhere it goes up as
-  RGBA8 at full size only, unless `--pack-mipmaps` (the launcher's Mipmaps choice) makes the levels on the GPU.
+  RGBA8 and the GPU makes the levels. Levels made here are used only with `--pack-mipmaps` (the Mipmaps choice); without
+  it the image is sampled at full size, as PPSSPP does. The HD text MHForever ships always uses them.
   At most 4 images reach the GPU a frame. `--anisotropy 1|2|4|8|16` (1 being off) caps the anisotropic filtering of
   images with mip levels; `[filtering]` overrides the game's filter. A `[hashranges]` image covers part of the
   texture, so its coordinates are scaled. Pack images on the GPU are kept within 70% of its memory budget, at most 1 GB

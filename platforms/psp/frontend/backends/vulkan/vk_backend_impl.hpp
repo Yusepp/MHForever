@@ -1358,7 +1358,7 @@ private:
     };
     struct PackCacheEntry {
         std::uint32_t slot = 0;
-        bool has_mips = false;
+        bool has_mips = false, made_mips = false;
         bool linear_override = false;
         bool pending = false;
         std::uint64_t last_try_frame = 0;
