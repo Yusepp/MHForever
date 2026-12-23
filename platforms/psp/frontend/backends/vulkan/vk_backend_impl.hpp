@@ -168,6 +168,7 @@ inline constexpr std::array kGpuPasses{
     GpuPass{"scene", kGpuSceneBegin, kGpuRasterEnd},
     GpuPass{"rt_wait", kGpuRasterEnd, kGpuPostBegin}, // lighting waits for the async work
     GpuPass{"async_bvh", kGpuBvhBegin, kGpuBvhEnd},
+    GpuPass{"async_gap", kGpuBvhEnd, kGpuGiBegin}, // includes scheduling and any remaining graphics dependency
     GpuPass{"async_gi", kGpuGiBegin, kGpuGiEnd},
     GpuPass{"water", kGpuWaterBegin, kGpuWaterEnd},
     GpuPass{"soft_depth", kGpuSoftDepthBegin, kGpuSoftDepthEnd},
