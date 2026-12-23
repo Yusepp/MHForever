@@ -1980,8 +1980,10 @@ void VkBackend::draw_batch() {
 
 void VkBackend::make_static_draw_room(std::size_t verts) {
     if (static_draw_cache_verts_ + verts <= kMaxStaticCacheVerts) return;
+    found_static_draw_ = nullptr;
     // Wiping everything would decode the whole view again in one display list, a hitch of half a scene.
-    std::erase_if(static_draw_cache_, [&](const auto &item) {
+    std::erase_if(static_draw_cache_, [&](auto &item) {
+        item.second.next = nullptr;
         const bool old = item.second.last_scene + 30u < frame_number_;
         if (old) static_draw_cache_verts_ -= item.second.verts.size();
         return old;
@@ -2133,18 +2135,31 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     cur_static_rt_albedo_start_ = cur_rt_static_albedo_.size();
 }
 
+// Scenes repeat their draws in nearly the same order. Searching the map for each of some 6000 took a fifth of the
+// display list's time, nearly all of it waiting for memory.
+bool VkBackend::find_static_draw(std::uint64_t key) noexcept {
+    StaticDraw *draw = found_static_draw_ ? found_static_draw_->second.next : nullptr;
+    if (!draw || draw->first != key) {
+        const auto it = static_draw_cache_.find(key);
+        if (it == static_draw_cache_.end()) return false;
+        draw = &*it;
+        if (found_static_draw_) found_static_draw_->second.next = draw;
+    }
+    found_static_draw_ = draw;
+    return true;
+}
+
 bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw, std::uint64_t key) {
     if (graphics_failed_ || draw.through || draw.clear || !native_presents_guest_scenes() ||
         !is_shown_target(draw.target) || (draw.texture_address != 0u && draw.texture_address == draw.target)) {
         return false;
     }
     if (draw.projection[11] == 0.0f && draw.projection[15] == 1.0f) return false; // orthographic
-    // Flush any pending previous draw capture first so static_draw_cache_ cannot rehash/clear while `entry` is live.
+    // Stores the draw before it, which can make room and drop the one just found.
     close_rt_static_batch();
-    const auto it = static_draw_cache_.find(key);
-    if (it == static_draw_cache_.end() || it->second.verts.empty()) return false;
-    it->second.last_scene = frame_number_;
-    const StaticDrawEntry &entry = it->second;
+    if (!found_static_draw_ || found_static_draw_->first != key || found_static_draw_->second.verts.empty()) return false;
+    found_static_draw_->second.last_scene = frame_number_;
+    const StaticDrawEntry &entry = found_static_draw_->second;
 
     draw_started(draw);
     apply_state(ge);

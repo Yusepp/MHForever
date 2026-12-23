@@ -70,8 +70,8 @@ public:
         (void)clear;
         return true;
     }
-    // O(1) GE-thread probe: true if the backend holds cached decoded world vertices for `key`.
-    [[nodiscard]] virtual bool has_static_draw(std::uint64_t key) const noexcept {
+    // True if the backend holds the decoded vertices of `key`, for a replay_static_draw that follows (GE thread).
+    [[nodiscard]] virtual bool find_static_draw(std::uint64_t key) noexcept {
         (void)key;
         return false;
     }

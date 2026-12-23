@@ -922,7 +922,7 @@ void Ge::draw_primitive(std::uint32_t data) {
         ((vt >> 9u) & 3u) == 0u && morphs == 1u && (regs_[kZWriteDisable] & 1u) == 0u) {
         static_cache_key = compute_static_draw_key(vaddr, iaddr, vt, type, count, index_format,
                                                    vsize, idx_stride, vtx_base, idx_ptr);
-        if (static_cache_key != 0u && backend_->has_static_draw(static_cache_key)) {
+        if (static_cache_key != 0u && backend_->find_static_draw(static_cache_key)) {
             const DrawInfo draw = build_draw_info(0u);
             begin_backend_list();
             if (backend_->replay_static_draw(*this, draw, static_cache_key)) {

@@ -325,9 +325,7 @@ public:
     [[nodiscard]] bool wants_clip_coords(std::uint32_t target, bool through, bool clear) const noexcept override {
         return through || clear || !native_presents_guest_scenes() || !is_shown_target(target);
     }
-    [[nodiscard]] bool has_static_draw(std::uint64_t key) const noexcept override {
-        return static_draw_cache_.find(key) != static_draw_cache_.end();
-    }
+    [[nodiscard]] bool find_static_draw(std::uint64_t key) noexcept override;
     bool replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw, std::uint64_t key) override;
     void draw_started(const gpu::DrawInfo &draw) override;
     void sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b) override;
@@ -1218,7 +1216,10 @@ private:
     bool setup_skip_batch_verts_ = false;
 
     // Cross-frame cache of decoded vertices for static 3D terrain/prop draws (GE thread only).
+    struct StaticDrawEntry;
+    using StaticDraw = std::pair<const std::uint64_t, StaticDrawEntry>; // stays in place while it is in the cache
     struct StaticDrawEntry {
+        StaticDraw *next = nullptr; // drawn after it the last time
         std::vector<vk::RawGpuVertex> verts; // position and normal before the world matrix
         std::vector<std::uint32_t> rt_albedo;
         std::uint32_t rt_tex_mean = 0u;
@@ -1227,6 +1228,7 @@ private:
     };
     static constexpr std::size_t kMaxStaticCacheVerts = 500000u;
     std::unordered_map<std::uint64_t, StaticDrawEntry> static_draw_cache_;
+    StaticDraw *found_static_draw_ = nullptr; // by the last find_static_draw that found one
     std::size_t static_draw_cache_verts_ = 0u;
     // Keys missed lately, by their low bits. Only a key missed twice is worth storing: hundreds of draws per scene
     // change every time (scrolling texture coordinates, lighting) and would fill the cache in under a second.
