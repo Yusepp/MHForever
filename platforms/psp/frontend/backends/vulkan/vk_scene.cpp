@@ -970,23 +970,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     float exact_terrain_proj[16]{};
     float exact_terrain_vz_scale = 32767.5f;
     float exact_terrain_vz_center = 32767.5f;
-    // Pre-allocate GPU bone palettes for paired skinned draws (monsters, hunter, Palicoes, NPCs).
-    std::uint32_t bone_palette_cap = 0u;
-    if (native_paired && cur_old_buf.skin_address != 0u) {
-        for (const auto &np : native_pairs_) {
-            if (np.has_bone_slerp) ++bone_palette_cap;
-        }
-    }
-    vk::BonePaletteGpu *bone_palettes = nullptr;
-    VkDeviceAddress bone_palettes_addr = 0u;
-    std::uint32_t bone_palette_idx = 0u;
-    if (bone_palette_cap > 0u) {
-        const auto bslice = f.params.allocate(bone_palette_cap * sizeof(vk::BonePaletteGpu), 16);
-        if (bslice.ptr) {
-            bone_palettes = reinterpret_cast<vk::BonePaletteGpu *>(bslice.ptr);
-            bone_palettes_addr = bslice.address;
-        }
-    }
     const auto mul_cam_row3x4 = [](const interpolation::Matrix &cam, const float b[12], float out[12]) noexcept {
         for (int r = 0; r < 3; ++r) {
             const float c0 = cam[r], c1 = cam[4 + r], c2 = cam[8 + r], c3 = cam[12 + r];
@@ -1002,6 +985,37 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const float back_prev = native_back + obj_motion_dphase;
     const float before_tick = back_prev - 1.0f;
     const auto cam_prior = interpolation::multiply(cam_rt, native_pair_camera_);
+
+    // The bones a paired skinned draw is blended from. Draws in a run with the same ones share a GPU palette.
+    struct PaletteSource {
+        std::uint32_t bones = PreparedDraw::kUnpaired, prior_bones = PreparedDraw::kUnpaired;
+        bool has_prior = false;
+        bool operator==(const PaletteSource &) const = default;
+    };
+    const auto palette_source = [&](const NativePair &pair) {
+        const NativePair *prior = before_tick > 0.0f ? native_prior_pair(pair) : nullptr;
+        return PaletteSource{pair.bones, prior ? prior->bones : PreparedDraw::kUnpaired, prior != nullptr};
+    };
+    vk::BonePaletteGpu *bone_palettes = nullptr;
+    VkDeviceAddress bone_palettes_addr = 0u;
+    std::uint32_t bone_palette_idx = 0u;
+    if (native_paired && cur_old_buf.skin_address != 0u) {
+        std::uint32_t runs = 0u;
+        PaletteSource last{};
+        for (const auto &pair : native_pairs_) {
+            if (pair.bones == PreparedDraw::kUnpaired) continue;
+            const auto source = palette_source(pair);
+            runs += runs == 0u || source != last;
+            last = source;
+        }
+        const auto bslice = runs ? f.params.allocate(runs * sizeof(vk::BonePaletteGpu), 16) : vk::MappedRingBuffer::Slice{};
+        if (bslice.ptr) {
+            bone_palettes = reinterpret_cast<vk::BonePaletteGpu *>(bslice.ptr);
+            bone_palettes_addr = bslice.address;
+        }
+    }
+    PaletteSource last_source{};
+    std::uint32_t last_palette = PreparedDraw::kUnpaired; // unpaired: those bones cannot be blended
 
     // Writes the transform of draw `i`, moved by `pair` if it has one.
     const auto place = [&](std::size_t i, const NativePair *pair, vk::DrawTransform &tr) {
@@ -1022,42 +1036,43 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             pack_3x4(used_world_to_eye, tr.mv_old);
             pack_3x4(interpolation::multiply(cam_rt, pair->prev_view), tr.mv_new);
             tr.pair_info[2] = 1u;
-            if (pair->has_bone_slerp && bone_palettes && bone_palette_idx < bone_palette_cap) {
-                // Built here and copied once: the upload memory is write-combined, so reading it back is very slow.
-                vk::BonePaletteGpu palette{};
-                const bool need_prev = want_obj_motion && obj_motion_dphase > 0.0f;
-                const NativePair *prior = before_tick > 0.0f ? native_prior_pair(*pair) : nullptr;
-                const bool on_prior = prior && prior->has_bone_slerp && prior->bone_count == pair->bone_count;
-                // Without a pair of its own the last frame held it at its scene's pose.
-                const float held_prev = before_tick > 0.0f && !prior ? 1.0f : back_prev;
-                bool ok = true;
-                for (std::uint8_t b = 0; b < pair->bone_count; ++b) {
-                    float eye_b[12]{};
-                    if (!bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], native_back, eye_b)) {
-                        ok = false;
-                        break;
-                    }
-                    mul_cam_row3x4(cam_rt, eye_b, palette.curr[b]);
-                    if (need_prev) {
+            if (pair->bones != PreparedDraw::kUnpaired && bone_palettes) {
+                if (const auto source = palette_source(*pair); source != last_source) {
+                    last_source = source;
+                    // Built here and copied once: the upload memory is write-combined, so reading it back is very slow.
+                    vk::BonePaletteGpu palette{};
+                    const bool need_prev = want_obj_motion && obj_motion_dphase > 0.0f;
+                    const auto &both = native_pair_bones_[pair->bones];
+                    const PairBones *prior = source.prior_bones != PreparedDraw::kUnpaired
+                                                 ? &native_prior_pair_bones_[source.prior_bones] : nullptr;
+                    if (prior && prior->count != both.count) prior = nullptr;
+                    // Without a pair of its own the last frame held it at its scene's pose.
+                    const float held_prev = before_tick > 0.0f && !source.has_prior ? 1.0f : back_prev;
+                    bool ok = true;
+                    for (std::uint8_t b = 0; b < both.count; ++b) {
+                        float eye_b[12]{};
+                        if (!bones::slerp_bone_row_major(both.older[b], both.newer[b], native_back, eye_b)) {
+                            ok = false;
+                            break;
+                        }
+                        mul_cam_row3x4(cam_rt, eye_b, palette.curr[b]);
                         float prev_b[12]{};
-                        if (on_prior && bones::slerp_bone_row_major(prior->bones_old[b], prior->bones_new[b],
-                                                                    before_tick, prev_b)) {
+                        if (need_prev && prior &&
+                            bones::slerp_bone_row_major(prior->older[b], prior->newer[b], before_tick, prev_b)) {
                             mul_cam_row3x4(cam_prior, prev_b, palette.prev[b]);
-                        } else if (bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], held_prev,
-                                                               prev_b)) {
+                        } else if (need_prev &&
+                                   bones::slerp_bone_row_major(both.older[b], both.newer[b], held_prev, prev_b)) {
                             mul_cam_row3x4(cam_rt, prev_b, palette.prev[b]);
                         } else {
                             std::copy_n(palette.curr[b], 12, palette.prev[b]);
                         }
-                    } else {
-                        std::copy_n(palette.curr[b], 12, palette.prev[b]);
                     }
+                    last_palette = ok ? bone_palette_idx++ : PreparedDraw::kUnpaired;
+                    if (ok) std::memcpy(&bone_palettes[last_palette], &palette, sizeof(palette));
                 }
-                if (ok) {
-                    std::memcpy(&bone_palettes[bone_palette_idx], &palette, sizeof(palette));
-                    tr.pair_info[2] = 1u | 2u | (bone_palette_idx << 8u);
+                if (last_palette != PreparedDraw::kUnpaired) {
+                    tr.pair_info[2] = 1u | 2u | (last_palette << 8u);
                     tr.pair_info[3] = pair->skin_start;
-                    ++bone_palette_idx;
                     used_bone_slerp = true;
                 }
             }
@@ -2491,11 +2506,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             culled += off_screen(rb);
         }
         std::fprintf(stderr, "[vk][native-work] scene=%llu draws=%zu shared_transforms=%zu paired_transforms=%zu "
-                             "transform_kb=%zu palettes=%zu batches=%zu scenery=%u cullable=%u culled=%u indirect_groups=%zu "
+                             "transform_kb=%zu palettes=%u batches=%zu scenery=%u cullable=%u culled=%u indirect_groups=%zu "
                              "water=%u water_visible=%u mirror_share=%.2f rt_dynamic_tris=%u rt_record_us=%.2f\n",
                      static_cast<unsigned long long>(blend_older_.scene), ndraws, shared_transforms, native_pairs_.size(),
                      (transform_count * sizeof(vk::DrawTransform) + ndraws * sizeof(std::uint32_t)) / 1024u,
-                     blend_older_.bone_palettes.size(), blend_older_.batches.size(), scenery, placeable, culled,
+                     bone_palette_idx, blend_older_.batches.size(), scenery, placeable, culled,
                      indirect_groups.size(), water_batches, water_visible, static_cast<double>(mirror_share),
                      rt_place_triangles_, std::chrono::duration<double, std::micro>(rt_elapsed).count());
     }

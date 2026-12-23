@@ -1623,6 +1623,12 @@ private:
     // A draw paired with the same draw in the previous scene. Native pairs run backwards: eye_old is the current draw,
     // eye_new its previous-scene partner and prev_view the partner's view, both carried into the current camera's eye
     // space.
+    // A skinned draw's eye-space bones in both scenes, decomposed for the native frames' quaternion blend.
+    struct PairBones {
+        std::uint8_t count = 0;
+        std::array<bones::DecomposedBone, 8> older{};
+        std::array<bones::DecomposedBone, 8> newer{};
+    };
     struct NativePair {
         std::uint32_t draw = 0;      // index in the current scene
         std::uint32_t prior_draw = 0; // its partner's index in the previous scene
@@ -1630,14 +1636,11 @@ private:
         std::uint32_t new_start = 0; // with has_vertex_pair
         bool has_rigid = false;      // rm holds the motion from eye_old to eye_new
         bool has_vertex_pair = false;
-        bool has_bone_slerp = false; // pre-decomposed eye-space bones for GPU quaternion-SLERP skinning
         bool has_inv_world_old = false;
         bool eye_fixed = false; // given in eye space and the same in both scenes (an area's tint): stays with the camera
         bool unique_skin = false; // the only skinned instance of its mesh in both scenes
-        std::uint8_t bone_count = 0;
-        std::uint32_t skin_start = 0;
-        std::array<bones::DecomposedBone, 8> bones_old{};
-        std::array<bones::DecomposedBone, 8> bones_new{};
+        std::uint32_t bones = PreparedDraw::kUnpaired; // in the scene's PairBones; a mesh's draws come in runs that share them
+        std::uint32_t skin_start = 0; // with bones
         interpolation::Matrix eye_old{};
         interpolation::Matrix eye_new{};
         interpolation::Matrix inv_world_old{};
@@ -1657,6 +1660,8 @@ private:
     interpolation::Matrix native_pair_camera_{interpolation::identity()}; // that scene's eye space to the active one's
     interpolation::Matrix native_pair_result_camera_{interpolation::identity()}; // written by native_pair_job_
     std::vector<NativePair> native_pair_results_; // written by native_pair_job_, copied into native_pairs_
+    // The bones of native_pairs_, native_prior_pairs_ and native_pair_results_.
+    std::vector<PairBones> native_pair_bones_, native_prior_pair_bones_, native_pair_bone_results_;
     [[nodiscard]] const NativePair *native_pair(const PreparedDraw &draw) const noexcept {
         return draw.pair < native_pairs_.size() ? &native_pairs_[draw.pair] : nullptr;
     }

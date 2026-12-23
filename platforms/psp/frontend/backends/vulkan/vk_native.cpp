@@ -128,6 +128,7 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
     const auto &previous = native_pair_active_;
     native_pair_counts_ = {};
     native_pair_results_.clear();
+    native_pair_bone_results_.clear();
     if (!native_object_blend_ || window.endpoint_only || previous.scene + 1u != scene.scene ||
         previous.summaries.empty()) {
         native_matcher_.forget_motion();
@@ -168,6 +169,10 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
         }
         native_key_counts_.resize(out_idx + 1u);
     }
+    const auto same_bones = [](const bones::BonePalette &a, const bones::BonePalette &b) {
+        return a.count == b.count && std::equal(a.matrices.begin(), a.matrices.begin() + a.count, b.matrices.begin());
+    };
+    std::size_t last_skinned = SIZE_MAX; // the newest pair with bones
     for (std::size_t old = 0; old < matching.newer_of.size(); ++old) {
         const auto partner = matching.newer_of[old];
         if (partner < 0 || static_cast<std::size_t>(partner) >= scene.summaries.size()) continue;
@@ -243,19 +248,29 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
                 const std::uint32_t sstart = scene.draw_skin_start[i];
                 if (cb.count > 0u && cb.count == pb.count &&
                     static_cast<std::uint64_t>(sstart) + count <= scene.skin_verts_count) {
-                    bool all_ok = true;
-                    float probe[12]{};
-                    for (std::uint8_t b = 0; b < cb.count; ++b) {
-                        pair.bones_old[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_old, cb.matrices[b]));
-                        pair.bones_new[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_new, pb.matrices[b]));
-                        if (!bones::slerp_bone_row_major(pair.bones_old[b], pair.bones_new[b], 0.5f, probe)) {
-                            all_ok = false;
-                            break;
+                    if (last_skinned != SIZE_MAX) {
+                        const auto &last = native_pair_results_[last_skinned];
+                        if (pair.eye_old == last.eye_old && pair.eye_new == last.eye_new &&
+                            same_bones(cb, scene.bone_palettes[scene.draw_palette[last.draw]]) &&
+                            same_bones(pb, previous.bone_palettes[previous.draw_palette[last.prior_draw]]))
+                            pair.bones = last.bones;
+                    }
+                    if (pair.bones == PreparedDraw::kUnpaired) {
+                        PairBones both{.count = cb.count};
+                        bool all_ok = true;
+                        float probe[12]{};
+                        for (std::uint8_t b = 0; all_ok && b < cb.count; ++b) {
+                            both.older[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_old, cb.matrices[b]));
+                            both.newer[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_new, pb.matrices[b]));
+                            all_ok = bones::slerp_bone_row_major(both.older[b], both.newer[b], 0.5f, probe);
+                        }
+                        if (all_ok) {
+                            pair.bones = static_cast<std::uint32_t>(native_pair_bone_results_.size());
+                            native_pair_bone_results_.push_back(both);
                         }
                     }
-                    if (all_ok) {
-                        pair.has_bone_slerp = true;
-                        pair.bone_count = cb.count;
+                    if (pair.bones != PreparedDraw::kUnpaired) {
+                        last_skinned = native_pair_results_.size() - 1u;
                         pair.skin_start = sstart;
                         ++native_pair_counts_[3];
                     }
@@ -576,8 +591,10 @@ bool VkBackend::activate_native_scene(bool superseded) {
         std::swap(prepared_, pending_prepared_);
         native_pair_scene_ = paired_scene;
         std::swap(native_prior_pairs_, native_pairs_);
+        std::swap(native_prior_pair_bones_, native_pair_bones_);
         native_pairs_.clear();
         if (paired_scene) {
+            std::swap(native_pair_bones_, native_pair_bone_results_);
             native_pair_camera_ = native_pair_result_camera_;
             const auto &prior_draws = pending_prepared_.draws; // just swapped out
             const auto shared = std::bit_cast<std::uint32_t>(kMaxDeformShared);
