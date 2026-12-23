@@ -676,10 +676,12 @@ void VkBackend::note_gpu_passes(const std::array<double, kGpuPasses.size()> &pas
         mean = mean == 0.0 ? pass_us[i] : mean + (pass_us[i] - mean) / 128.0;
     }
     ++gpu_pass_frames_;
+    gpu_pass_static_tris_ += work.rt_static_triangles;
     if (now - gpu_pass_log_ns_ < 1'000'000'000) return;
     gpu_pass_log_ns_ = now;
-    std::fprintf(stderr, "[vk][gpu-passes] area=%u frames=%u batches=%u rt_tris=%u gpu_mhz=%d gpu_w=%.1f cpu_w=%.1f us:",
-                 pace_area_, gpu_pass_frames_, work.batches, work.rt_triangles,
+    std::fprintf(stderr, "[vk][gpu-passes] area=%u frames=%u batches=%u rt_tris=%u rt_static_tris=%u gpu_mhz=%d "
+                         "gpu_w=%.1f cpu_w=%.1f us:",
+                 pace_area_, gpu_pass_frames_, work.batches, work.rt_triangles, gpu_pass_static_tris_,
                  live_->perf.gpu_mhz.load(std::memory_order_relaxed),
                  static_cast<double>(live_->perf.gpu_watts.load(std::memory_order_relaxed)),
                  static_cast<double>(live_->perf.cpu_watts.load(std::memory_order_relaxed)));
@@ -688,6 +690,7 @@ void VkBackend::note_gpu_passes(const std::array<double, kGpuPasses.size()> &pas
     std::fputc('\n', stderr);
     gpu_pass_sum_us_.fill(0.0);
     gpu_pass_frames_ = 0;
+    gpu_pass_static_tris_ = 0;
 }
 
 void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) {

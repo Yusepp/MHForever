@@ -991,6 +991,7 @@ private:
     std::array<NativeFrameWork, kFramesInFlight> native_frame_work_{}; // of each native slot's frame
     std::array<double, kGpuPasses.size()> gpu_pass_sum_us_{}, gpu_pass_mean_us_{}; // this second; smoothed
     unsigned gpu_pass_frames_ = 0;
+    std::uint32_t gpu_pass_static_tris_ = 0; // built into the static BVH in that second
     std::int64_t gpu_pass_log_ns_ = 0, slow_frame_log_ns_ = 0;
     // Adds a finished native frame's pass times to the per-second line, and logs the frame when it was slow.
     void note_gpu_passes(const std::array<double, kGpuPasses.size()> &pass_us, const NativeFrameWork &work);
