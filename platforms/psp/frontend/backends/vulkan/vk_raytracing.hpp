@@ -151,6 +151,7 @@ public:
         zone_chunks_.clear();
         zone_static_verts_.clear();
         zone_static_albedo_.clear();
+        static_limit_reported_ = false;
         zone_candidates_.clear();
         candidate_count_ = 0;
         ++zone_static_gen_;
@@ -275,6 +276,7 @@ private:
     std::uint64_t static_built_frame_ = 0u; // static_frame_ of the newest build
     float last_cam_world_[3]{};
     bool has_last_cam_ = false;
+    bool static_limit_reported_ = false;
 
     BlasSlot static_blas_[kRingSlots]{};
     int active_static_slot_ = -1;

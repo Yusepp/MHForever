@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -454,7 +455,14 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
             const RtVertex *src = trace_verts.data() + v_offset;
             const std::uint64_t shape = hash_rt_shape(src, tri_verts);
             if (in_zone(shape, src[0]) || !seen_enough(shape, src[0])) return;
-            if (zone_static_verts_.size() + tri_verts > kMaxZoneStaticVerts) return;
+            if (zone_static_verts_.size() + tri_verts > kMaxZoneStaticVerts) {
+                if (!static_limit_reported_) {
+                    std::fprintf(stderr, "[vk][static-bvh-limit] cached_vertices=%zu chunk_vertices=%u limit=%zu\n",
+                                 zone_static_verts_.size(), tri_verts, kMaxZoneStaticVerts);
+                    static_limit_reported_ = true;
+                }
+                return;
+            }
             zone_chunks_[shape].push_back(src[0]);
             zone_static_verts_.insert(zone_static_verts_.end(), src, src + tri_verts);
             append_albedo(v_offset, tri_verts);
