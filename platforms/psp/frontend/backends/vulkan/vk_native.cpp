@@ -1151,6 +1151,7 @@ bool VkBackend::native_worker_has_scene() const noexcept {
 }
 
 void VkBackend::native_render_worker_main(std::stop_token stop) {
+    set_thread_name("mhf-render");
     using Clock = std::chrono::steady_clock;
     struct WaitSpan {
         std::string_view reason;

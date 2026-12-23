@@ -2,6 +2,7 @@
 #pragma once
 
 #include "vk_backend.hpp"
+#include "base/thread_name.hpp"
 #include "bone_slerp.hpp"
 #include "frustum_cull.hpp"
 #include "mhf/psp/trace.hpp"
@@ -1700,6 +1701,7 @@ private:
                 done = false;
                 if (!thread.joinable()) {
                     thread = std::jthread([this](std::stop_token st) {
+                        set_thread_name("mhf-pair");
                         std::unique_lock lk(mutex);
                         while (cv.wait(lk, st, [this] { return static_cast<bool>(task); })) {
                             auto job = std::move(task);

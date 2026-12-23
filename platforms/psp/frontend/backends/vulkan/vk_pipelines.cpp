@@ -1,6 +1,7 @@
 #include "vk_pipelines.hpp"
 #include "vk_shaders_spv.hpp"
 #include "../gpu_common.hpp"
+#include "base/thread_name.hpp"
 
 #include <array>
 #include <chrono>
@@ -178,6 +179,7 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
 // Compiles what the 3D pass draws with into the pipeline cache, so that no frame has to: one pipeline takes 4-48 ms.
 // Without dynamic blending a key also depends on the game's blend modes, and pipelines compile on first use.
 void Pipelines::warm_cache(const Context &ctx, std::stop_token stop) const {
+    set_thread_name("mhf-pipelines");
     if (!ctx.caps.extended_dynamic_state3) return;
     static constexpr GePipelineKey kScene[] = {
         {.spec_textured = 1, .spec_alpha_test = 1},

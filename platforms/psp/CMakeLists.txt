@@ -37,7 +37,7 @@ target_link_libraries(mhf_texture_pack PRIVATE mhf_xxhash)
 mhf_target_warnings(mhf_texture_pack)
 add_library(mhf_texture_images STATIC frontend/texture_images.cpp frontend/texture_bc7_cache.cpp)
 target_include_directories(mhf_texture_images PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
-target_link_libraries(mhf_texture_images PRIVATE mhf_basisu mhf_stb_image mhf_xxhash)
+target_link_libraries(mhf_texture_images PRIVATE mhf_core mhf_basisu mhf_stb_image mhf_xxhash)
 mhf_target_warnings(mhf_texture_images)
 
 if(MHF_WITH_SDL)
@@ -68,7 +68,7 @@ if(MHF_WITH_SDL)
                 ${PROJECT_SOURCE_DIR}/third_party/smaa)
     target_link_libraries(mhf_psp_backend_vulkan
         PUBLIC mhf_psp_runtime mhf_perf
-        PRIVATE mhf_core_host mhf_psp_interpolation mhf_texture_pack mhf_texture_images mhf_vulkan_deps)
+        PRIVATE mhf_core mhf_core_host mhf_psp_interpolation mhf_texture_pack mhf_texture_images mhf_vulkan_deps)
     mhf_target_warnings(mhf_psp_backend_vulkan)
 
     # Backend-agnostic PSP frontend coordinator (window, input, menus, overlays, backend selection).
