@@ -1,6 +1,6 @@
 #pragma once
-// Diagnostic categories for the native render clock, chosen with one variable:
-//   MHF_TRACE=lock,admission,cpu,passes,lighting,motion,menu,gathering
+// Diagnostic categories, chosen with one variable:
+//   MHF_TRACE=lock,admission,cpu,passes,lighting,motion,menu,memory,actions,gathering
 // The per-second pace summary (MHF_PACE_TRACE=1, per-frame lines =2) and MHF_VK_PROFILE stay separate.
 #include <cstdlib>
 #include <string_view>

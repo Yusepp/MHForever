@@ -326,8 +326,8 @@ mipmaps, bounding-box branches, face culling (its orientation rule is `[VERIFY]`
 space). There is no left/right/top/bottom clipping; instead, a triangle is discarded whole when any vertex in front of
 the near plane maps (screen position + screen offset) outside the 4096×4096 drawing space. Clipping against w ≈ 0
 instead produced giant stretched triangles in game scenes; translucent ones (haze layers) that write depth also hid the characters behind them for single frames, which looked like characters popping in and out.
-Because it writes real VRAM, render-to-texture and framebuffer reads work by construction; the Vulkan backend will keep
-the same state model and use the software path as its reference in tests.
+Because it writes real VRAM, render-to-texture and framebuffer reads work by construction; the Vulkan backend keeps
+the same state model, with the software path as its reference.
 
 **GE in parallel with the CPU (2026-10-17)**: as on the hardware, display lists run on a worker thread
 (`hle_ge.cpp`) in submission order while the game prepares the next frame; stall addresses pause a list until
@@ -381,22 +381,17 @@ its folder (`--texture-pack`, or `MHF_TEXTURE_PACK`).
   images in the pack's top folder named by their key count too; names leaving the pack (`..`) are refused, and a name in
   another case is found again (Linux).
 - **When.** A key is made only when the backend uploads a texture (its content changed), never per draw. Until the pack's
-  image is decoded the game's own texture is drawn; loader threads (a third of the cores, 1 to 3) decode KTX2 through Basis
-  Universal (UASTC/ETC1S, zstd) and PNG through stb_image, with the mip levels a file or the pack (`_1`, `_2`...) gives.
-  At most 6 images reach the GPU a flip, each with the mip levels the pack gives (none made: an image of one level is
-  sampled at full size, as PPSSPP, sharp at a distance; `--pack-mipmaps`, the launcher's Mipmaps choice, or
-  `MHF_TEXTURE_PACK_MIPMAPS=1` makes them with `glGenerateMipmap`), with anisotropic filtering up to 16x (as PPSSPP;
-  surfaces seen at a slant stay sharp; `--anisotropy 1|2|4|8|16`, 1 being off, caps it below what the GPU offers);
-  `[filtering]` overrides the game's filter. A `[hashranges]` image covers part of the
-  texture, so its coordinates are scaled. Pack images on the GPU are kept within 1 GB (`MHF_TEXTURE_PACK_MEMORY` in MB):
-  past it, those drawn least recently go and are loaded again when drawn. Decoded images nobody took are dropped past
-  512 MB. A failed image is not retried.
-- **Measured** (village, KHD, EU, 180 fps): 74 textures replaced, 13 not in the pack, 74 images decoded at about 13 ms each
-  on the loader threads, about 250 to 370 MB on the GPU, the game's own drawing time unchanged (about 15 ms a frame).
-- The in-game menu's Graphics tab turns the pack off and on (every texture is uploaded again). `MHF_TEXTURE_LOG=1` logs each
-  texture's key and what the pack does with it, and a summary every 300 flips; `MHF_TEXTURE_DUMP=<folder>` writes every
-  texture the game uploads, once, as `<key>.png` with a `textures.ini`, which makes the folder a pack to edit (an edited
-  image is never written over).
+  image is decoded the game's own texture is drawn; loader threads (half of the cores, 2 to 6) decode KTX2 through Basis
+  Universal (UASTC/ETC1S, zstd) and PNG through stb_image. Where the GPU reads BC7, an image of one level becomes BC7 with
+  its mip levels made on the CPU (`texture_bc7_cache.cpp`), and the result is kept in `~/.cache/MHForever/texcache`
+  (`%LOCALAPPDATA%\MHForever\texcache` on Windows; `MHF_TEX_CACHE_DIR` moves it) for the next time. Elsewhere it goes up as
+  RGBA8 at full size only, unless `--pack-mipmaps` (the launcher's Mipmaps choice) makes the levels on the GPU.
+  At most 4 images reach the GPU a frame. `--anisotropy 1|2|4|8|16` (1 being off) caps the anisotropic filtering of
+  images with mip levels; `[filtering]` overrides the game's filter. A `[hashranges]` image covers part of the
+  texture, so its coordinates are scaled. Pack images on the GPU are kept within 70% of its memory budget, at most 1 GB
+  (512 MB on integrated GPUs): past it, those drawn least recently go and are loaded again when drawn. Decoded images
+  nobody took are dropped past 128 MB. A failed image is not retried.
+- The in-game menu's Graphics tab turns the pack off and on (every texture is uploaded again).
 - **HD text**: the game draws its text from two 4-bit pages (256x256, palette) that sceLibFont fills: one built at
   boot (digits, Latin letters) and a cache it fills as new characters appear (accented letters, kana, kanji), whose
   content changes with what has been shown, so no key can name it. The runtime keeps every glyph it draws into a page
@@ -427,8 +422,7 @@ stamina bars, the sharpness and the name plate; then whatever lies in the minima
 visited areas until the map is taken from the supply box); then the item bar in the bottom right. Each part shrinks
 toward its corner: its vertices and its scissor are scaled about that corner, its texture is filtered so the art does
 not shimmer, and clamped when the draw stays inside it (a repeating texture keeps repeating). Everything else (menus,
-the village, the start screens) is drawn as the game draws it. `MHF_HUD_LOG=1` describes the 2D draws of every 300th
-flip, and any flip with something in the clock's corner where no HUD was found. The renderer also tells the frontend, flip by
+the village, the start screens) is drawn as the game draws it. The renderer also tells the frontend, flip by
 flip, whether it found the quest HUD (`LiveSettings::quest_hud`): the hunting horn songs are shown only then, placed out of
 the HUD's way at its size (`psp_frontend.cpp`, `song_anchor`).
 
@@ -438,6 +432,7 @@ screens change size back and forth. Doing it well needs the game's own layout co
 
 ## 7. Debugging
 
-- Overlay (ImGui, F4 like ACX) showing: FPS, threads, recent HLE calls, unimplemented NIDs, fallback-interpreter counters, active
-  overlays, framebuffer/texture viewer (local only).
-- File log with configurable level; "copy report" button (no game data) for testers.
+- `MHF_TRACE=<category>,...` logs one part of the program; `mhf/psp/trace.hpp` lists the categories.
+- `MHF_PACE_TRACE=1` logs frame pacing every second (`=2` every frame; `scripts/pace_report.py` reads it) and
+  `MHF_VK_PROFILE=1` the CPU and GPU time of the Vulkan passes.
+- `MHF_VK_VALIDATION=1` turns on the Vulkan validation layer when it is installed.
