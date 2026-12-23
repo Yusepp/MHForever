@@ -562,5 +562,32 @@ int main() {
     set_controller_state(rt, pad);
     g.update(rt, ctx);
     MHF_CHECK(probes == probes_before && actions == actions_before_dialog && g.hint(rt).empty());
+    // World cues: the area's mining and bug spots that have something left, up to the sentinel; read only when on.
+    set_controller_state(rt, {});
+    const auto put_node = [&](std::uint32_t i, float x, std::uint16_t remaining, std::uint16_t type) {
+        m.store32(nodes + i * 24, std::bit_cast<std::uint32_t>(x));
+        m.store32(nodes + i * 24 + 4, std::bit_cast<std::uint32_t>(20.0f));
+        m.store32(nodes + i * 24 + 8, std::bit_cast<std::uint32_t>(-30.0f));
+        m.store32(nodes + i * 24 + 12, std::bit_cast<std::uint32_t>(150.0f));
+        m.store16(nodes + i * 24 + 18, remaining);
+        m.store16(nodes + i * 24 + 20, type);
+    };
+    put_node(0, 100.0f, 5, 3);
+    put_node(1, 200.0f, 0, 3); // used up
+    put_node(2, 300.0f, 5, 0); // plants
+    put_node(3, 400.0f, 1, 4);
+    put_node(4, -1.0f, 5, 3); // sentinel
+    put_node(5, 500.0f, 5, 3);
+    m.store16(player + 0x29A, std::uint16_t{7});
+    mhf::mhfu::Gathering cues;
+    cues.update(rt, ctx);
+    MHF_CHECK(cues.cue_spots().empty());
+    cues.cue_level = 1;
+    cues.update(rt, ctx);
+    MHF_CHECK(cues.cue_area() == 7 && cues.cue_spots().size() == 2);
+    if (cues.cue_spots().size() == 2) {
+        MHF_CHECK((cues.cue_spots()[0].position == std::array{100.0f, 20.0f, -30.0f}) && !cues.cue_spots()[0].bugs);
+        MHF_CHECK(cues.cue_spots()[1].position[0] == 400.0f && cues.cue_spots()[1].bugs);
+    }
     return mhf::test::finish("test_gathering_runtime");
 }

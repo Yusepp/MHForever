@@ -212,6 +212,46 @@ enum class Climb { none, wall, ledge };
 
 } // namespace
 
+void Gathering::read_cue_spots([[maybe_unused]] psp::Runtime &rt, [[maybe_unused]] const psp::Context &ctx,
+                               [[maybe_unused]] std::uint32_t player) {
+    if (cue_level.load(std::memory_order_relaxed) == 0) return cue_spots_.clear();
+    if constexpr (region::mh_stage_manager && region::mh_stage_gathering_nodes) {
+        auto &m = rt.memory();
+        const auto stage = m.load32(*region::mh_stage_manager);
+        if (!m.contains(stage, 0x64)) return;
+        const auto area = m.load16(player + kPlayerArea);
+        static const bool trace = psp::trace_enabled("gathering");
+        const bool entered = trace && area != cue_area_;
+        cue_area_ = area;
+        static unsigned updates = 0;
+        if (trace && updates++ % 60u == 0u) { // every two seconds
+            const auto at = [&](std::uint32_t axis) {
+                return std::bit_cast<float>(m.load32(player + kPlayerPosition + axis * 4u));
+            };
+            std::fprintf(stderr, "[gathering] area=%u hunter x=%.0f y=%.0f z=%.0f cues=%zu\n", area, at(0), at(1), at(2),
+                         cue_spots_.size());
+        }
+        auto call = ctx;
+        call.gpr[4] = stage;
+        call.gpr[5] = cue_area_;
+        rt.call(call, *region::mh_stage_gathering_nodes);
+        cue_spots_.clear(); // only now: the renderer may read the list while guest code runs
+        auto node = call.gpr[2];
+        for (unsigned i = 0; i < 512 && m.contains(node, kStaticNodeSize); ++i, node += kStaticNodeSize) {
+            if (m.load32(node) == 0xbf800000u) break; // x=-1 sentinel
+            const auto type = m.load16(node + kNodeType);
+            const auto remaining = m.load16(node + kNodeRemaining);
+            const auto number = [&](std::uint32_t offset) { return std::bit_cast<float>(m.load32(node + offset)); };
+            const CueSpot spot{{number(0), number(4), number(8)}, type == 4};
+            if (entered)
+                std::fprintf(stderr, "[gathering] area=%u tool=%u left=%u x=%.0f y=%.0f z=%.0f radius=%.0f\n", area, type,
+                             remaining, spot.position[0], spot.position[1], spot.position[2], number(12));
+            if ((type != 3 && type != 4) || remaining == 0) continue;
+            if (std::ranges::all_of(spot.position, [](float v) { return std::isfinite(v); })) cue_spots_.push_back(spot);
+        }
+    }
+}
+
 void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
     if (busy_) return;
     visual_active_ = false;
@@ -282,6 +322,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
             return;
         }
         trace_action(rt, player);
+        read_cue_spots(rt, ctx, player);
         // Keep the tool selected (and any temporary virtual tool present) until the action finishes.
         // Never undo a later selection or write to a player that has left.
         if (selection_) {

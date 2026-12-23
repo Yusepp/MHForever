@@ -4,6 +4,7 @@
 #include "mhf/psp/runtime.hpp"
 #include "radial_catalog.hpp"
 #include <array>
+#include <atomic>
 #include <functional>
 #include <optional>
 #include <string>
@@ -17,6 +18,7 @@ class Gathering {
 public:
     bool indicators = false, automatic_tools = false, modern_carving = false, infinite_tools = false,
          quest_box_icons = false;
+    std::atomic<int> cue_level = 0; // natural cues in the world: 0 off, 1 subtle, 2 clear
     int language = 1; // PSP system language: Japanese, English, French, Spanish, German, Italian
     std::function<bool()> input_blocked; // frontend menu/dialog input and its release latch
     void update(psp::Runtime &rt, psp::Context &ctx);
@@ -27,6 +29,14 @@ public:
     std::string hint(psp::Runtime &rt) const;
     void set_icons(GatheringArt art) { art_ = std::move(art); }
     std::vector<overlay::HintSprite> sprites(psp::Runtime &rt) const;
+
+    // The area's mining and bug-catching spots with something left to gather, as of the last update in a quest.
+    struct CueSpot {
+        std::array<float, 3> position{};
+        bool bugs = false; // otherwise mining
+    };
+    [[nodiscard]] const std::vector<CueSpot> &cue_spots() const noexcept { return cue_spots_; }
+    [[nodiscard]] std::uint16_t cue_area() const noexcept { return cue_area_; }
 
     // The radial menu (radial_sets.hpp). While it is open the pouch is read on every update for its counts; an item id
     // put in radial_item is used at the next update from the pouch slot holding it, through the game's own item use,
@@ -65,6 +75,9 @@ public:
     [[nodiscard]] std::uint32_t radial_version() const noexcept { return radial_version_; }
 
 private:
+    void read_cue_spots(psp::Runtime &rt, const psp::Context &ctx, std::uint32_t player);
+    std::vector<CueSpot> cue_spots_;
+    std::uint16_t cue_area_ = 0;
     struct VirtualTool {
         std::uint32_t bag = 0;
         std::uint16_t slot = 0;
