@@ -263,6 +263,22 @@ Spanish, German and Italian, following the configured language; stock JP default
 and “Ask” keeps the host default. Inspired by Lunng's [Gathering Nodes mod](https://www.nexusmods.com/monsterhunterfreedomunite/mods/26)
 and [source](https://github.com/pggkun/mhfu_gathering_nodes).
 
+### Gathering spot cues
+
+**Gathering spot cues** (`--gathering-cues 1` or `2`, launcher and in-game Game tab; Off, Subtle or Clear, off by
+default) marks spots in the world instead of on the HUD. The crack of a mining spot glows in a slow pulse at any
+distance, in one colour for the whole map, its caves included (molten in the volcano, ice blue in the snow, amber in the
+desert, emerald in the woods, violet in the swamp). A few insects fly over a bug spot, up to 35 m away (50 m on Clear), and glow in the dark. Both stay
+behind whatever hides them and stop once the spot is used up.
+
+The game's own spot list for the area gives the places (`mh_stage_gathering_nodes`): each is a circle on the floor to
+stand in, not the ore. The cracks are painted into the vertex colours of the walls, in black, grey, blue or white, so
+`mining_cracks.hpp` holds their lines, traced from the stage models at every mining spot of the game's quests, and
+`gathering_cue.frag` lights them. About a fifth of the places have no crack (bare rock, crystals, sand, bones) and get a
+soft patch of light instead, as does a spot that is not in the table.
+Nothing is written to the game. FUComplete with the Vulkan renderer only. Plants have no cue yet, and fishing spots are
+not in that list. `MHF_TRACE=gathering` logs the spots of each area entered.
+
 ### Modern carving
 
 The optional **Modern carving** setting (`--modern-carving`, launcher and in-game Game tab) repeats ordinary gathering
