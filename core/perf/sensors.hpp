@@ -4,7 +4,7 @@
 // - CPU use of each logical core and its clock. Linux: /proc/stat and cpufreq; Windows: the "Processor Information"
 //   performance counters (% Processor Utility, Task Manager's measure, which passes 100% while the core boosts).
 // - Memory in use: Linux /proc/meminfo, Windows GlobalMemoryStatusEx.
-// - GPU busy (the busiest engine), temperature and dedicated memory in use. Linux: the amdgpu sysfs files of the GPU
+// - GPU busy (the busiest engine), temperature, clock (Linux only) and dedicated memory in use. Linux: the amdgpu sysfs files of the GPU
 //   this process renders on (busy falls back to this process's own DRM fdinfo); Windows: the "GPU Engine" and "GPU
 //   Adapter Memory" counters and D3DKMT adapter performance data, of the adapter with the given LUID.
 // - The CPU temperature. Linux: k10temp, coretemp, zenpower. Windows: only through a kernel driver, so only when the
@@ -25,7 +25,7 @@ struct SystemReadings {
     std::optional<double> cpu_ghz, cpu_peak_ghz;         // the cores' mean clock; the fastest
     std::optional<double> cpu_celsius;
     std::optional<std::uint64_t> ram_used, ram_total;
-    std::optional<double> gpu_percent, gpu_celsius;
+    std::optional<double> gpu_percent, gpu_celsius, gpu_mhz;
     std::optional<std::uint64_t> vram_used, vram_total;
     std::optional<double> cpu_watts, gpu_watts;
 

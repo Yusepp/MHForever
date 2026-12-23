@@ -491,6 +491,7 @@ struct Sensors::Impl {
         std::error_code ec;
         for (const auto &hwmon : fs::directory_iterator(gpu_device / "hwmon", ec)) {
             if (const auto mc = read_number(hwmon.path() / "temp1_input")) r.gpu_celsius = *mc / 1000.0;
+            if (const auto hz = read_number(hwmon.path() / "freq1_input")) r.gpu_mhz = *hz / 1e6;
             if (format == 1 || format == 0) {
                 r.gpu_watts = read_number(hwmon.path() / "power1_average");
                 if (!r.gpu_watts) r.gpu_watts = read_number(hwmon.path() / "power1_input");

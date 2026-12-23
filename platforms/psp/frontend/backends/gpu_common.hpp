@@ -45,6 +45,8 @@ struct PerfOverlay {
     perf::FrameRing frames;
     std::atomic<std::uint64_t> vram_used{0u}, vram_total{0u}; // this process's device-local memory; the heaps' size
     std::atomic<std::uint64_t> adapter_luid{0u};              // the GPU's LUID (Windows), 0 when it has none
+    std::atomic<int> gpu_mhz{0};                              // the worker's last readings, for the frame log; 0: none
+    std::atomic<float> gpu_watts{0.0f}, cpu_watts{0.0f};
     std::atomic<bool> upscaling{false};                       // the last 3D frame went through the upscaler (FSR4)
     OverlayImage panel;
 };

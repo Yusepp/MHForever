@@ -54,6 +54,9 @@ void PerfMonitor::run(std::stop_token stop) {
         if (cycle % 4 == 0) {
             const bool kernel = style.kernel_metrics && style.level == overlay::PerfLevel::full; // only it shows °C
             readings = sensors.read(perf.adapter_luid.load(std::memory_order_relaxed), kernel);
+            perf.gpu_mhz.store(static_cast<int>(readings.gpu_mhz.value_or(0.0)), std::memory_order_relaxed);
+            perf.gpu_watts.store(static_cast<float>(readings.gpu_watts.value_or(0.0)), std::memory_order_relaxed);
+            perf.cpu_watts.store(static_cast<float>(readings.cpu_watts.value_or(0.0)), std::memory_order_relaxed);
             // What the system does not report, the backend's own memory does.
             if (!readings.vram_used) readings.vram_used = perf.vram_used.load(std::memory_order_relaxed);
             if (!readings.vram_total) readings.vram_total = perf.vram_total.load(std::memory_order_relaxed);
