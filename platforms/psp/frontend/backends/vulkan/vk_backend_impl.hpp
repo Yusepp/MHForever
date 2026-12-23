@@ -141,9 +141,14 @@ struct DrawSetup {
 
 enum NativeGpuTimestamp : std::uint32_t {
     kGpuFrameBegin, kGpuFrameEnd, kGpuPlacementBegin, kGpuPlacementEnd,
-    kGpuShadowBegin, kGpuSceneBegin, kGpuSceneEnd,
+    kGpuShadowBegin, kGpuSceneBegin, kGpuRasterEnd, kGpuSceneEnd,
     kGpuWaterBegin, kGpuWaterEnd, kGpuSoftDepthBegin, kGpuSoftDepthEnd,
     kGpuPostBegin, kGpuPostEnd, kGpuUpscaleBegin, kGpuUpscaleEnd, kGpuTimestampCount
+};
+// Then the lighting pass's queries, then those of the async compute queue, which resets its own.
+inline constexpr std::uint32_t kGpuAsyncTimestamps = kGpuTimestampCount + vk::LightingGpuTiming::query_count;
+enum NativeAsyncTimestamp : std::uint32_t {
+    kGpuBvhBegin = kGpuAsyncTimestamps, kGpuBvhEnd, kGpuGiBegin, kGpuGiEnd, kGpuQueryCount
 };
 
 // The passes of the [vk][gpu-passes] and [vk][slow-frame] lines, as query pairs. The lighting pass runs inside the
@@ -160,7 +165,10 @@ inline constexpr std::array kGpuPasses{
     GpuPass{"frame", kGpuFrameBegin, kGpuFrameEnd},
     GpuPass{"placement", kGpuPlacementBegin, kGpuPlacementEnd},
     GpuPass{"sun_map", kGpuShadowBegin, kGpuSceneBegin},
-    GpuPass{"scene", kGpuSceneBegin, kGpuPostBegin},
+    GpuPass{"scene", kGpuSceneBegin, kGpuRasterEnd},
+    GpuPass{"rt_wait", kGpuRasterEnd, kGpuPostBegin}, // lighting waits for the async work
+    GpuPass{"async_bvh", kGpuBvhBegin, kGpuBvhEnd},
+    GpuPass{"async_gi", kGpuGiBegin, kGpuGiEnd},
     GpuPass{"water", kGpuWaterBegin, kGpuWaterEnd},
     GpuPass{"soft_depth", kGpuSoftDepthBegin, kGpuSoftDepthEnd},
     GpuPass{"post", kGpuPostBegin, kGpuPostEnd},
@@ -186,7 +194,7 @@ struct NativeFrameWork {
 struct FrameSlice {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkCommandBuffer pre_cmd = VK_NULL_HANDLE;
+    VkCommandBuffer pre_cmd = VK_NULL_HANDLE; // the part of the frame that does not wait for async work
     VkCommandPool async_pool = VK_NULL_HANDLE;
     VkCommandBuffer async_bvh_cmd = VK_NULL_HANDLE; // ray tracing structures: does not wait for the frame before
     VkCommandBuffer async_cmd = VK_NULL_HANDLE;     // probe GI: does
@@ -194,7 +202,6 @@ struct FrameSlice {
     std::uint64_t timeline_value = 0;
     std::uint64_t async_timeline_value = 0;
     std::uint64_t pending_compute_wait = 0;
-    bool has_async_rt = false;
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
     vk::MappedRingBuffer staging;
@@ -256,7 +263,6 @@ struct FrameSlice {
         overlay_staging_used = false;
         placement_output = -1;
         pending_compute_wait = 0;
-        has_async_rt = false;
         in_render_pass = false;
         pass_hdr = false;
         target_addr = UINT32_MAX;
@@ -284,7 +290,6 @@ struct FrameSlice {
         timeline_value = 0;
         async_timeline_value = 0;
         pending_compute_wait = 0;
-        has_async_rt = false;
         placement_output = -1;
         recording = false;
         in_render_pass = false;
@@ -358,7 +363,10 @@ private:
     [[nodiscard]] bool wait_gpu(VkSemaphore timeline, std::uint64_t value, const char *operation);
     [[nodiscard]] bool waits_ok();
     void emit_cross_submit_barrier();
-    bool flush_pre_and_async_submits(FrameSlice &f);
+    // Submits the frame's ray tracing structures and probe GI to the compute queue; its lighting waits for them.
+    [[nodiscard]] bool submit_async_rt();
+    // Submits what is recorded so far, so that it need not wait for the async work the rest of the frame does.
+    [[nodiscard]] bool submit_before_async_wait();
     [[nodiscard]] FrameSlice &recording_frame() noexcept {
         return recording_native_ ? native_frames_[native_slot_] : frames_[frame_slot_];
     }
@@ -982,9 +990,8 @@ private:
     std::chrono::steady_clock::time_point ge_lock_acquired_{};
     bool native_pass_timing_{};                              // time each pass, not only the frame
     bool native_pass_trace_{}, native_lighting_trace_{};     // log each frame's
-    static constexpr std::uint32_t kNativeGpuQueries = kGpuTimestampCount + vk::LightingGpuTiming::query_count;
     [[nodiscard]] std::uint32_t native_gpu_query_count() const noexcept {
-        return native_pass_timing_ ? kNativeGpuQueries : 2u;
+        return native_pass_timing_ ? kGpuQueryCount : 2u;
     }
     NativeFrameWork frame_work_;                                  // since the newest native frame
     std::array<NativeFrameWork, kFramesInFlight> native_frame_work_{}; // of each native slot's frame

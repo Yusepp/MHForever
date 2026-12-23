@@ -713,7 +713,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     if (recording_on_native_worker_ && native_gpu_sample_seq_[native_slot_] != 0u) {
         // The slot's last frame has retired (gpu_frame_slot_ready), so its timestamps are there.
         struct Timestamp { std::uint64_t ticks, available; };
-        std::array<Timestamp, kNativeGpuQueries> times{};
+        std::array<Timestamp, kGpuQueryCount> times{};
         const auto result = vkGetQueryPoolResults(ctx_.device, native_gpu_queries_, native_gpu_query_base(),
                                                   native_gpu_query_count(),
                                                   sizeof(times), times.data(), sizeof(Timestamp),

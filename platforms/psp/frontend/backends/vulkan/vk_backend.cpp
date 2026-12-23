@@ -3362,51 +3362,54 @@ bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal,
     return true;
 }
 
-bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
-    if (!std::exchange(f.has_async_rt, false)) return true;
-    // Submit pre_cmd (place_v2 + water_plane) on graphics_queue with no timeline signal; cmd follows on the same
-    // queue and orders after it via emit_cross_submit_barrier(). update_bvh and update_gi are independent of
-    // pre_cmd, so they launch immediately on ACE without any GFX->ACE semaphore hop.
-    VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.pre_cmd, 0};
-    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
-    {
-        std::lock_guard lock(ctx_.graphics_queue_mutex);
-        const VkResult pr = vkQueueSubmit2(ctx_.graphics_queue, 1, &si, VK_NULL_HANDLE);
-        if (pr != VK_SUCCESS) {
-            fail_graphics("pre-3d graphics submit", pr);
-            return false;
-        }
-    }
-    const std::uint64_t t_async = ctx_.compute_timeline_value + 1u;
-    VkSemaphoreSubmitInfo async_wait{};
-    std::uint32_t async_wait_count = 0u;
-    if (last_render_timeline_ > 0u) {
-        // update_gi orders after the previous frame's lighting_composite reads.
-        async_wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline,
-                      last_render_timeline_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-        async_wait_count = 1u;
-    }
-    // The structures only read this frame's own data, so their batch does not wait.
-    const VkCommandBufferSubmitInfo bvh_cmd{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_bvh_cmd, 0};
-    const VkSubmitInfo2 bvh{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &bvh_cmd, 0, nullptr};
-    VkCommandBufferSubmitInfo acbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_cmd, 0};
-    VkSemaphoreSubmitInfo sig_async{
-        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, t_async,
+bool VkBackend::submit_async_rt() {
+    FrameSlice &f = recording_frame();
+    const std::uint64_t signal = ctx_.compute_timeline_value + 1u;
+    // The structures only read this frame's own data, so their batch does not wait. Probe GI orders after the previous
+    // frame's lighting, which reads the probes.
+    const VkSemaphoreSubmitInfo previous{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline,
+                                         last_render_timeline_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+    const VkSemaphoreSubmitInfo done{
+        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, signal,
         VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-    VkSubmitInfo2 asi{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, async_wait_count,
-                      async_wait_count ? &async_wait : nullptr, 1, &acbsi, 1, &sig_async};
-    {
-        std::lock_guard lock(ctx_.compute_mutex());
-        const std::array batches{bvh, asi};
-        const VkResult ar = vkQueueSubmit2(ctx_.compute_queue, 2, batches.data(), VK_NULL_HANDLE);
-        if (ar != VK_SUCCESS) {
-            fail_graphics("async compute submit", ar);
-            return false;
-        }
+    const VkCommandBufferSubmitInfo bvh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_bvh_cmd, 0};
+    const VkCommandBufferSubmitInfo gi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_cmd, 0};
+    const std::array batches{
+        VkSubmitInfo2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &bvh, 0, nullptr},
+        VkSubmitInfo2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, last_render_timeline_ > 0u ? 1u : 0u, &previous, 1, &gi,
+                      1, &done}};
+    std::lock_guard lock(ctx_.compute_mutex());
+    if (const auto r = vkQueueSubmit2(ctx_.compute_queue, 2, batches.data(), VK_NULL_HANDLE); r != VK_SUCCESS) {
+        fail_graphics("async compute submit", r);
+        return false;
     }
-    ctx_.compute_timeline_value = t_async;
-    f.async_timeline_value = t_async;
-    f.pending_compute_wait = t_async;
+    ctx_.compute_timeline_value = f.async_timeline_value = f.pending_compute_wait = signal;
+    return true;
+}
+
+bool VkBackend::submit_before_async_wait() {
+    FrameSlice &f = recording_frame();
+    if (f.pending_compute_wait == 0u) return true;
+    // RADV holds back the whole submission that waits for a semaphore, not only the stages it names.
+    if (const auto r = vkEndCommandBuffer(f.cmd); r != VK_SUCCESS) {
+        fail_graphics("vkEndCommandBuffer(before async wait)", r);
+        return false;
+    }
+    std::swap(f.cmd, f.pre_cmd);
+    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    if (const auto r = vkBeginCommandBuffer(f.cmd, &begin); r != VK_SUCCESS) {
+        fail_graphics("vkBeginCommandBuffer(after async wait)", r);
+        return false;
+    }
+    // No signal: the rest of the frame follows on the same queue, and its barriers order after this.
+    const VkCommandBufferSubmitInfo cmd{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.pre_cmd, 0};
+    const VkSubmitInfo2 info{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cmd, 0, nullptr};
+    std::lock_guard lock(ctx_.graphics_queue_mutex);
+    if (const auto r = vkQueueSubmit2(ctx_.graphics_queue, 1, &info, VK_NULL_HANDLE); r != VK_SUCCESS) {
+        fail_graphics("scene submit", r);
+        return false;
+    }
     return true;
 }
 
@@ -3426,7 +3429,6 @@ void VkBackend::submit_recorded_without_present() {
     if (!finish_recording()) return;
 
     FrameSlice &f = recording_frame();
-    if (!flush_pre_and_async_submits(f)) return;
     const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
     VkSemaphoreSubmitInfo wait_info{};
     std::uint32_t wait_count = 0u;

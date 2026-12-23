@@ -796,7 +796,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                  query_base + mark);
     };
     if (time_gpu) {
-        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, query_base, native_gpu_query_count());
+        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, query_base, time_passes ? kGpuAsyncTimestamps : 2u);
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_,
                              query_base + kGpuFrameBegin);
     }
@@ -1306,8 +1306,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             static_to_trace = interpolation::multiply(
                 inv_interp_view, interpolation::multiply(cam_rt, blend_older_.rt_static_view));
         }
-        // Run update_bvh (+ probe GI when enabled) on the hardware async compute queue so BOTH dynamic BVH build
-        // and probe GI overlap place_v2, water_plane, 3D forward rasterization, water, and soft depth.
+        // update_bvh and probe GI run on the async compute queue, beside the placement, scene, water and soft depth
+        // passes; the lighting pass waits for them.
         const bool apply_gi = want_vk_effect(LiveSettings::kVkEffectRtGi);
         const bool run_gi = rt_shadows.ready() && (apply_gi || vk::RayTracedShadows::gi_debug_view() != 0);
         vk::MappedRingBuffer::Slice gislice{};
@@ -1343,33 +1343,34 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 return false;
             }
         }
+        const auto mark_async = [&](VkCommandBuffer cmd, NativeAsyncTimestamp mark) {
+            if (time_passes)
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, query_base + mark);
+        };
+        if (time_passes)
+            vkCmdResetQueryPool(f.async_bvh_cmd, native_gpu_queries_, query_base + kGpuAsyncTimestamps,
+                                kGpuQueryCount - kGpuAsyncTimestamps);
+        mark_async(f.async_bvh_cmd, kGpuBvhBegin);
         ctx_.checkpoint(f.async_bvh_cmd, vk::Context::Pass::Geometry);
         rt_shadows.update_bvh(f.async_bvh_cmd, ctx_, active_rt_slot(), blend_older_.rt_static_verts,
                               blend_older_.rt_static_batches, blend_older_.rt_static_albedo, blend_older_.rt_dyn_verts,
                               interp_view.data(), static_to_trace.data(), check_static, placed);
+        mark_async(f.async_bvh_cmd, kGpuBvhEnd);
+        mark_async(f.async_cmd, kGpuGiBegin);
         frame_work_.rt_static_triangles = rt_shadows.take_static_triangles_built();
         if (gislice.ptr) {
             ctx_.checkpoint(f.async_cmd, vk::Context::Pass::Probes);
             rt_shadows.update_gi(f.async_cmd, ctx_, descriptors_, descriptors_.set(), active_rt_slot(), gi_w, gi_h,
                                  interp_view.data(), light, gislice.ptr, gislice.address);
         }
+        mark_async(f.async_cmd, kGpuGiEnd);
         for (const VkCommandBuffer cmd : {f.async_bvh_cmd, f.async_cmd}) {
             if (const VkResult er = vkEndCommandBuffer(cmd); er != VK_SUCCESS) {
                 fail_graphics("vkEndCommandBuffer(async-rt)", er);
                 return false;
             }
         }
-        if (const VkResult gr = vkEndCommandBuffer(f.cmd); gr != VK_SUCCESS) {
-            fail_graphics("vkEndCommandBuffer(pre-3d)", gr);
-            return false;
-        }
-        std::swap(f.cmd, f.pre_cmd);
-        if (const VkResult br = vkBeginCommandBuffer(f.cmd, &bi); br != VK_SUCCESS) {
-            fail_graphics("vkBeginCommandBuffer(post-async-rt)", br);
-            return false;
-        }
-        f.recording = true;
-        f.has_async_rt = true;
+        if (!submit_async_rt()) return false;
         emit_cross_submit_barrier();
         if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
         sun_shadows.invalidate();
@@ -2168,6 +2169,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
     const auto finish_scene_lighting = [&] {
         ScopedTimer timer(time_draw_cpu, draw_cpu.lighting_ns);
+        mark_pass(kGpuRasterEnd);
+        if (!submit_before_async_wait()) return false;
         mark_pass(kGpuPostBegin);
         const vk::LightingGpuTiming timing{
             time_passes ? native_gpu_queries_ : VK_NULL_HANDLE,

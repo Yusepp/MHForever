@@ -261,7 +261,6 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
 bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source) {
     FrameSlice &f = recording_frame();
     if (!finish_recording()) return false;
-    if (!flush_pre_and_async_submits(f)) return false;
 
     const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
 

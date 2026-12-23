@@ -601,7 +601,6 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     }
     std::swap(slice.cmd, blits.cmd);
     slice.recording = false;
-    if (!flush_pre_and_async_submits(slice)) return false;
     // The render batch signals rendered (what the native slot waits for before reuse); the blits wait for it as well,
     // so the timeline's values are signalled in order.
     const std::uint64_t rendered = ctx_.graphics_timeline_value + 1u;
