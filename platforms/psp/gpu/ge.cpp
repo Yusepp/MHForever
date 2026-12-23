@@ -911,6 +911,12 @@ void Ge::draw_primitive(std::uint32_t data) {
         }
         return draw;
     };
+    // Before the static path too: it returns early, and a granted hand-over must not keep the lock.
+    if (yielded) {
+        backend_->end_list_recording();
+        backend_list_access_ = false;
+        decode_start = std::chrono::steady_clock::now();
+    }
     std::uint64_t static_cache_key = 0u;
     if (!need_clip && !through && !clear_mode && count >= 3u && type >= 3u && type <= 5u &&
         ((vt >> 9u) & 3u) == 0u && morphs == 1u && (regs_[kZWriteDisable] & 1u) == 0u) {
@@ -930,11 +936,6 @@ void Ge::draw_primitive(std::uint32_t data) {
                 return;
             }
         }
-    }
-    if (yielded) {
-        backend_->end_list_recording();
-        backend_list_access_ = false;
-        decode_start = std::chrono::steady_clock::now();
     }
     if (count > 0 && !through && (regs_[kLightingEnable] & 1u) != 0 && light_dirty_) {
         prepare_lighting();

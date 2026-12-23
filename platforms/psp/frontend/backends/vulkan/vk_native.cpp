@@ -1076,7 +1076,7 @@ bool VkBackend::try_yield_vertex_decode() {
     const auto now = std::chrono::steady_clock::now();
     if (now < *native_ge_yield_due_ || now < present_retry_ || now >= native_camera_window_->expires) return false;
     // Throttle host polling while the guest still owns the mutex.
-    native_ge_yield_due_ = now + std::chrono::microseconds(500);
+    native_ge_yield_due_ = now + std::chrono::microseconds(200);
     // Guest work comes first: the GE waits for a native frame only when the GPU would otherwise run dry. With one
     // still on it, the next waits for the GE to finish its list (a handoff per list held the GE back so long that
     // the game slowed to a few scenes a second). Waiting until the GPU had already run dry cost a frame per list.
@@ -1244,6 +1244,8 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
         recording_on_native_worker_ = false;
         const auto scene = frame_number_;
         const auto new_seq = submit_sequence_;
+        // A display list takes the lock now: let it hand over again when the next frame is due.
+        native_ge_yield_due_ = native_camera_window_ ? display_wakeup(nullptr) : std::nullopt;
         const auto released = native_lock_trace_ ? Clock::now() : Clock::time_point{};
         lock.unlock();
         if (handoff && native_lock_trace_)
