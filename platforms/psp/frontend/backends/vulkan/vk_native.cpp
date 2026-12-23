@@ -73,10 +73,31 @@ void VkBackend::prepare_native_draws(const InterpSnapshot &scene, PreparedScene 
                      camera_eligible, active - camera_eligible);
 }
 
-// Once the active scene's pairs are known: what goes into its dynamic BLAS.
+// Once the active scene's pairs are known: which batches a native frame can cull, and what goes into its dynamic BLAS.
 void VkBackend::finish_prepared_scene() {
-    const auto &scene = blend_older_;
+    auto &scene = blend_older_;
     const auto &draws = prepared_.draws;
+    std::size_t next = 0; // raw vertices are in drawing order, in both lists
+    for (auto &rb : scene.batches) {
+        rb.placement = UINT32_MAX;
+        if (!rb.use_gpu_raw || !rb.aabb.valid) continue;
+        const auto end = rb.v_offset + rb.v_count;
+        while (next < draws.size() && (!draws[next].active || draws[next].old_start + scene.draw_raw_count[next] <= rb.v_offset))
+            ++next;
+        bool first = true;
+        for (std::size_t i = next; i < draws.size() && (!draws[i].active || draws[i].old_start < end); ++i) {
+            if (!draws[i].active) continue;
+            const auto transform = prepared_.transform_of[i];
+            if (first) rb.placement = transform;
+            else if (rb.placement != transform) rb.placement = UINT32_MAX;
+            first = false;
+            if (rb.placement >= prepared_.shared.size()) { // a paired draw moves on its own; the rest cannot change that
+                rb.placement = UINT32_MAX;
+                break;
+            }
+        }
+    }
+
     rt_place_chunks_.clear();
     rt_place_triangles_ = 0u;
     for (std::size_t i = 0; i < draws.size(); ++i) {

@@ -250,10 +250,10 @@ void GpuInterpolator::dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceA
 
 bool GpuInterpolator::dispatch_zone_cull(VkCommandBuffer cmd, int slot, VkDeviceAddress batches_bda,
                                          std::uint32_t batch_count, std::uint32_t group_count,
-                                         VkDeviceAddress frustum_bda, bool frustum_valid) {
+                                         VkDeviceAddress frusta_bda) {
     if (cull_pipe_ == VK_NULL_HANDLE || batch_count == 0u || group_count == 0u ||
         batch_count > kMaxIndirectBatches || group_count > kMaxIndirectGroups ||
-        batches_bda == 0u || frustum_bda == 0u) {
+        batches_bda == 0u || frusta_bda == 0u) {
         return false;
     }
     const int s = slot & 1;
@@ -276,7 +276,7 @@ bool GpuInterpolator::dispatch_zone_cull(VkCommandBuffer cmd, int slot, VkDevice
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipe_);
     ZoneCullPush push{batches_bda, indirect_cmd_buf_[s].address, indirect_count_buf_[s].address,
-                      frustum_bda, batch_count, frustum_valid ? 1u : 0u};
+                      frusta_bda, batch_count, 0u};
     vkCmdPushConstants(cmd, cull_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, (batch_count + 63u) / 64u, 1u, 1u);
 

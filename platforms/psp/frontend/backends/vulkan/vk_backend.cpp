@@ -1125,8 +1125,9 @@ void VkBackend::apply_state(const gpu::Ge &ge) {
     setup_is_rt_static_ = want_rt && is_static_world_3d;
     setup_is_static_terrain_ = is_static_world_3d && setup_rt_world_identity_;
     const auto mat_cls = static_cast<MaterialClass>(setup_.material_id);
-    const bool is_open_water = (mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater);
-    setup_track_aabb_ = setup_is_static_terrain_ ||
+    const bool is_open_water = mat_cls == MaterialClass::Water || mat_cls == MaterialClass::ShallowWater;
+    setup_is_scenery_ = is_static_world_3d;
+    setup_track_aabb_ = setup_is_scenery_ ||
                         (!setup_.through && !setup_.is_skinned && (RS(kClearMode) & 1u) == 0 &&
                          is_shown_target(setup_.target) && is_open_water && setup_rt_world_identity_);
     setup_rt_world_identity_ = setup_is_rt_static_ && setup_rt_world_identity_;
@@ -1787,13 +1788,9 @@ void VkBackend::draw_batch() {
         rb.use_gpu_raw = true;
         rb.v_offset = cur_raw_batch_start_;
         rb.v_count = raw_cnt;
-        if (setup_track_aabb_ && cur_batch_aabb_.valid && !cur_snap_.summaries.empty()) {
-            const auto &vm = cur_snap_.summaries.back().view;
-            if (vm[12] * vm[12] + vm[13] * vm[13] + vm[14] * vm[14] > 1.0f) {
-                rb.is_static_terrain = setup_is_static_terrain_;
-                rb.aabb = cur_batch_aabb_;
-            }
-        }
+        rb.is_scenery = setup_is_scenery_;
+        rb.in_world = cur_batch_in_world_;
+        rb.aabb = cur_batch_aabb_;
     } else {
         rb.use_gpu_raw = false;
         rb.v_offset = static_cast<std::uint32_t>(cur_snap_.flat_verts.size());
@@ -1801,6 +1798,7 @@ void VkBackend::draw_batch() {
         cur_snap_.flat_verts.insert(cur_snap_.flat_verts.end(), batch_.begin(), batch_.end());
     }
     cur_batch_aabb_.reset();
+    cur_batch_in_world_ = true;
     cur_raw_batch_start_ = static_cast<std::uint32_t>(cur_snap_.raw_verts.size());
     cur_snap_.batches.push_back(rb);
     if (!cur_snap_.unblendable && setup_.tex_slot != 0u) cur_snap_.texture_slots.set(setup_.tex_slot);
@@ -2104,6 +2102,10 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     }
     cur_snap_.draw_skin_start.push_back(static_cast<std::uint32_t>(cur_snap_.skin_verts.size()));
     cur_draw_eligible_ = next_eligible;
+    // A skybox's view has no translation: it follows the camera instead of standing in the world.
+    cur_draw_in_world_ = sum.view[12] * sum.view[12] + sum.view[13] * sum.view[13] + sum.view[14] * sum.view[14] > 1.0f;
+    for (std::size_t i = 0; i < sum.world.size(); ++i)
+        cur_draw_in_world_ &= std::fabs(sum.world[i] - (i % 5u == 0u ? 1.0f : 0.0f)) < 1e-3f;
     cur_static_cache_key_ = 0u;
     cur_static_verts_.clear();
     if (const auto key = draw.static_cache_key; key != 0u) {
@@ -2159,7 +2161,7 @@ bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw,
             const float vz = vm[2] * v.world_pos[0] + vm[5] * v.world_pos[1] + vm[8] * v.world_pos[2] + vm[11];
             v.fog = std::clamp((vz + fog1) * fog2, 0.0f, 1.0f);
         }
-        if (setup_track_aabb_) cur_batch_aabb_.expand(v.world_pos[0], v.world_pos[1], v.world_pos[2]);
+        if (setup_track_aabb_) expand_batch_aabb(v.world_pos);
         dst[i] = v;
     }
     sum.world_points += static_cast<std::uint32_t>(n);
@@ -2245,7 +2247,7 @@ bool VkBackend::triangle_unclipped(const gpu::Ge &ge, const gpu::Vertex &a, cons
             sum.world_sum[1] += v.world[1];
             sum.world_sum[2] += v.world[2];
             ++sum.world_points;
-            if (setup_track_aabb_) cur_batch_aabb_.expand(v.world[0], v.world[1], v.world[2]);
+            if (setup_track_aabb_) expand_batch_aabb(v.world);
         }
         vk::RawGpuVertex rv{};
         rv.world_pos[0] = v.world[0];

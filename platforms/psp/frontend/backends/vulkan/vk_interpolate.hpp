@@ -76,7 +76,7 @@ struct alignas(16) ZoneCullBatch {
     std::uint32_t draw_params_idx{0};
     std::uint32_t group_id{0};
     std::uint32_t group_cmd_base{0};
-    std::uint32_t has_aabb{0};
+    std::uint32_t frustum{0}; // one-based index of its frustum, 0 = always visible
 };
 static_assert(sizeof(ZoneCullBatch) == 48);
 
@@ -84,9 +84,9 @@ struct ZoneCullPush {
     VkDeviceAddress batches{0};
     VkDeviceAddress out_cmds{0};
     VkDeviceAddress out_counts{0};
-    VkDeviceAddress frustum{0};
+    VkDeviceAddress frusta{0}; // 6 planes each
     std::uint32_t batch_count{0};
-    std::uint32_t frustum_valid{0};
+    std::uint32_t pad{0};
 };
 static_assert(sizeof(ZoneCullPush) == 40);
 
@@ -151,9 +151,9 @@ public:
     bool dispatch_water_plane(VkCommandBuffer cmd, int slot, VkDeviceAddress ranges_bda, std::uint32_t range_count,
                               VkDeviceAddress mirror_bda, float target_w, float target_h);
 
-    // Dispatches zone_cull.comp to frustum-cull and compact static terrain draws for vkCmdDrawIndirectCount.
+    // Dispatches zone_cull.comp to frustum-cull scenery draws for vkCmdDrawIndirectCount.
     bool dispatch_zone_cull(VkCommandBuffer cmd, int slot, VkDeviceAddress batches_bda, std::uint32_t batch_count,
-                            std::uint32_t group_count, VkDeviceAddress frustum_bda, bool frustum_valid);
+                            std::uint32_t group_count, VkDeviceAddress frusta_bda);
 
     // Dispatches water_cull.comp to frustum/water-plane cull & compact reflection batches (skinned + static).
     bool dispatch_water_cull(VkCommandBuffer cmd, int slot, VkDeviceAddress batches_bda, std::uint32_t batch_count,

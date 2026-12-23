@@ -642,8 +642,12 @@ private:
         std::uint32_t v_offset = 0;
         std::uint32_t v_count = 0;
         bool use_gpu_raw = false;
-        bool is_static_terrain = false;
-        cull::Aabb aabb{};
+        bool is_scenery = false; // unskinned 3D that writes depth
+        bool in_world = false;   // its vertices are in the game's world, not in the eye space of a quest's camera
+        // The shared transform (PreparedScene) that puts all of it on the screen, so its aabb can be culled;
+        // UINT32_MAX when its draws use several or one moves on its own.
+        std::uint32_t placement = UINT32_MAX;
+        cull::Aabb aabb{}; // of its raw vertices
     };
     // A run of shadow vertices from one draw; raw_start is its raw triangle when the GE did not clip it.
     struct ShadowSource {
@@ -1152,8 +1156,15 @@ private:
     bool setup_is_rt_caster_ = false;
     bool setup_is_rt_static_ = false; // non-skinned depth-writing 3D: the static (GI) BVH
     bool setup_is_static_terrain_ = false; // non-skinned depth-writing identity-world 3D (High & Ultra)
-    bool setup_track_aabb_ = false;        // static terrain + identity-world open water (for mirror plane culling)
+    bool setup_is_scenery_ = false;        // as static terrain, with any world matrix
+    bool setup_track_aabb_ = false;        // scenery and water
     cull::Aabb cur_batch_aabb_{};
+    bool cur_draw_in_world_ = false;       // the draw being captured has an identity world matrix and a camera view
+    bool cur_batch_in_world_ = true;       // so do all of the batch's so far
+    void expand_batch_aabb(const float p[3]) noexcept {
+        cur_batch_aabb_.expand(p[0], p[1], p[2]);
+        cur_batch_in_world_ &= cur_draw_in_world_;
+    }
     bool setup_rt_world_identity_ = false;
     bool setup_skip_batch_verts_ = false;
 

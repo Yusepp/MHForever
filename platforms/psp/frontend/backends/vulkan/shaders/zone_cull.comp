@@ -2,9 +2,8 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 
-// GPU-driven static zone frustum culling + draw compaction for vkCmdDrawIndirectCount.
-// 1 thread per static terrain batch: tests world AABB against 6 frustum planes and appends
-// visible VkDrawIndirectCommand entries into its state group's compacted slice.
+// Frustum culling of scenery for vkCmdDrawIndirectCount, one thread per batch. Every batch keeps its place in its state
+// group's slice (a culled one draws no instance): blended ground layers at equal depth depend on the drawing order.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -16,7 +15,7 @@ struct CullBatch {
     uint draw_params_idx; // written to firstInstance (gl_BaseInstance in ge_draw.vert)
     uint group_id;        // state group index into out_counts[]
     uint group_cmd_base;  // starting offset in out_cmds[] for this group
-    uint has_aabb;        // 0 = always visible, 1 = test AABB against frustum
+    uint frustum;         // one-based index of its frustum, 0 = always visible
 };
 
 struct DrawIndirectCmd {
@@ -36,31 +35,33 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer CountBuf {
     uint counts[];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer FrustumBuf {
-    vec4 planes[6];
+    vec4 planes[]; // 6 for each frustum
 };
 
 layout(push_constant) uniform ZoneCullPush {
     CullBatchBuf batches;
     IndirectCmdBuf out_cmds;
     CountBuf out_counts;
-    FrustumBuf frustum;
+    FrustumBuf frusta;
     uint batch_count;
-    uint frustum_valid;
+    uint pad;
 } pc;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= pc.batch_count) return;
     CullBatch b = pc.batches.items[idx];
-    if (b.has_aabb != 0u && pc.frustum_valid != 0u) {
-        for (int i = 0; i < 6; ++i) {
-            vec4 p = pc.frustum.planes[i];
+    bool visible = true;
+    if (b.frustum != 0u) {
+        for (uint i = 0u; i < 6u; ++i) {
+            vec4 p = pc.frusta.planes[(b.frustum - 1u) * 6u + i];
             vec3 pos = vec3(p.x >= 0.0 ? b.aabb_max.x : b.aabb_min.x,
                             p.y >= 0.0 ? b.aabb_max.y : b.aabb_min.y,
                             p.z >= 0.0 ? b.aabb_max.z : b.aabb_min.z);
-            if (dot(p.xyz, pos) + p.w < 0.0) return;
+            visible = visible && dot(p.xyz, pos) + p.w >= 0.0;
         }
     }
-    uint dst = b.group_cmd_base + atomicAdd(pc.out_counts.counts[b.group_id], 1u);
-    pc.out_cmds.items[dst] = DrawIndirectCmd(b.vertex_count, 1u, b.first_vertex, b.draw_params_idx);
+    pc.out_cmds.items[b.group_cmd_base + b.draw_params_idx] =
+        DrawIndirectCmd(b.vertex_count, visible ? 1u : 0u, b.first_vertex, b.draw_params_idx);
+    if (visible) atomicMax(pc.out_counts.counts[b.group_id], b.draw_params_idx + 1u); // up to its last visible batch
 }
