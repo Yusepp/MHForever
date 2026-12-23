@@ -501,7 +501,7 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                          static_cast<unsigned long long>(blend_older_.scene), rt_slot != 0u, shadow_slot != 0u,
                          &rt_shadows == &native_shadows_.rt, &sun_shadows == &native_shadows_.sun);
         }
-        if (native_lighting_timing_) {
+        if (native_lighting_trace_) {
             float sun_dir[3]{};
             active_lighting().resolve_sun_dir_world(fin, sun_dir);
             std::fprintf(stderr,
@@ -2169,7 +2169,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         ScopedTimer timer(time_draw_cpu, draw_cpu.lighting_ns);
         mark_pass(kGpuPostBegin);
         const vk::LightingGpuTiming timing{
-            time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE,
+            time_passes ? native_gpu_queries_ : VK_NULL_HANDLE,
             query_base + kGpuTimestampCount};
         const bool ok = apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
                                       &interp_view, /*force_skip_aa=*/use_fsr, timing, lighting_params);

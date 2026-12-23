@@ -142,9 +142,9 @@ bool VkBackend::init() {
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
         if (const char *v = std::getenv("MHF_NATIVE_OBJECT_BLEND")) native_object_blend_ = v[0] != '0';
-        native_pass_timing_ = trace_enabled("passes");
-        native_lighting_timing_ = trace_enabled("lighting");
-        native_pass_timing_ |= native_lighting_timing_;
+        native_lighting_trace_ = trace_enabled("lighting");
+        native_pass_trace_ = native_lighting_trace_ || trace_enabled("passes");
+        native_pass_timing_ = native_pass_trace_ || pace_trace_ || prof_.enabled;
         { // a real frame's GPU time for the [vk][rate] line (two timestamps a frame), and the traces
             std::uint32_t count = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
@@ -436,6 +436,7 @@ bool VkBackend::ensure_recording(bool defer_cross_submit, std::source_location f
     if (pace_trace_) {
         const auto after = std::chrono::steady_clock::now();
         const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(after - t0).count();
+        frame_work_.slot_wait_us += static_cast<std::uint32_t>(waited);
         if (waited >= 8000) {
             const auto start = std::chrono::duration_cast<std::chrono::microseconds>(t0.time_since_epoch()).count();
             std::fprintf(stderr, "[vk][ge-slot-wait] signal=%llu host_us=%lld wait_us=%lld caller=%s line=%u native=%d\n",
@@ -725,6 +726,8 @@ bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t
     }
 
     std::memcpy(slice.ptr, rgba_pixels, bytes);
+    ++frame_work_.textures;
+    frame_work_.texture_bytes += static_cast<std::uint32_t>(bytes);
 
     transition_resource(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -902,6 +905,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                         [this]() -> VkCommandBuffer {
                             if (!ensure_recording()) return VK_NULL_HANDLE;
                             end_render_pass();
+                            ++frame_work_.pack_textures;
                             return recording_cmd();
                         },
                         frame_number_, has_mips, made_mips, pfilter, pending);
@@ -3893,20 +3897,16 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             std::nth_element(steps.begin(), nth, steps.end());
             return *nth;
         };
-        const char *fallback = nullptr;
-        unsigned fallback_count = 0;
+        std::string fallbacks; // why scenes were not drawn natively: reason:count,...
         for (const auto &[name, count] : pace_fallbacks_) {
-            if (name && count > fallback_count) {
-                fallback = name;
-                fallback_count = count;
-            }
+            if (name) (fallbacks += fallbacks.empty() ? "" : ",").append(name).append(":").append(std::to_string(count));
         }
         std::fprintf(stderr,
                      "[vk][pace] guestSceneFPS=%.2f queuedFPS=%.2f guestScenes=%llu presents=%llu "
                      "stallSkips=%llu taggedDraws=%llu target=%d frame_gen=%d guest_presents=%u native_presents=%u "
                      "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u "
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu "
-                     "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
+                     "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallbacks=%s "
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
                      "content_spread_us=%u step_error_p50_us=%d step_error_p95_us=%d step_error_p99_us=%d "
                      "steps=%zu steps_back=%u steps_held=%u display_latency_us=%lld "
@@ -3928,7 +3928,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_samples_[static_cast<std::size_t>(SampleKind::Overlay)],
                      pace_acquire_retries_, pace_present_retries_,
                      pace_raw_bytes_, pace_flat_bytes_, pace_area_,
-                     gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
+                     gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallbacks.empty() ? "none" : fallbacks.c_str(),
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
                      content_spread, step_at(0.50), step_at(0.95), step_at(0.99), steps.size(), pace_steps_back_,
                      pace_steps_held_, static_cast<long long>(native_display_latency_ns_ / 1000),

@@ -3,6 +3,7 @@
 #include "../gpu_common.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 
@@ -300,10 +301,17 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     pci.layout = ge_layout;
 
     VkPipeline pipe = VK_NULL_HANDLE;
+    const auto start = std::chrono::steady_clock::now();
     if (vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &pci, nullptr, &pipe) != VK_SUCCESS) {
         std::fprintf(stderr, "[vk] failed to create GE pipeline (key=0x%llx)\n", static_cast<unsigned long long>(h));
         return VK_NULL_HANDLE;
     }
+    const auto us = static_cast<std::uint32_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    ++compiled;
+    compile_us += us;
+    if (us >= 1000u)
+        std::fprintf(stderr, "[vk][pipeline] key=0x%llx compile_us=%u\n", static_cast<unsigned long long>(h), us);
     ge_pipes.emplace(h, pipe);
     return pipe;
 }

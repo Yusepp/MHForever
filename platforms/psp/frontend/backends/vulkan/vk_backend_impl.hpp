@@ -145,6 +145,43 @@ enum NativeGpuTimestamp : std::uint32_t {
     kGpuPostBegin, kGpuPostEnd, kGpuUpscaleBegin, kGpuUpscaleEnd, kGpuTimestampCount
 };
 
+// The passes of the [vk][gpu-passes] and [vk][slow-frame] lines, as query pairs. The lighting pass runs inside the
+// scene's, and its gather passes overlap each other.
+struct GpuPass {
+    const char *name;
+    std::uint32_t begin, end;
+};
+constexpr GpuPass lighting_gpu_pass(const char *name, vk::LightingGpuTiming::Pass pass) {
+    const vk::LightingGpuTiming timing{VK_NULL_HANDLE, kGpuTimestampCount};
+    return {name, timing.index(pass, false), timing.index(pass, true)};
+}
+inline constexpr std::array kGpuPasses{
+    GpuPass{"frame", kGpuFrameBegin, kGpuFrameEnd},
+    GpuPass{"placement", kGpuPlacementBegin, kGpuPlacementEnd},
+    GpuPass{"sun_map", kGpuShadowBegin, kGpuSceneBegin},
+    GpuPass{"scene", kGpuSceneBegin, kGpuPostBegin},
+    GpuPass{"water", kGpuWaterBegin, kGpuWaterEnd},
+    GpuPass{"soft_depth", kGpuSoftDepthBegin, kGpuSoftDepthEnd},
+    GpuPass{"post", kGpuPostBegin, kGpuPostEnd},
+    lighting_gpu_pass("rt_shadows", vk::LightingGpuTiming::RtShadows),
+    lighting_gpu_pass("rt_gi", vk::LightingGpuTiming::RtGi),
+    lighting_gpu_pass("froxel", vk::LightingGpuTiming::Froxel),
+    lighting_gpu_pass("gather", vk::LightingGpuTiming::Gather),
+    lighting_gpu_pass("denoise", vk::LightingGpuTiming::Denoise),
+    lighting_gpu_pass("composite", vk::LightingGpuTiming::Composite),
+    lighting_gpu_pass("weather", vk::LightingGpuTiming::Weather),
+    GpuPass{"upscale", kGpuUpscaleBegin, kGpuUpscaleEnd},
+    GpuPass{"hud", kGpuUpscaleEnd, kGpuSceneEnd},
+};
+
+// The rest of what a native frame cost since the one before it, for the same lines.
+struct NativeFrameWork {
+    std::uint32_t gap_us = 0, cpu_us = 0, ge_us = 0, slot_wait_us = 0; // ge: display lists holding the render lock
+    std::uint32_t batches = 0, raw_verts = 0, rt_triangles = 0, rt_static_triangles = 0; // static: built this frame
+    std::uint32_t textures = 0, texture_bytes = 0, pack_textures = 0, pack_bytes = 0;    // uploaded
+    std::uint32_t pipelines = 0, pipeline_us = 0;                                        // compiled
+};
+
 struct FrameSlice {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -942,12 +979,19 @@ private:
     bool ge_lock_is_flip_{};
     std::chrono::steady_clock::time_point ge_lock_requested_{};
     std::chrono::steady_clock::time_point ge_lock_acquired_{};
-    bool native_pass_timing_{};
-    bool native_lighting_timing_{};
+    bool native_pass_timing_{};                              // time each pass, not only the frame
+    bool native_pass_trace_{}, native_lighting_trace_{};     // log each frame's
+    static constexpr std::uint32_t kNativeGpuQueries = kGpuTimestampCount + vk::LightingGpuTiming::query_count;
     [[nodiscard]] std::uint32_t native_gpu_query_count() const noexcept {
-        if (native_lighting_timing_) return kGpuTimestampCount + vk::LightingGpuTiming::query_count;
-        return native_pass_timing_ ? kGpuTimestampCount : 2u;
+        return native_pass_timing_ ? kNativeGpuQueries : 2u;
     }
+    NativeFrameWork frame_work_;                                  // since the newest native frame
+    std::array<NativeFrameWork, kFramesInFlight> native_frame_work_{}; // of each native slot's frame
+    std::array<double, kGpuPasses.size()> gpu_pass_sum_us_{}, gpu_pass_mean_us_{}; // this second; smoothed
+    unsigned gpu_pass_frames_ = 0;
+    std::int64_t gpu_pass_log_ns_ = 0, slow_frame_log_ns_ = 0;
+    // Adds a finished native frame's pass times to the per-second line, and logs the frame when it was slow.
+    void note_gpu_passes(const std::array<double, kGpuPasses.size()> &pass_us, const NativeFrameWork &work);
     VkQueryPool native_gpu_queries_ = VK_NULL_HANDLE;
     std::uint64_t native_gpu_mask_{};
     double native_gpu_ns_per_tick_{};

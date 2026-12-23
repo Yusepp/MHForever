@@ -151,6 +151,7 @@ bool PackStreamer::upload_image_async(const Context &ctx, BindlessDescriptors &d
     }
 
     retirer_->retire(staging, after_recording(ctx));
+    uploaded_bytes_ += staging_bytes;
     vram_bytes = gen_mips ? (static_cast<std::size_t>(img.width) * img.height * 4u * 4u / 3u) : staging_bytes;
     return true;
 }

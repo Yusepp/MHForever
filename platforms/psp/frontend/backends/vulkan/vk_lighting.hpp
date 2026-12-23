@@ -212,7 +212,7 @@ struct LightingGpuTiming {
 
     static constexpr std::uint32_t query_count = Count * 2u;
 
-    [[nodiscard]] std::uint32_t index(Pass pass, bool end) const noexcept {
+    [[nodiscard]] constexpr std::uint32_t index(Pass pass, bool end) const noexcept {
         return first_query + 2u * pass + end;
     }
 

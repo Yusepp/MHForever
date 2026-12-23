@@ -150,6 +150,7 @@ struct Pipelines {
     VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
 
     std::unordered_map<std::uint64_t, VkPipeline> ge_pipes;
+    std::uint32_t compiled = 0, compile_us = 0; // since the frame log last took them
 
     Pipelines() = default;
     Pipelines(const Pipelines &) = delete;

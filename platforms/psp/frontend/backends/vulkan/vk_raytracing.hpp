@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace mhf::psp::vk {
@@ -172,6 +173,9 @@ public:
                     const float static_to_trace[16],
                     bool check_static = true, const RtPlacedMeshes &placed = {});
 
+    // Static triangles put into a BLAS since the last call (the frame log).
+    [[nodiscard]] std::uint32_t take_static_triangles_built() noexcept { return std::exchange(static_built_, 0u); }
+
     // Updates this frame's share of the probe GI grid around the camera of `view_mat` (the probe trace; needs this
     // slot's TLAS from update_bvh). The next trace() in the frame can show the probes (MHF_VK_DEBUG_RTGI=1).
     // `full_w` x `full_h` is the frame trace() will run at (its output must exist before the slot's set is used).
@@ -266,6 +270,7 @@ private:
     std::uint64_t static_frame_ = 0; // counts the update_bvh calls that check the static chunks
     std::uint64_t zone_static_gen_ = 1u;
     std::uint32_t empty_static_frames_ = 0u;
+    std::uint32_t static_built_ = 0u;
     float last_cam_world_[3]{};
     bool has_last_cam_ = false;
 

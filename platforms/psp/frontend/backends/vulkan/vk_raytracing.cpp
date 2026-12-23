@@ -500,6 +500,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                     build_blas(cmd, ctx, blas, scratch_buf_[fs], triangles,
                                VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR, 8u * 1024u * 1024u) &&
                     upload_albedo(ctx, static_blas_[free_slot])) {
+                    static_built_ += triangles;
                     static_blas_[free_slot].cached_gen = zone_static_gen_;
                     static_blas_[free_slot].last_used_seq = use_seq_;
                     active_static_slot_ = free_slot;

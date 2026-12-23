@@ -41,8 +41,10 @@ def summarize(seconds):
     content = [int(s['content_spread_us']) / 1000 for s in seconds if s.get('content_spread_us', '0') != '0']
     fallbacks = collections.Counter()
     for s in seconds:
-        if s.get('fallback', 'none') != 'none':
-            fallbacks[s['fallback']] += int(s.get('fallback_count', 0))
+        for reason in s.get('fallbacks', 'none').split(','):
+            name, _, count = reason.partition(':')
+            if count:
+                fallbacks[name] += int(count)
     top = ','.join(f'{k}:{v}' for k, v in fallbacks.most_common(2)) or '-'
     return (f"{len(seconds):>4}s  fps {statistics.median(fps):6.1f} (min {min(fps):5.1f})  "
             f"gap p50 {statistics.median(p50) if p50 else float('nan'):5.2f} p95 {statistics.median(p95) if p95 else float('nan'):5.2f} ms  "
