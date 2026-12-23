@@ -46,8 +46,8 @@ In **Freedom Unite**, open **Game settings** for the copy you want to change.
   [Frame generation](FRAMEGEN.md) adds pictures between rendered frames. FSR4 is a separate, optional download.
 - **Graphics** lets you choose a preset or adjust shadows, lighting and fog individually. High uses two shadow
   maps for near and distant scenery. Ultra adds ray tracing on supported GPUs.
-- **Gameplay** includes gathering indicators, hold to gather or carve, key quest markers, a sharpness gauge,
-  hunting horn songs and smithy trees. Options vary by edition.
+- **Gameplay** includes gathering indicators, glowing mining spots (FUComplete), hold to gather or carve, key quest
+  markers, a sharpness gauge, hunting horn songs and smithy trees. Options vary by edition.
 - **Perf. Monitor** shows frame times and frame rates while you play.
 
 ## How to play

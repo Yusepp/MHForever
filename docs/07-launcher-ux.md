@@ -110,10 +110,10 @@ and a fifth of the memory, and without WebKitGTK, which SteamOS lacks.
   and, after a confirmation, deletes MHForever's copy. The game gets `--texture-pack <folder>` and chooses the ini for its
   own release. With a pack chosen, two filtering choices follow it (2026-11-11): **Mipmaps** (`packMipmaps`, off by
   default: images are drawn as PPSSPP draws them, sharp far away with some shimmer; on, mip levels are made for images
-  that ship none, softer far away without shimmer; passed as `--pack-mipmaps`) and **Anisotropic filtering**
-  (`anisotropy`: Off, 2x, 4x, 8x or 16x, 16x by default; passed as `--anisotropy N` when not 16). Both go to the game
-  with the pack only; the in-game menu's Graphics tab changes both while playing (mipmaps upload the pack's images
-  again) and the launcher keeps what was chosen there (`option.packMipmaps`, `option.anisotropy` in the controls file).
+  that ship none, softer far away without shimmer; passed as `--pack-mipmaps`; GPUs that read BC7 always make them) and
+  **Anisotropic filtering** (`anisotropy`: Off, 2x, 4x, 8x or 16x, 16x by default; passed as `--anisotropy N` when not 16). Both go to the game
+  with the pack only; the in-game menu's Graphics tab has both (a change of Mipmaps shows at the next start) and the
+  launcher keeps what was chosen there (`option.packMipmaps`, `option.anisotropy` in the controls file).
 - **Text font (2026-11-14)**: Game settings → Display → **Text font** takes a TrueType or OpenType file of the player's for
   that copy (`set_text_font`: the file is checked by its first bytes, copied to `<data>/fonts/<DISC_ID>` and kept as
   `textFont` / `textFontName` in `gameSettings.<DISC_ID>`); **Default** goes back to Liberation Sans with Kaneda's HD
@@ -186,10 +186,9 @@ mode, where no second window can be shown.
   effects and texture filtering. **Audio** adjusts music and sound effects in 1% steps, or 0.1% with Fine adjustment.
   **Controls** changes bindings. **Online** shows the halls when a server
   is set. Since 2026-11-09 the Game section also changes, while playing, the enhancements whose hooks read a switch every
-  time (`Frontend::add_game_option`): true weapon values (not for FUComplete, which has its own), fast supply box, the
-  analog camera with its turn and tilt speeds and the mouse camera with its sensitivity, and the hunting horn songs on or off. The controls file
+  time (`Frontend::add_game_option`), such as the gathering, camera, monster and quest options. The controls file
   carries them back to the launcher (`option.<setting>=`, `horn-songs=`, and `hud-size=` for the Display section's HUD
-  scale), which keeps only those settings. The smithy options, the language and FUComplete's own options stay in the
+  scale), which keeps only those settings. Smithy browsing and layout, the language and FUComplete's own options stay in the
   launcher: the smithy's instruction patches are fixed when the game starts, and the others apply before it does.
   The keyboard and the controller still do everything: Q / E, Tab, PageUp / PageDown or the shoulder buttons
   change section; Left from a row (or before a choice's first option) goes to the sidebar, where Up/Down pick the section
