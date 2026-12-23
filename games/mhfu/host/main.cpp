@@ -10,7 +10,7 @@
 //              [--perf-overlay-kernel-metrics 0|1]]
 //             [--analog-camera [--analog-camera-turn-speed 50-200] [--analog-camera-tilt-speed 50-200]]
 //             [--mouse-camera [--mouse-camera-speed 25-300]]
-//             [--gathering-indicators] [--auto-gathering-tools] [--modern-carving] [--invulnerable-carve-quest]
+//             [--gathering-cues 0-2] [--gathering-indicators] [--auto-gathering-tools] [--modern-carving] [--invulnerable-carve-quest]
 //             [--key-quest-markers] [--better-sharpness]
 //             [--horn-songs [--horn-songs-place next-to-sheet|top-middle|under-names|bottom-left|custom:X,Y]]
 //             [--guild-quest-scaling]
@@ -26,6 +26,7 @@
 #include "crash/crash_handler.hpp"
 #include "gathering.hpp"
 #include "gathering_game_art.hpp"
+#include "mining_cracks.hpp"
 #include "texture_pack.hpp"
 #include "graphics_levels.hpp"
 #include "vulkan_effects.hpp"
@@ -1577,6 +1578,17 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
                 pose.combat_hits[pose.combat_hit_count++] = th.hit;
             }
         }
+        pose.gathering_cue_level = g_gathering.cue_level;
+        pose.mining_glow = mining_glow(pose.ground_area);
+        if (g_gathering.cue_area() == pose.ground_area) {
+            for (const auto &spot : g_gathering.cue_spots()) {
+                if (pose.gathering_spot_count == pose.gathering_spots.size()) break;
+                const auto &[x, y, z] = spot.position;
+                auto &shown = pose.gathering_spots[pose.gathering_spot_count++];
+                shown = {x, y, z, spot.bugs, {}};
+                if (!spot.bugs) shown.crack = mhf::mhfu::mining_crack(x, z);
+            }
+        }
         if (g_area_height_cache.initialized && g_area_height_cache.area == pose.ground_area &&
             g_area_height_cache.published) {
             pose.heightfield.origin_x = g_area_height_cache.origin_x;
@@ -2026,6 +2038,8 @@ int main(int argc, char **argv) {
             g_mouse_speed = static_cast<float>(std::clamp(std::stoi(argv[++i]), 25, 300)) / 100.0f; // in percent
         else if (a == "--rumble" && i + 1 < argc)
             g_rumble_level.store(std::clamp(std::stoi(argv[++i]), 0, 3), std::memory_order_relaxed);
+        else if (a == "--gathering-cues" && i + 1 < argc)
+            g_gathering.cue_level = std::clamp(std::stoi(argv[++i]), 0, 2);
         else if (a == "--gathering-indicators") g_gathering.indicators = true;
         else if (a == "--auto-gathering-tools") g_gathering.automatic_tools = true;
         else if (a == "--infinite-gathering-tools") g_gathering.infinite_tools = true;
@@ -2602,6 +2616,14 @@ int main(int argc, char **argv) {
                         if (v != 0) load_gathering_icons();
                         g_gathering.indicators = g_gathering.automatic_tools = v != 0;
                     }, "Gathering & Carving"});
+                if constexpr (kFucomplete) { // the only release whose world camera the renderer knows
+                    if (!software) {
+                        frontend.add_game_option({"gatheringCues", "Gathering spot cues",
+                            "A glow in mining cracks and insects over bug spots until used up.",
+                            false, g_gathering.cue_level, 0, 2, 1, "",
+                            [](int v) { g_gathering.cue_level = v; }, "Gathering & Carving", {"Off", "Subtle", "Clear"}});
+                    }
+                }
                 frontend.add_game_option({"infiniteGatheringTools", "Infinite gathering tools",
                     "Mine, catch bugs, and fish without carrying pickaxes, bug nets, or bait.",
                     false, g_gathering.infinite_tools ? 1 : 0, 0, 1, 1, "",
