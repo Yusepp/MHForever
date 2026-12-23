@@ -764,6 +764,7 @@ private:
         std::chrono::steady_clock::time_point ready_at{}; // when the GPU reached it (present_watch_main), if watched
         std::chrono::steady_clock::time_point not_before{}; // untimed: the frame rate limit's deadline
         bool display_paced = false; // Auto at the full refresh: FIFO spaces the frames, the worker holds the backlog
+        std::int64_t submitted_ns = 0; // when the GPU got the frame (note_fg_done)
     };
     // A completed VK_EXT_present_timing report: when an earlier present reached the display.
     struct ScanoutReport {
@@ -784,7 +785,7 @@ private:
         int vrr = -1;                                     // with refresh_ns: 1 variable, 0 fixed, -1 unknown
     };
     PresentCompletion queue_present(const PresentJob &job);
-    std::chrono::steady_clock::time_point wait_present_gpu(const PresentJob &job);
+    std::chrono::steady_clock::time_point wait_present_gpu(std::uint64_t timeline);
     void hand_timed_presents();
     void read_scanout_reports(const PresentJob &job, PresentCompletion &completion);
     // Display feedback from present-timing reports (real display stages only): render start -> display latency and
@@ -835,7 +836,7 @@ private:
         for (auto &frame : native_timing_ring_) {
             if (frame.present_id != report.id) continue;
             const auto latency = shown_ns - frame.start_ns;
-            if (latency > 0 && latency < 60'000'000)
+            if (latency > 0 && latency < 250'000'000)
                 native_display_latency_ns_ = native_display_latency_ns_ ? (native_display_latency_ns_ * 7 + latency) / 8
                                                                         : latency;
             frame.present_id = 0;
@@ -949,10 +950,24 @@ private:
     [[nodiscard]] std::int64_t native_gpu_cost_ns() const noexcept {
         return static_cast<std::int64_t>((native_gpu_busy_us_ + (frame_gen_active() ? fg_gpu_busy_us_ : 0.0)) * 1000.0);
     }
+    // Frame generation: the last bundle the GPU finished, and its time for each with all other work on it (the game's
+    // own frame, the compositor), which our timestamps miss. Written by present_watch_main; a new mode measures again.
+    std::atomic<std::uint64_t> fg_done_timeline_{0};
+    std::atomic<std::int64_t> fg_done_ns_{0}, fg_turn_ns_{0};
+    void note_fg_done(std::uint64_t timeline, std::int64_t submitted_ns, std::int64_t done_ns) noexcept {
+        if (timeline <= fg_done_timeline_.load(std::memory_order_relaxed)) return; // the rest of a bundle
+        const auto took = done_ns - std::max(submitted_ns, fg_done_ns_.load(std::memory_order_relaxed));
+        const auto turn = fg_turn_ns_.load(std::memory_order_relaxed);
+        if (took > 0 && took < 100'000'000)
+            fg_turn_ns_.store(turn == 0 ? took : turn + (took - turn) / 8, std::memory_order_relaxed);
+        fg_done_ns_.store(done_ns, std::memory_order_relaxed);
+        fg_done_timeline_.store(timeline, std::memory_order_release);
+    }
+    std::int64_t native_submit_ns_ = 0; // the newest native submission
     void note_native_submit() noexcept {
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
-        native_gpu_free_ns_ = std::max<std::int64_t>(native_gpu_free_ns_, std::chrono::nanoseconds(now).count()) +
-                              native_gpu_cost_ns();
+        native_submit_ns_ = std::chrono::nanoseconds(now).count();
+        native_gpu_free_ns_ = std::max(native_gpu_free_ns_, native_submit_ns_) + native_gpu_cost_ns();
     }
     // The next native frame's commands should reach the GPU just before it runs out of work: recording any earlier
     // only makes the picture older. Now, when nothing native is on the GPU.
@@ -960,7 +975,14 @@ private:
     native_gpu_start_due(std::chrono::steady_clock::time_point now) const {
         if (ctx_.query_timeline(ctx_.graphics_timeline) >= native_frame_signal()) return now;
         const auto record = std::chrono::nanoseconds(static_cast<std::int64_t>(native_cpu_busy_us_ * 1000.0));
-        return std::max(now, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(native_gpu_free_ns_)) -
+        auto free_ns = native_gpu_free_ns_;
+        if (const auto turn = fg_turn_ns_.load(std::memory_order_relaxed); frame_gen_active() && turn > 0) {
+            // From the real end of the frame before the newest: a guess of our own work alone starts each frame too
+            // early, until it waits a whole turn on the GPU.
+            const bool known = fg_done_timeline_.load(std::memory_order_acquire) >= native_reuse_signal();
+            free_ns = std::max(known ? fg_done_ns_.load(std::memory_order_relaxed) : 0, native_submit_ns_) + turn;
+        }
+        return std::max(now, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(free_ns)) -
                                  record - std::chrono::microseconds(1500)); // wake-up and scene hand-over
     }
     std::chrono::steady_clock::time_point present_retry_{};

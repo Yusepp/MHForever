@@ -436,7 +436,8 @@ void VkBackend::present_worker_main(std::stop_token stop) {
         lock.unlock();
         std::chrono::steady_clock::time_point ready_at{};
         if (job.ready_timeline != 0u) {
-            ready_at = job.ready_at.time_since_epoch().count() != 0 ? job.ready_at : wait_present_gpu(job);
+            ready_at = job.ready_at.time_since_epoch().count() != 0 ? job.ready_at
+                                                                    : wait_present_gpu(job.ready_timeline);
             auto due = grid.time_since_epoch().count() != 0 ? grid + job.spacing : ready_at;
             if (job.content_ns != 0)
                 due = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(show_clock.due(
@@ -476,7 +477,9 @@ void VkBackend::present_watch_main(std::stop_token stop) {
         auto job = present_watch_jobs_.front();
         present_watch_jobs_.pop_front();
         lock.unlock();
-        job.ready_at = wait_present_gpu(job);
+        // The drawing ends one value before the blits, which may still wait for the display to release their images.
+        note_fg_done(job.ready_timeline - 1u, job.submitted_ns, steady_ns(wait_present_gpu(job.ready_timeline - 1u)));
+        job.ready_at = wait_present_gpu(job.ready_timeline);
         lock.lock();
         present_jobs_.push_back(job);
         present_worker_wake_.notify_one();
@@ -524,12 +527,12 @@ std::uint64_t VkBackend::native_gpu_wait_value() const {
     return value;
 }
 
-std::chrono::steady_clock::time_point VkBackend::wait_present_gpu(const PresentJob &job) {
+std::chrono::steady_clock::time_point VkBackend::wait_present_gpu(std::uint64_t timeline) {
     // Bounded, so a lost device cannot hold the worker.
     auto ready = std::chrono::steady_clock::now();
-    if (ctx_.query_timeline(ctx_.graphics_timeline) < job.ready_timeline) {
+    if (ctx_.query_timeline(ctx_.graphics_timeline) < timeline) {
         const VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &ctx_.graphics_timeline,
-                                       &job.ready_timeline};
+                                       &timeline};
         (void)vkWaitSemaphores(ctx_.device, &wait, 100'000'000ull);
         ready = std::chrono::steady_clock::now();
     }
@@ -562,7 +565,8 @@ void VkBackend::hand_timed_presents() {
                         .content_ns = native_fg_ >= 2 ? image.content_ns : 0,
                         .min_step_ns = min_step,
                         .ready_timeline = image.timeline,
-                        .display_paced = fg_display_paced()});
+                        .display_paced = fg_display_paced(),
+                        .submitted_ns = steady_ns(image.submitted_at)});
         return true;
     };
     if (submitted_image_ && !hand(*submitted_image_)) return;

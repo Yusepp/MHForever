@@ -709,6 +709,7 @@ void VkBackend::reset_frame_gen() noexcept {
     if (submitted_image_) submitted_image_->fg_bundle_frames = 0u;
     for (auto &image : fg_queue_) image.fg_bundle_frames = 0u;
     fg_ready_ = {};
+    fg_turn_ns_ = 0; // another mode, another cost
 }
 
 } // namespace mhf::psp::vkimpl

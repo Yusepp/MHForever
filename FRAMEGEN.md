@@ -74,6 +74,9 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
   where both see the same surface: the same depth, moving the same way (depth alone cannot tell a foot from the
   ground behind it). B's motion says where in A each of its surfaces was (the claims); A adds only the surfaces that
   nothing in B claims. Their motion is a guess, and used for the rest it drew a second foot beside the real one.
+- A real frame starts just before the GPU runs out of work, counted from when the GPU really finished the last one
+  (`note_fg_done`) and by its whole time per frame. Our own timestamps miss the game's frame and the compositor: guessed
+  from those, each frame started too early and waited a whole turn on the GPU, showing older input.
 - **×N**: N frames per real frame. The real frames sample the game evenly, by their mean interval, whatever moment each
   one starts, and every frame is shown at its content time plus one delay (`FrameShowClock`), which settles where about
   one frame in fifty is late. It never makes more frames than the screen shows: past the
