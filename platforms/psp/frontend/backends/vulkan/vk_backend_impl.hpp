@@ -415,6 +415,8 @@ private:
     void trace_stalled_target_use(const char *kind, std::uint32_t source, std::uint32_t destination);
     bool upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
     void upload_overlay_if_needed();
+    // Uploads the picture unless it is the one of `uploaded_generation`; the caller holds its mutex.
+    bool upload_overlay_image(vk::Image &dst, const OverlayImage &src, std::uint64_t uploaded_generation);
     void upload_perf_panel_if_needed();
     void submit_recorded_without_present();
     void maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std::uint32_t vis_h);
@@ -1715,8 +1717,6 @@ private:
         }
     };
     NativePairWorker native_pair_job_; // last: stops and joins before the members it reads go
-    std::vector<std::uint32_t> overlay_upload_scratch_;
-    std::vector<std::uint32_t> perf_upload_scratch_;
     int raw_old_slot_ = -1;
     int raw_next_slot_ = 0;
 

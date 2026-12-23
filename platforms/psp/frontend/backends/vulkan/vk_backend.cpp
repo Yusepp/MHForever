@@ -3230,51 +3230,30 @@ void VkBackend::read_back() {
     last_state_gen_ = 0;
 }
 
+// The pictures go straight from the publisher's buffer to the staging ring; a window-sized one is 8 MB at 1080p.
 void VkBackend::upload_overlay_if_needed() {
     upload_perf_panel_if_needed();
     if (!overlay_) return;
-    int w = 0, h = 0;
-    std::uint64_t generation = 0;
-    bool upload = false;
-    {
-        std::lock_guard lock(overlay_->mutex);
-        const bool now_visible = overlay_->visible && overlay_->width > 0 && overlay_->height > 0;
-        if (now_visible && !overlay_visible_) overlay_shown_at_ms_ = SDL_GetTicks();
-        overlay_visible_ = now_visible;
-        overlay_continuous_ = overlay_->continuous;
-        overlay_aspect_ = overlay_->aspect;
-        if (now_visible && overlay_->generation != overlay_gen_) {
-            w = overlay_->width;
-            h = overlay_->height;
-            overlay_upload_scratch_.assign(overlay_->pixels.begin(), overlay_->pixels.end());
-            generation = overlay_->generation;
-            upload = true;
-        }
-    }
-    if (upload && !overlay_upload_scratch_.empty() &&
-        upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h),
-                          overlay_upload_scratch_.data())) {
-        overlay_gen_ = generation;
-    }
+    std::lock_guard lock(overlay_->mutex);
+    const bool now_visible = overlay_->visible && overlay_->width > 0 && overlay_->height > 0;
+    if (now_visible && !overlay_visible_) overlay_shown_at_ms_ = SDL_GetTicks();
+    overlay_visible_ = now_visible;
+    overlay_continuous_ = overlay_->continuous;
+    overlay_aspect_ = overlay_->aspect;
+    if (now_visible && upload_overlay_image(overlay_tex_, *overlay_, overlay_gen_)) overlay_gen_ = overlay_->generation;
 }
 
 void VkBackend::upload_perf_panel_if_needed() {
     OverlayImage &panel = live_->perf.panel;
-    int w = 0, h = 0;
-    std::uint64_t generation = 0;
-    {
-        std::lock_guard lock(panel.mutex);
-        perf_visible_ = panel.visible && panel.width > 0 && panel.height > 0;
-        if (!perf_visible_ || panel.generation == perf_gen_) return;
-        perf_upload_scratch_.assign(panel.pixels.begin(), panel.pixels.end());
-        w = panel.width;
-        h = panel.height;
-        generation = panel.generation;
-    }
-    if (!perf_upload_scratch_.empty() &&
-        upload_texture_2d(perf_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h),
-                          perf_upload_scratch_.data()))
-        perf_gen_ = generation;
+    std::lock_guard lock(panel.mutex);
+    perf_visible_ = panel.visible && panel.width > 0 && panel.height > 0;
+    if (perf_visible_ && upload_overlay_image(perf_tex_, panel, perf_gen_)) perf_gen_ = panel.generation;
+}
+
+bool VkBackend::upload_overlay_image(vk::Image &dst, const OverlayImage &src, std::uint64_t uploaded_generation) {
+    return src.generation != uploaded_generation && !src.pixels.empty() &&
+           upload_texture_2d(dst, static_cast<std::uint32_t>(src.width), static_cast<std::uint32_t>(src.height),
+                             src.pixels.data());
 }
 
 void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv_max_y) {
