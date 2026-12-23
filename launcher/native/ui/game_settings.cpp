@@ -829,6 +829,9 @@ void Shell::gameplay_tab(Ui &ui, Layout &l, int parent, const Json *game, bool e
                    Json(std::string("default")));
         choice_row(ui, l, sec, "fucCamera", "Starting camera height",
                    "Initial camera height in quests, from 1 (lowest) to 5 (highest). Default: 4.", camera_positions(), Json(4.0));
+        choice_row(ui, l, sec, "gatheringCues", "Gathering spot cues",
+                   "A glow in mining cracks and insects over bug spots until used up.",
+                   {{Json(0.0), "Off"}, {Json(1.0), "Subtle"}, {Json(2.0), "Clear"}}, Json(0.0));
         for (const Effect &e : kFuc) toggle_row(ui, l, sec, e.key, e.label, e.help);
         end_section(l, sec);
     }

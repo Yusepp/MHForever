@@ -65,6 +65,7 @@ Json make_default_settings() {
     s["mouseCameraSpeed"] = 100;  // its sensitivity in percent: 25..300 in steps of 25
     s["rumble"] = 2;              // controller haptics intensity: 0=Off, 1=Low, 2=Medium, 3=High
     s["gatheringAssistance"] = false; // nearby indicators and automatic pickaxe/bug-net/bait selection
+    s["gatheringCues"] = 0; // FUComplete: a glow in mining cracks and insects over bug spots: 0 off, 1 subtle, 2 clear
     s["infiniteGatheringTools"] = false; // temporary high-tier pickaxe, bug net, and bait without carrying them
     s["questBoxIcons"] = false; // contextual icons near base camp Blue Supply Box and Red Delivery Box
     s["modernCarving"] = false; // holding Circle repeats gathering, carving, mining, and bug-catching
@@ -315,6 +316,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         s["mouseCameraSpeed"] = std::clamp(std::round(partial["mouseCameraSpeed"].as_number() / 25.0), 1.0, 12.0) * 25.0;
     }
     num("rumble", 0, 3);
+    num("gatheringCues", 0, 2);
     if (partial["anisotropy"].is_number()) { // 1 (off), 2, 4, 8 or 16: the nearest power of two
         const double level = std::clamp(partial["anisotropy"].as_number(), 1.0, 16.0);
         s["anisotropy"] = std::exp2(std::round(std::log2(level)));

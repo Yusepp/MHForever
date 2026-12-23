@@ -46,7 +46,7 @@ bool is_bool_setting(std::string_view name) {
            std::ranges::find(psp::kVulkanEffectSettings, name, &psp::VulkanEffectSetting::key) != std::end(psp::kVulkanEffectSettings);
 }
 constexpr const char *kNumberSettings[] = {"scale", "fps", "hudSize", "musicVolume", "sfxVolume",
-                                           "analogCameraTurnSpeed", "analogCameraTiltSpeed", "mouseCameraSpeed", "rumble", "anisotropy",
+                                           "analogCameraTurnSpeed", "analogCameraTiltSpeed", "mouseCameraSpeed", "rumble", "gatheringCues", "anisotropy",
                                            "shadowQuality", "shadowDarkness", "aaMode", "upscaler", "fsrQuality", "frameGen",
                                            "perfOverlay", "perfOverlayLevel", "perfOverlaySize", "perfOverlaySaturation", "perfOverlayOpacity"};
 
@@ -68,6 +68,7 @@ void usage() {
                  "              vkRtGi, vkRtGiContact, vkTessellation, widescreen\n"
                  "        num:  scale 1-10, fps 0 (Off), 1 (Auto) or 30-360, hudSize 50-100, musicVolume 0-100, sfxVolume 0-100,\n"
                  "              analogCameraTurnSpeed 50-200, analogCameraTiltSpeed 50-200, mouseCameraSpeed 25-300, rumble 0-3,\n"
+                 "              gatheringCues 0-2,\n"
                  "              anisotropy 1/2/4/8/16, shadowQuality 0-2, shadowDarkness 0-100, upscaler 0/2, fsrQuality 0-5,\n"
                  "              perfOverlay 0-6\n"
                  "  --font <font file> | default [--disc <id>]    a copy's text font (.ttf or .otf), or the default\n"

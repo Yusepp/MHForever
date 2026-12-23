@@ -921,7 +921,7 @@ void Launcher::import_game_controls() {
                                                                     "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator",
                                                                     "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
                                                                     "analogCamera", "analogCameraTurnSpeed", "analogCameraTiltSpeed",
-                                                                    "mouseCamera", "mouseCameraSpeed", "rumble", "packMipmaps", "anisotropy",
+                                                                    "mouseCamera", "mouseCameraSpeed", "rumble", "gatheringCues", "packMipmaps", "anisotropy",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality", "aaMode", "enhancedLighting",
                                                                     "frameGen", "fps",
                                                                     "perfOverlay", "perfOverlayLevel", "perfOverlayKernelMetrics",
@@ -1358,6 +1358,10 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         if (s["rumble"].is_number() && s["rumble"].as_number() != 2) {
             plan.args.push_back("--rumble");
             plan.args.push_back(num("rumble"));
+        }
+        if (s["gatheringCues"].is_number() && s["gatheringCues"].as_number() != 0) {
+            plan.args.push_back("--gathering-cues");
+            plan.args.push_back(num("gatheringCues"));
         }
         if (s["radialMenu"].is_bool() && !s["radialMenu"].as_bool()) plan.args.push_back("--no-radial-menu");
         if (s["gatheringAssistance"].as_bool()) {

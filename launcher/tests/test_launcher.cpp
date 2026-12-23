@@ -1424,6 +1424,14 @@ int main(int argc, char **argv) {
             const auto muted = l.plan_launch("mhfu");
             const auto intensity = std::find(muted.args.begin(), muted.args.end(), "--rumble");
             CHECK(intensity != muted.args.end() && intensity + 1 != muted.args.end() && *(intensity + 1) == "0");
+            CHECK(std::find(muted.args.begin(), muted.args.end(), "--gathering-cues") == muted.args.end()); // off
+
+            Json cues;
+            cues["gatheringCues"] = 2;
+            l.set_settings(cues);
+            const auto cued = l.plan_launch("mhfu");
+            const auto cue = std::find(cued.args.begin(), cued.args.end(), "--gathering-cues");
+            CHECK(cue != cued.args.end() && cue + 1 != cued.args.end() && *(cue + 1) == "2");
 
             // Non-default speeds reach the game even when the camera starts off.
             Json camera_speed;
