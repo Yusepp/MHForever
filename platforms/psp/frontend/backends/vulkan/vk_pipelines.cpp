@@ -115,6 +115,7 @@ bool Pipelines::init(const Context &ctx, VkDescriptorSetLayout bindless_layout, 
         shutdown(ctx);
         return false;
     }
+    cache_warmer_ = std::jthread([this, &ctx](std::stop_token stop) { warm_cache(ctx, stop); });
     return true;
 }
 
@@ -161,6 +162,44 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     const std::uint64_t h = key.hash();
     if (const auto it = ge_pipes.find(h); it != ge_pipes.end()) return it->second;
 
+    const auto start = std::chrono::steady_clock::now();
+    const VkPipeline pipe = create_ge_pipeline(ctx, key);
+    if (pipe == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    const auto us = static_cast<std::uint32_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    ++compiled;
+    compile_us += us;
+    if (us >= 1000u)
+        std::fprintf(stderr, "[vk][pipeline] key=0x%llx compile_us=%u\n", static_cast<unsigned long long>(h), us);
+    ge_pipes.emplace(h, pipe);
+    return pipe;
+}
+
+// Compiles what the 3D pass draws with into the pipeline cache, so that no frame has to: one pipeline takes 4-48 ms.
+// Without dynamic blending a key also depends on the game's blend modes, and pipelines compile on first use.
+void Pipelines::warm_cache(const Context &ctx, std::stop_token stop) const {
+    if (!ctx.caps.extended_dynamic_state3) return;
+    static constexpr GePipelineKey kScene[] = {
+        {.spec_textured = 1, .spec_alpha_test = 1},
+        {.spec_textured = 1, .spec_alpha_test = 0},
+        {.spec_textured = 0, .spec_alpha_test = 0},
+        {.spec_clear = 1, .spec_textured = 0, .spec_alpha_test = 0},
+        {.is_water = 1},
+        {.tessellated = 1},
+        {.spec_proc_mat = 1},
+    };
+    for (const std::uint8_t motion : {1, 0}) {
+        for (GePipelineKey key : kScene) {
+            if (stop.stop_requested()) return;
+            if (key.tessellated && !ctx.caps.tessellation) continue;
+            key.hdr_3d = 1;
+            key.obj_motion = motion;
+            vkDestroyPipeline(ctx.device, create_ge_pipeline(ctx, key), nullptr);
+        }
+    }
+}
+
+VkPipeline Pipelines::create_ge_pipeline(const Context &ctx, const GePipelineKey &key) const {
     const std::uint32_t spec_data[6] = {key.spec_clear, key.spec_textured, key.spec_alpha_test,
                                         key.spec_zrange, key.hdr_3d, key.spec_proc_mat};
     const std::array<VkSpecializationMapEntry, 6> spec_entries = {{
@@ -301,22 +340,16 @@ VkPipeline Pipelines::get_ge_pipeline(const Context &ctx, GePipelineKey key) {
     pci.layout = ge_layout;
 
     VkPipeline pipe = VK_NULL_HANDLE;
-    const auto start = std::chrono::steady_clock::now();
     if (vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &pci, nullptr, &pipe) != VK_SUCCESS) {
-        std::fprintf(stderr, "[vk] failed to create GE pipeline (key=0x%llx)\n", static_cast<unsigned long long>(h));
+        std::fprintf(stderr, "[vk] failed to create GE pipeline (key=0x%llx)\n",
+                     static_cast<unsigned long long>(key.hash()));
         return VK_NULL_HANDLE;
     }
-    const auto us = static_cast<std::uint32_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
-    ++compiled;
-    compile_us += us;
-    if (us >= 1000u)
-        std::fprintf(stderr, "[vk][pipeline] key=0x%llx compile_us=%u\n", static_cast<unsigned long long>(h), us);
-    ge_pipes.emplace(h, pipe);
     return pipe;
 }
 
 void Pipelines::shutdown(const Context &ctx) {
+    cache_warmer_ = {}; // stops and joins
     for (auto &[k, p] : ge_pipes) {
         if (p != VK_NULL_HANDLE) vkDestroyPipeline(ctx.device, p, nullptr);
     }
