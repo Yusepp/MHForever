@@ -61,19 +61,18 @@ void main() {
 
     vec3 radiance;
     float dist = kGiMaxDepth;
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, probe, 0.0, dir, g.grid.z);
-    while (rayQueryProceedEXT(rq)) {}
+    rayQueryInitializeEXT(g_ray, u_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, probe, 0.0, dir, g.grid.z);
+    while (rayQueryProceedEXT(g_ray)) {}
     float t_hit = -1.0;
-    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+    if (rayQueryGetIntersectionTypeEXT(g_ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         // Escaped: the sky above the horizon, its dimmer bounce below.
         radiance = g.sky_rgb.rgb * (dir.y >= 0.0 ? 1.0 : 0.35);
     } else {
-        float t = rayQueryGetIntersectionTEXT(rq, true);
-        bool is_static = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) == 0;
+        float t = rayQueryGetIntersectionTEXT(g_ray, true);
+        bool is_static = rayQueryGetIntersectionInstanceCustomIndexEXT(g_ray, true) == 0;
         t_hit = is_static ? t / g.grid.x : -2.0;
         dist = min(t / g.grid.x, kGiMaxDepth);
-        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(g_ray, true));
         vec3 albedo = vec3(0.45);
         bool glows = false;
         if (is_static && (g.phase.z & 1u) != 0u) {

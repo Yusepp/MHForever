@@ -3,6 +3,10 @@
 #ifndef RT_GI_TRACE_GLSL
 #define RT_GI_TRACE_GLSL
 
+// The one ray query of the shader. RADV gives each its own stack in shared memory, and that limits how many waves run
+// at once. Read a hit before calling anything that traces.
+rayQueryEXT g_ray;
+
 const float kGiLavaGlow = 5.0;
 
 vec3 srgb_to_linear(vec3 c) {
@@ -45,12 +49,11 @@ void gi_bounce(RtGiParams g, vec3 hit, vec3 n, inout vec3 light) {
 }
 
 bool gi_visible(vec3 from, vec3 dir, float dist) {
-    rayQueryEXT sq;
-    rayQueryInitializeEXT(sq, u_tlas,
+    rayQueryInitializeEXT(g_ray, u_tlas,
                           gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
                           0xFF, from, 0.0, dir, dist);
-    while (rayQueryProceedEXT(sq)) {}
-    return rayQueryGetIntersectionTypeEXT(sq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+    while (rayQueryProceedEXT(g_ray)) {}
+    return rayQueryGetIntersectionTypeEXT(g_ray, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
 // The unshadowed light point light `l` gives a hit (0 out of its reach).

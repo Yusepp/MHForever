@@ -83,27 +83,25 @@ vec3 view_pos_at(RtShadowParams p, ivec2 q, ivec2 full_max) {
 }
 
 bool trace_shadow_ray(vec3 origin, vec3 dir, float tmax) {
-    rayQueryEXT rq;
     rayQueryInitializeEXT(
-        rq, u_tlas,
+        g_ray, u_tlas,
         gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
         0x01, origin, 0.0, dir, tmax); // dynamic instance only (kRtMaskDynamic)
-    while (rayQueryProceedEXT(rq)) {}
-    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+    while (rayQueryProceedEXT(g_ray)) {}
+    return rayQueryGetIntersectionTypeEXT(g_ray, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
 // Continuous distance-weighted AO ray (returns [0..1] based on hit distance instead of binary 0/1 -> zero shimmer!).
 float trace_ao_ray(vec3 origin, vec3 dir, float tmax) {
-    rayQueryEXT rq;
     rayQueryInitializeEXT(
-        rq, u_tlas,
+        g_ray, u_tlas,
         gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
         0x01, origin, 3.5, dir, tmax); // dynamic instance only (kRtMaskDynamic)
-    while (rayQueryProceedEXT(rq)) {}
-    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+    while (rayQueryProceedEXT(g_ray)) {}
+    if (rayQueryGetIntersectionTypeEXT(g_ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         return 1.0;
     }
-    float thit = rayQueryGetIntersectionTEXT(rq, true);
+    float thit = rayQueryGetIntersectionTEXT(g_ray, true);
     return clamp(thit / tmax, 0.0, 1.0);
 }
 
@@ -131,13 +129,12 @@ vec3 gi_pixel_ray(RtShadowParams p, RtGiParams g, ivec2 gid, vec3 pos, vec3 n, v
     vec3 dir = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(1.0 - u.x, 0.0)));
 
     vec3 origin = pos + n * 6.0;
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, dir, g.grid.x * kGiPixelRay);
-    while (rayQueryProceedEXT(rq)) {}
-    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return probe_irr;
-    float th = rayQueryGetIntersectionTEXT(rq, true);
-    bool is_static = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) == 0;
-    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    rayQueryInitializeEXT(g_ray, u_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0, dir, g.grid.x * kGiPixelRay);
+    while (rayQueryProceedEXT(g_ray)) {}
+    if (rayQueryGetIntersectionTypeEXT(g_ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) return probe_irr;
+    float th = rayQueryGetIntersectionTEXT(g_ray, true);
+    bool is_static = rayQueryGetIntersectionInstanceCustomIndexEXT(g_ray, true) == 0;
+    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(g_ray, true));
     vec3 albedo = vec3(0.45); // characters, as the probes see them
     bool glows = false;
     if (is_static && (g.phase.z & 1u) != 0u) {
@@ -183,16 +180,15 @@ void main() {
     // Static zone triangles show their stored colour, characters (dynamic BLAS) magenta, a miss dark blue.
     if ((p.flags & 4u) != 0u) {
         vec3 dir_psp = normalize(vec3(ndc.x * p.proj_info.x, -ndc.y * p.proj_info.y, -1.0));
-        rayQueryEXT rq;
-        rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, p.inv_view[3].xyz, 1.0,
+        rayQueryInitializeEXT(g_ray, u_tlas, gl_RayFlagsOpaqueEXT, 0xFF, p.inv_view[3].xyz, 1.0,
                               normalize(mat3(p.inv_view) * dir_psp), 60000.0);
-        while (rayQueryProceedEXT(rq)) {}
+        while (rayQueryProceedEXT(g_ray)) {}
         vec3 dbg = vec3(0.02, 0.03, 0.12);
-        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-            if (rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) != 0) {
+        if (rayQueryGetIntersectionTypeEXT(g_ray, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            if (rayQueryGetIntersectionInstanceCustomIndexEXT(g_ray, true) != 0) {
                 dbg = vec3(0.9, 0.1, 0.8);
             } else if ((p.flags & 8u) != 0u) {
-                dbg = unpackUnorm4x8(p.albedo.rgba8[rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)]).rgb;
+                dbg = unpackUnorm4x8(p.albedo.rgba8[rayQueryGetIntersectionPrimitiveIndexEXT(g_ray, true)]).rgb;
             } else {
                 dbg = vec3(1.0, 0.5, 0.0);
             }
@@ -308,15 +304,14 @@ void main() {
             if (dot(N_world, V_world) > 0.02) {
                 vec3 R_world = reflect(-V_world, N_world);
                 vec3 refl_org = P_world + N_world * max(z * 0.008, 6.0);
-                rayQueryEXT rrq;
-                rayQueryInitializeEXT(rrq, u_tlas,
+                rayQueryInitializeEXT(g_ray, u_tlas,
                                       gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
                                       0xFF, refl_org, 8.0, R_world, 2400.0);
-                while (rayQueryProceedEXT(rrq)) {}
-                if (rayQueryGetIntersectionTypeEXT(rrq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-                    float thit = rayQueryGetIntersectionTEXT(rrq, true);
-                    uint inst = rayQueryGetIntersectionInstanceCustomIndexEXT(rrq, true);
-                    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rrq, true));
+                while (rayQueryProceedEXT(g_ray)) {}
+                if (rayQueryGetIntersectionTypeEXT(g_ray, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    float thit = rayQueryGetIntersectionTEXT(g_ray, true);
+                    uint inst = rayQueryGetIntersectionInstanceCustomIndexEXT(g_ray, true);
+                    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(g_ray, true));
                     RtGiParams g = p.gi.p;
                     vec3 hit_pos = refl_org + R_world * thit;
                     vec3 hit_n = gi_hit_normal(inst == 0u ? g.static_vtx : g.dyn_vtx, prim, R_world);
