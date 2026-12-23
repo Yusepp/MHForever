@@ -63,8 +63,9 @@ struct PlacePush {
     std::uint32_t motion_on{0};
     VkDeviceAddress skin_verts{0};
     VkDeviceAddress bone_palettes{0};
+    VkDeviceAddress transform_of{0}; // per draw: its index into transforms
 };
-static_assert(sizeof(PlacePush) == 72);
+static_assert(sizeof(PlacePush) == 80);
 
 // Matches zone_cull.comp.
 struct alignas(16) ZoneCullBatch {
@@ -140,6 +141,7 @@ public:
     // inserting a Synchronization2 COMPUTE -> VERTEX_ATTRIBUTE_READ barrier.
     void dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceAddress raw_verts_old_bda,
                            VkDeviceAddress raw_verts_new_bda, VkDeviceAddress transforms_bda,
+                           VkDeviceAddress transform_of_bda,
                            std::uint32_t vertex_count, float phase, bool motion = false,
                            float motion_dphase = 0.0f, VkDeviceAddress skin_verts_bda = 0,
                            VkDeviceAddress bone_palettes_bda = 0);

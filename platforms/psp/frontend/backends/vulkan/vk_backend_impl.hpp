@@ -24,6 +24,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cassert>
 #include <chrono>
@@ -39,6 +40,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -148,7 +150,8 @@ struct FrameSlice {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBuffer pre_cmd = VK_NULL_HANDLE;
     VkCommandPool async_pool = VK_NULL_HANDLE;
-    VkCommandBuffer async_cmd = VK_NULL_HANDLE;
+    VkCommandBuffer async_bvh_cmd = VK_NULL_HANDLE; // ray tracing structures: does not wait for the frame before
+    VkCommandBuffer async_cmd = VK_NULL_HANDLE;     // probe GI: does
     VkSemaphore image_available = VK_NULL_HANDLE;
     std::uint64_t timeline_value = 0;
     std::uint64_t async_timeline_value = 0;
@@ -189,8 +192,10 @@ struct FrameSlice {
                                                       VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, ctx.families.compute};
         if (vkCreateCommandPool(ctx.device, &async_pool_info, nullptr, &async_pool) != VK_SUCCESS) return fail();
         const VkCommandBufferAllocateInfo async_alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
-                                                      async_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1u};
-        if (vkAllocateCommandBuffers(ctx.device, &async_alloc, &async_cmd) != VK_SUCCESS) return fail();
+                                                      async_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2u};
+        if (vkAllocateCommandBuffers(ctx.device, &async_alloc, cmds.data()) != VK_SUCCESS) return fail();
+        async_bvh_cmd = cmds[0];
+        async_cmd = cmds[1];
         const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
         if (vkCreateSemaphore(ctx.device, &semaphore, nullptr, &image_available) != VK_SUCCESS) return fail();
         if (!vertices.create(ctx, "frame vertex ring", vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
@@ -235,6 +240,7 @@ struct FrameSlice {
         cmd = VK_NULL_HANDLE;
         pre_cmd = VK_NULL_HANDLE;
         async_pool = VK_NULL_HANDLE;
+        async_bvh_cmd = VK_NULL_HANDLE;
         async_cmd = VK_NULL_HANDLE;
         image_available = VK_NULL_HANDLE;
         timeline_value = 0;
@@ -465,9 +471,9 @@ private:
     void reset_resolution_history() noexcept;
     void apply_live_fps();
     struct InterpSnapshot;
-    struct PreparedDraw;
-    static void prepare_native_draws(const InterpSnapshot &scene, std::vector<PreparedDraw> &draws,
-                                     bool trace = false);
+    struct PreparedScene;
+    static void prepare_native_draws(const InterpSnapshot &scene, PreparedScene &prepared, bool trace = false);
+    void finish_prepared_scene();
     struct NativeRenderSample {
         interpolation::Matrix camera_delta;
         double visual_time_sec;
@@ -1138,14 +1144,8 @@ private:
     std::vector<vk::RtStaticBatch> cur_rt_static_batches_;
     std::vector<std::uint32_t> cur_rt_static_albedo_; // one RGBA8 per cur_rt_static_verts_ triangle
     std::vector<vk::RtVertex> cur_rt_dyn_verts_;
-    struct DynRtXform {
-        std::uint32_t draw_idx = 0u;
-        interpolation::Matrix mv_old{interpolation::identity()};
-        interpolation::Matrix mv_new{interpolation::identity()};
-        bool has_new = false;
-    };
-    std::vector<vk::RtVertex> interp_rt_dyn_verts_;
-    std::vector<DynRtXform> interp_dyn_xforms_;
+    std::vector<vk::RtPlaceChunk> rt_place_chunks_; // the active scene's dynamic BLAS (finish_prepared_scene)
+    std::uint32_t rt_place_triangles_ = 0u;
     std::uint32_t cur_shadow_batch_start_ = 0u;
     std::uint32_t cur_rt_static_batch_start_ = 0u;
     bool setup_is_shadow_caster_ = false;
@@ -1532,8 +1532,8 @@ private:
     float native_back_ = 0.0f;                     // the last native frame's blend weight toward the previous scene
     unsigned pace_pair_eligible_ = 0, pace_pair_matched_ = 0, pace_pair_vertex_ = 0, pace_pair_bone_ = 0, pace_pair_late_ = 0;
     std::vector<std::uint32_t> planar_ranges_; // scratch: placed vertex ranges of the open water, for the mirror plane
-    // One draw of a retained scene as native placement reads it. The transforms loop walks every draw each native
-    // frame, so this stays small; the matrices a paired draw blends with live in native_pairs_.
+    // One draw of a retained scene as native placement reads it; the matrices a paired draw blends with live in
+    // native_pairs_.
     struct PreparedDraw {
         static constexpr std::uint32_t kUnpaired = UINT32_MAX;
         std::uint32_t old_start = 0;       // first raw vertex in the current scene
@@ -1541,7 +1541,15 @@ private:
         std::uint32_t max_deform_bits = 0; // place_v2's per-vertex step guard, as float bits
         std::uint32_t pair = kUnpaired;    // index into native_pairs_
         bool active = false;               // has vertices
-        bool world_invertible = false;
+    };
+    // A retained scene ready for native placement. Most draws only follow the camera, so a native frame writes one
+    // DrawTransform for each distinct view, projection and viewport, and one for each paired draw after those.
+    struct PreparedScene {
+        std::vector<PreparedDraw> draws;
+        std::vector<std::uint32_t> transform_of; // per draw: its DrawTransform, below shared.size() if it is shared
+        std::vector<std::uint32_t> shared;       // a draw using each shared DrawTransform
+        std::unordered_map<std::uint64_t, std::uint32_t> shared_by_hash; // into shared, while preparing
+        std::uint32_t terrain_draw = UINT32_MAX; // the largest scenery draw in world coordinates: the camera's view
     };
     // A draw paired with the same draw in the previous scene. Native pairs run backwards: eye_old is the current draw,
     // eye_new its previous-scene partner and prev_view the partner's view, both carried into the current camera's eye
@@ -1567,9 +1575,15 @@ private:
         interpolation::Matrix prev_view{};
         interpolation::RigidMotion rm{};
     };
-    std::vector<PreparedDraw> prepared_draws_;
-    std::vector<PreparedDraw> pending_native_draws_;
-    std::vector<NativePair> native_pairs_;        // the active scene's pairs; prepared_draws_ index them
+    // A shared transform as the frame being recorded placed it.
+    struct PlacedView {
+        interpolation::Matrix to_eye; // from raw vertices
+        const interpolation::Matrix *projection; // in blend_older_ or the native sample
+    };
+    std::vector<PlacedView> placed_views_; // of this native frame, one for each prepared_.shared
+    PreparedScene prepared_;         // the active scene
+    PreparedScene pending_prepared_; // the staged one
+    std::vector<NativePair> native_pairs_;        // the active scene's pairs; prepared_.draws index them
     std::vector<NativePair> native_prior_pairs_;  // the scene's before it: where a frame drawn before the tick had them
     interpolation::Matrix native_pair_camera_{interpolation::identity()}; // that scene's eye space to the active one's
     interpolation::Matrix native_pair_result_camera_{interpolation::identity()}; // written by native_pair_job_

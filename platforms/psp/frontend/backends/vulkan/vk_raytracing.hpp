@@ -33,6 +33,35 @@ struct RtStaticBatch {
     std::uint32_t v_count = 0u;
 };
 
+// Up to 64 triangles of one draw for the dynamic BLAS. Matches rt_place.comp.
+struct RtPlaceChunk {
+    std::uint32_t raw_first = 0u;
+    std::uint32_t triangles = 0u;
+    std::uint32_t out_first = 0u;
+};
+static_assert(sizeof(RtPlaceChunk) == 12);
+
+struct RtPlacePush {
+    VkDeviceAddress raw_verts_old = 0;
+    VkDeviceAddress raw_verts_new = 0;
+    VkDeviceAddress transforms = 0;
+    VkDeviceAddress transform_of = 0;
+    VkDeviceAddress skin_verts = 0;
+    VkDeviceAddress bone_palettes = 0;
+    VkDeviceAddress chunks = 0;
+    VkDeviceAddress out_verts = 0; // filled by update_bvh
+    float eye_to_world[12]{};      // 3x4 rows, to the world of update_bvh's view
+    float phase = 0.0f;
+    std::uint32_t chunk_count = 0u;
+};
+static_assert(sizeof(RtPlacePush) == 120);
+
+// Dynamic meshes update_bvh places on the GPU, from a retained scene's raw vertices.
+struct RtPlacedMeshes {
+    RtPlacePush push{};
+    std::uint32_t triangles = 0u;
+};
+
 struct alignas(16) RtShadowParams {
     float inv_view[16]{};
     float proj_info[4]{};
@@ -133,7 +162,7 @@ public:
     // Static zone chunks are accumulated persistently per zone so PSP CPU frustum culling never pops off-screen shadows!
     // `static_to_trace` (column-major, or nullptr when they already are) takes `static_verts` into the world the
     // trace and `view_mat` use. `static_albedo` holds one RGBA8 colour per `static_verts` triangle; the zone cache
-    // keeps it in BLAS order.
+    // keeps it in BLAS order. `placed`, when it has triangles, is the dynamic BLAS instead of `dyn_verts`.
     bool update_bvh(VkCommandBuffer cmd, const Context &ctx, int frame_slot,
                     const std::vector<RtVertex> &static_verts,
                     const std::vector<RtStaticBatch> &static_batches,
@@ -141,7 +170,7 @@ public:
                     const std::vector<RtVertex> &dyn_verts,
                     const float view_mat[16],
                     const float static_to_trace[16],
-                    bool check_static = true);
+                    bool check_static = true, const RtPlacedMeshes &placed = {});
 
     // Updates this frame's share of the probe GI grid around the camera of `view_mat` (the probe trace; needs this
     // slot's TLAS from update_bvh). The next trace() in the frame can show the probes (MHF_VK_DEBUG_RTGI=1).
@@ -194,9 +223,11 @@ private:
     // may already use it, and replaced with one 1.5x the size.
     bool ensure_buf(const Context &ctx, Buffer &b, const char *name, VkDeviceSize needed, VkBufferUsageFlags usage,
                     bool host_visible, VkDeviceSize min_alloc = 256u);
-    bool build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, Buffer &scratch,
-                    const std::vector<RtVertex> &verts, VkBuildAccelerationStructureFlagsKHR flags,
-                    VkDeviceSize min_vtx_alloc, VkDeviceSize min_as_alloc);
+    // Room for the vertices of `triangles` in `slot`, for build_blas.
+    bool ensure_vertices(const Context &ctx, BlasSlot &slot, std::uint32_t triangles, VkDeviceSize min_alloc);
+    // Builds `slot` from the vertices in its buffer.
+    bool build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, Buffer &scratch, std::uint32_t tri_count,
+                    VkBuildAccelerationStructureFlagsKHR flags, VkDeviceSize min_as_alloc);
     bool ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh);
     void refresh_rt_set(const Context &ctx, int fs);
     // Counts a game frame on which the chunk of shape `shape` was drawn at `anchor` (trace space); true once it is
@@ -212,6 +243,8 @@ private:
     VkDescriptorSet rt_sets_[kRingSlots]{};
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
+    VkPipelineLayout place_layout_ = VK_NULL_HANDLE;
+    VkPipeline place_pipe_ = VK_NULL_HANDLE; // rt_place.comp
     VkPipeline gi_pipe_ = VK_NULL_HANDLE; // rt_gi_probes.comp, same layout as pipe_
 
     // Persistent per-zone static chunk cache (prevents PSP frustum culling from popping off-screen building/tree shadows).

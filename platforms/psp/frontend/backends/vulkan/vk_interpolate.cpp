@@ -207,6 +207,7 @@ void GpuInterpolator::shutdown(const Context &ctx) {
 
 void GpuInterpolator::dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceAddress raw_verts_old_bda,
                                         VkDeviceAddress raw_verts_new_bda, VkDeviceAddress transforms_bda,
+                                        VkDeviceAddress transform_of_bda,
                                         std::uint32_t vertex_count, float phase, bool motion,
                                         float motion_dphase, VkDeviceAddress skin_verts_bda,
                                         VkDeviceAddress bone_palettes_bda) {
@@ -217,7 +218,7 @@ void GpuInterpolator::dispatch_place_v2(VkCommandBuffer cmd, int slot, VkDeviceA
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
     PlacePush push{raw_verts_old_bda, raw_verts_new_bda ? raw_verts_new_bda : raw_verts_old_bda,
                    transforms_bda, out_buf_[s].address, count, phase, motion_buf_[s].address, motion_dphase,
-                   motion ? 1u : 0u, skin_verts_bda, bone_palettes_bda};
+                   motion ? 1u : 0u, skin_verts_bda, bone_palettes_bda, transform_of_bda};
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     const std::uint32_t tri_count = count / 3u;
     vkCmdDispatch(cmd, (tri_count + 63u) / 64u, 1u, 1u);

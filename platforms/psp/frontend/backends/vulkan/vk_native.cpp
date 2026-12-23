@@ -4,16 +4,34 @@
 
 namespace mhf::psp::vkimpl {
 
-void VkBackend::prepare_native_draws(const InterpSnapshot &scene, std::vector<PreparedDraw> &draws, bool trace) {
+void VkBackend::prepare_native_draws(const InterpSnapshot &scene, PreparedScene &prepared, bool trace) {
     const auto &summaries = scene.summaries;
     const auto &starts = scene.draw_raw_start;
     const auto &counts = scene.draw_raw_count;
-    draws.resize(summaries.size());
-    std::uint32_t shared_deform_bits;
+    auto &shared = prepared.shared;
+    prepared.draws.resize(summaries.size());
+    prepared.transform_of.assign(summaries.size(), 0u);
+    shared.clear();
+    prepared.shared_by_hash.clear();
+    prepared.terrain_draw = UINT32_MAX;
     std::size_t active = 0, camera_eligible = 0;
-    std::memcpy(&shared_deform_bits, &kMaxDeformShared, sizeof(float));
+    const auto shared_deform_bits = std::bit_cast<std::uint32_t>(kMaxDeformShared);
+    const auto same_transform = [&](std::size_t a, std::size_t b) {
+        const auto &x = summaries[a], &y = summaries[b];
+        return x.eligible == y.eligible && x.view == y.view && x.projection == y.projection &&
+               scene.viewports[a] == scene.viewports[b];
+    };
+    const auto hash_transform = [&](std::size_t i) {
+        const auto bytes = [](const auto &values) {
+            return std::hash<std::string_view>{}({reinterpret_cast<const char *>(values.data()), sizeof(values)});
+        };
+        std::uint64_t hash = bytes(summaries[i].view) + summaries[i].eligible;
+        hash = hash * 0x9E3779B97F4A7C15ull ^ bytes(summaries[i].projection);
+        return hash * 0x9E3779B97F4A7C15ull ^ bytes(scene.viewports[i]);
+    };
+    std::uint32_t transform = UINT32_MAX;
     for (std::size_t i = 0; i < summaries.size(); ++i) {
-        auto &draw = draws[i];
+        auto &draw = prepared.draws[i];
         draw = PreparedDraw{};
         draw.active = i < counts.size() && counts[i] != 0u;
         if (!draw.active) continue;
@@ -23,13 +41,28 @@ void VkBackend::prepare_native_draws(const InterpSnapshot &scene, std::vector<Pr
         }
         draw.old_start = i < starts.size() ? starts[i] : 0u;
         draw.max_deform_bits = shared_deform_bits;
-        if (!summaries[i].skinned && summaries[i].perspective) {
+        if (transform == UINT32_MAX || !same_transform(shared[transform], i)) { // usually the draw before's
+            const auto [it, added] =
+                prepared.shared_by_hash.try_emplace(hash_transform(i), static_cast<std::uint32_t>(shared.size()));
+            transform = it->second;
+            if (added || !same_transform(shared[transform], i)) { // a hash collision only costs another transform
+                transform = static_cast<std::uint32_t>(shared.size());
+                shared.push_back(static_cast<std::uint32_t>(i));
+            }
+        }
+        prepared.transform_of[i] = transform;
+        const auto &vp = scene.viewports[i];
+        const auto &view = summaries[i].view;
+        // The view's translation tells the world from a skybox or a draw already relative to the camera.
+        if (!summaries[i].skinned && summaries[i].perspective && std::fabs(vp[0]) >= 100.0f &&
+            std::fabs(vp[1]) >= 50.0f && view[12] * view[12] + view[13] * view[13] + view[14] * view[14] > 1.0f &&
+            (prepared.terrain_draw == UINT32_MAX || counts[i] > counts[prepared.terrain_draw])) {
             // Exact invertibility test matching interpolation::affine_inverse() without computing the full adjugate.
             const auto &m = summaries[i].world;
             const float det = m[0] * (m[5] * m[10] - m[9] * m[6]) +
                               m[4] * (m[9] * m[2] - m[1] * m[10]) +
                               m[8] * (m[1] * m[6] - m[5] * m[2]);
-            draw.world_invertible = std::fabs(det) > 1e-12f;
+            if (std::fabs(det) > 1e-12f) prepared.terrain_draw = static_cast<std::uint32_t>(i);
         }
     }
     if (trace)
@@ -38,6 +71,32 @@ void VkBackend::prepare_native_draws(const InterpSnapshot &scene, std::vector<Pr
                      "camera_eligible=%zu other_active=%zu\n",
                      static_cast<unsigned long long>(scene.scene), summaries.size(), summaries.size() - active,
                      camera_eligible, active - camera_eligible);
+}
+
+// Once the active scene's pairs are known: what goes into its dynamic BLAS.
+void VkBackend::finish_prepared_scene() {
+    const auto &scene = blend_older_;
+    const auto &draws = prepared_.draws;
+    rt_place_chunks_.clear();
+    rt_place_triangles_ = 0u;
+    for (std::size_t i = 0; i < draws.size(); ++i) {
+        if (!draws[i].active || (scene.draw_rt_flags[i] & 3u) != 3u) continue;
+        const std::uint32_t triangles = scene.draw_raw_count[i] / 3u;
+        const auto *raw = scene.raw_verts.data() + draws[i].old_start;
+        if (!scene.summaries[i].skinned) {
+            // Small rigid props and weapons stay dynamic even when they stand still; houses and trees are in the zone.
+            cull::Aabb box;
+            const std::uint32_t step = std::max(1u, triangles * 3u / 16u);
+            for (std::uint32_t k = 0; k < triangles * 3u; k += step)
+                box.expand(raw[k].world_pos[0], raw[k].world_pos[1], raw[k].world_pos[2]);
+            if (std::max({box.max[0] - box.min[0], box.max[1] - box.min[1], box.max[2] - box.min[2]}) >= 220.0f) continue;
+        }
+        for (std::uint32_t t = 0; t < triangles; t += 64u) {
+            const auto count = std::min(triangles - t, 64u);
+            rt_place_chunks_.push_back({draws[i].old_start + t * 3u, count, rt_place_triangles_ * 3u});
+            rt_place_triangles_ += count;
+        }
+    }
 }
 
 // Pairs each eligible draw with the same draw in the active scene, the guest frame before it, so a native frame
@@ -492,19 +551,20 @@ bool VkBackend::activate_native_scene(bool superseded) {
     const auto guest_flip = publication->guest_flip;
     const auto &scene = blend_older_;
     if (staged) {
-        prepared_draws_.swap(pending_native_draws_);
+        std::swap(prepared_, pending_prepared_);
         native_pair_scene_ = paired_scene;
         std::swap(native_prior_pairs_, native_pairs_);
         native_pairs_.clear();
         if (paired_scene) {
             native_pair_camera_ = native_pair_result_camera_;
-            const auto &prior_draws = pending_native_draws_; // just swapped out
+            const auto &prior_draws = pending_prepared_.draws; // just swapped out
             const auto shared = std::bit_cast<std::uint32_t>(kMaxDeformShared);
             const auto unique = std::bit_cast<std::uint32_t>(600.0f); // as frame generation's unique skinned meshes
             for (const auto &pair : native_pair_results_) {
-                if (pair.draw >= prepared_draws_.size() || !prepared_draws_[pair.draw].active) continue;
-                auto &draw = prepared_draws_[pair.draw];
+                if (pair.draw >= prepared_.draws.size() || !prepared_.draws[pair.draw].active) continue;
+                auto &draw = prepared_.draws[pair.draw];
                 draw.pair = static_cast<std::uint32_t>(native_pairs_.size());
+                prepared_.transform_of[pair.draw] = static_cast<std::uint32_t>(prepared_.shared.size()) + draw.pair;
                 native_pairs_.push_back(pair);
                 if (pair.prior_draw < prior_draws.size()) native_pairs_.back().prior = prior_draws[pair.prior_draw].pair;
                 if (pair.has_vertex_pair) {
@@ -514,11 +574,12 @@ bool VkBackend::activate_native_scene(bool superseded) {
             }
         }
     } else {
-        prepare_native_draws(scene, prepared_draws_);
+        prepare_native_draws(scene, prepared_);
         native_pair_scene_ = 0u;
         native_pairs_.clear();
         native_prior_pairs_.clear();
     }
+    finish_prepared_scene();
     if (native_shadows_.area != retained.current.area) {
         // A new area can have a similar camera transform but has no matching prior surfaces.
         native_history_valid_ = false;
@@ -862,9 +923,9 @@ void VkBackend::blend_native_shadow_casters(std::span<const vk::ShadowVertex> ve
     for (const auto &source : scene.shadow_sources) {
         if (source.draw >= scene.summaries.size() || source.end > vertices.size()) continue;
         const auto &draw = scene.summaries[source.draw];
-        const bool prepared = blend && source.draw < prepared_draws_.size() && prepared_draws_[source.draw].active;
-        const NativePair *pair = prepared ? native_pair(prepared_draws_[source.draw]) : nullptr;
-        if (pair == nullptr || (!blend_vertices(source, prepared_draws_[source.draw], *pair, draw) &&
+        const bool prepared = blend && source.draw < prepared_.draws.size() && prepared_.draws[source.draw].active;
+        const NativePair *pair = prepared ? native_pair(prepared_.draws[source.draw]) : nullptr;
+        if (pair == nullptr || (!blend_vertices(source, prepared_.draws[source.draw], *pair, draw) &&
                                 !blend_transform(source, *pair, draw))) {
             settle(source, draw);
             continue;
@@ -888,8 +949,8 @@ void VkBackend::trace_native_object_motion(const NativeRenderSample &sample) con
     const auto &previous = native_pair_active_.scene == scene.scene ? native_raw_prev_scene_ : 0u;
     const bool blend = native_back_ > 0.0f && previous != 0u;
     unsigned traced = 0;
-    for (std::size_t i = 0; i < scene.summaries.size() && i < prepared_draws_.size() && traced < 24u; ++i) {
-        const auto &pd = prepared_draws_[i];
+    for (std::size_t i = 0; i < scene.summaries.size() && i < prepared_.draws.size() && traced < 24u; ++i) {
+        const auto &pd = prepared_.draws[i];
         const auto &draw = scene.summaries[i];
         if (!pd.active || !draw.eligible || !draw.skinned) continue;
         const NativePair *pair = native_pair(pd);
@@ -1151,6 +1212,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         source.draw_raw_count.swap(blend_newer_.draw_raw_count);
         source.bone_palettes.swap(blend_newer_.bone_palettes);
         source.draw_palette.swap(blend_newer_.draw_palette);
+        source.viewports.swap(blend_newer_.viewports);
         source.draw_skin_start.swap(blend_newer_.draw_skin_start);
     };
     swap_inputs();
@@ -1183,7 +1245,7 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         std::memcpy(static_cast<std::uint8_t *>(dst.buffer.mapped) + raw_bytes, source.skin_verts.data(), skin_bytes);
     }
     const auto copied = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    prepare_native_draws(source, pending_native_draws_, log_endpoint && native_admission_trace_);
+    prepare_native_draws(source, pending_prepared_, log_endpoint && native_admission_trace_);
     const auto staged = (pace_trace_ || native_lock_trace_ || native_admission_trace_)
                             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     lock.lock();

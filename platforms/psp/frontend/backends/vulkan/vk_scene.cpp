@@ -931,29 +931,18 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         flat_base_off = vertices.offset;
     }
 
-    const auto tslice = f.params.allocate(ndraws * sizeof(vk::DrawTransform), 16);
-    if (!tslice.ptr) {
+    // One for each distinct view, projection and viewport, then one for each paired draw (PreparedScene).
+    const std::size_t shared_transforms = prepared_.shared.size();
+    const std::size_t transform_count = shared_transforms + native_pairs_.size();
+    const auto tslice = f.params.allocate(transform_count * sizeof(vk::DrawTransform), 16);
+    const auto index_slice = f.params.allocate(ndraws * sizeof(std::uint32_t), 16);
+    if (!tslice.ptr || !index_slice.ptr) {
         if (prof_.enabled) ++prof_.repeated_transform_frames;
         return discard_sample("draw transforms");
     }
+    std::memcpy(index_slice.ptr, prepared_.transform_of.data(), ndraws * sizeof(std::uint32_t));
     auto *transforms = reinterpret_cast<vk::DrawTransform *>(tslice.ptr);
     const interpolation::Matrix &cam_rt = native.camera_delta;
-    bool has_cached_cam_view = false;
-    interpolation::Matrix cached_cam_view{};
-    interpolation::Matrix cached_cam_product{};
-    float cached_cam_mv[12]{};
-    const auto cache_camera_view = [&](const interpolation::Matrix &view) {
-        if (has_cached_cam_view && std::memcmp(cached_cam_view.data(), view.data(), sizeof(cached_cam_view)) == 0)
-            return;
-        cached_cam_view = view;
-        cached_cam_product = interpolation::multiply(cam_rt, view);
-        pack_3x4(cached_cam_product, cached_cam_mv);
-        has_cached_cam_view = true;
-    };
-    const auto copy_camera_view = [&](vk::DrawTransform &tr) {
-        std::copy_n(cached_cam_mv, 12, tr.mv_old);
-        std::copy_n(cached_cam_mv, 12, tr.mv_new);
-    };
     float identity_3x4[12];
     pack_3x4(interpolation::identity(), identity_3x4);
 
@@ -964,11 +953,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     float exact_terrain_proj[16]{};
     float exact_terrain_vz_scale = 32767.5f;
     float exact_terrain_vz_center = 32767.5f;
-    std::uint32_t exact_terrain_vcount = 0u;
-    const bool collect_rt_dyn = rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing);
-    interp_dyn_xforms_.clear();
-    const auto &rt_flags = blend_older_.draw_rt_flags;
-
     // Pre-allocate GPU bone palettes for paired skinned draws (monsters, hunter, Palicoes, NPCs).
     std::uint32_t bone_palette_cap = 0u;
     if (native_paired && cur_old_buf.skin_address != 0u) {
@@ -1002,22 +986,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const float before_tick = back_prev - 1.0f;
     const auto cam_prior = interpolation::multiply(cam_rt, native_pair_camera_);
 
-    for (std::size_t i = 0; i < ndraws; ++i) {
-        const PreparedDraw &pd = prepared_draws_[i];
-        if (!pd.active) continue; // zero vertices in raw_verts -> never read by place_v2.comp!
-
+    // Writes the transform of draw `i`, moved by `pair` if it has one.
+    const auto place = [&](std::size_t i, const NativePair *pair, vk::DrawTransform &tr) {
         const auto &older = blend_older_.summaries[i];
-        vk::DrawTransform &tr = transforms[i];
         std::copy_n(identity_3x4, 12, tr.mv_prev);
-        interpolation::Matrix used_world_to_eye = older.view;
-        interpolation::Matrix used_world_to_eye_new = older.view;
-        bool used_has_new = false;
         const bool use_camera = older.eligible;
-        if (use_camera) {
-            cache_camera_view(older.view);
-            used_world_to_eye = cached_cam_product;
-        }
-        const NativePair *pair = use_camera && native_paired ? native_pair(pd) : nullptr;
+        auto used_world_to_eye = use_camera ? interpolation::multiply(cam_rt, older.view) : older.view;
         tr.pair_info[2] = 0u;
         bool used_bone_slerp = false;
         if (pair && pair->eye_fixed) {
@@ -1028,10 +1002,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             if (native_prev_from_curr_ && interpolation::affine_inverse(*native_prev_from_curr_, curr_from_prev))
                 pack_3x4(curr_from_prev, tr.mv_prev);
         } else if (pair && pair->has_vertex_pair) {
-            used_world_to_eye_new = interpolation::multiply(cam_rt, pair->prev_view);
-            used_has_new = true;
             pack_3x4(used_world_to_eye, tr.mv_old);
-            pack_3x4(used_world_to_eye_new, tr.mv_new);
+            pack_3x4(interpolation::multiply(cam_rt, pair->prev_view), tr.mv_new);
             tr.pair_info[2] = 1u;
             if (pair->has_bone_slerp && bone_palettes && bone_palette_idx < bone_palette_cap) {
                 // Built here and copied once: the upload memory is write-combined, so reading it back is very slow.
@@ -1102,8 +1074,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 }
                 pack_3x4(interpolation::multiply(prev_to_eye, eye_to_world), tr.mv_prev);
             }
-        } else if (use_camera) {
-            copy_camera_view(tr);
         } else {
             pack_3x4(used_world_to_eye, tr.mv_old);
             pack_3x4(used_world_to_eye, tr.mv_new);
@@ -1111,39 +1081,30 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         const bool zoomed = use_camera && native.current_projection &&
             std::equal(older.projection.begin(), older.projection.end(), native.current_projection->begin(),
                        [](float a, float b) { return std::fabs(a - b) <= 0.0001f * std::max(1.0f, std::fabs(b)); });
-        const float *projection = zoomed ? native.sampled_projection.data() : older.projection.data();
-        std::copy_n(projection, 16, tr.proj);
+        const auto &projection = zoomed ? native.sampled_projection : older.projection;
+        std::copy_n(projection.data(), 16, tr.proj);
+        const auto &pd = prepared_.draws[i];
         tr.pair_info[0] = pd.old_start;
         tr.pair_info[1] = pd.new_start;
         if (!used_bone_slerp) tr.pair_info[3] = pd.max_deform_bits;
-
-
-        // Cache dynamic RT draw transforms in CPU RAM (NEVER read back from write-combined GPU `transforms`!).
-        if (collect_rt_dyn && i < rt_flags.size() && (rt_flags[i] & 3u) == 3u) {
-            interp_dyn_xforms_.push_back({static_cast<std::uint32_t>(i), used_world_to_eye, used_world_to_eye_new, used_has_new});
-        }
-
-        const auto &vp = blend_older_.viewports[i];
-        set_placement_viewport(tr, vp, /*reversed_z=*/true);
-        // Pick the largest static perspective terrain draw's exact world->eye matrix (skips skybox / small props!).
-        if (!older.skinned && older.perspective && pd.world_invertible &&
-            std::fabs(vp[0]) >= 100.0f && std::fabs(vp[1]) >= 50.0f) {
-            const std::uint32_t vc = blend_older_.draw_raw_count[i];
-            // A native camera delta can add translation to a skybox or an
-            // already camera-relative draw. Test its original view instead.
-            const float tx = older.view[12];
-            const float ty = older.view[13];
-            const float tz = older.view[14];
-            const bool has_cam_pos = (tx * tx + ty * ty + tz * tz) > 1.0f;
-            if (has_cam_pos && (!has_exact_terrain_view || vc > exact_terrain_vcount)) {
-                has_exact_terrain_view = true;
-                exact_terrain_view = used_world_to_eye;
-                std::copy_n(projection, 16, exact_terrain_proj);
-                exact_terrain_vz_scale = vp[2];
-                exact_terrain_vz_center = vp[5];
-                exact_terrain_vcount = vc;
-            }
-        }
+        set_placement_viewport(tr, blend_older_.viewports[i], /*reversed_z=*/true);
+        return PlacedView{used_world_to_eye, &projection};
+    };
+    placed_views_.clear();
+    for (std::size_t t = 0; t < shared_transforms; ++t)
+        placed_views_.push_back(place(prepared_.shared[t], nullptr, transforms[t]));
+    for (std::size_t p = 0; p < native_pairs_.size(); ++p) {
+        const auto &pair = native_pairs_[p];
+        placed_views_.push_back(place(pair.draw, native_paired ? &pair : nullptr, transforms[shared_transforms + p]));
+    }
+    if (prepared_.terrain_draw < ndraws) {
+        const auto &view = placed_views_[prepared_.transform_of[prepared_.terrain_draw]];
+        const auto &vp = blend_older_.viewports[prepared_.terrain_draw];
+        has_exact_terrain_view = true;
+        exact_terrain_view = view.to_eye;
+        std::copy_n(view.projection->data(), 16, exact_terrain_proj);
+        exact_terrain_vz_scale = vp[2];
+        exact_terrain_vz_center = vp[5];
     }
 
     const auto placement_elapsed = time_placement ? std::chrono::steady_clock::now() - placement_start
@@ -1163,7 +1124,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     if (time_gpu && time_passes)
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, native_gpu_queries_,
                              query_base + kGpuPlacementBegin);
-    interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.buffer.address, new_addr, tslice.address, raw_count,
+    interpolator_.dispatch_place_v2(recording_cmd(), placement_slot, cur_old_buf.buffer.address, new_addr, tslice.address,
+                                    index_slice.address, raw_count,
                                     native_back, want_obj_motion,
                                     obj_motion_dphase, cur_old_buf.skin_address, bone_palettes_addr);
     if (time_gpu && time_passes)
@@ -1261,79 +1223,24 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     }
     mark_pass(kGpuShadowBegin);
     if (rt_shadows.ready() && want_vk_effect(LiveSettings::kVkEffectRayTracing)) {
-        // Build per-draw interpolated Dynamic BLAS from CPU-cached `interp_dyn_xforms_` (ZERO WC GPU reads!)
-        // in exact lockstep with `place_v2.comp` — includes both skinned characters AND small rigid weapons/props
-        // whether moving or standing still (no shadow pop when stopping!).
-        interp_rt_dyn_verts_.clear();
+        // The dynamic BLAS (characters, and small rigid weapons and props whether they move or not) is placed on the GPU
+        // from the same transforms as place_v2.comp, so shadows never part from what casts them.
         interpolation::Matrix inv_interp_view{interpolation::identity()};
         const bool have_inv_view = interpolation::affine_inverse(interp_view, inv_interp_view);
-        auto xform_pt = [](const interpolation::Matrix &m, const float p[3]) noexcept -> vk::RtVertex {
-            return {
-                m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12],
-                m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13],
-                m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-            };
-        };
-        const auto &raw_old = blend_older_.raw_verts;
-        // Native frames blend per-vertex pairs back toward the previous scene, as place_v2 does.
-        const bool native_pairs = native_prior_ready();
-        const auto &raw_new = native_pairs ? native_pair_prior_raw_ : blend_newer_.raw_verts;
-        const float pair_w = native_back_;
-        const float inv_p = 1.0f - pair_w;
-        for (const DynRtXform &dx : interp_dyn_xforms_) {
-            const std::size_t i = dx.draw_idx;
-            const PreparedDraw &pd = prepared_draws_[i];
-            const auto &older = blend_older_.summaries[i];
-            const std::uint32_t vcnt = (blend_older_.draw_raw_count[i] / 3u) * 3u;
-            if (vcnt < 3u || static_cast<std::size_t>(pd.old_start) + vcnt > raw_old.size()) continue;
-            // For non-skinned non-identity meshes, keep small rigid props/weapons (< 220 cm extent) ALWAYS
-            // in dyn_blas_ (even when standing still!) and skip large static houses/trees already in zone cache.
-            if (!older.skinned) {
-                float minx = raw_old[pd.old_start].world_pos[0], maxx = minx;
-                float miny = raw_old[pd.old_start].world_pos[1], maxy = miny;
-                float minz = raw_old[pd.old_start].world_pos[2], maxz = minz;
-                const std::uint32_t step = std::max<std::uint32_t>(1u, vcnt / 16u);
-                for (std::uint32_t k = step; k < vcnt; k += step) {
-                    const float *wp = raw_old[pd.old_start + k].world_pos;
-                    if (wp[0] < minx) minx = wp[0]; else if (wp[0] > maxx) maxx = wp[0];
-                    if (wp[1] < miny) miny = wp[1]; else if (wp[1] > maxy) maxy = wp[1];
-                    if (wp[2] < minz) minz = wp[2]; else if (wp[2] > maxz) maxz = wp[2];
-                }
-                if (std::max({maxx - minx, maxy - miny, maxz - minz}) >= 220.0f) continue;
-            }
-            if (interp_rt_dyn_verts_.size() + vcnt > 150000u) break;
-
-            const interpolation::Matrix m_old =
-                have_inv_view ? interpolation::multiply(inv_interp_view, dx.mv_old)
-                              : interpolation::identity();
-            const bool use_pair = native_pairs && dx.has_new &&
-                                  static_cast<std::size_t>(pd.new_start) + vcnt <= raw_new.size();
-            const interpolation::Matrix m_new =
-                (use_pair && have_inv_view) ? interpolation::multiply(inv_interp_view, dx.mv_new)
-                                            : interpolation::identity();
-            const std::size_t dst_off = interp_rt_dyn_verts_.size();
-            interp_rt_dyn_verts_.resize(dst_off + vcnt);
-            vk::RtVertex *dst = interp_rt_dyn_verts_.data() + dst_off;
-            if (use_pair) {
-                for (std::uint32_t k = 0u; k < vcnt; ++k) {
-                    const vk::RtVertex p0 = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
-                    const vk::RtVertex p1 = xform_pt(m_new, raw_new[pd.new_start + k].world_pos);
-                    const float ddx = p1.x - p0.x, ddy = p1.y - p0.y, ddz = p1.z - p0.z;
-                    if (ddx * ddx + ddy * ddy + ddz * ddz < 600.0f * 600.0f) {
-                        dst[k] = {p0.x * inv_p + p1.x * pair_w,
-                                  p0.y * inv_p + p1.y * pair_w,
-                                  p0.z * inv_p + p1.z * pair_w};
-                    } else {
-                        dst[k] = p0;
-                    }
-                }
-            } else {
-                for (std::uint32_t k = 0u; k < vcnt; ++k)
-                    dst[k] = xform_pt(m_old, raw_old[pd.old_start + k].world_pos);
+        vk::RtPlacedMeshes placed{};
+        if (have_inv_view && !rt_place_chunks_.empty()) {
+            const std::size_t bytes = rt_place_chunks_.size() * sizeof(vk::RtPlaceChunk);
+            if (const auto chunks = f.params.allocate(bytes, 16); chunks.ptr) {
+                std::memcpy(chunks.ptr, rt_place_chunks_.data(), bytes);
+                placed.push = {cur_old_buf.buffer.address, new_addr ? new_addr : cur_old_buf.buffer.address,
+                               tslice.address, index_slice.address, cur_old_buf.skin_address, bone_palettes_addr,
+                               chunks.address};
+                pack_3x4(inv_interp_view, placed.push.eye_to_world);
+                placed.push.phase = native_back;
+                placed.push.chunk_count = static_cast<std::uint32_t>(rt_place_chunks_.size());
+                placed.triangles = rt_place_triangles_;
             }
         }
-        const std::vector<vk::RtVertex> &dyn_ref =
-            !interp_rt_dyn_verts_.empty() ? interp_rt_dyn_verts_ : blend_older_.rt_dyn_verts;
         const bool check_static = isolated_rt ? native_shadows_.rt_scene != blend_older_.scene : phase <= 0.0f;
         // The static vertices are in the game's world of their frame; the trace works in interp_view's world, which
         // the game's eye reaches through the native camera's delta, as the dynamic vertices above do.
@@ -1373,22 +1280,26 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         }
         const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                           VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        if (const VkResult ar = vkBeginCommandBuffer(f.async_cmd, &bi); ar != VK_SUCCESS) {
-            fail_graphics("vkBeginCommandBuffer(async-rt)", ar);
-            return false;
+        for (const VkCommandBuffer cmd : {f.async_bvh_cmd, f.async_cmd}) {
+            if (const VkResult ar = vkBeginCommandBuffer(cmd, &bi); ar != VK_SUCCESS) {
+                fail_graphics("vkBeginCommandBuffer(async-rt)", ar);
+                return false;
+            }
         }
-        ctx_.checkpoint(f.async_cmd, vk::Context::Pass::Geometry);
-        rt_shadows.update_bvh(f.async_cmd, ctx_, active_rt_slot(), blend_older_.rt_static_verts,
-                              blend_older_.rt_static_batches, blend_older_.rt_static_albedo, dyn_ref,
-                              interp_view.data(), static_to_trace.data(), check_static);
+        ctx_.checkpoint(f.async_bvh_cmd, vk::Context::Pass::Geometry);
+        rt_shadows.update_bvh(f.async_bvh_cmd, ctx_, active_rt_slot(), blend_older_.rt_static_verts,
+                              blend_older_.rt_static_batches, blend_older_.rt_static_albedo, blend_older_.rt_dyn_verts,
+                              interp_view.data(), static_to_trace.data(), check_static, placed);
         if (gislice.ptr) {
             ctx_.checkpoint(f.async_cmd, vk::Context::Pass::Probes);
             rt_shadows.update_gi(f.async_cmd, ctx_, descriptors_, descriptors_.set(), active_rt_slot(), gi_w, gi_h,
                                  interp_view.data(), light, gislice.ptr, gislice.address);
         }
-        if (const VkResult er = vkEndCommandBuffer(f.async_cmd); er != VK_SUCCESS) {
-            fail_graphics("vkEndCommandBuffer(async-rt)", er);
-            return false;
+        for (const VkCommandBuffer cmd : {f.async_bvh_cmd, f.async_cmd}) {
+            if (const VkResult er = vkEndCommandBuffer(cmd); er != VK_SUCCESS) {
+                fail_graphics("vkEndCommandBuffer(async-rt)", er);
+                return false;
+            }
         }
         if (const VkResult gr = vkEndCommandBuffer(f.cmd); gr != VK_SUCCESS) {
             fail_graphics("vkEndCommandBuffer(pre-3d)", gr);

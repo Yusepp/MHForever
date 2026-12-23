@@ -79,6 +79,8 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 
     auto fail_init = [&]() noexcept -> bool {
         if (pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
+        if (place_pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, place_pipe_, nullptr); place_pipe_ = VK_NULL_HANDLE; }
+        if (place_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(ctx.device, place_layout_, nullptr); place_layout_ = VK_NULL_HANDLE; }
         if (pipe_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(ctx.device, pipe_layout_, nullptr); pipe_layout_ = VK_NULL_HANDLE; }
         if (mat_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, mat_pool_, nullptr); mat_pool_ = VK_NULL_HANDLE; }
         if (rt_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(ctx.device, rt_pool_, nullptr); rt_pool_ = VK_NULL_HANDLE; }
@@ -159,6 +161,20 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
     const VkResult res = vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &cpci, nullptr, &pipe_);
     if (res != VK_SUCCESS) return fail_init();
 
+    const VkPushConstantRange place_range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(RtPlacePush)};
+    const VkPipelineLayoutCreateInfo place_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1,
+                                                &place_range};
+    if (vkCreatePipelineLayout(ctx.device, &place_info, nullptr, &place_layout_) != VK_SUCCESS) return fail_init();
+    auto place_mod = ctx.create_scoped_shader_module(shaders::kRtPlaceCompSpv);
+    if (!place_mod) return fail_init();
+    VkComputePipelineCreateInfo place_cpci{};
+    place_cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    place_cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+                        place_mod, "main", nullptr};
+    place_cpci.layout = place_layout_;
+    if (vkCreateComputePipelines(ctx.device, ctx.pipeline_cache, 1, &place_cpci, nullptr, &place_pipe_) != VK_SUCCESS)
+        return fail_init();
+
     // Probe GI is optional: without its pipeline the shadows still work.
     if (auto gi_mod = ctx.create_scoped_shader_module(shaders::kRtGiProbesCompSpv)) {
         cpci.stage.module = gi_mod;
@@ -186,6 +202,8 @@ bool RayTracedShadows::init(const Context &ctx, VkDescriptorSetLayout bindless_l
 
 void RayTracedShadows::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     if (pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
+    if (place_pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, place_pipe_, nullptr); place_pipe_ = VK_NULL_HANDLE; }
+    if (place_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(ctx.device, place_layout_, nullptr); place_layout_ = VK_NULL_HANDLE; }
     if (gi_pipe_ != VK_NULL_HANDLE) { vkDestroyPipeline(ctx.device, gi_pipe_, nullptr); gi_pipe_ = VK_NULL_HANDLE; }
     if (gi_reduce_pipe_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx.device, gi_reduce_pipe_, nullptr);
@@ -293,20 +311,18 @@ bool RayTracedShadows::upload_albedo(const Context &ctx, BlasSlot &slot) {
     return true;
 }
 
-bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, Buffer &scratch,
-                                  const std::vector<RtVertex> &verts, VkBuildAccelerationStructureFlagsKHR flags,
-                                  VkDeviceSize min_vtx_alloc, VkDeviceSize min_as_alloc) {
-    const std::uint32_t tri_count = static_cast<std::uint32_t>(verts.size() / 3u);
-    if (tri_count == 0u) return false;
-    const VkDeviceSize vbytes = static_cast<VkDeviceSize>(tri_count) * 3u * sizeof(RtVertex);
-    if (!ensure_buf(ctx, slot.vtx_buf, "rt blas vertices", vbytes,
-                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, // probe GI reads hit normals from it
-                    true, min_vtx_alloc)) {
-        return false;
-    }
-    std::memcpy(slot.vtx_buf.mapped, verts.data(), vbytes);
+bool RayTracedShadows::ensure_vertices(const Context &ctx, BlasSlot &slot, std::uint32_t triangles,
+                                       VkDeviceSize min_alloc) {
+    return ensure_buf(ctx, slot.vtx_buf, "rt blas vertices", VkDeviceSize{triangles} * 3u * sizeof(RtVertex),
+                      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, // probe GI reads hit normals from it
+                      true, min_alloc);
+}
 
+bool RayTracedShadows::build_blas(VkCommandBuffer cmd, const Context &ctx, BlasSlot &slot, Buffer &scratch,
+                                  std::uint32_t tri_count, VkBuildAccelerationStructureFlagsKHR flags,
+                                  VkDeviceSize min_as_alloc) {
+    if (tri_count == 0u) return false;
     VkAccelerationStructureGeometryTrianglesDataKHR tris{}; tris.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR; tris.pNext = nullptr;
     tris.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
     tris.vertexData.deviceAddress = slot.vtx_buf.address;
@@ -377,7 +393,7 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                                   const std::vector<RtVertex> &dyn_verts,
                                   const float view_mat[16],
                                   const float static_to_trace[16],
-                                  bool check_static) {
+                                  bool check_static, const RtPlacedMeshes &placed) {
     if (!ready()) return false;
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
     tlas_valid_[fs] = false;
@@ -476,9 +492,13 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
                 }
             }
             if (free_slot >= 0) {
-                if (build_blas(cmd, ctx, static_blas_[free_slot], scratch_buf_[fs], zone_static_verts_,
-                               VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-                               4u * 1024u * 1024u, 8u * 1024u * 1024u) &&
+                auto &blas = static_blas_[free_slot];
+                const auto triangles = static_cast<std::uint32_t>(zone_static_verts_.size() / 3u);
+                const bool room = ensure_vertices(ctx, blas, triangles, 4u * 1024u * 1024u);
+                if (room) std::memcpy(blas.vtx_buf.mapped, zone_static_verts_.data(), triangles * 3u * sizeof(RtVertex));
+                if (room &&
+                    build_blas(cmd, ctx, blas, scratch_buf_[fs], triangles,
+                               VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR, 8u * 1024u * 1024u) &&
                     upload_albedo(ctx, static_blas_[free_slot])) {
                     static_blas_[free_slot].cached_gen = zone_static_gen_;
                     static_blas_[free_slot].last_used_seq = use_seq_;
@@ -498,10 +518,33 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
     // 2. Dynamic character BLAS (hunter + monsters + small rigid weapons/props): rebuilt every native frame,
     // so FAST_BUILD avoids ~0.35ms/frame BVH build spikes on dense character scenes (static BLAS uses FAST_TRACE).
     bool have_dyn = false;
-    if (dyn_verts.size() >= 3u) {
-        have_dyn = build_blas(cmd, ctx, dyn_blas_[fs], scratch_buf_[fs], dyn_verts,
-                              VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
-                              1u * 1024u * 1024u, 2u * 1024u * 1024u);
+    const auto dyn_triangles = placed.triangles ? placed.triangles : static_cast<std::uint32_t>(dyn_verts.size() / 3u);
+    if (dyn_triangles != 0u && ensure_vertices(ctx, dyn_blas_[fs], dyn_triangles, 1u * 1024u * 1024u)) {
+        const auto &vertices = dyn_blas_[fs].vtx_buf;
+        if (placed.triangles) {
+            RtPlacePush push = placed.push;
+            push.out_verts = vertices.address;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, place_pipe_);
+            vkCmdPushConstants(cmd, place_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+            vkCmdDispatch(cmd, push.chunk_count, 1u, 1u);
+            // rt_place.comp's vertices to the build below and to the hit normals of probe GI and the traces.
+            VkBufferMemoryBarrier2 written{};
+            written.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+            written.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            written.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            written.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            written.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+            written.srcQueueFamilyIndex = written.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            written.buffer = vertices.buffer;
+            written.size = VkDeviceSize{dyn_triangles} * 3u * sizeof(RtVertex);
+            const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 1, &written, 0, nullptr};
+            vkCmdPipelineBarrier2(cmd, &dep);
+        } else {
+            std::memcpy(vertices.mapped, dyn_verts.data(), dyn_triangles * 3u * sizeof(RtVertex));
+        }
+        have_dyn = build_blas(cmd, ctx, dyn_blas_[fs], scratch_buf_[fs], dyn_triangles,
+                              VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR, 2u * 1024u * 1024u);
     }
 
     if (!have_static && !have_dyn) {

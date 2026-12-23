@@ -1,0 +1,80 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+// Places the characters and small props of a retained scene for the dynamic BLAS, exactly where place_v2.comp draws
+// them on this native frame, in the world the rays are traced in. One workgroup per chunk of up to 64 triangles.
+
+#include "place_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Chunk {
+    uint raw_first; // raw vertex of its first triangle
+    uint triangles;
+    uint out_first; // where its vertices go in the BLAS
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ChunkBuf {
+    Chunk items[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer RtVertexBuf {
+    vec3 items[];
+};
+
+layout(push_constant, scalar) uniform RtPlacePush {
+    RawVertexBuf raw_verts_old;
+    RawVertexBuf raw_verts_new;
+    TransformBuf transforms;
+    TransformIndexBuf transforms_of;
+    SkinVertexBuf skin_verts;
+    BonePaletteBuf bone_palettes;
+    ChunkBuf chunks;
+    RtVertexBuf out_verts;
+    vec4 eye_to_world[3];
+    float phase;
+    uint chunk_count;
+} pc;
+
+void main() {
+    Chunk chunk = pc.chunks.items[gl_WorkGroupID.x];
+    uint tri = gl_LocalInvocationID.x;
+    if (tri >= chunk.triangles) return;
+    uint base = chunk.raw_first + tri * 3u;
+    DrawTransform tr = pc.transforms.items[pc.transforms_of.of_draw[pc.raw_verts_old.items[base].draw_idx]];
+
+    vec3 eye[3];
+    for (uint k = 0u; k < 3u; ++k) eye[k] = mul_3x4(tr.mv_old, pc.raw_verts_old.items[base + k].world_pos);
+
+    uint in_draw = base - tr.pair_info.x;
+    if ((tr.pair_info.z & 2u) != 0u) { // blended bones
+        uint palette = tr.pair_info.z >> 8u;
+        for (uint k = 0u; k < 3u; ++k) {
+            SkinGpuVertex sv = pc.skin_verts.items[tr.pair_info.w + in_draw + k];
+            vec4 bind = vec4(sv.bind_pos, 1.0);
+            vec3 sum = vec3(0.0);
+            float weights = 0.0;
+            for (uint b = 0u; b < 8u; ++b) {
+                uint word = sv.packed_weights[b >> 1u];
+                float weight = float((b & 1u) == 0u ? word & 0xFFFFu : word >> 16u) * (1.0 / 32768.0);
+                if (weight == 0.0) continue;
+                weights += weight;
+                for (uint row = 0u; row < 3u; ++row)
+                    sum[row] += weight * dot(pc.bone_palettes.items[palette].curr[b * 3u + row], bind);
+            }
+            if (weights >= 1e-4) eye[k] = sum;
+        }
+    } else if ((tr.pair_info.z & 1u) != 0u && pc.phase > 0.0) { // blended vertices
+        float max_step = uintBitsToFloat(tr.pair_info.w);
+        vec3 other[3];
+        bool blend = true;
+        for (uint k = 0u; k < 3u; ++k) {
+            other[k] = mul_3x4(tr.mv_new, pc.raw_verts_new.items[tr.pair_info.y + in_draw + k].world_pos);
+            blend = blend && distance(other[k], eye[k]) <= max_step;
+        }
+        if (blend) for (uint k = 0u; k < 3u; ++k) eye[k] = mix(eye[k], other[k], pc.phase);
+    }
+    for (uint k = 0u; k < 3u; ++k)
+        pc.out_verts.items[chunk.out_first + tri * 3u + k] = mul_3x4(pc.eye_to_world, eye[k]);
+}

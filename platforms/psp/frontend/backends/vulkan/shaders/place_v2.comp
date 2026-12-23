@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 
@@ -11,25 +12,7 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-struct RawGpuVertex {
-    vec3 world_pos;
-    uint draw_idx;
-    vec2 uv;
-    uint color_rgba;
-    uint spec_rgba;
-    float fog;
-    vec3 world_normal;
-};
-
-struct DrawTransform {
-    vec4 mv_old[3];   // 3x4 affine: eye_blend * inverse(older_world)
-    vec4 mv_new[3];   // 3x4 affine: eye_blend * inverse(newer_world)
-    mat4 proj;        // projection matrix
-    vec4 vp_scale;    // x_scale, y_scale, z_scale, one-based sampled skin vertex offset
-    vec4 vp_center;   // x_center - off_x, y_center - off_y, z_center, overlay_stretch
-    uvec4 pair_info;  // x = older_raw_start, y = newer_raw_start, z = flags, w = floatBitsToUint(max_deform_dist)
-    vec4 mv_prev[3];  // 3x4 affine: this draw's previous-frame eye position from its current one (same camera)
-};
+#include "place_common.glsl"
 
 struct GpuVertexOut {
     float x, y, z, inv_w;
@@ -38,33 +21,6 @@ struct GpuVertexOut {
     uint spec_rgba;
     float fog;
     uint normal_oct;
-};
-
-struct SkinGpuVertex {
-    vec3 bind_pos;
-    uint bind_normal_oct;
-    uvec4 packed_weights; // 8 x uint16 (2 per uint32): weight * 32768
-};
-
-struct BonePaletteGpu {
-    vec4 curr[24]; // 8 bones x 3 rows (row-major 3x4 affine)
-    vec4 prev[24]; // 8 bones x 3 rows for previous native frame motion
-};
-
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RawVertexBuf {
-    RawGpuVertex items[];
-};
-
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer SkinVertexBuf {
-    SkinGpuVertex items[];
-};
-
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer BonePaletteBuf {
-    BonePaletteGpu items[];
-};
-
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TransformBuf {
-    DrawTransform items[];
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutVertexBuf {
@@ -88,15 +44,11 @@ layout(push_constant) uniform PlacePush {
     uint motion_on;
     SkinVertexBuf skin_verts;
     BonePaletteBuf bone_palettes;
+    TransformIndexBuf transforms_of;
 } pc;
 
 const float kNearW = 1e-4;
 const float kMaxUvScroll = 0.1;
-
-vec3 mul_3x4(vec4 m[3], vec3 p) {
-    vec4 p4 = vec4(p, 1.0);
-    return vec3(dot(m[0], p4), dot(m[1], p4), dot(m[2], p4));
-}
 
 vec3 mul_3x3(vec4 m[3], vec3 n) {
     return vec3(dot(m[0].xyz, n), dot(m[1].xyz, n), dot(m[2].xyz, n));
@@ -192,7 +144,7 @@ void main() {
     rvs[0] = pc.raw_verts_old.items[base + 0u];
     rvs[1] = pc.raw_verts_old.items[base + 1u];
     rvs[2] = pc.raw_verts_old.items[base + 2u];
-    DrawTransform tr = pc.transforms.items[rvs[0].draw_idx];
+    DrawTransform tr = pc.transforms.items[pc.transforms_of.of_draw[rvs[0].draw_idx]];
 
     vec3 eye_old[3];
     eye_old[0] = mul_3x4(tr.mv_old, rvs[0].world_pos);
