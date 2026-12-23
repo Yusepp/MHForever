@@ -644,6 +644,7 @@ private:
         std::uint32_t begin, end, draw, raw_start;
     };
     struct InterpSnapshot {
+        static constexpr std::uint32_t kNoPalette = UINT32_MAX;
         std::uint64_t scene{};
         std::uint32_t shown_addr = 0;
         std::uint32_t width = 512, height = 272;
@@ -653,7 +654,8 @@ private:
         std::vector<std::uint32_t> draw_raw_start;
         std::vector<std::uint32_t> draw_raw_count;
         std::vector<std::uint8_t> draw_rt_flags; // bit0 = rt_caster, bit1 = dynamic (skinned or non-identity world)
-        std::vector<bones::BonePalette> draw_bones;
+        std::vector<bones::BonePalette> bone_palettes; // of the skinned draws alone, in drawing order
+        std::vector<std::uint32_t> draw_palette;       // per draw: its index there, or kNoPalette
         std::vector<std::uint32_t> draw_skin_start;
         std::vector<vk::RawGpuVertex> raw_verts;
         std::vector<vk::SkinGpuVertex> skin_verts;
@@ -686,7 +688,8 @@ private:
             draw_raw_start.clear();
             draw_raw_count.clear();
             draw_rt_flags.clear();
-            draw_bones.clear();
+            bone_palettes.clear();
+            draw_palette.clear();
             draw_skin_start.clear();
             raw_verts.clear();
             skin_verts.clear();

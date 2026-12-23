@@ -2094,12 +2094,14 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     cur_snap_.draw_raw_start.push_back(static_cast<std::uint32_t>(cur_snap_.raw_verts.size()));
     cur_snap_.draw_raw_count.push_back(0u);
     cur_snap_.draw_rt_flags.push_back(0u);
-    bones::BonePalette bp{};
     if (draw.bone_count > 0u) {
+        cur_snap_.draw_palette.push_back(static_cast<std::uint32_t>(cur_snap_.bone_palettes.size()));
+        auto &bp = cur_snap_.bone_palettes.emplace_back();
         bp.count = std::min<std::uint8_t>(draw.bone_count, 8u);
         for (std::uint8_t bi = 0; bi < bp.count; ++bi) bp.matrices[bi] = draw.bones[bi];
+    } else {
+        cur_snap_.draw_palette.push_back(InterpSnapshot::kNoPalette);
     }
-    cur_snap_.draw_bones.push_back(bp);
     cur_snap_.draw_skin_start.push_back(static_cast<std::uint32_t>(cur_snap_.skin_verts.size()));
     cur_draw_eligible_ = next_eligible;
     cur_static_cache_key_ = 0u;

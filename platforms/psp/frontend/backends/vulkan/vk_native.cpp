@@ -156,10 +156,10 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
                                it->count == 0x00010001u;
             // Pre-decompose eye-space bone palettes in this background worker so the 120/240 Hz native render
             // loop can SLERP every monster/hunter/NPC skeleton in microseconds with zero chord shrinkage.
-            if (i < scene.draw_bones.size() && old < previous.draw_bones.size() &&
-                i < scene.draw_skin_start.size()) {
-                const auto &cb = scene.draw_bones[i];
-                const auto &pb = previous.draw_bones[old];
+            if (scene.draw_palette[i] != InterpSnapshot::kNoPalette &&
+                previous.draw_palette[old] != InterpSnapshot::kNoPalette) {
+                const auto &cb = scene.bone_palettes[scene.draw_palette[i]];
+                const auto &pb = previous.bone_palettes[previous.draw_palette[old]];
                 const std::uint32_t sstart = scene.draw_skin_start[i];
                 if (cb.count > 0u && cb.count == pb.count &&
                     static_cast<std::uint64_t>(sstart) + count <= scene.skin_verts_count) {
@@ -1148,7 +1148,8 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         source.summaries.swap(blend_newer_.summaries);
         source.draw_raw_start.swap(blend_newer_.draw_raw_start);
         source.draw_raw_count.swap(blend_newer_.draw_raw_count);
-        source.draw_bones.swap(blend_newer_.draw_bones);
+        source.bone_palettes.swap(blend_newer_.bone_palettes);
+        source.draw_palette.swap(blend_newer_.draw_palette);
         source.draw_skin_start.swap(blend_newer_.draw_skin_start);
     };
     swap_inputs();
@@ -1166,7 +1167,8 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
         native_pair_staged_.summaries = source.summaries;
         native_pair_staged_.draw_raw_start = source.draw_raw_start;
         native_pair_staged_.draw_raw_count = source.draw_raw_count;
-        native_pair_staged_.draw_bones = source.draw_bones;
+        native_pair_staged_.bone_palettes = source.bone_palettes;
+        native_pair_staged_.draw_palette = source.draw_palette;
         native_pair_staged_.draw_skin_start = source.draw_skin_start;
         native_pair_staged_.skin_verts_count = static_cast<std::uint32_t>(source.skin_verts.size());
         native_pair_launched_ = std::chrono::steady_clock::now();
