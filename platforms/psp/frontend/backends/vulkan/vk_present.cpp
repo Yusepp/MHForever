@@ -434,6 +434,9 @@ void VkBackend::present_worker_main(std::stop_token stop) {
         const auto job = present_jobs_.front();
         present_jobs_.pop_front();
         lock.unlock();
+        const auto dequeued = frame_trace_ ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
+        auto deadline = job.not_before;
         std::chrono::steady_clock::time_point ready_at{};
         if (job.ready_timeline != 0u) {
             ready_at = job.ready_at.time_since_epoch().count() != 0 ? job.ready_at
@@ -443,6 +446,7 @@ void VkBackend::present_worker_main(std::stop_token stop) {
                 due = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(show_clock.due(
                     job.content_ns, steady_ns(ready_at), job.min_step_ns)));
             else if (ready_at > due + kFgGridSlack) due = ready_at;
+            deadline = due;
             std::this_thread::sleep_until(due);
             grid = due;
             // Auto at the full refresh: FIFO shows each frame for one refresh, so only the backlog is held back.
@@ -458,6 +462,13 @@ void VkBackend::present_worker_main(std::stop_token stop) {
             std::this_thread::sleep_until(job.not_before);
         }
         auto completion = queue_present(job);
+        if (frame_trace_ && job.ready_timeline != 0u) {
+            std::fprintf(stderr,
+                         "[vk][present-worker] present_id=%llu dequeued_us=%lld due_us=%lld call_start_us=%lld\n",
+                         static_cast<unsigned long long>(job.id), static_cast<long long>(steady_ns(dequeued) / 1000),
+                         static_cast<long long>(steady_ns(deadline) / 1000),
+                         static_cast<long long>(steady_ns(completion.returned_at) / 1000 - completion.call_time.count()));
+        }
         completion.ready_at = ready_at;
         if (job.ready_timeline != 0u && completion.returned_at > grid + kFgGridSlack) grid = completion.returned_at;
         lock.lock();
