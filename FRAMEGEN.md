@@ -48,7 +48,10 @@ drawn natively at the new camera only, with no blend across it.
     choice), `[vk][present-timing] refresh ... vrr=` (changes), `[vk][pace]`
     (`step_error_*`: how far each step of motion on screen is from the time it was shown for; under 2 ms is even) and `[vk][rate]` every 10 s (native fps, display Hz,
     present mode, limit, cap in force, render time, and whether the cap or the refresh holds the rate).
-  - With frame generation the limit counts every frame shown, and the display is a limit too
+  - ×N with the limit Off, or above the refresh, is held only by that limit and the GPU (`FramePacer::past_refresh`),
+    as in games without V-Sync: MAILBOX, and each refresh shows the newest frame. Newer real frames give less input
+    delay, but frames are skipped unevenly, so motion is less even than with the limit on Auto.
+  - Otherwise the limit counts every frame shown with frame generation, and the display is a limit too
     (`FramePacer::generated_cap_fps`): the refresh for Auto, which fills every one; for ×N the refresh, or the Auto
     limit's cap under VRR. ×N renders a real frame every N periods of it, so ×2 at 120 fps renders 60 real frames.
   - Frame generation presents with FIFO, which shows every frame, except under VRR for ×N and for Auto with a limit
@@ -79,8 +82,8 @@ and `shaderInt64` with 64-bit buffer atomics; without them it stays off.
   from those, each frame started too early and waited a whole turn on the GPU, showing older input.
 - **×N**: N frames per real frame. The real frames sample the game evenly, by their mean interval, whatever moment each
   one starts, and every frame is shown at its content time plus one delay (`FrameShowClock`), which settles where about
-  one frame in fifty is late. It never makes more frames than the screen shows: past the
-  refresh they were dropped unevenly, which looked like judder.
+  one frame in fifty is late. It makes more frames than the screen shows only when the frame rate limit allows it:
+  past the refresh they are dropped unevenly, which looks less smooth.
 - **Auto**: one frame per screen refresh (or per period of a lower cap) on a content clock (`frame_gen_clock.hpp`),
   whatever the real frame rate: up to six generated frames per real frame, made three at a time into the same images.
   Every frame advances the content by the same amount; the clock runs up to 3% fast or slow to keep just enough frames

@@ -420,7 +420,8 @@ private:
     // The cap counts shown frames: xN shows N per real frame, so its real frames are N cap periods apart; Auto needs
     // no more than one real frame per shown one. Zero: no cap.
     [[nodiscard]] std::chrono::nanoseconds fg_real_cap_period() const noexcept {
-        const double cap = pacer_.generated_cap_fps(fg_every_refresh());
+        const double cap = fg_past_refresh() && swapchain_.present_mode != VK_PRESENT_MODE_FIFO_KHR
+                               ? pacer_.cap_fps() : pacer_.generated_cap_fps(fg_every_refresh());
         return std::chrono::nanoseconds(cap > 0.0 ? static_cast<std::int64_t>(1e9 * std::max(native_fg_, 1) / cap) : 0);
     }
     [[nodiscard]] std::chrono::steady_clock::time_point fg_real_due() const noexcept {
@@ -434,11 +435,13 @@ private:
     }
     // The display takes one frame each refresh: Auto is planned for that, and a fixed refresh allows nothing else.
     [[nodiscard]] bool fg_every_refresh() const noexcept { return native_fg_ == 1 || fg_refresh_check_.fixed(); }
+    // xN with the frame rate limit off or above the refresh: MAILBOX, and each refresh shows the newest frame.
+    [[nodiscard]] bool fg_past_refresh() const noexcept { return native_fg_ >= 2 && pacer_.past_refresh(); }
     // FIFO shows every frame, but under Gamescope a VRR display may then stay on its fixed refresh instead of following
     // the frames. So FIFO is for Auto at the full refresh, and for displays without VRR, where MAILBOX would drop one
     // of two frames that land in the same refresh.
     [[nodiscard]] bool fg_wants_fifo() const noexcept {
-        return native_fg_ != 0 &&
+        return native_fg_ != 0 && !fg_past_refresh() &&
                (swapchain_.timing.vrr != 1 || fg_refresh_check_.fixed() ||
                 (native_fg_ == 1 && fg_shown_period_ns() == fg_refresh_ns()));
     }
@@ -850,9 +853,10 @@ private:
             fg_display_queue_.add(shown_ns - presented.at_ns);
             presented = {};
         }
-        // Only xN under MAILBOX shows frames off the refresh.
+        // Only xN under MAILBOX shows frames off the refresh; past it, every display shows one each refresh.
         const std::int64_t gap = shown_ns - std::exchange(fg_last_scanout_ns_, shown_ns);
-        if (native_fg_ < 2 || swapchain_.timing.vrr != 1 || swapchain_.prefer_fifo || fg_refresh_check_.fixed()) return;
+        if (native_fg_ < 2 || swapchain_.timing.vrr != 1 || swapchain_.prefer_fifo || fg_past_refresh() ||
+            fg_refresh_check_.fixed()) return;
         fg_refresh_check_.add(gap, fg_refresh_ns());
         if (fg_refresh_check_.fixed()) // apply_display_pacing, next, switches to FIFO
             std::fprintf(stderr, "[vk][frame-gen] the display reports VRR but steps at its refresh: "

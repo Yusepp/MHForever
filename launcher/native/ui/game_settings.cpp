@@ -379,6 +379,10 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
         std::string fps_help;
         if (fps == 1) fps_help = "Lowest latency for your display: on a G-SYNC/FreeSync (VRR) screen, a cap just under its refresh "
                                  "(171 FPS at 180 Hz) keeps every frame tear-free inside its range; otherwise as fast as your GPU allows.";
+        else if (fps == 0 && fg == 1) fps_help = "No limit on real frames; Auto shows one frame each screen refresh.";
+        else if (fps == 0 && fg >= 2)
+            fps_help = "No limit: ×" + std::to_string(fg) + " runs past the refresh rate, with less input delay but less "
+                       "even motion. Auto keeps it to your display for the smoothest picture.";
         else if (fps == 0) fps_help = "No limit: renders as fast as your GPU allows, past the refresh rate; each refresh shows the newest frame.";
         else if (fg >= 2) {
             fps_help = "Shows at most " + std::to_string(fps) + " FPS: " + std::to_string(static_cast<int>(std::lround(static_cast<double>(fps) / fg))) +
@@ -394,7 +398,7 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
         if (fg == 0) fg_help = "Off shows only real frames, rendered up to the frame-rate limit.";
         else if (fg == 1) fg_help = "Auto fills every screen refresh with an evenly timed frame, whatever the real frame rate. Needs the native render clock.";
         else fg_help = "×" + std::to_string(fg) + " — shows " + std::to_string(fg - 1) + " generated frame" + (fg > 2 ? "s" : "") +
-                       " after each real frame, also beyond the refresh rate. Needs the native render clock.";
+                       " after each real frame, beyond the refresh rate only if the frame rate limit allows it. Needs the native render clock.";
         choice_row(ui, l, sec, "frameGen", "Frame generation", fg_help,
                    numbers<int>({0, 1, 2, 3, 4}, [](int m) { return m == 0 ? std::string("Off") : m == 1 ? std::string("Auto") : "×" + std::to_string(m); }),
                    Json(0.0));

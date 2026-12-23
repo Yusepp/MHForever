@@ -545,8 +545,10 @@ void VkBackend::hand_timed_presents() {
     if (!present_worker_.joinable()) return;
     const auto now = std::chrono::steady_clock::now();
     std::unique_lock lock(present_worker_mutex_, std::defer_lock);
-    // MAILBOX would replace a frame shown for less than a refresh; under FIFO the display queues it.
-    const auto min_step = swapchain_.present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? fg_refresh_ns() : 0;
+    // MAILBOX would replace a frame shown for less than a refresh, which is the point past the refresh; under FIFO the
+    // display queues it.
+    const auto min_step =
+        swapchain_.present_mode == VK_PRESENT_MODE_MAILBOX_KHR && !fg_past_refresh() ? fg_refresh_ns() : 0;
     const auto hand = [&](SubmittedImage &image) {
         if (image.queued_to_worker) return true;
         if (!fg_timed(image)) return false;

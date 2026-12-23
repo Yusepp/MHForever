@@ -49,15 +49,22 @@ public:
     }
     [[nodiscard]] bool capped() const noexcept { return limit_period_ > Duration::zero(); }
 
-    // The cap on the frames shown with frame generation: the limit, and never more than the display shows (its
-    // refresh, or Auto's cap under VRR). Frames past that are dropped unevenly, so motion judders and their cost is
-    // wasted. 0 = none (no limit and an unknown refresh).
+    // The cap on the frames shown with frame generation, unless past_refresh() lets it be the limit alone: the limit,
+    // and never more than the display shows (its refresh, or Auto's cap under VRR). Frames past that are dropped
+    // unevenly, so motion judders and their cost is wasted. 0 = none (no limit and an unknown refresh).
     // `every_refresh`: the display itself spaces the frames, one each refresh, so only a set limit is below that. The
     // VRR cap there would leave a refresh without a new frame several times a second.
     [[nodiscard]] double generated_cap_fps(bool every_refresh) const noexcept {
         const double cap = every_refresh && fps_limit_ == kAutoFps ? 0.0 : cap_fps();
         const double display = every_refresh ? refresh_fps_ : display_fps_;
         return cap > 0.0 && display > 0.0 ? std::min(cap, display) : std::max(cap, display);
+    }
+
+    // Whether the limit lets xN make more frames than the display shows: none at all, or one above the refresh. Lower
+    // input delay, as in games without V-Sync, for less even motion: each refresh shows the newest frame.
+    [[nodiscard]] bool past_refresh() const noexcept {
+        return fps_limit_ == kUncappedFps ||
+               (fps_limit_ != kAutoFps && refresh_fps_ > 0.0 && fps_limit_ > refresh_fps_ * 1.005);
     }
 
     // When to start rendering the next frame so it is done just as the cap lets it show: the deadline less the

@@ -427,6 +427,12 @@ int main() {
         }
         pacer.set_fps_limit(60);
         MHF_CHECK(pacer.generated_cap_fps(false) == 60.0 && pacer.generated_cap_fps(true) == 60.0);
+        // xN passes the refresh only without a limit or with one above it.
+        for (const auto &[limit, past] : {std::pair{FramePacer::kUncappedFps, true}, {FramePacer::kAutoFps, false},
+                                          {60, false}, {120, false}, {144, true}, {240, true}}) {
+            pacer.set_fps_limit(limit);
+            MHF_CHECK(pacer.past_refresh() == past);
+        }
     }
     {
         // Auto frame generation: with real frames 10 to 20 ms apart and a 120 Hz display, every shown frame advances

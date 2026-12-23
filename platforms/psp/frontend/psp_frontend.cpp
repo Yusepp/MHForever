@@ -1624,9 +1624,13 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         if (mode == impl.frame_gen) fg_index = static_cast<int>(i);
     }
     fg.value = fg_index;
-    fg.detail = "Adds generated frames between real native frames. Auto fills every screen refresh, whatever the real frame rate; x2..x4 show that many frames per real frame, up to the refresh rate.";
-    // The screen shows no more than its refresh, so a high multiplier leaves fewer real frames.
-    if (const int hz = impl.live.display_hz.load(std::memory_order_relaxed); impl.frame_gen >= 2 && hz > 0) {
+    fg.detail = "Adds generated frames between real native frames. Auto fills every screen refresh, whatever the real frame rate; x2..x4 show that many frames per real frame.";
+    // Held to the refresh, a high multiplier leaves fewer real frames.
+    const int hz = impl.live.display_hz.load(std::memory_order_relaxed);
+    if (impl.frame_gen >= 2 && (impl.target_fps == 0 || (hz > 0 && impl.target_fps > hz))) {
+        fg.detail += " The frame rate limit lets them pass the screen's refresh: less input delay, less even motion. "
+                     "Set the limit to Auto for the smoothest picture.";
+    } else if (impl.frame_gen >= 2 && hz > 0) {
         fg.detail += " On this " + std::to_string(hz) + " Hz screen x" + std::to_string(impl.frame_gen) +
                      " renders up to " + std::to_string(hz / impl.frame_gen) +
                      " real fps; Auto keeps as many as the GPU can render.";
