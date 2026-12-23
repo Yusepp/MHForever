@@ -425,8 +425,8 @@ void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &c
 
 void VkBackend::present_worker_main(std::stop_token stop) {
     // As FSR 3.1's presenter thread, this thread times the frames itself: xN by their content time, Auto's one spacing
-    // after the one before, on a grid restarted when the GPU or the display was late. They arrive as soon as they are submitted
-    // (hand_timed_presents), so neither waits for the render lock, which the GE holds for whole display lists.
+    // after the one before, on a grid restarted when the GPU or the display was late. They arrive as soon as they are
+    // submitted (hand_timed_presents), so neither waits for the render lock, which the GE holds for whole display lists.
     std::chrono::steady_clock::time_point grid{};
     FrameShowClock show_clock;
     std::unique_lock lock(present_worker_mutex_);
@@ -553,9 +553,16 @@ void VkBackend::hand_timed_presents() {
         image.queued_to_worker = true;
         if (!lock.owns_lock()) lock.lock();
         (present_watch_.joinable() ? present_watch_jobs_ : present_jobs_)
-            .push_back({swapchain_.handle, swapchain_.render_finished[image.image], image.image, image.present_id,
-                        swapchain_.timing, image.fg_spacing, native_fg_ >= 2 ? image.content_ns : 0,
-                        min_step, image.timeline, {}, {}, fg_display_paced()});
+            .push_back({.swapchain = swapchain_.handle,
+                        .render_finished = swapchain_.render_finished[image.image],
+                        .image = image.image,
+                        .id = image.present_id,
+                        .timing = swapchain_.timing,
+                        .spacing = image.fg_spacing,
+                        .content_ns = native_fg_ >= 2 ? image.content_ns : 0,
+                        .min_step_ns = min_step,
+                        .ready_timeline = image.timeline,
+                        .display_paced = fg_display_paced()});
         return true;
     };
     if (submitted_image_ && !hand(*submitted_image_)) return;
@@ -853,7 +860,8 @@ std::optional<std::chrono::steady_clock::time_point> VkBackend::display_wakeup_f
                            (can_render || native_render_worker_.joinable() ||
                             pick_ready_raw_slot(active_slot, -1) >= 0);
         reason(ready || present_retry_ > now + event_poll ? "present_retry" : "gpu_reuse");
-        return std::max({ready ? now : now + event_poll, present_retry_, frame_gen_active() ? native_gpu_start_due(now) : now});
+        return std::max({ready ? now : now + event_poll, present_retry_,
+                         frame_gen_active() ? native_gpu_start_due(now) : now});
     }
     if (native_camera_window_) {
         const auto &window = *native_camera_window_;

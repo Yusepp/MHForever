@@ -65,7 +65,6 @@ public:
     void restart_at(std::int64_t b) noexcept { content_ns_ = b; }
     void add_pending(std::int64_t frames) noexcept { pending_ += frames; }
     [[nodiscard]] bool started() const noexcept { return content_ns_ != 0; }
-    [[nodiscard]] std::int64_t spare_ns() const noexcept { return spare_ns_; }
 
 private:
     std::int64_t content_ns_ = 0;    // of the last frame planned
@@ -78,7 +77,8 @@ private:
 // content does. The delay settles where about one frame in fifty is late: one slow frame hardly moves it.
 class FrameShowClock {
 public:
-    // `min_step`: the display's shortest frame, 0 where it queues them. A pause or a jump in the content starts again at `ready`.
+    // `min_step`: the display's shortest frame, 0 where it queues them. A pause or a jump in the content starts again
+    // at `ready`.
     std::int64_t due(std::int64_t content, std::int64_t ready, std::int64_t min_step) noexcept {
         const std::int64_t step = content - content_ns_;
         const bool restart = content_ns_ == 0 || step <= 0 || step > 100'000'000 || ready > due_ns_ + 100'000'000;

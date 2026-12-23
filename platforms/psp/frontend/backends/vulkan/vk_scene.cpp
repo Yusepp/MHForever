@@ -67,13 +67,7 @@ int VkBackend::pick_ready_raw_slot(int exclude_a, int exclude_b) const {
 
 bool VkBackend::prepare_snap_raw(SnapRawBuf &dst, std::size_t rbytes) {
     if (rbytes == 0) return false;
-    if (dst.last_gpu_timeline != 0) {
-        std::uint64_t completed = 0u;
-        if (vkGetSemaphoreCounterValue(ctx_.device, ctx_.graphics_timeline, &completed) != VK_SUCCESS ||
-            completed < dst.last_gpu_timeline) {
-            return false;
-        }
-    }
+    if (dst.last_gpu_timeline != 0 && ctx_.query_timeline(ctx_.graphics_timeline) < dst.last_gpu_timeline) return false;
     if (dst.buffer.size < rbytes) {
         // The slot's last GPU use has completed, including when replacing its buffer.
         dst.buffer.destroy_now(ctx_);

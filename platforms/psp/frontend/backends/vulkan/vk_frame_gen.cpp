@@ -173,7 +173,8 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     }
     for (auto &fill : fg_fill_)
         ok = ok && fill.create(ctx_, nullptr, "frame gen fill", field_w, field_h, VK_FORMAT_R16G16B16A16_SFLOAT, storage, color);
-    ok = ok && fg_keys_.create(ctx_, "frame gen keys", VkDeviceSize{field_w} * field_h * (kFgOuts + 1u) * sizeof(std::uint64_t),
+    ok = ok && fg_keys_.create(ctx_, "frame gen keys",
+                               VkDeviceSize{field_w} * field_h * (kFgOuts + 1u) * sizeof(std::uint64_t),
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                vk::device_memory());
     for (auto &out : fg_out_)
@@ -520,7 +521,8 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         if (fg_query_written_[present_idx] &&
             vkGetQueryPoolResults(ctx_.device, fg_queries_, query, 2u, sizeof(ticks), ticks.data(),
                                   sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            const double us = static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) * native_gpu_ns_per_tick_ / 1000.0;
+            const double us =
+                static_cast<double>((ticks[1] - ticks[0]) & native_gpu_mask_) * native_gpu_ns_per_tick_ / 1000.0;
             fg_gpu_busy_us_ = fg_gpu_busy_us_ == 0.0 ? us : fg_gpu_busy_us_ * 0.9 + us * 0.1;
             if (pace_trace_) fg_gpu_us_sum_ += us;
             if (pace_trace_ && ++fg_gpu_samples_ == 120u) {

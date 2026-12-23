@@ -102,7 +102,8 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
         const auto faces_eye = [](const interpolation::Matrix &eye) {
             for (std::size_t column = 0; column < 3u; ++column)
                 for (std::size_t row = 0; row < 3u; ++row)
-                    if (row != column && std::fabs(eye[column * 4u + row]) > 1e-5f * std::fabs(eye[column * 5u])) return false;
+                    if (row != column && std::fabs(eye[column * 4u + row]) > 1e-5f * std::fabs(eye[column * 5u]))
+                        return false;
             return true;
         };
         const auto within = [](const std::array<float, 3> &a, const std::array<float, 3> &b, float most) {
@@ -260,8 +261,9 @@ std::optional<RenderCameraInput> VkBackend::newest_turn(const NativeCameraWindow
     }
     interpolation::RigidMotion motion{};
     // Not there yet, or a cut: the turn waits where the last one ended.
-    if (next.flip != window.current.flip + 1u || !next.steered || !next.has_look_at || next.camera != window.current.camera ||
-        next.area != window.current.area || !interpolation::rigid_between(window.current.view, next.view, motion) ||
+    if (next.flip != window.current.flip + 1u || !next.steered || !next.has_look_at ||
+        next.camera != window.current.camera || next.area != window.current.area ||
+        !interpolation::rigid_between(window.current.view, next.view, motion) ||
         interpolation::rotation_angle_degrees(window.current.view, next.view) >
             interpolation::CutThresholds{}.max_camera_angle_degrees)
         return window.current;
@@ -440,13 +442,11 @@ bool VkBackend::activate_native_scene(bool superseded) {
     if (const auto now = std::chrono::steady_clock::now();
         !superseded && frame_gen_active() && native_camera_window_ && now < native_camera_window_->expires &&
         fg_sample_ns(steady_ns(now)) < steady_ns(native_scene_pending_->window.start)) return false;
-    const int slot = staged ? -1
-                                                : pick_ready_raw_slot(native_camera_window_ ? raw_old_slot_ : -1, -1);
+    const int slot = staged ? -1 : pick_ready_raw_slot(native_camera_window_ ? raw_old_slot_ : -1, -1);
     if (staged ? native_raw_scene_ != blend_newer_.scene : slot < 0) return false;
     const auto publication = std::exchange(native_scene_pending_, std::nullopt);
-    const bool ready = staged
-                           ? native_raw_ready_
-                           : upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts, blend_newer_.skin_verts);
+    const bool ready = staged ? native_raw_ready_
+                              : upload_snap_raw(raw_ring_[slot], blend_newer_.raw_verts, blend_newer_.skin_verts);
     if (!ready) {
         blend_newer_.clear();
         native_camera_window_.reset();
@@ -664,20 +664,19 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     const auto sample_time = std::clamp(std::chrono::steady_clock::time_point(std::chrono::nanoseconds(sample_ns)),
                                         window.start, window.end);
     const auto delay = now - sample_time;
-    native_frame_timing_ = {0, steady_ns(now), steady_ns(sample_time)};
+    native_frame_timing_ = {.start_ns = start_ns, .sample_ns = steady_ns(sample_time)};
     {
         // The real frame rate for the log and the refresh for the menu (a long gap is a pause, not a rate).
-        const auto start = steady_ns(now);
-        const auto dt = start - native_rate_last_ns_;
-        native_rate_last_ns_ = start;
+        const auto dt = start_ns - native_rate_last_ns_;
+        native_rate_last_ns_ = start_ns;
         if (dt >= 2'000'000 && dt <= 100'000'000) {
             native_rate_period_ns_ = native_rate_period_ns_ == 0 ? dt : (native_rate_period_ns_ * 15 + dt) / 16;
             live_->display_hz.store(static_cast<int>((1'000'000'000LL + fg_refresh_ns() / 2) / fg_refresh_ns()),
                                     std::memory_order_relaxed);
         }
-        if (start - pace_log_ns_ >= 10'000'000'000LL && native_rate_period_ns_ > 0) {
+        if (start_ns - pace_log_ns_ >= 10'000'000'000LL && native_rate_period_ns_ > 0) {
             // Every ten seconds: the native rate against the refresh, and whether the display is what holds it.
-            pace_log_ns_ = start;
+            pace_log_ns_ = start_ns;
             const double fps = 1e9 / static_cast<double>(native_rate_period_ns_);
             const double hz = 1e9 / static_cast<double>(fg_refresh_ns());
             const auto mode = swapchain_.present_mode;
@@ -703,11 +702,11 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     const auto turn = newest_turn(window);
     const bool turning = turn && interpolation::rotation_angle_degrees(window.current.view, turn->view) >= 0.005f;
     const bool at_endpoint = window.endpoint_only || (!turning && (window.stationary || phase >= 1.0f));
+    // The first turn of the player's own catches up from the last scripted view.
+    const auto *turn_from = !turn ? nullptr : window.previous.steered ? &window.current : &window.previous;
     const auto view = at_endpoint ? std::optional{window.current.view}
-                      : turn ? evaluate_render_camera(window.previous, window.current, phase,
-                                                     // The first turn of the player's own catches up from the last scripted view.
-                                                     window.previous.steered ? &window.current : &window.previous, &*turn)
-                             : evaluate_render_camera(window.previous, window.current, phase);
+                                  : evaluate_render_camera(window.previous, window.current, phase, turn_from,
+                                                           turn ? &*turn : nullptr);
     if (!view) {
         window.expires = now;
         return;

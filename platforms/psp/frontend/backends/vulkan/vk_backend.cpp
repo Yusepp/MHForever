@@ -282,7 +282,8 @@ void VkBackend::destroy_device_objects() {
     vram_rb_buf_.destroy_now(ctx_);
     destroy_frame_gen();
     for (auto &slot : raw_ring_) slot.buffer.destroy_now(ctx_);
-    for (SnapRawBuf *raw : {&native_raw_, &native_raw_staging_, &native_raw_spare_, &native_raw_prev_}) raw->buffer.destroy_now(ctx_);
+    for (SnapRawBuf *raw : {&native_raw_, &native_raw_staging_, &native_raw_spare_, &native_raw_prev_})
+        raw->buffer.destroy_now(ctx_);
 
     pack_streamer_.shutdown(ctx_, descriptors_);
     native_shadows_.rt.shutdown(ctx_, descriptors_);

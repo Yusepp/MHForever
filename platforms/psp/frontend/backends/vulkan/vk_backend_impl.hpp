@@ -439,7 +439,8 @@ private:
     // of two frames that land in the same refresh.
     [[nodiscard]] bool fg_wants_fifo() const noexcept {
         return native_fg_ != 0 &&
-               (swapchain_.timing.vrr != 1 || fg_refresh_check_.fixed() || (native_fg_ == 1 && fg_shown_period_ns() == fg_refresh_ns()));
+               (swapchain_.timing.vrr != 1 || fg_refresh_check_.fixed() ||
+                (native_fg_ == 1 && fg_shown_period_ns() == fg_refresh_ns()));
     }
     VkResult wait_present_backlog();
     [[nodiscard]] VkResult present_backlog(VkSwapchainKHR swapchain, const vk::Swapchain::Timing &timing,
@@ -853,7 +854,8 @@ private:
         if (native_fg_ < 2 || swapchain_.timing.vrr != 1 || swapchain_.prefer_fifo || fg_refresh_check_.fixed()) return;
         fg_refresh_check_.add(gap, fg_refresh_ns());
         if (fg_refresh_check_.fixed()) // apply_display_pacing, next, switches to FIFO
-            std::fprintf(stderr, "[vk][frame-gen] the display reports VRR but steps at its refresh: one frame each refresh\n");
+            std::fprintf(stderr, "[vk][frame-gen] the display reports VRR but steps at its refresh: "
+                                 "one frame each refresh\n");
     }
     void record_scanouts(const PresentCompletion &completion) {
         for (std::uint32_t i = 0; i < std::min<std::uint32_t>(completion.scanout_count, completion.scanouts.size()); ++i) {
@@ -954,7 +956,8 @@ private:
     }
     // The next native frame's commands should reach the GPU just before it runs out of work: recording any earlier
     // only makes the picture older. Now, when nothing native is on the GPU.
-    [[nodiscard]] std::chrono::steady_clock::time_point native_gpu_start_due(std::chrono::steady_clock::time_point now) const {
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    native_gpu_start_due(std::chrono::steady_clock::time_point now) const {
         if (ctx_.query_timeline(ctx_.graphics_timeline) >= native_frame_signal()) return now;
         const auto record = std::chrono::nanoseconds(static_cast<std::int64_t>(native_cpu_busy_us_ * 1000.0));
         return std::max(now, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(native_gpu_free_ns_)) -
@@ -1523,7 +1526,7 @@ private:
         bool has_vertex_pair = false;
         bool has_bone_slerp = false; // pre-decomposed eye-space bones for GPU quaternion-SLERP skinning
         bool has_inv_world_old = false;
-        bool eye_fixed = false;   // given in eye space and the same in both scenes (an area's tint): it stays with the camera
+        bool eye_fixed = false; // given in eye space and the same in both scenes (an area's tint): stays with the camera
         bool unique_skin = false; // the only skinned instance of its mesh in both scenes
         std::uint8_t bone_count = 0;
         std::uint32_t skin_start = 0;
