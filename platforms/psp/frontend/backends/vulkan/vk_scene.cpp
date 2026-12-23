@@ -346,7 +346,8 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                           : aa_mode == LiveSettings::kAaFxaa ? vk::AaPass::Fxaa
                                                              : vk::AaPass::None;
     if (use_hdr && !want_lighting) return false;
-    if (!want_lighting && aa == vk::AaPass::None) return !use_hdr;
+    const bool cues_alone = !want_lighting && vk::LightingPipeline::gathering_cue_spots(in) != 0u;
+    if (!want_lighting && aa == vk::AaPass::None && !cues_alone) return !use_hdr;
 
     ScopedTimer prof_scope(prof_.enabled, prof_.light_ns);
 
@@ -365,6 +366,22 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     end_render_pass();
 
     FrameSlice &f = recording_frame();
+    const float elapsed_sec = active_native_sample_ ? active_visual_time_sec_
+                                                 : (static_cast<float>(frame_number_) * (1.0f / 30.0f));
+    if (cues_alone) {
+        const auto cue_params = f.params.allocate(sizeof(vk::GatheringCueParams), 16);
+        if (!cue_params.ptr) return !use_hdr;
+        transition_resource(rt.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        transition_resource(rt.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        if (active_lighting().dispatch_gathering_cues(recording_cmd(), ctx_, descriptors_, rt.color.image,
+                                                      rt.color.view, rt.depth.bindless_slot, w, h, in, cue_params.ptr,
+                                                      cue_params.address, elapsed_sec, rt.color.format)) {
+            rt.color.layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+    }
     if (want_lighting) {
         auto pslice = reserved.ptr ? reserved : f.params.allocate(kLightingParamBytes, 16);
         if (!pslice.ptr) return !use_hdr;
@@ -377,8 +394,10 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             hdr_slot = images.hdr_color.bindless_slot;
             if (images.mat_id.image != VK_NULL_HANDLE && images.mat_id.view != VK_NULL_HANDLE) {
+                // Lighting reads this in compute, the gathering cues in a fragment shader.
                 transition_resource(images.mat_id, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
                 mat_view = images.mat_id.view;
             }
         } else {
@@ -492,8 +511,6 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                          active_lighting().active_zone(), fin.has_light0, sun_dir[0], sun_dir[1], sun_dir[2],
                          shadow_slot != 0u, rt_slot != 0u);
         }
-        const float elapsed_sec = active_native_sample_ ? active_visual_time_sec_
-                                                     : (static_cast<float>(frame_number_) * (1.0f / 30.0f));
         const bool had_water = main_has_water_;
         const bool had_poison_water = main_has_poison_water_;
         main_has_water_ = false;
@@ -2317,7 +2334,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 const bool need_boundary = pass_hdr || use_fsr ||
                                            (active_lighting().ready() &&
                                             (live_->enhanced_lighting.load(std::memory_order_relaxed) ||
-                                             aa != LiveSettings::kAaOff));
+                                             aa != LiveSettings::kAaOff ||
+                                             vk::LightingPipeline::gathering_cue_spots(interp_light_in) != 0u));
                 if (need_boundary) {
                     vkCmdEndRendering(recording_cmd());
                     if (draw_failed) return discard_sample("scene draw");

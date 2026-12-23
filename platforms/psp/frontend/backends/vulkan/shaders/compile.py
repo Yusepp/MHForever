@@ -65,6 +65,8 @@ SHADERS = [
     ("kWeatherFragSpv", "weather.frag"),
     ("kCombatVfxVertSpv", "combat_vfx.vert"),
     ("kCombatVfxFragSpv", "combat_vfx.frag"),
+    ("kGatheringCueVertSpv", "gathering_cue.vert"),
+    ("kGatheringCueFragSpv", "gathering_cue.frag"),
     ("kVolFireVertSpv", "vol_fire.vert"),
     ("kVolFireFragSpv", "vol_fire.frag"),
     ("kVolFireCompositeVertSpv", "vol_fire_composite.vert"),

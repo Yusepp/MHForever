@@ -124,10 +124,23 @@ struct SceneCombatHit {
     std::uint32_t seq = 0u;
 };
 
+// A stretch of the crack of a mining spot, in world space (cm).
+struct SceneCrackLine {
+    std::int16_t ax, ay, az, bx, by, bz;
+};
+
+// A mining or bug-catching spot of the area with something left to gather.
+struct SceneGatheringSpot {
+    float x = 0.0f, y = 0.0f, z = 0.0f; // world position (cm)
+    bool bugs = false;                  // otherwise mining
+    std::span<const SceneCrackLine> crack; // of a mining spot, in static storage; empty = not known
+};
+
 struct SceneCamera {
     static constexpr std::size_t kMaxWakeActors = 16u;
     static constexpr std::size_t kMaxSnowImpacts = 4u;
     static constexpr std::size_t kMaxCombatHits = 8u;
+    static constexpr std::size_t kMaxGatheringSpots = 16u; // the game lists up to four in an area
     std::array<float, 16> world_to_eye{};
     bool valid = false;
     std::array<float, 3> hunter_feet{};
@@ -146,6 +159,10 @@ struct SceneCamera {
     std::uint32_t snow_impact_count = 0u;
     std::array<SceneCombatHit, kMaxCombatHits> combat_hits{};
     std::uint32_t combat_hit_count = 0u;
+    std::array<SceneGatheringSpot, kMaxGatheringSpots> gathering_spots{};
+    std::uint32_t gathering_spot_count = 0u;
+    int gathering_cue_level = 0; // 0 off, 1 subtle, 2 clear
+    std::array<float, 3> mining_glow{}; // rgb of the light in the cracks
     GroundHeightField heightfield{};
 };
 

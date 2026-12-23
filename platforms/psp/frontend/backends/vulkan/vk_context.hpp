@@ -86,7 +86,7 @@ struct Context {
     bool init(SDL_Window *win);
     void shutdown();
 
-    enum class Pass { Geometry, Probes, Rays, Denoise, Mist, Composite, Fire, FireBlend, Weather, Combat, OverlayEnd, Upscale, Hud, Present };
+    enum class Pass { Geometry, Probes, Rays, Denoise, Mist, Composite, Fire, FireBlend, Weather, Combat, Gathering, OverlayEnd, Upscale, Hud, Present };
     void checkpoint(VkCommandBuffer cmd, Pass pass) const;
     void report_checkpoints() const;
     // After a failed wait the GPU may still use what the caller waited for: it must not be reset, read or destroyed.

@@ -156,6 +156,21 @@ struct alignas(16) CombatVfxParams {
 };
 static_assert(sizeof(CombatVfxParams) == 512);
 
+// Matches gathering_cue_common.glsl.
+struct alignas(16) GatheringCueParams {
+    float view[16]{};
+    float inv_view[16]{};
+    float proj_info[4]{};
+    float vz_and_size[4]{};
+    float time_and_level[4]{};   // x = elapsed_sec, y = 1 subtle or 2 clear, z = 1 in the dark, w = 0
+    float glow[4]{};             // rgb = colour of the light in the cracks
+    std::uint32_t slots[4]{};    // x = depth_slot, y = 1 when u_mat_id has the scene's materials
+    float spots[SceneCamera::kMaxGatheringSpots][4]{}; // xyz = world position, w = its number of lines, 0 = bugs
+    static constexpr std::uint32_t kMaxLines = 48u;    // the game needs up to 28 in an area
+    float lines[kMaxLines][2][3]{};                    // world position of both ends, spot after spot
+};
+static_assert(sizeof(GatheringCueParams) == 1616);
+
 struct alignas(16) VolFireParams {
     float inv_view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -320,6 +335,19 @@ public:
                           void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing = {},
                           VkFormat scene_color_format = VK_FORMAT_R8G8B8A8_UNORM);
 
+    // How many gathering spots `in` asks to show (0 with the cues off).
+    [[nodiscard]] static std::uint32_t gathering_cue_spots(const LightingFrameInput &in) noexcept {
+        return in.fog_camera.valid && in.fog_camera.gathering_cue_level > 0 ? in.fog_camera.gathering_spot_count : 0u;
+    }
+    // The gathering cues alone, for frames without dispatch(): ice caves, or Enhanced Lighting off.
+    // Expects `scene_color` in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; leaves it in VK_IMAGE_LAYOUT_GENERAL.
+    // `params_cpu_ptr` / `params_bda` hold one GatheringCueParams.
+    bool dispatch_gathering_cues(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
+                                 VkImage scene_color, VkImageView scene_color_view, std::uint32_t scene_depth_slot,
+                                 std::uint32_t scene_w, std::uint32_t scene_h, const LightingFrameInput &in,
+                                 void *params_cpu_ptr, VkDeviceAddress params_bda, float elapsed_sec,
+                                 VkFormat scene_color_format);
+
     void reset_exposure() noexcept { exposure_reset_ = true; }
     void reset_froxel_history() noexcept {
         froxel_.reset_history();
@@ -367,10 +395,15 @@ public:
 
     // Number of LightingComputeParams structs needed per dispatch
     // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire
-    // + 1 SSGI source + 4 temporal resolves).
-    static constexpr std::size_t kParamSlotsPerDispatch = 27;
+    // + 1 SSGI source + 4 temporal resolves + 3 gathering cues).
+    static constexpr std::size_t kParamSlotsPerDispatch = 30;
 
 private:
+    [[nodiscard]] GatheringCueParams gathering_cue_params(const LightingFrameInput &in, std::uint32_t depth_slot,
+                                                          std::uint32_t w, std::uint32_t h, float elapsed_sec,
+                                                          bool has_mat_id) const noexcept;
+    void draw_gathering_cues(VkCommandBuffer cmd, VkPipeline pipe, VkDeviceAddress params_bda,
+                             std::uint32_t spots) const;
     bool ensure_targets(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h);
     bool ensure_mist_target(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh);
     bool ensure_lit_tmp(const Context &ctx, BindlessDescriptors &desc, std::uint32_t full_w, std::uint32_t full_h,
@@ -464,6 +497,8 @@ private:
     std::array<VkPipeline, 2> weather_pipe_{};
     std::array<VkPipeline, 2> combat_vfx_reactive_pipe_{};
     std::array<VkPipeline, 2> combat_vfx_pipe_{};
+    std::array<VkPipeline, 2> gathering_cue_reactive_pipe_{};
+    std::array<VkPipeline, 2> gathering_cue_pipe_{};
     VkPipeline vol_fire_pipe_ = VK_NULL_HANDLE;
     std::array<VkPipeline, 2> vol_fire_composite_reactive_pipe_{};
     std::array<VkPipeline, 2> vol_fire_composite_pipe_{};

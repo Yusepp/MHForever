@@ -659,8 +659,8 @@ void Context::save_pipeline_cache() const {
 
 namespace {
 constexpr const char *kPassNames[] = {"geometry", "GI probes", "RT shadows", "denoise", "mist", "composite",
-                                     "fire volume", "fire blend", "weather", "combat", "overlay end",
-                                     "FSR", "HUD", "present"};
+                                     "fire volume", "fire blend", "weather", "combat", "gathering",
+                                     "overlay end", "FSR", "HUD", "present"};
 }
 
 void Context::checkpoint(VkCommandBuffer cmd, Pass pass) const {
