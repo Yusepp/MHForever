@@ -48,6 +48,7 @@
 #error "mhfu_region_data.hpp is missing from MHF_MHFU_GENERATED: re-run games/mhfu/tools/prepare.py"
 #endif
 #include "mhfu_region_data.hpp" // generated from this release's regions/<disc>/symbols.toml [data]
+#include "backward_roll.hpp"
 #include "carve_invulnerability.hpp"
 #include "combo_books.hpp"
 #include "damage_numbers.hpp"
@@ -140,6 +141,14 @@ constexpr mhf::mhfu::CarveInvulnerabilitySymbols kCarveInvulnSymbols{
     region::mh_quest_manager, region::mh_game_sys, region::mh_player_manager};
 constexpr bool kCarveInvulnMapped = kCarveInvulnSymbols.complete();
 std::atomic<bool> g_invulnerable_carve_quest{false};
+std::atomic<bool> g_backward_roll{false};
+void on_post_attack_roll_angle(Runtime &rt, Context &ctx) {
+    if (mhf::mhfu::apply_backward_roll_redirect(rt.memory(), ctx.gpr[17], ctx.gpr[16],
+                                                g_backward_roll.load(std::memory_order_relaxed))) {
+        ctx.gpr[16] = mhf::mhfu::kBackwardRollForward;
+        ctx.gpr[2] = mhf::mhfu::kBackwardRollForward;
+    }
+}
 bool filter_carve_invuln_damage(Runtime &rt, Context &ctx) {
     return mhf::mhfu::filter_post_quest_carve_damage(rt.memory(), kCarveInvulnSymbols, ctx.gpr[4],
                                                      g_invulnerable_carve_quest.load(std::memory_order_relaxed));
@@ -2046,6 +2055,7 @@ int main(int argc, char **argv) {
         else if (a == "--quest-box-icons") g_gathering.quest_box_icons = true;
         else if (a == "--modern-carving") g_gathering.modern_carving = true;
         else if (a == "--invulnerable-carve-quest") g_invulnerable_carve_quest = true; // enhancement, off by default
+        else if (a == "--backward-roll") g_backward_roll = true; // enhancement, off by default
         else if (a == "--skip-quest-clear-timer") g_skip_quest_clear_timer = true;
         else if (a == "--item-pouch-loadouts") g_item_pouch_loadouts = true;
         else if (a == "--capturable-indicator") g_capturable_indicator = true;
@@ -2250,6 +2260,7 @@ int main(int argc, char **argv) {
         runtime.register_hook("mh_enemy_damage_apply", &on_enemy_damage_apply);
         runtime.register_hook("mh_item_box_update", &on_item_box_update);
         runtime.register_hook("mh_minimap_enemy_color", &on_minimap_enemy_color);
+        runtime.register_hook("mh_post_attack_roll_angle", &on_post_attack_roll_angle);
         if (const std::filesystem::path dir = !controls_file.empty() ? std::filesystem::path(controls_file).parent_path()
                                                                       : std::filesystem::path(options.memstick_root);
             !controls_file.empty() || !options.memstick_root.empty()) {
@@ -2649,6 +2660,10 @@ int main(int argc, char **argv) {
                     false, g_invulnerable_carve_quest.load() ? 1 : 0, 0, 1, 1, "",
                     [](int v) { g_invulnerable_carve_quest = v != 0; }, "Gathering & Carving"});
             }
+            frontend.add_game_option({"backwardRoll", "Backward post-attack roll",
+                "Allows rolling backward out of attacks instead of snapping to a side roll. Lance, Gunlance, and Bow hops are unchanged.",
+                false, g_backward_roll.load() ? 1 : 0, 0, 1, 1, "",
+                [](int v) { g_backward_roll = v != 0; }, "Camera"});
             auto qol_painter = std::make_shared<mhf::overlay::Painter>(std::filesystem::path(argv[0]).parent_path() / "fonts");
             extra = [&frontend, rt = &runtime, qol_painter, previous = std::move(extra),
                      shown = std::optional<mhf::mhfu::QuestMarker>{},
