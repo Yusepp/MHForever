@@ -133,13 +133,27 @@ Ge::Ge(psprecomp::GuestMemory &memory) {
 
 Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &on_event,
                        std::span<const DrawCommandTag> tags) {
+    static const bool detail = std::getenv("MHF_GE_TIMING") != nullptr;
     struct EndBackendList {
         Ge &ge;
         std::uint32_t address;
+        std::chrono::steady_clock::time_point started;
+        std::uint64_t transform_start, assemble_start;
+
         ~EndBackendList() {
             if (ge.backend_list_access_) {
                 ge.backend_->end_list_recording();
                 ge.backend_list_access_ = false;
+            }
+            if (started != std::chrono::steady_clock::time_point{}) {
+                const auto elapsed = std::chrono::steady_clock::now() - started;
+                if (elapsed >= std::chrono::milliseconds(8)) {
+                    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+                    std::fprintf(stderr, "[ge][slow-list] list=%08x elapsed_us=%lld vertices_us=%llu drawing_us=%llu\n",
+                                 address, static_cast<long long>(us),
+                                 static_cast<unsigned long long>((ge.stats_.transform_ns - transform_start) / 1000u),
+                                 static_cast<unsigned long long>((ge.stats_.assemble_ns - assemble_start) / 1000u));
+                }
             }
             static const bool print = [] {
                 const char *v = std::getenv("MHF_PACE_TRACE");
@@ -151,7 +165,8 @@ Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &o
                              ge.backend_decode_yields_, static_cast<unsigned long long>(ge.backend_unlocked_decode_us_));
             }
         }
-    } backend_list{*this, pc};
+    } backend_list{*this, pc, detail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{},
+                   detail ? stats_.transform_ns : 0u, detail ? stats_.assemble_ns : 0u};
     // Let the native render worker take the backend between draws.
     backend_decode_yield_ = backend_ != nullptr;
     backend_decode_vertices_ = 0;
