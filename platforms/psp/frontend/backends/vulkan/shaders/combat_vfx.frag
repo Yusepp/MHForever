@@ -83,11 +83,23 @@ void main() {
         mask = across * along;
         float dark_core = exp(-q.x * q.x * 22.0) * smoothstep(0.85, 0.15, abs(q.y));
         col = mix(col, vec3(0.04, 0.01, 0.04), dark_core * 0.92);
-    } else {
+    } else if (v_shape < 5.5) {
         // 5: Soft radial flash / elemental mist puff.
         float r2 = dot(q, q);
         if (r2 >= 1.0) discard;
         mask = pow(1.0 - r2, 2.0);
+    } else {
+        // 6: Stylized flame lick puff matching vol_fire.frag (crisp vermilion rim -> orange -> golden heart).
+        float h = clamp(1.0 - v_uv.y, 0.0, 1.0);
+        float rad = mix(0.35, 0.92, smoothstep(0.0, 0.28, h)) * (1.0 - smoothstep(0.28, 1.0, h));
+        float d = abs(q.x) / max(rad, 0.04);
+        float outer = smoothstep(1.0, 0.52, d) * smoothstep(0.0, 0.14, h) * (1.0 - smoothstep(0.76, 1.0, h));
+        float inner = smoothstep(0.72, 0.24, d) * smoothstep(0.08, 0.28, h) * (1.0 - smoothstep(0.55, 0.86, h));
+        mask = outer;
+        vec3 rim = vec3(0.95, 0.09, 0.008);
+        vec3 core = vec3(1.00, 0.92, 0.46);
+        col = mix(rim, v_color, smoothstep(0.18, 0.65, outer));
+        col = mix(col, core, inner * 0.85);
     }
 
     if (mask <= 0.008) discard;

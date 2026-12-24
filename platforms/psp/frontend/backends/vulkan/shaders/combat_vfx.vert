@@ -189,17 +189,17 @@ void main() {
             col = mix(vec3(1.0, 0.92, 0.56), vec3(1.0, 0.99, 0.90), r2.z);
             alpha = mix(0.78, 1.00, r2.x) * (1.0 - smoothstep(0.38, 1.0, u));
         } else if (elem == 1) {
-            // Fire: rising glowing embers & warm flame puffs.
-            vec3 v0 = sdir * (spd * 0.72) + vec3(0.0, 140.0, 0.0);
-            pos_w += v0 * age + vec3(0.0, 160.0 * age * age, 0.0);
+            // Fire: stylized rising embers & sculpted flame licks matching vol_fire.frag palette.
+            vec3 v0 = sdir * (spd * 0.72) + vec3(0.0, 150.0, 0.0);
+            pos_w += v0 * age + vec3(0.0, 170.0 * age * age, 0.0);
             vel_w = v0;
             bool puff = (lid >= 40u);
-            shape = puff ? 5.0 : 3.0;
+            shape = puff ? 6.0 : 3.0;
             align_vel = !puff;
-            half_w = puff ? mix(10.0, 20.0, r2.y) * (0.6 + 0.8 * u) : mix(2.0, 4.0, r2.y);
-            half_h = puff ? half_w : half_w * 3.8;
-            col = mix(vec3(1.0, 0.36, 0.06), vec3(1.0, 0.88, 0.30), r2.z * (1.0 - 0.45 * u));
-            alpha = (puff ? 0.52 : 0.95) * (1.0 - smoothstep(0.32, 1.0, u));
+            half_w = puff ? mix(9.0, 18.0, r2.y) * (0.65 + 0.75 * u) : mix(1.8, 3.6, r2.y);
+            half_h = puff ? half_w * 1.38 : half_w * 4.0;
+            col = mix(vec3(0.98, 0.22, 0.02), vec3(1.0, 0.92, 0.44), r2.z * (1.0 - 0.40 * u));
+            alpha = (puff ? 0.80 : 0.98) * (1.0 - smoothstep(0.32, 1.0, u));
         } else if (elem == 2) {
             // Water: crisp translucent cyan-white splash droplets.
             vec3 v0 = sdir * (spd * 0.95);

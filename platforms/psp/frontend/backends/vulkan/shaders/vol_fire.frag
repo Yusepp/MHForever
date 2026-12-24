@@ -5,11 +5,13 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 
-// True 3D World-Space Volumetric Raymarched Fire Fragment Shader (MHFU Artstyle-Faithful):
-// - Exact 3D world-space ray-box intersection + scene depth occlusion (wraps around logs, kettles, walls).
-// - Adapts automatically between slender teardrop candle flames (rad < 9 cm) and rich 5-plume asymmetric
-//   3D campfire/fireplace/torch tongues with high-frequency ridged licks and tight rising sparks.
-// - Saturated MHFU crimson-orange-amber-gold thermal ramp (never washes out to white or grey smoke).
+// World-Space Raymarched Volumetric Fire modeled after Dari0us's Spatial Fire Raymarched v2.0:
+// - Tapered 3D box SDF distorted by scrolling 3D noise + per-sample 3D wobble.
+// - Thresholded volumetric noise shaping with soft top/radial falloff and dark soot tips.
+// - Layered crimson outer -> orange-amber mid -> glowing warm yellow core via front-to-back
+//   exponential Beer-Lambert transmittance.
+// - Keeps MHFU-friendly enhancements: 20..36 angle-adaptive steps with IGN jitter, scene depth
+//   proximity fade, candle teardrop archetype, and luminance rolloff to prevent white blowout.
 
 layout(set = 0, binding = 0) uniform texture2D u_textures[];
 layout(set = 0, binding = 1) uniform sampler u_samplers[];
@@ -49,9 +51,7 @@ float hash31(vec3 p) {
     return fract((p.x + p.y) * p.z);
 }
 
-// Smooth value noise on a 32-periodic lattice. The RG8 atlas holds 32 z-slices of 33x33 texels
-// (one wrap texel); R = slice z, G = slice z+1, so one bilinear fetch at the smoothstep-warped
-// position gives both x/y-interpolated slices and only the z blend remains.
+// Smooth value noise on a 32-periodic lattice (RG8 atlas holds slices z and z+1).
 float noise3(vec3 p) {
     vec3 i = floor(p);
     vec3 f = fract(p);
@@ -63,139 +63,161 @@ float noise3(vec3 p) {
     return mix(v.x, v.y, f.z);
 }
 
+// 3-octave scrolling 3D noise approximating Godot's FastNoiseLite NoiseTexture3D.
 float fbm3(vec3 p) {
-    float value = 0.0;
-    float amp = 0.52;
-    for (int i = 0; i < 3; ++i) {
-        value += amp * noise3(p);
-        p = p * 2.06 + vec3(13.1, 7.7, 3.4);
-        amp *= 0.48;
-    }
-    return value;
+    float v = 0.54 * noise3(p);
+    v += 0.30 * noise3(p * 2.13 + vec3(11.3, 6.1, 4.7));
+    v += 0.16 * noise3(p * 4.37 + vec3(3.7, 17.9, 9.2));
+    return v;
 }
 
-float ridged3(vec3 p) {
-    float value = 0.0;
-    float amp = 0.56;
-    for (int i = 0; i < 3; ++i) {
-        float n = 1.0 - abs(2.0 * noise3(p) - 1.0);
-        value += amp * (n * n);
-        p = p * 2.15 + vec3(9.3, 5.1, 11.7);
-        amp *= 0.45;
-    }
-    return value;
+float sdfBox(vec3 p, vec3 b) {
+    vec3 q = abs(p) - b;
+    return length(max(vec3(0.0), q)) + min(0.0, max(q.x, max(q.y, q.z)));
 }
 
-float plumeField(vec3 p, vec2 center_xz, float h_scale, float r_scale) {
-    float h = clamp(p.y / (2.35 * h_scale), 0.0, 1.0);
-    // Natural convective draw pulls outer tongues inward as they rise and taper to sharp tips.
-    vec2 axis = mix(center_xz, center_xz * 0.25, h * h);
-    float rad = mix(0.42 * r_scale, 0.03 * r_scale, pow(h, 0.78));
-    float d = length(p.xz - axis) / max(rad, 0.015);
-    float base_env = 1.0 - d;
-    float v_fade = smoothstep(0.0, 0.09, p.y) * (1.0 - smoothstep(1.35 * h_scale, 2.30 * h_scale, p.y));
-    return base_env * v_fade;
+// Per-sample 3D wobble (distinct upward scroll rates per axis, anchored softly at the base).
+vec3 sampleWobble(vec3 p, float t, float seed, float strength, float freq, float speed) {
+    vec3 s = vec3(seed * 7.3, 0.0, seed * 11.9);
+    float wx = noise3((p + vec3(13.1, 0.0, 0.0)) * freq + s + vec3(0.0, -t * speed, 0.0));
+    float wy = noise3((p + vec3(0.0, 27.4, 0.0)) * freq + s + vec3(0.0, -t * speed * 1.2, 0.0));
+    float wz = noise3((p + vec3(0.0, 0.0, 41.7)) * freq + s + vec3(0.0, -t * speed * 0.8, 0.0));
+    return (vec3(wx, wy, wz) - 0.5) * strength;
 }
 
-// Delicate 3D teardrop candle flame for small lights (Pokke House dresser candles, etc.).
-vec2 candleSample(vec3 p, float t, float seed) {
-    float h = clamp(p.y / 2.2, 0.0, 1.0);
-    float sway_x = sin(t * 5.2 + seed * 12.0 + p.y * 2.2) * 0.14 * h;
-    float sway_z = cos(t * 4.5 + seed * 19.0 + p.y * 1.9) * 0.14 * h;
+// Tapered 3D box SDF distorted by wobble and scrolling 3D noise (Spatial Fire Raymarched core).
+float fireSdf(vec3 pos, float t, float seed, bool is_torch) {
+    const vec3 box_half = vec3(is_torch ? 0.66 : 0.88, 1.18, is_torch ? 0.66 : 0.88);
+    vec3 local_p = pos - vec3(0.0, 1.22, 0.0);
+    float h = clamp(pos.y / 2.44, 0.0, 1.0);
+
+    float taper_factor = is_torch ? 0.62 : 0.52;
+    float current_taper = max(0.08, 1.0 - h * taper_factor);
+    vec3 tapered_p = local_p;
+    tapered_p.xz /= current_taper;
+
+    // Gentle seating at the very bottom keeps flames attached to logs and torch pitch.
+    float wobble_mask = mix(0.18, 1.0, smoothstep(0.0, 0.16, h));
+    vec3 wobble = sampleWobble(
+        local_p, t, seed,
+        (is_torch ? 0.62 : 0.78) * wobble_mask,
+        is_torch ? 0.95 : 0.82,
+        is_torch ? 2.15 : 1.75);
+
+    float dist = sdfBox(tapered_p, box_half);
+    float sdf_freq = is_torch ? 1.55 : 1.32;
+    float sdf_scroll = is_torch ? 3.2 : 2.5;
+    float distortion = fbm3((local_p + wobble) * sdf_freq + vec3(seed * 5.1, -t * sdf_scroll, seed * 8.3));
+    return dist + distortion * 0.42;
+}
+
+// Sculpted 3D teardrop candle flame for Pokke indoor candles.
+vec4 candleEval(vec3 p, float t, float seed) {
+    float h = clamp(p.y / 2.20, 0.0, 1.0);
+    float sway_mask = smoothstep(0.08, 0.90, h);
+    float sway_x = sin(t * 4.8 + seed * 12.0 + p.y * 1.8) * 0.12 * sway_mask;
+    float sway_z = cos(t * 4.1 + seed * 19.0 + p.y * 1.6) * 0.12 * sway_mask;
     vec2 q = p.xz - vec2(sway_x, sway_z);
-    // Classic teardrop profile: narrow wick base, bulbous lower middle, pointed dancing tip.
-    float rad = mix(0.22, 0.42, smoothstep(0.0, 0.28, h)) * (1.0 - smoothstep(0.28, 1.0, h));
+
+    float rad = mix(0.22, 0.44, smoothstep(0.0, 0.26, h)) * (1.0 - smoothstep(0.26, 1.0, h));
     float d = length(q) / max(rad, 0.02);
-    float density = smoothstep(1.0, 0.15, d) * smoothstep(0.0, 0.12, p.y) * (1.0 - smoothstep(1.85, 2.25, p.y));
-    float heat = clamp((1.0 - d) * 0.72 + (1.0 - h) * 0.25, 0.0, 1.0);
-    return vec2(density, heat);
+
+    float outer = smoothstep(1.0, 0.46, d) * smoothstep(0.0, 0.12, p.y) * (1.0 - smoothstep(1.80, 2.22, p.y));
+    float inner_sway = sin((t + 0.06) * 4.8 + seed * 12.0 + p.y * 1.8) * 0.08 * sway_mask;
+    float d_in = length(p.xz - vec2(inner_sway, sway_z * 0.72)) / max(rad * 0.56, 0.015);
+    float inner = smoothstep(0.90, 0.28, d_in) * smoothstep(0.10, 0.28, h) * (1.0 - smoothstep(0.58, 0.86, h));
+
+    float density = max(outer, inner);
+    if (density <= 0.005) return vec4(0.0);
+
+    vec3 outer_c = vec3(0.86, 0.045, 0.002);
+    vec3 mid_c   = vec3(1.00, 0.360, 0.012);
+    vec3 core_c  = vec3(1.00, 0.820, 0.280);
+    vec3 wick_c  = vec3(0.24, 0.460, 0.960);
+
+    float root_hint = smoothstep(0.18, 0.02, h) * smoothstep(0.85, 0.25, d);
+    vec3 col = mix(outer_c, mid_c, smoothstep(0.0, 0.75, 1.0 - d));
+    col = mix(col, core_c, inner);
+    col = mix(col, wick_c, root_hint * 0.55);
+    return vec4(col * mix(1.0, 2.1, inner), density);
 }
 
-// Asymmetric 5-plume 3D campfire/fireplace/torch field with crisp MHFU-style jagged flame licks.
-vec2 fireSample(vec3 p, float t, float seed) {
-    float h = clamp(p.y / 2.5, 0.0, 1.0);
+// Spatial Fire Raymarched density + layered emission evaluation.
+// Returns (linear_radiance.rgb, density).
+vec4 spatialFireEval(vec3 pos, float t, float seed, bool is_torch) {
+    float h = clamp(pos.y / 2.44, 0.0, 1.0);
+    vec3 local_p = pos - vec3(0.0, 1.22, 0.0);
 
-    // Subtle 3D convective helical swirl so orbiting the camera shows distinct 3D tongue parallax.
-    float twist = h * 0.85 + sin(t * 2.3 + seed * 6.283) * 0.18 * h;
-    float ct = cos(twist), st = sin(twist);
-    vec3 pw = p;
-    pw.xz = mat2(ct, -st, st, ct) * p.xz;
+    float sdf_dist = fireSdf(pos, t, seed, is_torch);
+    float density = 0.0;
+    float noise_val = 0.0;
 
-    // Higher-frequency buoyant domain warp for lively, crisp licking tongues (not slow wide blobs).
-    vec3 q = pw * vec3(4.0, 2.1, 4.0) + vec3(seed * 9.1, -t * 4.8, seed * 13.7);
-    float wx = fbm3(q) - 0.5;
-    float wz = fbm3(q + vec3(19.3, 4.7, 11.2)) - 0.5;
-    float warp_amp = mix(0.10, 0.62, pow(h, 0.85));
-    pw.x += wx * warp_amp;
-    pw.z += wz * warp_amp;
+    if (sdf_dist < 0.0) {
+        float wobble_mask = mix(0.20, 1.0, smoothstep(0.0, 0.16, h));
+        vec3 wobble = sampleWobble(
+            local_p, t, seed + 0.37,
+            (is_torch ? 0.48 : 0.62) * wobble_mask,
+            is_torch ? 1.15 : 1.00,
+            is_torch ? 2.00 : 1.65);
 
-    // 5 asymmetric 3D flame plumes spread across the firewood bed (fuller base, lively dancing crown).
-    float f0 = plumeField(pw, vec2( 0.02, -0.04), 1.02, 0.96);
-    float f1 = plumeField(pw, vec2(-0.36,  0.22), 0.80, 0.82);
-    float f2 = plumeField(pw, vec2( 0.38,  0.14), 0.76, 0.80);
-    float f3 = plumeField(pw, vec2(-0.14, -0.36), 0.84, 0.82);
-    float f4 = plumeField(pw, vec2( 0.26, -0.28), 0.72, 0.76);
-    float shape = max(max(max(f0, f1), max(f2, f3)), f4);
-    // Early-out in empty outer bounding-box regions: max noise boost cannot lift raw above 0.24 when shape < -0.52.
-    if (shape < -0.52) return vec2(0.0);
+        float dens_freq = is_torch ? 2.15 : 1.85;
+        float dens_scroll = is_torch ? 4.4 : 3.4;
+        noise_val = fbm3((local_p + wobble) * dens_freq + vec3(seed * 3.7, -t * dens_scroll, seed * 9.1));
 
-    // High-frequency ridged 3D turbulence carves sharp, fiery MHFU-style flame licks & forked tips!
-    vec3 qt = pw * vec3(5.6, 2.8, 5.6) + vec3(seed * 5.7, -t * 6.8, seed * 3.1);
-    float ridges = ridged3(qt);
-    float ridge_shape = shape + (ridges - 0.47) * mix(0.58, 1.22, h);
-    bool can_spark = p.y > 0.80 && p.y < 2.28 && length(p.xz) < 0.52;
-    // The three fBm octaves sum to less than 0.90. Skip wisps where even
-    // their maximum cannot contribute density, unless an ember can pass here.
-    if (!can_spark && ridge_shape + 0.40 * 0.34 < 0.24) return vec2(0.0);
-    float wisps  = fbm3(qt * 1.55 + vec3(7.1, -t * 2.8, 4.3));
+        // Thresholded 3D noise carving gives wispy organic tongues inside the tapered volume.
+        float thresh = 0.44;
+        float noise_shaping = 1.0 - smoothstep(thresh * 0.72, thresh * 1.28, noise_val);
+        float sharpness = 0.78;
+        density = clamp(smoothstep(0.0, sharpness, -sdf_dist * 0.85 + noise_shaping * 0.72), 0.0, 1.0);
 
-    float raw = ridge_shape + (wisps - 0.50) * 0.34;
-    float density = smoothstep(0.24, 0.56, raw);
-    density *= smoothstep(0.0, 0.07, p.y);
-    density *= 1.0 - smoothstep(1.62, 2.35, p.y);
+        // Soft upper fade and gentle bottom grounding.
+        float height_alpha = pow(smoothstep(0.46, 1.0, h), 0.42);
+        density *= (1.0 - height_alpha);
+        density *= smoothstep(0.0, 0.09, h);
 
-    // Temperature gradient tuned to MHFU's iconic glowing fire aesthetic:
-    // vivid crimson-orange outer licks + bright golden-yellow inner filaments tracing up each tongue.
-    float radial_core = exp(-dot(pw.xz, pw.xz) * 4.5);
-    float lower_core = (1.0 - smoothstep(0.04, 1.40, p.y));
-    float filament = pow(clamp(ridges, 0.0, 1.0), 2.2) * 0.38;
-    float heat = clamp(
-        density * 0.32 +
-        radial_core * lower_core * 0.46 +
-        filament,
-        0.0, 1.0);
+        // Radial shaping so the fire gathers thickly at the heart and wisps out at the sides.
+        float max_r = is_torch ? 0.68 : 0.90;
+        density *= smoothstep(max_r * 0.96, 0.0, length(local_p.xz));
+    }
 
-    // Tight, tiny glowing embers rising only directly above the flame core (never straying outside logs).
-    if (can_spark) {
-        vec3 sp = p * vec3(8.0, 5.2, 8.0) + vec3(sin(t * 2.0 + p.y * 3.2) * 0.30, -t * 5.2, cos(t * 1.8 + p.y * 2.9) * 0.30);
+    // Sparse rising sparks inside the upper column (mirrors Godot campfire.tscn spark ribbons).
+    float spark_mask = 0.0;
+    if (pos.y > 0.75 && pos.y < 2.38 && length(pos.xz) < (is_torch ? 0.42 : 0.62)) {
+        vec3 sp = pos * vec3(8.5, 5.2, 8.5)
+                + vec3(sin(t * 2.2 + pos.y * 2.6) * 0.24, -t * 5.4, cos(t * 1.9 + pos.y * 2.3) * 0.24);
         vec3 cell = floor(sp);
         vec3 cf = fract(sp) - 0.5;
         float r = hash31(cell + vec3(seed * 31.0));
-        if (r > 0.962) {
-            vec3 off = (vec3(hash31(cell + 1.1), hash31(cell + 2.3), hash31(cell + 3.7)) - 0.5) * 0.45;
-            float spark = smoothstep(0.16, 0.02, length(cf - off)) * (1.0 - smoothstep(1.85, 2.28, p.y));
-            if (spark > 0.01) {
-                density = max(density, spark * 0.85);
-                heat = max(heat, 0.72);
-            }
+        if (r > 0.980) {
+            vec3 off = (vec3(hash31(cell + 1.1), hash31(cell + 2.3), hash31(cell + 3.7)) - 0.5) * 0.40;
+            spark_mask = smoothstep(0.11, 0.02, length(cf - off)) * (1.0 - smoothstep(1.95, 2.38, pos.y));
         }
     }
 
-    return vec2(density, heat);
-}
+    if (density <= 0.005 && spark_mask <= 0.005) return vec4(0.0);
 
-// MHFU artstyle-faithful wood-fire emission palette (linear RGB):
-// Vivid glowing vermilion-red rims -> saturated fiery orange tongues -> rich golden-amber veins -> warm yellow core.
-vec3 fireColorLinear(float heat) {
-    vec3 red    = vec3(0.98, 0.038, 0.001);
-    vec3 orange = vec3(1.00, 0.185, 0.003);
-    vec3 gold   = vec3(1.00, 0.54,  0.028);
-    vec3 cream  = vec3(1.00, 0.90,  0.44);
+    // Spatial Fire Raymarched palette (linear RGB, tuned to avoid flat white blowout):
+    // Deep crimson outer -> vivid orange-amber mid -> bright warm yellow core -> dark soot tips.
+    vec3 color_outer = vec3(0.82, 0.016, 0.002);
+    vec3 color_mid   = vec3(1.00, 0.340, 0.006);
+    vec3 color_core  = vec3(1.00, 0.800, 0.240);
+    vec3 color_smoke = vec3(0.045, 0.014, 0.007);
 
-    vec3 c = mix(red, orange, smoothstep(0.08, 0.44, heat));
-    c = mix(c, gold, smoothstep(0.44, 0.78, heat));
-    c = mix(c, cream, smoothstep(0.80, 0.98, heat));
-    return c;
+    vec3 col = mix(color_outer, color_mid, smoothstep(0.18, 0.80, noise_val));
+    float core_factor = smoothstep(0.36, 0.84, density * (is_torch ? 1.75 : 1.90) * (1.0 - h * 0.35));
+    col = mix(col, color_core, core_factor);
+
+    // Subtle dark soot on high, thin tendrils (never negative, so it stays clean on snow).
+    float smoke_factor = smoothstep(0.58, 1.0, h * (1.0 - density));
+    col = mix(col, color_smoke, smoke_factor * 0.72);
+
+    vec3 emission = col * mix(0.85, 2.35, core_factor);
+    if (spark_mask > density) {
+        emission = vec3(1.00, 0.62, 0.10) * 2.4;
+        density = spark_mask;
+    }
+
+    return vec4(emission, density);
 }
 
 vec2 intersectBox(vec3 ro, vec3 rd) {
@@ -225,12 +247,13 @@ void main() {
 
     vec4 pr = p.fire_pos_rad[fi];
     float h_world = p.fire_heights[fi >> 2u][fi & 3u];
-    float rad_w = pr.w * 1.05;
-    float hgt_w = h_world * 0.96;
-    vec3 base_w = pr.xyz - vec3(0.0, h_world * 0.03, 0.0);
+    float rad_w = pr.w * 1.18;
+    float hgt_w = h_world * 1.02;
+    vec3 base_w = pr.xyz - vec3(0.0, h_world * 0.04, 0.0);
     bool is_candle = (pr.w < 9.0);
+    bool is_torch = !is_candle && (pr.w < 28.0) && (h_world >= pr.w * 2.15);
 
-    vec2 uv = gl_FragCoord.xy / max(p.time_and_count.zw, vec2(1.0)); // half-res fire target size
+    vec2 uv = gl_FragCoord.xy / max(p.time_and_count.zw, vec2(1.0));
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 ray_psp = normalize(vec3(ndc.x * p.proj_info.x, -ndc.y * p.proj_info.y, -1.0));
     vec3 cam_w = p.inv_view[3].xyz;
@@ -247,70 +270,63 @@ void main() {
     float end = bounds.y;
     if (end <= start) discard;
 
+    float scene_t = end + 1e3;
     uint dslot = p.slots.x;
     if (dslot != 0u) {
         ivec2 dsz = textureSize(u_textures[dslot], 0);
-        // Rendered at half resolution: map the pixel center onto the full-res depth.
         ivec2 dip = clamp(ivec2(uv * vec2(dsz)), ivec2(0), dsz - ivec2(1));
         float d_scene = texelFetch(u_textures[dslot], dip, 0).r;
         if (!depth_is_sky(d_scene, p.vz_and_size)) {
             float scene_z = linear_eye_z(p, d_scene);
             float scene_dist_w = scene_z / max(-ray_psp.z, 0.05);
-            float scene_t = scene_dist_w * rd_len;
+            scene_t = scene_dist_w * rd_len;
             end = min(end, scene_t);
             if (end <= start) discard;
         }
     }
 
-    const int kSteps = 40;
-    float ds = (end - start) / float(kSteps);
+    float angle_factor = clamp(1.0 - abs(ray_w.y), 0.0, 1.0);
+    int steps = int(mix(20.0, 36.0, angle_factor));
+    float ds = (end - start) / float(steps);
     float jitter = ign(gl_FragCoord.xy);
     float t_anim = p.time_and_count.x;
     float seed = fract(dot(pr.xz, vec2(0.0137, 0.0291)));
 
     vec3 radiance = vec3(0.0);
     float transmittance = 1.0;
-    float heat_acc = 0.0;
-    float w_acc = 0.0;
-    float top = is_candle ? 2.25 : 2.35;
+    float top = is_candle ? 2.22 : 2.44;
+    float extinction_k = is_candle ? 5.2 : 5.8;
 
-    for (int i = 0; i < kSteps; ++i) {
+    for (int i = 0; i < 36; ++i) {
+        if (i >= steps) break;
         float t = start + (float(i) + jitter) * ds;
         vec3 pos = ro + rd * t;
         if (pos.y <= 0.0 || pos.y >= top) continue;
 
-        vec2 dh = is_candle ? candleSample(pos, t_anim, seed) : fireSample(pos, t_anim, seed);
-        float density = dh.x;
+        vec4 ed = is_candle ? candleEval(pos, t_anim, seed) : spatialFireEval(pos, t_anim, seed, is_torch);
+        float density = ed.a;
         if (density > 0.01) {
-            float heat = dh.y;
-            float extinction = density * 4.4;
-            float alpha = 1.0 - exp(-extinction * ds);
+            float prox = smoothstep(0.0, 0.16, scene_t - t);
+            density *= prox;
+            if (density <= 0.005) continue;
 
-            vec3 source = fireColorLinear(heat) * (1.15 + heat * heat * 2.2);
-
-            float w = transmittance * alpha;
-            radiance += w * source;
-            heat_acc += w * heat;
-            w_acc += w;
+            float alpha = 1.0 - exp(-density * ds * extinction_k);
+            radiance += transmittance * alpha * ed.rgb;
             transmittance *= (1.0 - alpha);
-            if (transmittance < 0.02) break;
+            if (transmittance < 0.015) break;
         }
     }
 
     float raw_a = clamp(1.0 - transmittance, 0.0, 1.0);
-    float out_a = smoothstep(0.06, 0.85, raw_a);
+    // Soft threshold preserves volumetric wisps while preventing faint box haze on daylight snow.
+    float out_a = smoothstep(0.06, 0.38, raw_a);
     if (out_a <= 0.005) discard;
 
-    // Chroma-preserving tonemapping: preserves MHFU's vivid orange/crimson saturation (no white bleach!).
     vec3 avg_rad = radiance / max(raw_a, 1e-4);
     float lum = dot(avg_rad, vec3(0.2126, 0.7152, 0.0722));
-    float mapped_lum = lum / (1.0 + lum * 0.55);
+    float mapped_lum = lum / (1.0 + lum * 0.72);
     vec3 col = avg_rad * (mapped_lum / max(lum, 1e-4));
     col = pow(clamp(col, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
 
-    // Luminous MHFU fire blend: outer crimson-orange licks glow semi-additively over logs & snow,
-    // while hot golden-yellow cores stay rich and crisp!
-    float avg_heat = heat_acc / max(w_acc, 1e-4);
-    float blend_a = out_a * mix(0.42, 0.90, smoothstep(0.18, 0.78, avg_heat));
-    o_color = vec4(col * (out_a * 1.12), blend_a);
+    o_color = vec4(col * out_a, out_a);
 }
