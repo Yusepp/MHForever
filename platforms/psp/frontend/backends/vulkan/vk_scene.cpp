@@ -1620,7 +1620,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 if (mcls == MaterialClass::Water || mcls == MaterialClass::ShallowWater ||
                     mcls == MaterialClass::CutoutPuddle || mcls == MaterialClass::WaterSparkle ||
                     mcls == MaterialClass::HazeIgnore || mcls == MaterialClass::WeatherSheet ||
-                    mcls == MaterialClass::Fire) {
+                    mcls == MaterialClass::Fire || mcls == MaterialClass::FireBall) {
                     return false;
                 }
                 return true;
@@ -1886,7 +1886,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             if (material == MaterialClass::Water || material == MaterialClass::ShallowWater ||
                 material == MaterialClass::CutoutPuddle ||
                 material == MaterialClass::WaterSparkle || material == MaterialClass::HazeIgnore ||
-                material == MaterialClass::WeatherSheet || material == MaterialClass::Fire) {
+                material == MaterialClass::WeatherSheet || material == MaterialClass::Fire ||
+                material == MaterialClass::FireBall) {
                 return false;
             }
             return !off_screen(later);
@@ -2145,7 +2146,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
                 if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater ||
                     cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
-                    cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
+                    cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet ||
+                    cls == MaterialClass::Fire || cls == MaterialClass::FireBall)
                     continue;
                 draw_recorded_batch(rb, false, false, 0, true, planar_mirror_addr);
             }
@@ -2160,7 +2162,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 const auto cls = static_cast<MaterialClass>(rb.setup.material_id);
                 if (cls == MaterialClass::Water || cls == MaterialClass::ShallowWater ||
                     cls == MaterialClass::CutoutPuddle || cls == MaterialClass::WaterSparkle ||
-                    cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet || cls == MaterialClass::Fire)
+                    cls == MaterialClass::HazeIgnore || cls == MaterialClass::WeatherSheet ||
+                    cls == MaterialClass::Fire || cls == MaterialClass::FireBall)
                     continue;
                 if (has_water_y && rb.is_scenery && rb.in_world && rb.aabb.valid) {
                     // Skip terrain strictly below the water plane (clipped by gl_ClipDistance[0]) or outside the

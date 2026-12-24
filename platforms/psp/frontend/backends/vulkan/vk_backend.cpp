@@ -1201,7 +1201,8 @@ void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, 
     if (hdr_3d && !clear && !setup.through) {
         const auto cls = static_cast<MaterialClass>(setup.material_id);
         const bool overlay = (R(kAlphaBlendEnable) & 1u) != 0 && (R(kZWriteDisable) & 1u) != 0;
-        if (setup.is_additive_vfx || cls == MaterialClass::Fire || cls == MaterialClass::WaterSparkle)
+        if (setup.is_additive_vfx || cls == MaterialClass::Fire || cls == MaterialClass::FireBall ||
+            cls == MaterialClass::WaterSparkle)
             reactive = 0x80u | 114u;
         else if (is_soft_particle || overlay || cls == MaterialClass::WeatherSheet || cls == MaterialClass::HazeIgnore)
             reactive = 114u;
@@ -1361,7 +1362,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     }
 
     const auto mat_cls = static_cast<MaterialClass>(setup.material_id);
-    const bool is_non_surface_mat = (mat_cls == MaterialClass::Fire || mat_cls == MaterialClass::WeatherSheet ||
+    const bool is_non_surface_mat = (mat_cls == MaterialClass::Fire || mat_cls == MaterialClass::FireBall ||
+                                     mat_cls == MaterialClass::WeatherSheet ||
                                      mat_cls == MaterialClass::HazeIgnore || mat_cls == MaterialClass::WaterSparkle);
     const bool z_write = (R(kZWriteDisable) & 1u) == 0;
     // Every depth-writing 3D surface (terrain, sand, cliffs, trees, boats, characters — even when PSP has
@@ -1865,18 +1867,27 @@ void VkBackend::draw_batch() {
         const float sat = cmax > 1e-4f ? (cmax - cmin) / cmax : 0.0f;
         // Require vivid chromatic VFX (fire, flames, lightning, elemental bursts) so neutral-white
         // water splashes and running dust puffs NEVER spawn strobing point lights at the hunter's feet!
-        if (cmax > 0.34f && sat > 0.18f) {
+        const bool is_fireball_light = (mat_cls == MaterialClass::FireBall);
+        if (is_fireball_light || (cmax > 0.34f && sat > 0.18f)) {
+            if (is_fireball_light) {
+                cr = std::max(cr, 1.0f);
+                cg = std::max(cg, 0.48f);
+                cb = std::min(cb, 0.14f);
+            }
             // Exclude hunter-attached status/charge auras (Poison bubbles, Hammer charge, Demon Mode) from
             // spawning dynamic point lights so they never flood the ground or air with a giant neon halo!
             bool near_hunter = false;
-            if (cur_light_in_.fog_camera.has_hunter_feet) {
+            if (!is_fireball_light && cur_light_in_.fog_camera.has_hunter_feet) {
                 const float hx = cx - cur_light_in_.fog_camera.hunter_feet[0];
                 const float hz = cz - cur_light_in_.fog_camera.hunter_feet[2];
                 near_hunter = (hx * hx + hz * hz) < (145.0f * 145.0f);
             }
             if (!near_hunter) {
-                const float intensity = std::clamp(0.16f + cmax * 0.10f + sat * 0.06f, 0.16f, 0.32f);
-                const float radius = 95.0f + std::min<float>(static_cast<float>(batch_world_cnt_) * 0.45f, 60.0f);
+                const float intensity = is_fireball_light
+                                            ? 0.42f
+                                            : std::clamp(0.16f + cmax * 0.10f + sat * 0.06f, 0.16f, 0.32f);
+                const float radius = (is_fireball_light ? 165.0f : 95.0f) +
+                                     std::min<float>(static_cast<float>(batch_world_cnt_) * 0.45f, 60.0f);
                 const float max_merged = 0.40f;
                 bool merged = false;
                 for (auto &ex : cur_vfx_lights_) {

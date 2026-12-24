@@ -19,5 +19,6 @@ int main() {
     MHF_CHECK(name(158) == "areas/hunting/swamp/area5");
     MHF_CHECK(name(117) == "areas/hunting/jungle/area8");
     MHF_CHECK(name(255) == "areas/hunting/great_forest/area8" && name(265) == name(255));
-    MHF_CHECK(!is_pokke_stage(255) && is_pokke_stage(139) && is_pokke_stage(46));
+    MHF_CHECK(name(66) == "areas/pokke/house" && name(139) == "areas/pokke/village");
+    MHF_CHECK(!is_pokke_stage(255) && is_pokke_stage(139) && is_pokke_stage(66) && is_pokke_stage(46));
 }

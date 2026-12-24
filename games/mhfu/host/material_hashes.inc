@@ -103,6 +103,11 @@ inline std::vector<mhf::psp::MaterialRegistryEntry> material_registry_entries() 
     for (std::uint32_t h : {0x014ca8b4u, 0x34184b55u, 0x64137b4au, 0x30035d49u, 0x16144919u, 0xef42a055u}) {
         add_data(h, MC::Fire);
     }
+    // Monster / projectile fireballs (kept native and enhanced with volumetric blackbody plasma/smoke/embers)
+    //   0xffbde644 = Yian Garuga / monster orange fireball (additive quads)
+    for (std::uint32_t h : {0xffbde644u}) {
+        add_data(h, MC::FireBall);
+    }
 
     // --- Volcano & Old Volcano: Molten magma rivers, lava pools & glowing fissure crusts ---
     for (std::uint32_t h : {0xfad46838u, 0x199e285fu, 0x1a3ef7dfu, 0x393eaa8du, 0x67c5bf3fu,
