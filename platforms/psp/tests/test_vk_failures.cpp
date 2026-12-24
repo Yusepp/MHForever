@@ -4,6 +4,11 @@
 
 #include "backends/vulkan/vk_backend.hpp"
 #include "backends/vulkan/vk_context.hpp"
+#include "backends/vulkan/vk_descriptors.hpp"
+#include "backends/vulkan/vk_lighting.hpp"
+#include "backends/vulkan/vk_raytracing.hpp"
+#include "backends/vulkan/vk_shadows.hpp"
+#include "backends/vulkan/vk_upscaler.hpp"
 #include "check.hpp"
 #include "ge.hpp"
 
@@ -92,6 +97,104 @@ struct Faults {
         MHF_CHECK(swapchains_after == 0);
     }
 };
+
+namespace vk = mhf::psp::vk;
+
+// Only installed during single-threaded component initialization, after volk has loaded the device.
+unsigned creation_attempt, fail_at;
+template<auto &entry>
+struct CreationHook {
+    static inline auto original = entry;
+    template<class... Args>
+    static VKAPI_ATTR VkResult VKAPI_CALL invoke(Args... args) {
+        if (++creation_attempt == fail_at) return kInjected;
+        return original(args...);
+    }
+    CreationHook() {
+        original = entry;
+        entry = invoke;
+    }
+    CreationHook(const CreationHook &) = delete;
+    CreationHook &operator=(const CreationHook &) = delete;
+    ~CreationHook() noexcept { entry = original; }
+};
+
+void check_creation_failures(SDL_Window *window) {
+    vk::Context ctx;
+    if (!ctx.init(window)) {
+        MHF_CHECK(false);
+        ctx.shutdown();
+        return;
+    }
+    const auto allocations = [&] {
+        VmaTotalStatistics stats{};
+        vmaCalculateStatistics(ctx.allocator, &stats);
+        return stats.total.statistics.allocationCount;
+    };
+    vk::BindlessDescriptors descriptors;
+    if (descriptors.init(ctx)) {
+        vk::Retirer retirer;
+        const auto layout = descriptors.layout();
+        const auto baseline = allocations();
+        CreationHook<vkCreateSampler> sampler;
+        CreationHook<vkCreateImageView> view;
+        CreationHook<vkCreateShaderModule> shader;
+        CreationHook<vkCreateDescriptorSetLayout> set_layout;
+        CreationHook<vkCreateDescriptorPool> pool;
+        CreationHook<vkAllocateDescriptorSets> sets;
+        CreationHook<vkCreatePipelineLayout> pipeline_layout;
+        CreationHook<vkCreateGraphicsPipelines> graphics;
+        CreationHook<vkCreateComputePipelines> compute;
+        // Count the normal path first. Optional effects may still succeed after a failure.
+        const auto sweep = [&](const char *name, auto setup) {
+            fail_at = creation_attempt = 0;
+            const bool available = setup();
+            const auto count = creation_attempt;
+            std::printf("%s: %u creation calls, available=%d\n", name, count, available);
+            MHF_CHECK(allocations() == baseline);
+            for (unsigned i = 1; i <= count; ++i) {
+                creation_attempt = 0;
+                fail_at = i;
+                setup();
+                MHF_CHECK(creation_attempt >= i);
+                MHF_CHECK(allocations() == baseline);
+            }
+            return available;
+        };
+        // Lighting also initializes the fog pipelines and their fallback images.
+        MHF_CHECK(sweep("lighting", [&] {
+            vk::LightingPipeline lighting;
+            const bool ok = lighting.init(ctx, layout, retirer, nullptr);
+            lighting.shutdown(ctx, descriptors);
+            return ok;
+        }));
+        MHF_CHECK(sweep("sun shadows", [&] {
+            vk::SunShadowMap shadows;
+            const bool ok = shadows.init(ctx, layout, descriptors);
+            shadows.shutdown(ctx, descriptors);
+            return ok;
+        }));
+        if (ctx.caps.ray_query) {
+            MHF_CHECK(sweep("ray tracing", [&] {
+                vk::RayTracedShadows rt;
+                const bool ok = rt.init(ctx, layout, retirer, 1);
+                rt.shutdown(ctx, descriptors);
+                return ok;
+            }));
+        }
+        sweep("upscaler", [&] {
+            vk::VkUpscaler upscaler;
+            const bool ok = upscaler.init(ctx, layout);
+            upscaler.shutdown(ctx);
+            return ok;
+        });
+    } else {
+        MHF_CHECK(false);
+    }
+    descriptors.shutdown(ctx);
+    MHF_CHECK(allocations() == 0);
+    ctx.shutdown();
+}
 
 struct Fixture {
     LiveSettings live;
@@ -293,6 +396,7 @@ int main() {
     if (!window) return 77;
     if (Fixture probe(window.get()); !probe.backend) return 77;
 
+    check_creation_failures(window.get());
     check_slot_reuse(window.get());
     check_readback(window.get());
     check_resize(window.get());

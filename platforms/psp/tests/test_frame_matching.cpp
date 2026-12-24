@@ -213,6 +213,27 @@ int main() {
         MHF_CHECK(std::fabs(m.camera_angle_degrees) < 0.05f && std::fabs(m.camera_distance - 22.0f) < 0.5f);
     }
 
+    // A rigid weapon can turn about a stationary grip. Camera motion alone should not move it twice.
+    {
+        const auto grip = at(12.0f, 4.0f, -1000.0f);
+        const auto view = camera(15.0f, 4.0f, 2.0f);
+        const auto start = multiply(view, grip);
+        const auto end = multiply(view, multiply(grip, camera(60.0f, 0, 0)));
+        MHF_CHECK(same_pose(start, multiply(view, grip)));
+        MHF_CHECK(!same_pose(start, end));
+        RigidMotion turn{};
+        MHF_CHECK(rigid_between(start, end, turn));
+        const auto mid = follow_rigid(start, turn, 0.5f);
+        MHF_CHECK(std::fabs(rotation_angle_degrees(start, mid) - 30.0f) < 0.01f);
+        for (int i = 12; i < 15; ++i) MHF_CHECK(std::fabs(mid[i] - start[i]) < 0.01f);
+        MHF_CHECK(!same_pose(grip, at(12.0f, 4.0f, -998.0f)));
+        MHF_CHECK(same_pose(grip, at(12.0f, 4.0f, -999.5f)));
+        auto scaled = grip;
+        scaled[5] = 1.25f;
+        MHF_CHECK(!same_pose(grip, scaled));
+        MHF_CHECK(same_pose(grip, at(12.0f, 4.0f, -999.999f)));
+    }
+
     // Following the camera's turn part of the way: half of a 10-degree turn is a 5-degree turn.
     {
         const RigidMotion motion = rigid_motion(camera(10.0f, 0, 0));
@@ -501,6 +522,20 @@ int main() {
         FrameShowClock fixed;
         for (int i = 0; i < 400; ++i) shown = fixed.due(kMs + i * 8'333'333LL, 6 * kMs + i * 8'333'333LL + (i == 200 ? 12 * kMs : 0), 0);
         MHF_CHECK(shown - 399 * 8'333'333LL < 9 * kMs);
+        // A held combat sample resumes with two long content steps from the same GPU batch.
+        // The hold already occupied screen time. Resume at the normal cadence.
+        for (const std::int64_t minimum : {0LL, 8'333'333LL}) {
+            FrameShowClock recovery;
+            constexpr auto cadence = 5 * kMs;
+            MHF_CHECK(recovery.due(100 * kMs, 120 * kMs, minimum, cadence) == 120 * kMs);
+            MHF_CHECK(recovery.due(100 * kMs, 130 * kMs, minimum, cadence) == 130 * kMs);
+            const auto first = recovery.due(122 * kMs, 139 * kMs, minimum, cadence);
+            const auto second = recovery.due(144 * kMs, 139 * kMs + 7'000, minimum, cadence);
+            MHF_CHECK(first == 139 * kMs);
+            MHF_CHECK(second == first + std::max(minimum, cadence));
+            const auto normal = recovery.due(149 * kMs, 150 * kMs, minimum, cadence);
+            MHF_CHECK(normal >= second + minimum && normal < 160 * kMs);
+        }
         // A pause starts it again, without waiting for the old delay.
         MHF_CHECK(clock.due(content + 1000 * kMs, content + 1005 * kMs, 8'333'333) == content + 1005 * kMs);
     }

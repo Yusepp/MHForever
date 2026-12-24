@@ -174,6 +174,8 @@ private:
 // translation moves linearly. t = 0 gives a, 1 gives b.
 [[nodiscard]] Matrix blend_affine(const Matrix &a, const Matrix &b, float t) noexcept;
 [[nodiscard]] Matrix multiply(const Matrix &a, const Matrix &b) noexcept; // a after b
+// Both draws must already be in the same camera's eye space.
+[[nodiscard]] bool same_pose(const Matrix &a, const Matrix &b) noexcept;
 [[nodiscard]] Matrix blend_linear(const Matrix &a, const Matrix &b, float t) noexcept;
 [[nodiscard]] float rotation_angle_degrees(const Matrix &a, const Matrix &b) noexcept;
 [[nodiscard]] bool affine_inverse(const Matrix &m, Matrix &out) noexcept;

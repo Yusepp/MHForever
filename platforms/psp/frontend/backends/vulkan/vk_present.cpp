@@ -261,7 +261,6 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
 bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource source) {
     FrameSlice &f = recording_frame();
     if (!finish_recording()) return false;
-    if (!flush_pre_and_async_submits(f)) return false;
 
     const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
 
@@ -424,6 +423,7 @@ void VkBackend::read_scanout_reports(const PresentJob &job, PresentCompletion &c
 }
 
 void VkBackend::present_worker_main(std::stop_token stop) {
+    set_thread_name("mhf-present");
     // As FSR 3.1's presenter thread, this thread times the frames itself: xN by their content time, Auto's one spacing
     // after the one before, on a grid restarted when the GPU or the display was late. They arrive as soon as they are
     // submitted (hand_timed_presents), so neither waits for the render lock, which the GE holds for whole display lists.
@@ -441,7 +441,7 @@ void VkBackend::present_worker_main(std::stop_token stop) {
             auto due = grid.time_since_epoch().count() != 0 ? grid + job.spacing : ready_at;
             if (job.content_ns != 0)
                 due = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(show_clock.due(
-                    job.content_ns, steady_ns(ready_at), job.min_step_ns)));
+                    job.content_ns, steady_ns(ready_at), job.min_step_ns, job.spacing.count())));
             else if (ready_at > due + kFgGridSlack) due = ready_at;
             std::this_thread::sleep_until(due);
             grid = due;
@@ -469,6 +469,7 @@ void VkBackend::present_worker_main(std::stop_token stop) {
 }
 
 void VkBackend::present_watch_main(std::stop_token stop) {
+    set_thread_name("mhf-watch");
     // FSR 3.1's interpolation thread: each xN frame's GPU completion is timed as it happens. The presenter would only
     // reach a queued frame after the present before it, so its time would follow the display's cadence, and the
     // spacing derived from it (fg_xn_spacing) would copy that cadence instead of the real rate.
@@ -495,6 +496,7 @@ void VkBackend::wake_native_worker() {
 }
 
 void VkBackend::gpu_watch_main(std::stop_token stop) {
+    set_thread_name("mhf-gpu-watch");
     std::unique_lock lock(gpu_watch_mutex_);
     while (gpu_watch_wake_.wait(lock, stop, [this] { return gpu_watch_value_ != 0u; })) {
         const std::uint64_t value = std::exchange(gpu_watch_value_, 0u);

@@ -8,8 +8,10 @@
 
 #include "vk_shaders_spv.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <span>
 
 namespace mhf::psp::vkimpl {
 
@@ -45,6 +47,11 @@ static_assert(sizeof(FrameGenPush) == 80);
 constexpr std::uint32_t kFgBindings = 7u;
 constexpr std::uint32_t kFgOuts = 3u;
 constexpr std::uint32_t kFgImages = 2u * 4u + kFgOuts * 2u + 2u;
+
+// Fixed multipliers generate N - 1 images together. Auto can fill a whole chunk.
+constexpr std::uint32_t output_count(int mode) {
+    return mode == 1 ? kFgOuts : mode > 1 ? static_cast<std::uint32_t>(mode - 1) : 0u;
+}
 
 // pre, final, linz, mv, lo: per real frame; fill, out: per generated frame.
 constexpr std::uint32_t binding_count(std::uint32_t binding) { return binding == 4u || binding == 5u ? kFgOuts : 2u; }
@@ -113,8 +120,12 @@ void VkBackend::fg_images(const std::function<void(vk::Image &, bool shown)> &fn
         fn(h.mv, false);
         fn(h.lo, false);
     }
-    for (auto &r : fg_fill_) fn(r, false);
-    for (auto &out : fg_out_) fn(out, true);
+    for (auto &r : fg_fill_) {
+        if (!r.empty()) fn(r, false);
+    }
+    for (auto &out : fg_out_) {
+        if (!out.empty()) fn(out, true);
+    }
 }
 
 void VkBackend::destroy_frame_gen() {
@@ -171,13 +182,15 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
              h.mv.create(ctx_, nullptr, "frame gen motion", render_w, render_h, VK_FORMAT_R16G16_SFLOAT, storage, color) &&
              h.lo.create(ctx_, nullptr, "frame gen field", field_w, field_h, VK_FORMAT_R32G32_UINT, storage, color);
     }
-    for (auto &fill : fg_fill_)
+    const auto outputs = output_count(native_fg_);
+    for (auto &fill : std::span(fg_fill_).first(outputs))
         ok = ok && fill.create(ctx_, nullptr, "frame gen fill", field_w, field_h, VK_FORMAT_R16G16B16A16_SFLOAT, storage, color);
+    // The shader keeps its claim layer at index three for every multiplier.
     ok = ok && fg_keys_.create(ctx_, "frame gen keys",
                                VkDeviceSize{field_w} * field_h * (kFgOuts + 1u) * sizeof(std::uint64_t),
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                vk::device_memory());
-    for (auto &out : fg_out_)
+    for (auto &out : std::span(fg_out_).first(outputs))
         ok = ok && out.create(ctx_, &descriptors_, "frame gen out", disp_w, disp_h, color_fmt,
                               shown | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, color); // snapshot readback
     if (!ok) {
@@ -195,8 +208,9 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     for (auto &h : fg_hist_) info(h.final);
     for (auto &h : fg_hist_) info(h.linz);
     for (auto &h : fg_hist_) info(h.mv);
-    for (auto &r : fg_fill_) info(r);
-    for (auto &out : fg_out_) info(out);
+    // The shader declares three descriptors per array. Unused entries still require valid views.
+    for (const auto &r : fg_fill_) info(r.empty() ? fg_fill_[0] : r);
+    for (const auto &out : fg_out_) info(out.empty() ? fg_out_[0] : out);
     for (auto &h : fg_hist_) info(h.lo);
     fg_set_index_ ^= 1u;
     // Wait if a rapid resize is reusing a set that a recent submission still references.
@@ -537,11 +551,11 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fg_queries_, query);
         fg_query_written_[present_idx] = true;
     }
-    // Generated frames come in chunks of fg_out_.size(): the first with the real frame, the others after the blits of
+    // Generated frames come in chunks of up to three: the first with the real frame, the others after the blits of
     // the chunk before (into the same images), so a long real interval needs no more images.
     const bool separate_hud = pending_hud_slot_ != 0u;
     auto &final = separate_hud ? fg_hist_[fg_cur_].pre : fg_hist_[fg_cur_].final;
-    const auto chunk = static_cast<std::uint32_t>(fg_out_.size());
+    const auto chunk = output_count(native_fg_);
     const auto generate = [&](std::uint32_t first) {
         const std::uint32_t outs = std::min(chunk, generated - first);
         fg_generate(phases.data() + first, outs);
@@ -601,7 +615,6 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
     }
     std::swap(slice.cmd, blits.cmd);
     slice.recording = false;
-    if (!flush_pre_and_async_submits(slice)) return false;
     // The render batch signals rendered (what the native slot waits for before reuse); the blits wait for it as well,
     // so the timeline's values are signalled in order.
     const std::uint64_t rendered = ctx_.graphics_timeline_value + 1u;
@@ -680,10 +693,10 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
 void VkBackend::set_frame_gen_mode(int mode) {
     // Auto or x2..x4, generated on top of the native render clock's real frames.
     reset_frame_gen();
-    native_fg_ = mode >= 1 ? std::min(mode, 4) : 0;
+    const int next = std::clamp(mode, 0, 4);
+    if (output_count(next) != output_count(native_fg_)) release_frame_gen_images();
+    native_fg_ = next;
     native_rate_period_ns_ = 0; // the new mode renders real frames at another rate
-    // Off keeps no frame generation memory (about 130 MB at 1080p); the next real frame with it on makes it again.
-    if (native_fg_ == 0) release_frame_gen_images();
     // Three bundles at once (one presenting, one waiting for the display, one on the GPU; fg_backlogged) need about
     // 3N - 1 images beyond the usual count; an Auto bundle holds up to kFgBundle. Off needs none, which saves up to
     // eleven images (about 90 MB at 1080p).

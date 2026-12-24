@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace mhf::psp::vk {
@@ -150,9 +151,11 @@ public:
         zone_chunks_.clear();
         zone_static_verts_.clear();
         zone_static_albedo_.clear();
+        static_limit_reported_ = false;
         zone_candidates_.clear();
         candidate_count_ = 0;
         ++zone_static_gen_;
+        active_static_slot_ = -1; // the old zone's BLAS
         empty_static_frames_ = 0u;
         has_last_cam_ = false;
         ++gi_epoch_; // the probes' irradiance belongs to the old zone
@@ -171,6 +174,9 @@ public:
                     const float view_mat[16],
                     const float static_to_trace[16],
                     bool check_static = true, const RtPlacedMeshes &placed = {});
+
+    // Static triangles put into a BLAS since the last call (the frame log).
+    [[nodiscard]] std::uint32_t take_static_triangles_built() noexcept { return std::exchange(static_built_, 0u); }
 
     // Updates this frame's share of the probe GI grid around the camera of `view_mat` (the probe trace; needs this
     // slot's TLAS from update_bvh). The next trace() in the frame can show the probes (MHF_VK_DEBUG_RTGI=1).
@@ -266,8 +272,11 @@ private:
     std::uint64_t static_frame_ = 0; // counts the update_bvh calls that check the static chunks
     std::uint64_t zone_static_gen_ = 1u;
     std::uint32_t empty_static_frames_ = 0u;
+    std::uint32_t static_built_ = 0u;
+    std::uint64_t static_built_frame_ = 0u; // static_frame_ of the newest build
     float last_cam_world_[3]{};
     bool has_last_cam_ = false;
+    bool static_limit_reported_ = false;
 
     BlasSlot static_blas_[kRingSlots]{};
     int active_static_slot_ = -1;

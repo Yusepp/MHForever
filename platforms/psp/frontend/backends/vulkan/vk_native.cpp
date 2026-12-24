@@ -128,6 +128,7 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
     const auto &previous = native_pair_active_;
     native_pair_counts_ = {};
     native_pair_results_.clear();
+    native_pair_bone_results_.clear();
     if (!native_object_blend_ || window.endpoint_only || previous.scene + 1u != scene.scene ||
         previous.summaries.empty()) {
         native_matcher_.forget_motion();
@@ -168,6 +169,10 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
         }
         native_key_counts_.resize(out_idx + 1u);
     }
+    const auto same_bones = [](const bones::BonePalette &a, const bones::BonePalette &b) {
+        return a.count == b.count && std::equal(a.matrices.begin(), a.matrices.begin() + a.count, b.matrices.begin());
+    };
+    std::size_t last_skinned = SIZE_MAX; // the newest pair with bones
     for (std::size_t old = 0; old < matching.newer_of.size(); ++old) {
         const auto partner = matching.newer_of[old];
         if (partner < 0 || static_cast<std::size_t>(partner) >= scene.summaries.size()) continue;
@@ -200,23 +205,10 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
         }
         const bool vertex_pair = current.skinned && old < previous.draw_raw_count.size() &&
                                  previous.draw_raw_count[old] == count;
-        // Scenery that stood still already follows the sampled camera; its origin shows it cheaply.
-        if (!vertex_pair) {
-            const auto &from = prior.eye_translation;
-            bool still = true;
-            for (std::size_t row = 0; still && row < 3u; ++row) {
-                const float predicted = camera[row] * from[0] + camera[4u + row] * from[1] +
-                                        camera[8u + row] * from[2] + camera[12u + row];
-                still = std::fabs(predicted - current.eye_translation[row]) <= 1e-2f;
-            }
-            if (still) continue;
-        }
         const auto prev_view = interpolation::multiply(camera, prior.view);
         const auto eye_new = interpolation::multiply(prev_view, prior.world);
         const auto eye_old = interpolation::multiply(current.view, current.world);
-        if (!vertex_pair && std::ranges::equal(eye_old, eye_new, [](float a, float b) {
-                return std::fabs(a - b) <= 1e-3f * std::max(1.0f, std::fabs(b));
-            })) continue;
+        if (!vertex_pair && interpolation::same_pose(eye_old, eye_new)) continue;
         auto &pair = native_pair_results_.emplace_back();
         pair.draw = static_cast<std::uint32_t>(i);
         pair.prior_draw = static_cast<std::uint32_t>(old);
@@ -243,19 +235,29 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
                 const std::uint32_t sstart = scene.draw_skin_start[i];
                 if (cb.count > 0u && cb.count == pb.count &&
                     static_cast<std::uint64_t>(sstart) + count <= scene.skin_verts_count) {
-                    bool all_ok = true;
-                    float probe[12]{};
-                    for (std::uint8_t b = 0; b < cb.count; ++b) {
-                        pair.bones_old[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_old, cb.matrices[b]));
-                        pair.bones_new[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_new, pb.matrices[b]));
-                        if (!bones::slerp_bone_row_major(pair.bones_old[b], pair.bones_new[b], 0.5f, probe)) {
-                            all_ok = false;
-                            break;
+                    if (last_skinned != SIZE_MAX) {
+                        const auto &last = native_pair_results_[last_skinned];
+                        if (pair.eye_old == last.eye_old && pair.eye_new == last.eye_new &&
+                            same_bones(cb, scene.bone_palettes[scene.draw_palette[last.draw]]) &&
+                            same_bones(pb, previous.bone_palettes[previous.draw_palette[last.prior_draw]]))
+                            pair.bones = last.bones;
+                    }
+                    if (pair.bones == PreparedDraw::kUnpaired) {
+                        PairBones both{.count = cb.count};
+                        bool all_ok = true;
+                        float probe[12]{};
+                        for (std::uint8_t b = 0; all_ok && b < cb.count; ++b) {
+                            both.older[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_old, cb.matrices[b]));
+                            both.newer[b] = bones::decompose_4x3(bones::mul_4x4_4x3(pair.eye_new, pb.matrices[b]));
+                            all_ok = bones::slerp_bone_row_major(both.older[b], both.newer[b], 0.5f, probe);
+                        }
+                        if (all_ok) {
+                            pair.bones = static_cast<std::uint32_t>(native_pair_bone_results_.size());
+                            native_pair_bone_results_.push_back(both);
                         }
                     }
-                    if (all_ok) {
-                        pair.has_bone_slerp = true;
-                        pair.bone_count = cb.count;
+                    if (pair.bones != PreparedDraw::kUnpaired) {
+                        last_skinned = native_pair_results_.size() - 1u;
                         pair.skin_start = sstart;
                         ++native_pair_counts_[3];
                     }
@@ -366,8 +368,8 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
         if (native_camera_window_)
             native_camera_window_->expires = std::min(native_camera_window_->expires,
                                                       std::max(native_camera_window_->end, now));
-        if (reason && pace_trace_) count_pace_fallback(reason);
-        if (reason && pace_trace_ && guest_flip % 30u == 0u) {
+        if (pace_trace_) count_pace_fallback(reason);
+        if (pace_trace_ && guest_flip % 30u == 0u) {
             std::fprintf(stderr, "[vk][native-camera-check] flip=%llu world_list=%llu skipped=%s\n",
                          static_cast<unsigned long long>(guest_flip),
                          static_cast<unsigned long long>(world_list_flip_), reason);
@@ -433,8 +435,9 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
                      std::hypot(previous.eye[0] - previous.target[0], previous.eye[1] - previous.target[1],
                                 previous.eye[2] - previous.target[2]));
     }
-    if (!endpoint_ok || !scene_ok || !interpolation::affine_inverse(current.view, window.inverse_current))
-        return reject(nullptr);
+    if (!endpoint_ok) return reject("camera_mismatch");
+    if (!scene_ok) return reject("no_camera_draw");
+    if (!interpolation::affine_inverse(current.view, window.inverse_current)) return reject("camera_singular");
     window.endpoint_only = !continuous;
     if (continuous) {
         interpolation::RigidMotion motion{};
@@ -575,8 +578,10 @@ bool VkBackend::activate_native_scene(bool superseded) {
         std::swap(prepared_, pending_prepared_);
         native_pair_scene_ = paired_scene;
         std::swap(native_prior_pairs_, native_pairs_);
+        std::swap(native_prior_pair_bones_, native_pair_bones_);
         native_pairs_.clear();
         if (paired_scene) {
+            std::swap(native_pair_bones_, native_pair_bone_results_);
             native_pair_camera_ = native_pair_result_camera_;
             const auto &prior_draws = pending_prepared_.draws; // just swapped out
             const auto shared = std::bit_cast<std::uint32_t>(kMaxDeformShared);
@@ -647,6 +652,52 @@ std::int64_t VkBackend::fg_sample_ns(std::int64_t start) const noexcept {
     return std::min(latest, even + std::clamp(off / 8, -period / 32, period / 32));
 }
 
+void VkBackend::note_gpu_passes(const std::array<double, kGpuPasses.size()> &pass_us, const NativeFrameWork &work) {
+    const auto now = steady_ns(std::chrono::steady_clock::now());
+    const double gap_us = work.gap_us, period_us = static_cast<double>(native_rate_period_ns_) / 1000.0;
+    // Slow on the GPU, or a late start that the GPU does not explain.
+    const bool slow = gpu_pass_mean_us_[0] > 0.0 &&
+                      (pass_us[0] > std::max(gpu_pass_mean_us_[0] * 1.5, gpu_pass_mean_us_[0] + 2000.0) ||
+                       (gap_us > std::max(period_us * 1.5, period_us + 4000.0) && gap_us < 1e6));
+    if (slow && now - slow_frame_log_ns_ >= 250'000'000) {
+        slow_frame_log_ns_ = now;
+        std::string passes;
+        char text[64];
+        for (std::size_t i = 0; i < kGpuPasses.size(); ++i) {
+            if (pass_us[i] < 50.0 && gpu_pass_mean_us_[i] < 50.0) continue;
+            std::snprintf(text, sizeof(text), " %s=%.0f/%.0f", kGpuPasses[i].name, pass_us[i], gpu_pass_mean_us_[i]);
+            passes += text;
+        }
+        std::fprintf(stderr, "[vk][slow-frame] area=%u gap_us=%u cpu_us=%u ge_us=%u slot_wait_us=%u batches=%u "
+                             "raw_verts=%u rt_tris=%u rt_static_tris=%u textures=%u texture_kb=%u pack_textures=%u "
+                             "pack_kb=%u pipelines=%u pipeline_us=%u gpu_us/mean:%s\n",
+                     pace_area_, work.gap_us, work.cpu_us, work.ge_us, work.slot_wait_us, work.batches, work.raw_verts,
+                     work.rt_triangles, work.rt_static_triangles, work.textures, work.texture_bytes / 1024u,
+                     work.pack_textures, work.pack_bytes / 1024u, work.pipelines, work.pipeline_us, passes.c_str());
+    }
+    for (std::size_t i = 0; i < pass_us.size(); ++i) {
+        gpu_pass_sum_us_[i] += pass_us[i];
+        auto &mean = gpu_pass_mean_us_[i];
+        mean = mean == 0.0 ? pass_us[i] : mean + (pass_us[i] - mean) / 128.0;
+    }
+    ++gpu_pass_frames_;
+    gpu_pass_static_tris_ += work.rt_static_triangles;
+    if (now - gpu_pass_log_ns_ < 1'000'000'000) return;
+    gpu_pass_log_ns_ = now;
+    std::fprintf(stderr, "[vk][gpu-passes] area=%u frames=%u batches=%u rt_tris=%u rt_static_tris=%u gpu_mhz=%d "
+                         "gpu_w=%.1f cpu_w=%.1f us:",
+                 pace_area_, gpu_pass_frames_, work.batches, work.rt_triangles, gpu_pass_static_tris_,
+                 live_->perf.gpu_mhz.load(std::memory_order_relaxed),
+                 static_cast<double>(live_->perf.gpu_watts.load(std::memory_order_relaxed)),
+                 static_cast<double>(live_->perf.cpu_watts.load(std::memory_order_relaxed)));
+    for (std::size_t i = 0; i < pass_us.size(); ++i)
+        std::fprintf(stderr, " %s=%.0f", kGpuPasses[i].name, gpu_pass_sum_us_[i] / gpu_pass_frames_);
+    std::fputc('\n', stderr);
+    gpu_pass_sum_us_.fill(0.0);
+    gpu_pass_frames_ = 0;
+    gpu_pass_static_tris_ = 0;
+}
+
 void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) {
     if (!native_camera_window_ || now >= native_camera_window_->expires || now < present_retry_ ||
         !gpu_frame_slot_ready(true)) return;
@@ -666,7 +717,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     if (recording_on_native_worker_ && native_gpu_sample_seq_[native_slot_] != 0u) {
         // The slot's last frame has retired (gpu_frame_slot_ready), so its timestamps are there.
         struct Timestamp { std::uint64_t ticks, available; };
-        std::array<Timestamp, kGpuTimestampCount + vk::LightingGpuTiming::query_count> times{};
+        std::array<Timestamp, kGpuQueryCount> times{};
         const auto result = vkGetQueryPoolResults(ctx_.device, native_gpu_queries_, native_gpu_query_base(),
                                                   native_gpu_query_count(),
                                                   sizeof(times), times.data(), sizeof(Timestamp),
@@ -676,6 +727,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             const auto elapsed_us = [&](std::uint32_t begin, std::uint32_t end) -> double {
                 if (!times[begin].available || !times[end].available) return -1.0;
                 const auto ticks = (times[end].ticks - times[begin].ticks) & native_gpu_mask_;
+                if (ticks > native_gpu_mask_ / 2u) return -1.0; // passes in another order this frame
                 return ticks * native_gpu_ns_per_tick_ / 1000.0;
             };
             const auto seq = static_cast<unsigned long long>(native_gpu_sample_seq_[native_slot_]);
@@ -689,6 +741,12 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                 std::fprintf(stderr, "[vk][native-gpu] seq=%llu draw_us=%.2f placement_us=%.2f\n",
                              seq, draw_us, elapsed_us(kGpuPlacementBegin, kGpuPlacementEnd));
             if (native_pass_timing_) {
+                std::array<double, kGpuPasses.size()> pass_us{};
+                for (std::size_t i = 0; i < pass_us.size(); ++i)
+                    pass_us[i] = std::max(elapsed_us(kGpuPasses[i].begin, kGpuPasses[i].end), 0.0);
+                if (pass_us[0] < 100'000.0) note_gpu_passes(pass_us, native_frame_work_[native_slot_]);
+            }
+            if (native_pass_trace_) {
                 const auto post_end = elapsed_us(kGpuFrameBegin, kGpuPostEnd);
                 const auto scene_end = elapsed_us(kGpuFrameBegin, kGpuSceneEnd);
                 const bool post_in_scene = post_end >= 0.0 && scene_end >= post_end;
@@ -700,7 +758,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                              post_in_scene,
                              post_in_scene ? scene_end - post_end : -1.0);
             }
-            if (native_lighting_timing_) {
+            if (native_lighting_trace_) {
                 using Timing = vk::LightingGpuTiming;
                 const Timing timing{native_gpu_queries_, kGpuTimestampCount}; // indices into times[]
                 const auto pass_us = [&](Timing::Pass pass) {
@@ -752,6 +810,7 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         // The real frame rate for the log and the refresh for the menu (a long gap is a pause, not a rate).
         const auto dt = start_ns - native_rate_last_ns_;
         native_rate_last_ns_ = start_ns;
+        frame_work_.gap_us = static_cast<std::uint32_t>(std::clamp<std::int64_t>(dt / 1000, 0, 1'000'000));
         if (dt >= 2'000'000 && dt <= 100'000'000) {
             native_rate_period_ns_ = native_rate_period_ns_ == 0 ? dt : (native_rate_period_ns_ * 15 + dt) / 16;
             live_->display_hz.store(static_cast<int>((1'000'000'000LL + fg_refresh_ns() / 2) / fg_refresh_ns()),
@@ -833,13 +892,23 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
             }
         }
         if (native_scene_pending_) native_scene_pending_->used_active_handoff = true;
-        if (recording_on_native_worker_ && native_gpu_queries_) native_gpu_sample_seq_[native_slot_] = submit_sequence_;
         const bool held = (window.stationary && !turning) || phase == window.last_phase;
         window.last_phase = phase;
         if (const double record_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
                                                                                cpu_start).count();
             record_us > 0.0 && record_us < 100'000.0) {
             native_cpu_busy_us_ = native_cpu_busy_us_ == 0.0 ? record_us : native_cpu_busy_us_ * 0.9 + record_us * 0.1;
+            frame_work_.cpu_us = static_cast<std::uint32_t>(record_us);
+        }
+        if (recording_on_native_worker_ && native_gpu_queries_) {
+            native_gpu_sample_seq_[native_slot_] = submit_sequence_;
+            frame_work_.batches = static_cast<std::uint32_t>(blend_older_.batches.size());
+            frame_work_.raw_verts = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
+            frame_work_.rt_triangles = rt_place_triangles_;
+            frame_work_.pack_bytes = static_cast<std::uint32_t>(pack_streamer_.take_uploaded_bytes());
+            frame_work_.pipelines = std::exchange(pipelines_.compiled, 0u);
+            frame_work_.pipeline_us = std::exchange(pipelines_.compile_us, 0u);
+            native_frame_work_[native_slot_] = std::exchange(frame_work_, {});
         }
         if (frame_trace_) {
             std::fprintf(stderr, "[vk][native-camera] seq=%llu scene=%llu source_flip=%llu phase=%.5f held=%d "
@@ -1011,7 +1080,7 @@ bool VkBackend::try_yield_vertex_decode() {
     const auto now = std::chrono::steady_clock::now();
     if (now < *native_ge_yield_due_ || now < present_retry_ || now >= native_camera_window_->expires) return false;
     // Throttle host polling while the guest still owns the mutex.
-    native_ge_yield_due_ = now + std::chrono::microseconds(500);
+    native_ge_yield_due_ = now + std::chrono::microseconds(200);
     // Guest work comes first: the GE waits for a native frame only when the GPU would otherwise run dry. With one
     // still on it, the next waits for the GE to finish its list (a handoff per list held the GE back so long that
     // the game slowed to a few scenes a second). Waiting until the GPU had already run dry cost a frame per list.
@@ -1046,7 +1115,7 @@ void VkBackend::begin_list_recording() {
     }
     ge_waiting_for_render_.store(false, std::memory_order_relaxed);
     lock.release();
-    if (native_lock_trace_) {
+    if (native_lock_trace_ || pace_trace_) {
         ge_lock_requested_ = started;
         ge_lock_acquired_ = std::chrono::steady_clock::now();
         ge_lock_is_flip_ = false;
@@ -1065,8 +1134,11 @@ void VkBackend::end_list_recording() {
     const auto scene = frame_number_;
     const auto requested = ge_lock_requested_;
     const auto acquired = ge_lock_acquired_;
-    const auto released = native_lock_trace_ ? std::chrono::steady_clock::now()
-                                             : std::chrono::steady_clock::time_point{};
+    const auto released = native_lock_trace_ || pace_trace_ ? std::chrono::steady_clock::now()
+                                                            : std::chrono::steady_clock::time_point{};
+    if (pace_trace_)
+        frame_work_.ge_us += static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(released - acquired).count());
     const char *owner = ge_lock_is_flip_ ? "ge_flip" : "ge_list";
     render_access_mutex_.unlock();
     native_render_wake_.notify_one();
@@ -1083,6 +1155,7 @@ bool VkBackend::native_worker_has_scene() const noexcept {
 }
 
 void VkBackend::native_render_worker_main(std::stop_token stop) {
+    set_thread_name("mhf-render");
     using Clock = std::chrono::steady_clock;
     struct WaitSpan {
         std::string_view reason;
@@ -1175,6 +1248,8 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
         recording_on_native_worker_ = false;
         const auto scene = frame_number_;
         const auto new_seq = submit_sequence_;
+        // A display list takes the lock now: let it hand over again when the next frame is due.
+        native_ge_yield_due_ = native_camera_window_ ? display_wakeup(nullptr) : std::nullopt;
         const auto released = native_lock_trace_ ? Clock::now() : Clock::time_point{};
         lock.unlock();
         if (handoff && native_lock_trace_)
@@ -1260,12 +1335,12 @@ bool VkBackend::stage_native_vertices(std::unique_lock<std::mutex> &lock) {
             return pair_native_draws(native_pair_staged_, window);
         });
     }
-    const auto start = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto start = log_sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::memcpy(dst.buffer.mapped, source.raw_verts.data(), raw_bytes);
     if (skin_bytes > 0u) {
         std::memcpy(static_cast<std::uint8_t *>(dst.buffer.mapped) + raw_bytes, source.skin_verts.data(), skin_bytes);
     }
-    const auto copied = frame_trace_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto copied = log_sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     prepare_native_draws(source, pending_prepared_, log_endpoint && native_admission_trace_);
     const auto staged = (pace_trace_ || native_lock_trace_ || native_admission_trace_)
                             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

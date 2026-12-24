@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mhf::psp::vk {
@@ -47,6 +48,9 @@ public:
                                                 textures::Filter &filter_out,
                                                 bool &pending_out);
 
+    // Bytes of textures uploaded since the last call (the frame log).
+    [[nodiscard]] std::size_t take_uploaded_bytes() noexcept { return std::exchange(uploaded_bytes_, 0u); }
+
     // Update the LRU timestamp for a pack texture hit via an external slot cache.
     void touch(std::uint32_t bindless_slot, std::uint64_t frame_num) noexcept;
 
@@ -67,6 +71,7 @@ private:
 
     std::uint64_t last_upload_frame_ = UINT64_MAX;
     std::uint32_t uploads_this_frame_ = 0;
+    std::size_t uploaded_bytes_ = 0;
     Retirer *retirer_ = nullptr;
 
     std::unordered_map<std::string, PackGpuImage> uploaded_;

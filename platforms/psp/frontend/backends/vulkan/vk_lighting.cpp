@@ -8,8 +8,10 @@
 #include <SearchTex.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <tuple>
 #include <unordered_set>
 
@@ -2738,7 +2740,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         std::uint32_t inst_count = 0u;
         constexpr std::size_t kSlotWeather = 17u;
         constexpr std::size_t kSlotCombatVfx = 18u;
-        constexpr std::size_t kSlotGatheringCue = 27u; // takes three (27-29), after the passes
+        constexpr std::size_t kSlotGatheringCue = 27u; // takes five slots after the passes
         constexpr std::size_t kSlotVolFire = 20u;
         if (run_vol_fire_pass) {
             VolFireParams vfp{};
@@ -2844,12 +2846,14 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             static_assert(sizeof(CombatVfxParams) <= 2u * sizeof(LightingComputeParams));
             std::memcpy(&slots[kSlotCombatVfx], &cvp, sizeof(cvp));
         }
+        std::uint32_t cue_instances = 0u;
         if (cue_spots != 0u) {
             const GatheringCueParams gp =
                 gathering_cue_params(in, scene_depth_slot, scene_w, scene_h, elapsed_sec, mat_id_view != VK_NULL_HANDLE);
-            static_assert(sizeof(GatheringCueParams) <= 3u * sizeof(LightingComputeParams) &&
-                          kSlotGatheringCue + 3u <= kParamSlotsPerDispatch);
+            static_assert(sizeof(GatheringCueParams) <= 5u * sizeof(LightingComputeParams) &&
+                          kSlotGatheringCue + 5u <= kParamSlotsPerDispatch);
             std::memcpy(&slots[kSlotGatheringCue], &gp, sizeof(gp));
+            cue_instances = gp.slots[2];
         }
 
         timing.mark(cmd, LightingGpuTiming::Weather, false, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
@@ -2946,19 +2950,23 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
             vkCmdDraw(cmd, 6u, inst_count, 0u, 0u);
             timing.mark(cmd, LightingGpuTiming::WeatherParticles, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
         }
-        if (cue_spots != 0u) {
+        if (cue_instances != 0u) {
             ctx.checkpoint(cmd, Context::Pass::Gathering);
+            timing.mark(cmd, LightingGpuTiming::GatheringCues, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
             draw_gathering_cues(cmd, reactive ? gathering_cue_reactive_pipe_[fmt_idx] : gathering_cue_pipe_[fmt_idx],
-                                params_bda + kSlotGatheringCue * sizeof(LightingComputeParams), cue_spots);
+                                params_bda + kSlotGatheringCue * sizeof(LightingComputeParams), cue_instances);
+            timing.mark(cmd, LightingGpuTiming::GatheringCues, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
         }
         if (run_combat_pass) {
             ctx.checkpoint(cmd, Context::Pass::Combat);
+            timing.mark(cmd, LightingGpuTiming::CombatVfx, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               reactive ? combat_vfx_reactive_pipe_[fmt_idx] : combat_vfx_pipe_[fmt_idx]);
             const VkDeviceAddress caddr = params_bda + kSlotCombatVfx * sizeof(LightingComputeParams);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(caddr), &caddr);
             vkCmdDraw(cmd, 6u, active_hit_count * 48u, 0u, 0u);
+            timing.mark(cmd, LightingGpuTiming::CombatVfx, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
         }
         vkCmdEndRendering(cmd);
         if (reactive) {
@@ -3076,6 +3084,7 @@ GatheringCueParams LightingPipeline::gathering_cue_params(const LightingFrameInp
     gp.time_and_level[2] = active_is_cave_ || is_night(in) ? 1.0f : 0.0f;
     std::ranges::copy(in.fog_camera.mining_glow, gp.glow);
     gp.slots[0] = depth_slot;
+    gp.slots[3] = in.fog_camera.gathering_spot_count;
     gp.slots[1] = has_mat_id ? 1u : 0u;
     std::uint32_t lines = 0u;
     for (std::uint32_t i = 0u; i < in.fog_camera.gathering_spot_count; ++i) {
@@ -3083,7 +3092,10 @@ GatheringCueParams LightingPipeline::gathering_cue_params(const LightingFrameInp
         gp.spots[i][0] = spot.x;
         gp.spots[i][1] = spot.y;
         gp.spots[i][2] = spot.z;
-        if (spot.bugs) continue;
+        if (spot.bugs) {
+            gp.slots[2] += in.fog_camera.gathering_cue_level >= 2 ? 5u : 3u;
+            continue;
+        }
         const std::uint32_t first = lines;
         for (const auto &line : spot.crack) {
             if (lines == GatheringCueParams::kMaxLines) break;
@@ -3097,16 +3109,77 @@ GatheringCueParams LightingPipeline::gathering_cue_params(const LightingFrameInp
         }
         // A mining spot past the last line has none to show; -1 keeps it from being taken for bugs.
         gp.spots[i][3] = lines == first ? -1.0f : static_cast<float>(lines - first);
+        for (auto line = first; line < lines; ++line) {
+            const auto eye = [&](const float *point, std::size_t row) {
+                return view[row] * point[0] + view[4u + row] * point[1] +
+                       view[8u + row] * point[2] + view[12u + row];
+            };
+            const auto &ends = gp.lines[line];
+            const float depth_a = -eye(ends[0], 2), depth_b = -eye(ends[1], 2);
+            const float near_z = std::min(depth_a, depth_b), far_z = std::max(depth_a, depth_b);
+            const float pixel_reach = 10.0f * gp.proj_info[0] / gp.vz_and_size[2];
+            // Receiver depth is bounded by the endpoint depth plus the transverse reach
+            // and the shader's longitudinal slack (90 cm + 3% of distance along the ray).
+            const float upper = pixel_reach < 0.97f
+                ? std::max(0.0f, (far_z + 200.0f) / (0.97f - pixel_reach)) + 1.0f
+                : std::numeric_limits<float>::infinity();
+            const float reach = std::max(110.0f, pixel_reach * upper) + 1.0f;
+            gp.line_depth[line][0] = near_z - reach - 91.0f - 0.03f * upper;
+            gp.line_depth[line][1] = upper;
+
+            const float near = near_z - reach;
+            const float far = far_z + reach;
+
+            const auto tile_range = [&](float lo, float hi, float inv_projection) {
+                lo -= reach;
+                hi += reach;
+                // Clip the expanded segment box against positive depth before division.
+                // Its projection is unbounded on any side that extends past the eye plane.
+                const float divisor_lo = lo < 0.0f ? near : far;
+                const float divisor_hi = hi > 0.0f ? near : far;
+                const auto tile = [](float ndc) {
+                    return static_cast<unsigned>(std::clamp((ndc + 1.0f) * 4.0f, 0.0f, 7.0f));
+                };
+                const float ndc_lo = divisor_lo > 0.0f ? lo / (divisor_lo * inv_projection) : -1.0f;
+                const float ndc_hi = divisor_hi > 0.0f ? hi / (divisor_hi * inv_projection) : 1.0f;
+                if (ndc_lo > 1.0f || ndc_hi < -1.0f) return std::pair{8u, 0u};
+                return std::pair{tile(ndc_lo), tile(ndc_hi)};
+            };
+            const float x_lo = std::min(eye(ends[0], 0), eye(ends[1], 0));
+            const float x_hi = std::max(eye(ends[0], 0), eye(ends[1], 0));
+            const float y_lo = std::min(-eye(ends[0], 1), -eye(ends[1], 1));
+            const float y_hi = std::max(-eye(ends[0], 1), -eye(ends[1], 1));
+            const float x_dist = std::max({x_lo, -x_hi, 0.0f});
+            const float y_dist = std::max({y_lo, -y_hi, 0.0f});
+            const float z_dist = std::max({near_z, -far_z, 0.0f});
+            // The original depth tolerance can admit a segment just behind the eye.
+            // Its closest point on the infinite ray can then lie on the negative half.
+            const bool near_eye = near <= 0.0f &&
+                x_dist * x_dist + y_dist * y_dist + z_dist * z_dist <= reach * reach + 94.0f * 94.0f;
+            if (far <= 0.0f && !near_eye) continue;
+            const auto [x0, x1] = near_eye ? std::pair{0u, 7u} : tile_range(x_lo, x_hi, gp.proj_info[0]);
+            const auto [y0, y1] = near_eye ? std::pair{0u, 7u} : tile_range(y_lo, y_hi, gp.proj_info[1]);
+            for (unsigned y = y0; y <= y1; ++y) {
+                for (unsigned x = x0; x <= x1; ++x) {
+                    const unsigned tile = y * 8u + x;
+                    const auto bit = 1u << (tile % 32u);
+                    gp.line_tiles[line][tile / 32u] |= bit;
+                    gp.spot_tiles[i][tile / 32u] |= bit;
+                }
+            }
+        }
+        gp.slots[2] += std::popcount(gp.spot_tiles[i][0]) + std::popcount(gp.spot_tiles[i][1]);
     }
     return gp;
 }
 
 void LightingPipeline::draw_gathering_cues(VkCommandBuffer cmd, VkPipeline pipe, VkDeviceAddress params_bda,
-                                           std::uint32_t spots) const {
+                                           std::uint32_t instances) const {
+    if (instances == 0u) return;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(params_bda), &params_bda);
-    vkCmdDraw(cmd, 6u, spots * 5u, 0u, 0u); // kCueInstances
+    vkCmdDraw(cmd, 6u, instances, 0u, 0u);
 }
 
 bool LightingPipeline::dispatch_gathering_cues(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -3144,7 +3217,7 @@ bool LightingPipeline::dispatch_gathering_cues(VkCommandBuffer cmd, const Contex
     const VkViewport vp{0.0f, 0.0f, static_cast<float>(scene_w), static_cast<float>(scene_h), 0.0f, 1.0f};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &ri.renderArea);
-    draw_gathering_cues(cmd, pipe, params_bda, gathering_cue_spots(in));
+    draw_gathering_cues(cmd, pipe, params_bda, gp.slots[2]);
     vkCmdEndRendering(cmd);
     // Compute: the stage the next transition out of GENERAL waits for (VkBackend::transition_resource).
     Context::cmd_transition_image(cmd, scene_color, VK_IMAGE_ASPECT_COLOR_BIT,

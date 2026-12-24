@@ -142,9 +142,9 @@ bool VkBackend::init() {
         native_admission_trace_ = trace_enabled("admission");
         native_draw_cpu_trace_ = trace_enabled("cpu");
         if (const char *v = std::getenv("MHF_NATIVE_OBJECT_BLEND")) native_object_blend_ = v[0] != '0';
-        native_pass_timing_ = trace_enabled("passes");
-        native_lighting_timing_ = trace_enabled("lighting");
-        native_pass_timing_ |= native_lighting_timing_;
+        native_lighting_trace_ = trace_enabled("lighting");
+        native_pass_trace_ = native_lighting_trace_ || trace_enabled("passes");
+        native_pass_timing_ = native_pass_trace_ || pace_trace_ || prof_.enabled;
         { // a real frame's GPU time for the [vk][rate] line (two timestamps a frame), and the traces
             std::uint32_t count = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(ctx_.physical_device, &count, nullptr);
@@ -436,6 +436,7 @@ bool VkBackend::ensure_recording(bool defer_cross_submit, std::source_location f
     if (pace_trace_) {
         const auto after = std::chrono::steady_clock::now();
         const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(after - t0).count();
+        frame_work_.slot_wait_us += static_cast<std::uint32_t>(waited);
         if (waited >= 8000) {
             const auto start = std::chrono::duration_cast<std::chrono::microseconds>(t0.time_since_epoch()).count();
             std::fprintf(stderr, "[vk][ge-slot-wait] signal=%llu host_us=%lld wait_us=%lld caller=%s line=%u native=%d\n",
@@ -725,6 +726,8 @@ bool VkBackend::upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t
     }
 
     std::memcpy(slice.ptr, rgba_pixels, bytes);
+    ++frame_work_.textures;
+    frame_work_.texture_bytes += static_cast<std::uint32_t>(bytes);
 
     transition_resource(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -902,6 +905,7 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
                         [this]() -> VkCommandBuffer {
                             if (!ensure_recording()) return VK_NULL_HANDLE;
                             end_render_pass();
+                            ++frame_work_.pack_textures;
                             return recording_cmd();
                         },
                         frame_number_, has_mips, made_mips, pfilter, pending);
@@ -1976,8 +1980,10 @@ void VkBackend::draw_batch() {
 
 void VkBackend::make_static_draw_room(std::size_t verts) {
     if (static_draw_cache_verts_ + verts <= kMaxStaticCacheVerts) return;
+    found_static_draw_ = nullptr;
     // Wiping everything would decode the whole view again in one display list, a hitch of half a scene.
-    std::erase_if(static_draw_cache_, [&](const auto &item) {
+    std::erase_if(static_draw_cache_, [&](auto &item) {
+        item.second.next = nullptr;
         const bool old = item.second.last_scene + 30u < frame_number_;
         if (old) static_draw_cache_verts_ -= item.second.verts.size();
         return old;
@@ -2129,18 +2135,31 @@ void VkBackend::draw_started(const gpu::DrawInfo &draw) {
     cur_static_rt_albedo_start_ = cur_rt_static_albedo_.size();
 }
 
+// Scenes repeat their draws in nearly the same order. Searching the map for each of some 6000 took a fifth of the
+// display list's time, nearly all of it waiting for memory.
+bool VkBackend::find_static_draw(std::uint64_t key) noexcept {
+    StaticDraw *draw = found_static_draw_ ? found_static_draw_->second.next : nullptr;
+    if (!draw || draw->first != key) {
+        const auto it = static_draw_cache_.find(key);
+        if (it == static_draw_cache_.end()) return false;
+        draw = &*it;
+        if (found_static_draw_) found_static_draw_->second.next = draw;
+    }
+    found_static_draw_ = draw;
+    return true;
+}
+
 bool VkBackend::replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw, std::uint64_t key) {
     if (graphics_failed_ || draw.through || draw.clear || !native_presents_guest_scenes() ||
         !is_shown_target(draw.target) || (draw.texture_address != 0u && draw.texture_address == draw.target)) {
         return false;
     }
     if (draw.projection[11] == 0.0f && draw.projection[15] == 1.0f) return false; // orthographic
-    // Flush any pending previous draw capture first so static_draw_cache_ cannot rehash/clear while `entry` is live.
+    // Stores the draw before it, which can make room and drop the one just found.
     close_rt_static_batch();
-    const auto it = static_draw_cache_.find(key);
-    if (it == static_draw_cache_.end() || it->second.verts.empty()) return false;
-    it->second.last_scene = frame_number_;
-    const StaticDrawEntry &entry = it->second;
+    if (!found_static_draw_ || found_static_draw_->first != key || found_static_draw_->second.verts.empty()) return false;
+    found_static_draw_->second.last_scene = frame_number_;
+    const StaticDrawEntry &entry = found_static_draw_->second;
 
     draw_started(draw);
     apply_state(ge);
@@ -3226,51 +3245,30 @@ void VkBackend::read_back() {
     last_state_gen_ = 0;
 }
 
+// The pictures go straight from the publisher's buffer to the staging ring; a window-sized one is 8 MB at 1080p.
 void VkBackend::upload_overlay_if_needed() {
     upload_perf_panel_if_needed();
     if (!overlay_) return;
-    int w = 0, h = 0;
-    std::uint64_t generation = 0;
-    bool upload = false;
-    {
-        std::lock_guard lock(overlay_->mutex);
-        const bool now_visible = overlay_->visible && overlay_->width > 0 && overlay_->height > 0;
-        if (now_visible && !overlay_visible_) overlay_shown_at_ms_ = SDL_GetTicks();
-        overlay_visible_ = now_visible;
-        overlay_continuous_ = overlay_->continuous;
-        overlay_aspect_ = overlay_->aspect;
-        if (now_visible && overlay_->generation != overlay_gen_) {
-            w = overlay_->width;
-            h = overlay_->height;
-            overlay_upload_scratch_.assign(overlay_->pixels.begin(), overlay_->pixels.end());
-            generation = overlay_->generation;
-            upload = true;
-        }
-    }
-    if (upload && !overlay_upload_scratch_.empty() &&
-        upload_texture_2d(overlay_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h),
-                          overlay_upload_scratch_.data())) {
-        overlay_gen_ = generation;
-    }
+    std::lock_guard lock(overlay_->mutex);
+    const bool now_visible = overlay_->visible && overlay_->width > 0 && overlay_->height > 0;
+    if (now_visible && !overlay_visible_) overlay_shown_at_ms_ = SDL_GetTicks();
+    overlay_visible_ = now_visible;
+    overlay_continuous_ = overlay_->continuous;
+    overlay_aspect_ = overlay_->aspect;
+    if (now_visible && upload_overlay_image(overlay_tex_, *overlay_, overlay_gen_)) overlay_gen_ = overlay_->generation;
 }
 
 void VkBackend::upload_perf_panel_if_needed() {
     OverlayImage &panel = live_->perf.panel;
-    int w = 0, h = 0;
-    std::uint64_t generation = 0;
-    {
-        std::lock_guard lock(panel.mutex);
-        perf_visible_ = panel.visible && panel.width > 0 && panel.height > 0;
-        if (!perf_visible_ || panel.generation == perf_gen_) return;
-        perf_upload_scratch_.assign(panel.pixels.begin(), panel.pixels.end());
-        w = panel.width;
-        h = panel.height;
-        generation = panel.generation;
-    }
-    if (!perf_upload_scratch_.empty() &&
-        upload_texture_2d(perf_tex_, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h),
-                          perf_upload_scratch_.data()))
-        perf_gen_ = generation;
+    std::lock_guard lock(panel.mutex);
+    perf_visible_ = panel.visible && panel.width > 0 && panel.height > 0;
+    if (perf_visible_ && upload_overlay_image(perf_tex_, panel, perf_gen_)) perf_gen_ = panel.generation;
+}
+
+bool VkBackend::upload_overlay_image(vk::Image &dst, const OverlayImage &src, std::uint64_t uploaded_generation) {
+    return src.generation != uploaded_generation && !src.pixels.empty() &&
+           upload_texture_2d(dst, static_cast<std::uint32_t>(src.width), static_cast<std::uint32_t>(src.height),
+                             src.pixels.data());
 }
 
 void VkBackend::build_menu_blur(std::uint32_t src_slot, float uv_max_x, float uv_max_y) {
@@ -3364,51 +3362,54 @@ bool VkBackend::submit_graphics(const VkSubmitInfo2 &info, std::uint64_t signal,
     return true;
 }
 
-bool VkBackend::flush_pre_and_async_submits(FrameSlice &f) {
-    if (!std::exchange(f.has_async_rt, false)) return true;
-    // Submit pre_cmd (place_v2 + water_plane) on graphics_queue with no timeline signal; cmd follows on the same
-    // queue and orders after it via emit_cross_submit_barrier(). update_bvh and update_gi are independent of
-    // pre_cmd, so they launch immediately on ACE without any GFX->ACE semaphore hop.
-    VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.pre_cmd, 0};
-    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbsi, 0, nullptr};
-    {
-        std::lock_guard lock(ctx_.graphics_queue_mutex);
-        const VkResult pr = vkQueueSubmit2(ctx_.graphics_queue, 1, &si, VK_NULL_HANDLE);
-        if (pr != VK_SUCCESS) {
-            fail_graphics("pre-3d graphics submit", pr);
-            return false;
-        }
-    }
-    const std::uint64_t t_async = ctx_.compute_timeline_value + 1u;
-    VkSemaphoreSubmitInfo async_wait{};
-    std::uint32_t async_wait_count = 0u;
-    if (last_render_timeline_ > 0u) {
-        // update_gi orders after the previous frame's lighting_composite reads.
-        async_wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline,
-                      last_render_timeline_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-        async_wait_count = 1u;
-    }
-    // The structures only read this frame's own data, so their batch does not wait.
-    const VkCommandBufferSubmitInfo bvh_cmd{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_bvh_cmd, 0};
-    const VkSubmitInfo2 bvh{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &bvh_cmd, 0, nullptr};
-    VkCommandBufferSubmitInfo acbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_cmd, 0};
-    VkSemaphoreSubmitInfo sig_async{
-        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, t_async,
+bool VkBackend::submit_async_rt() {
+    FrameSlice &f = recording_frame();
+    const std::uint64_t signal = ctx_.compute_timeline_value + 1u;
+    // The structures only read this frame's own data, so their batch does not wait. Probe GI orders after the previous
+    // frame's lighting, which reads the probes.
+    const VkSemaphoreSubmitInfo previous{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.graphics_timeline,
+                                         last_render_timeline_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
+    const VkSemaphoreSubmitInfo done{
+        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, ctx_.compute_timeline, signal,
         VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0};
-    VkSubmitInfo2 asi{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, async_wait_count,
-                      async_wait_count ? &async_wait : nullptr, 1, &acbsi, 1, &sig_async};
-    {
-        std::lock_guard lock(ctx_.compute_mutex());
-        const std::array batches{bvh, asi};
-        const VkResult ar = vkQueueSubmit2(ctx_.compute_queue, 2, batches.data(), VK_NULL_HANDLE);
-        if (ar != VK_SUCCESS) {
-            fail_graphics("async compute submit", ar);
-            return false;
-        }
+    const VkCommandBufferSubmitInfo bvh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_bvh_cmd, 0};
+    const VkCommandBufferSubmitInfo gi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.async_cmd, 0};
+    const std::array batches{
+        VkSubmitInfo2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &bvh, 0, nullptr},
+        VkSubmitInfo2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, last_render_timeline_ > 0u ? 1u : 0u, &previous, 1, &gi,
+                      1, &done}};
+    std::lock_guard lock(ctx_.compute_mutex());
+    if (const auto r = vkQueueSubmit2(ctx_.compute_queue, 2, batches.data(), VK_NULL_HANDLE); r != VK_SUCCESS) {
+        fail_graphics("async compute submit", r);
+        return false;
     }
-    ctx_.compute_timeline_value = t_async;
-    f.async_timeline_value = t_async;
-    f.pending_compute_wait = t_async;
+    ctx_.compute_timeline_value = f.async_timeline_value = f.pending_compute_wait = signal;
+    return true;
+}
+
+bool VkBackend::submit_before_async_wait() {
+    FrameSlice &f = recording_frame();
+    if (f.pending_compute_wait == 0u) return true;
+    // RADV holds back the whole submission that waits for a semaphore, not only the stages it names.
+    if (const auto r = vkEndCommandBuffer(f.cmd); r != VK_SUCCESS) {
+        fail_graphics("vkEndCommandBuffer(before async wait)", r);
+        return false;
+    }
+    std::swap(f.cmd, f.pre_cmd);
+    const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    if (const auto r = vkBeginCommandBuffer(f.cmd, &begin); r != VK_SUCCESS) {
+        fail_graphics("vkBeginCommandBuffer(after async wait)", r);
+        return false;
+    }
+    // No signal: the rest of the frame follows on the same queue, and its barriers order after this.
+    const VkCommandBufferSubmitInfo cmd{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.pre_cmd, 0};
+    const VkSubmitInfo2 info{VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cmd, 0, nullptr};
+    std::lock_guard lock(ctx_.graphics_queue_mutex);
+    if (const auto r = vkQueueSubmit2(ctx_.graphics_queue, 1, &info, VK_NULL_HANDLE); r != VK_SUCCESS) {
+        fail_graphics("scene submit", r);
+        return false;
+    }
     return true;
 }
 
@@ -3428,7 +3429,6 @@ void VkBackend::submit_recorded_without_present() {
     if (!finish_recording()) return;
 
     FrameSlice &f = recording_frame();
-    if (!flush_pre_and_async_submits(f)) return;
     const std::uint64_t sig = ctx_.graphics_timeline_value + 1u;
     VkSemaphoreSubmitInfo wait_info{};
     std::uint32_t wait_count = 0u;
@@ -3785,6 +3785,11 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     if (have_gpu_frame && frame_had_3d_ && !guest_incomplete_) {
         publish_native_scene(guest_flip, now);
     } else {
+        // These ticks bypass publish_native_scene and its rejection counters.
+        if (pace_trace_) {
+            const char *reason = guest_incomplete_ ? "incomplete" : (have_gpu_frame ? "no_3d" : "no_gpu_frame");
+            count_pace_fallback(reason);
+        }
         discard_native_scene();
     }
     cur_snap_.clear();
@@ -3893,20 +3898,16 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
             std::nth_element(steps.begin(), nth, steps.end());
             return *nth;
         };
-        const char *fallback = nullptr;
-        unsigned fallback_count = 0;
+        std::string fallbacks; // why scenes were not drawn natively: reason:count,...
         for (const auto &[name, count] : pace_fallbacks_) {
-            if (name && count > fallback_count) {
-                fallback = name;
-                fallback_count = count;
-            }
+            if (name) (fallbacks += fallbacks.empty() ? "" : ",").append(name).append(":").append(std::to_string(count));
         }
         std::fprintf(stderr,
                      "[vk][pace] guestSceneFPS=%.2f queuedFPS=%.2f guestScenes=%llu presents=%llu "
                      "stallSkips=%llu taggedDraws=%llu target=%d frame_gen=%d guest_presents=%u native_presents=%u "
                      "native_camera_presents=%u interp_presents=%u repeats=%u overlays=%u "
                      "acquire_retries=%u present_retries=%u raw_bytes=%zu flat_bytes=%zu "
-                     "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallback=%s fallback_count=%u "
+                     "area=%u gap_p50_us=%u gap_p95_us=%u gap_p99_us=%u harmonic=%.2f fallbacks=%s "
                      "scanouts=%zu scanout_p50_us=%u scanout_p95_us=%u scanout_p99_us=%u unlit_guest=%u "
                      "content_spread_us=%u step_error_p50_us=%d step_error_p95_us=%d step_error_p99_us=%d "
                      "steps=%zu steps_back=%u steps_held=%u display_latency_us=%lld "
@@ -3928,7 +3929,7 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
                      pace_samples_[static_cast<std::size_t>(SampleKind::Overlay)],
                      pace_acquire_retries_, pace_present_retries_,
                      pace_raw_bytes_, pace_flat_bytes_, pace_area_,
-                     gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallback ? fallback : "none", fallback_count,
+                     gap_at(0.50), gap_at(0.95), gap_at(0.99), harmonic, fallbacks.empty() ? "none" : fallbacks.c_str(),
                      scan.size(), scan_at(0.50), scan_at(0.95), scan_at(0.99), pace_unlit_guest_,
                      content_spread, step_at(0.50), step_at(0.95), step_at(0.99), steps.size(), pace_steps_back_,
                      pace_steps_held_, static_cast<long long>(native_display_latency_ns_ / 1000),

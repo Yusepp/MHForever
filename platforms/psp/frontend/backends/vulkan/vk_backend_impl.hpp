@@ -2,6 +2,7 @@
 #pragma once
 
 #include "vk_backend.hpp"
+#include "base/thread_name.hpp"
 #include "bone_slerp.hpp"
 #include "frustum_cull.hpp"
 #include "mhf/psp/trace.hpp"
@@ -140,15 +141,65 @@ struct DrawSetup {
 
 enum NativeGpuTimestamp : std::uint32_t {
     kGpuFrameBegin, kGpuFrameEnd, kGpuPlacementBegin, kGpuPlacementEnd,
-    kGpuShadowBegin, kGpuSceneBegin, kGpuSceneEnd,
+    kGpuShadowBegin, kGpuSceneBegin, kGpuRasterEnd, kGpuSceneEnd,
     kGpuWaterBegin, kGpuWaterEnd, kGpuSoftDepthBegin, kGpuSoftDepthEnd,
     kGpuPostBegin, kGpuPostEnd, kGpuUpscaleBegin, kGpuUpscaleEnd, kGpuTimestampCount
+};
+// Then the lighting pass's queries, then those of the async compute queue, which resets its own.
+inline constexpr std::uint32_t kGpuAsyncTimestamps = kGpuTimestampCount + vk::LightingGpuTiming::query_count;
+enum NativeAsyncTimestamp : std::uint32_t {
+    kGpuBvhBegin = kGpuAsyncTimestamps, kGpuBvhEnd, kGpuGiBegin, kGpuGiEnd, kGpuQueryCount
+};
+
+// The passes of the [vk][gpu-passes] and [vk][slow-frame] lines, as query pairs. The lighting pass runs inside the
+// scene's, and its gather passes overlap each other.
+struct GpuPass {
+    const char *name;
+    std::uint32_t begin, end;
+};
+constexpr GpuPass lighting_gpu_pass(const char *name, vk::LightingGpuTiming::Pass pass) {
+    const vk::LightingGpuTiming timing{VK_NULL_HANDLE, kGpuTimestampCount};
+    return {name, timing.index(pass, false), timing.index(pass, true)};
+}
+inline constexpr std::array kGpuPasses{
+    GpuPass{"frame", kGpuFrameBegin, kGpuFrameEnd},
+    GpuPass{"placement", kGpuPlacementBegin, kGpuPlacementEnd},
+    GpuPass{"sun_map", kGpuShadowBegin, kGpuSceneBegin},
+    GpuPass{"scene", kGpuSceneBegin, kGpuRasterEnd},
+    GpuPass{"rt_wait", kGpuRasterEnd, kGpuPostBegin}, // lighting waits for the async work
+    GpuPass{"async_bvh", kGpuBvhBegin, kGpuBvhEnd},
+    GpuPass{"async_gap", kGpuBvhEnd, kGpuGiBegin}, // includes scheduling and any remaining graphics dependency
+    GpuPass{"async_gi", kGpuGiBegin, kGpuGiEnd},
+    GpuPass{"water", kGpuWaterBegin, kGpuWaterEnd},
+    GpuPass{"soft_depth", kGpuSoftDepthBegin, kGpuSoftDepthEnd},
+    GpuPass{"post", kGpuPostBegin, kGpuPostEnd},
+    lighting_gpu_pass("rt_shadows", vk::LightingGpuTiming::RtShadows),
+    lighting_gpu_pass("rt_gi", vk::LightingGpuTiming::RtGi),
+    lighting_gpu_pass("froxel", vk::LightingGpuTiming::Froxel),
+    lighting_gpu_pass("gather", vk::LightingGpuTiming::Gather),
+    lighting_gpu_pass("denoise", vk::LightingGpuTiming::Denoise),
+    lighting_gpu_pass("composite", vk::LightingGpuTiming::Composite),
+    lighting_gpu_pass("weather", vk::LightingGpuTiming::Weather),
+    lighting_gpu_pass("fire", vk::LightingGpuTiming::Fire),
+    lighting_gpu_pass("weather_particles", vk::LightingGpuTiming::WeatherParticles),
+    lighting_gpu_pass("gathering_cues", vk::LightingGpuTiming::GatheringCues),
+    lighting_gpu_pass("combat_vfx", vk::LightingGpuTiming::CombatVfx),
+    GpuPass{"upscale", kGpuUpscaleBegin, kGpuUpscaleEnd},
+    GpuPass{"hud", kGpuUpscaleEnd, kGpuSceneEnd},
+};
+
+// The rest of what a native frame cost since the one before it, for the same lines.
+struct NativeFrameWork {
+    std::uint32_t gap_us = 0, cpu_us = 0, ge_us = 0, slot_wait_us = 0; // ge: display lists holding the render lock
+    std::uint32_t batches = 0, raw_verts = 0, rt_triangles = 0, rt_static_triangles = 0; // static: built this frame
+    std::uint32_t textures = 0, texture_bytes = 0, pack_textures = 0, pack_bytes = 0;    // uploaded
+    std::uint32_t pipelines = 0, pipeline_us = 0;                                        // compiled
 };
 
 struct FrameSlice {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkCommandBuffer pre_cmd = VK_NULL_HANDLE;
+    VkCommandBuffer pre_cmd = VK_NULL_HANDLE; // the part of the frame that does not wait for async work
     VkCommandPool async_pool = VK_NULL_HANDLE;
     VkCommandBuffer async_bvh_cmd = VK_NULL_HANDLE; // ray tracing structures: does not wait for the frame before
     VkCommandBuffer async_cmd = VK_NULL_HANDLE;     // probe GI: does
@@ -156,7 +207,6 @@ struct FrameSlice {
     std::uint64_t timeline_value = 0;
     std::uint64_t async_timeline_value = 0;
     std::uint64_t pending_compute_wait = 0;
-    bool has_async_rt = false;
     vk::MappedRingBuffer vertices;
     vk::MappedRingBuffer params;
     vk::MappedRingBuffer staging;
@@ -218,7 +268,6 @@ struct FrameSlice {
         overlay_staging_used = false;
         placement_output = -1;
         pending_compute_wait = 0;
-        has_async_rt = false;
         in_render_pass = false;
         pass_hdr = false;
         target_addr = UINT32_MAX;
@@ -246,7 +295,6 @@ struct FrameSlice {
         timeline_value = 0;
         async_timeline_value = 0;
         pending_compute_wait = 0;
-        has_async_rt = false;
         placement_output = -1;
         recording = false;
         in_render_pass = false;
@@ -287,9 +335,7 @@ public:
     [[nodiscard]] bool wants_clip_coords(std::uint32_t target, bool through, bool clear) const noexcept override {
         return through || clear || !native_presents_guest_scenes() || !is_shown_target(target);
     }
-    [[nodiscard]] bool has_static_draw(std::uint64_t key) const noexcept override {
-        return static_draw_cache_.find(key) != static_draw_cache_.end();
-    }
+    [[nodiscard]] bool find_static_draw(std::uint64_t key) noexcept override;
     bool replay_static_draw(const gpu::Ge &ge, const gpu::DrawInfo &draw, std::uint64_t key) override;
     void draw_started(const gpu::DrawInfo &draw) override;
     void sprite(const gpu::Ge &ge, const gpu::Vertex &a, const gpu::Vertex &b) override;
@@ -322,7 +368,10 @@ private:
     [[nodiscard]] bool wait_gpu(VkSemaphore timeline, std::uint64_t value, const char *operation);
     [[nodiscard]] bool waits_ok();
     void emit_cross_submit_barrier();
-    bool flush_pre_and_async_submits(FrameSlice &f);
+    // Submits the frame's ray tracing structures and probe GI to the compute queue; its lighting waits for them.
+    [[nodiscard]] bool submit_async_rt();
+    // Submits what is recorded so far, so that it need not wait for the async work the rest of the frame does.
+    [[nodiscard]] bool submit_before_async_wait();
     [[nodiscard]] FrameSlice &recording_frame() noexcept {
         return recording_native_ ? native_frames_[native_slot_] : frames_[frame_slot_];
     }
@@ -378,6 +427,8 @@ private:
     void trace_stalled_target_use(const char *kind, std::uint32_t source, std::uint32_t destination);
     bool upload_texture_2d(vk::Image &dst, std::uint32_t w, std::uint32_t h, const void *rgba_pixels);
     void upload_overlay_if_needed();
+    // Uploads the picture unless it is the one of `uploaded_generation`; the caller holds its mutex.
+    bool upload_overlay_image(vk::Image &dst, const OverlayImage &src, std::uint64_t uploaded_generation);
     void upload_perf_panel_if_needed();
     void submit_recorded_without_present();
     void maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std::uint32_t vis_h);
@@ -942,12 +993,19 @@ private:
     bool ge_lock_is_flip_{};
     std::chrono::steady_clock::time_point ge_lock_requested_{};
     std::chrono::steady_clock::time_point ge_lock_acquired_{};
-    bool native_pass_timing_{};
-    bool native_lighting_timing_{};
+    bool native_pass_timing_{};                              // time each pass, not only the frame
+    bool native_pass_trace_{}, native_lighting_trace_{};     // log each frame's
     [[nodiscard]] std::uint32_t native_gpu_query_count() const noexcept {
-        if (native_lighting_timing_) return kGpuTimestampCount + vk::LightingGpuTiming::query_count;
-        return native_pass_timing_ ? kGpuTimestampCount : 2u;
+        return native_pass_timing_ ? kGpuQueryCount : 2u;
     }
+    NativeFrameWork frame_work_;                                  // since the newest native frame
+    std::array<NativeFrameWork, kFramesInFlight> native_frame_work_{}; // of each native slot's frame
+    std::array<double, kGpuPasses.size()> gpu_pass_sum_us_{}, gpu_pass_mean_us_{}; // this second; smoothed
+    unsigned gpu_pass_frames_ = 0;
+    std::uint32_t gpu_pass_static_tris_ = 0; // built into the static BVH in that second
+    std::int64_t gpu_pass_log_ns_ = 0, slow_frame_log_ns_ = 0;
+    // Adds a finished native frame's pass times to the per-second line, and logs the frame when it was slow.
+    void note_gpu_passes(const std::array<double, kGpuPasses.size()> &pass_us, const NativeFrameWork &work);
     VkQueryPool native_gpu_queries_ = VK_NULL_HANDLE;
     std::uint64_t native_gpu_mask_{};
     double native_gpu_ns_per_tick_{};
@@ -1170,7 +1228,10 @@ private:
     bool setup_skip_batch_verts_ = false;
 
     // Cross-frame cache of decoded vertices for static 3D terrain/prop draws (GE thread only).
+    struct StaticDrawEntry;
+    using StaticDraw = std::pair<const std::uint64_t, StaticDrawEntry>; // stays in place while it is in the cache
     struct StaticDrawEntry {
+        StaticDraw *next = nullptr; // drawn after it the last time
         std::vector<vk::RawGpuVertex> verts; // position and normal before the world matrix
         std::vector<std::uint32_t> rt_albedo;
         std::uint32_t rt_tex_mean = 0u;
@@ -1179,6 +1240,7 @@ private:
     };
     static constexpr std::size_t kMaxStaticCacheVerts = 500000u;
     std::unordered_map<std::uint64_t, StaticDrawEntry> static_draw_cache_;
+    StaticDraw *found_static_draw_ = nullptr; // by the last find_static_draw that found one
     std::size_t static_draw_cache_verts_ = 0u;
     // Keys missed lately, by their low bits. Only a key missed twice is worth storing: hundreds of draws per scene
     // change every time (scrolling texture coordinates, lighting) and would fill the cache in under a second.
@@ -1566,6 +1628,12 @@ private:
     // A draw paired with the same draw in the previous scene. Native pairs run backwards: eye_old is the current draw,
     // eye_new its previous-scene partner and prev_view the partner's view, both carried into the current camera's eye
     // space.
+    // A skinned draw's eye-space bones in both scenes, decomposed for the native frames' quaternion blend.
+    struct PairBones {
+        std::uint8_t count = 0;
+        std::array<bones::DecomposedBone, 8> older{};
+        std::array<bones::DecomposedBone, 8> newer{};
+    };
     struct NativePair {
         std::uint32_t draw = 0;      // index in the current scene
         std::uint32_t prior_draw = 0; // its partner's index in the previous scene
@@ -1573,14 +1641,11 @@ private:
         std::uint32_t new_start = 0; // with has_vertex_pair
         bool has_rigid = false;      // rm holds the motion from eye_old to eye_new
         bool has_vertex_pair = false;
-        bool has_bone_slerp = false; // pre-decomposed eye-space bones for GPU quaternion-SLERP skinning
         bool has_inv_world_old = false;
         bool eye_fixed = false; // given in eye space and the same in both scenes (an area's tint): stays with the camera
         bool unique_skin = false; // the only skinned instance of its mesh in both scenes
-        std::uint8_t bone_count = 0;
-        std::uint32_t skin_start = 0;
-        std::array<bones::DecomposedBone, 8> bones_old{};
-        std::array<bones::DecomposedBone, 8> bones_new{};
+        std::uint32_t bones = PreparedDraw::kUnpaired; // in the scene's PairBones; a mesh's draws come in runs that share them
+        std::uint32_t skin_start = 0; // with bones
         interpolation::Matrix eye_old{};
         interpolation::Matrix eye_new{};
         interpolation::Matrix inv_world_old{};
@@ -1600,6 +1665,8 @@ private:
     interpolation::Matrix native_pair_camera_{interpolation::identity()}; // that scene's eye space to the active one's
     interpolation::Matrix native_pair_result_camera_{interpolation::identity()}; // written by native_pair_job_
     std::vector<NativePair> native_pair_results_; // written by native_pair_job_, copied into native_pairs_
+    // The bones of native_pairs_, native_prior_pairs_ and native_pair_results_.
+    std::vector<PairBones> native_pair_bones_, native_prior_pair_bones_, native_pair_bone_results_;
     [[nodiscard]] const NativePair *native_pair(const PreparedDraw &draw) const noexcept {
         return draw.pair < native_pairs_.size() ? &native_pairs_[draw.pair] : nullptr;
     }
@@ -1653,6 +1720,7 @@ private:
                 done = false;
                 if (!thread.joinable()) {
                     thread = std::jthread([this](std::stop_token st) {
+                        set_thread_name("mhf-pair");
                         std::unique_lock lk(mutex);
                         while (cv.wait(lk, st, [this] { return static_cast<bool>(task); })) {
                             auto job = std::move(task);
@@ -1671,8 +1739,6 @@ private:
         }
     };
     NativePairWorker native_pair_job_; // last: stops and joins before the members it reads go
-    std::vector<std::uint32_t> overlay_upload_scratch_;
-    std::vector<std::uint32_t> perf_upload_scratch_;
     int raw_old_slot_ = -1;
     int raw_next_slot_ = 0;
 

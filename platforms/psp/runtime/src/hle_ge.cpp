@@ -6,6 +6,7 @@
 // by the worker are delivered by the scheduler in interrupt context. sceGeListSync/sceGeDrawSync wait for the worker.
 // MHF_GE_SYNC=1 runs lists on the submitting thread instead (debugging).
 
+#include "base/thread_name.hpp"
 #include "hle.hpp"
 #include "kernel.hpp"
 
@@ -148,6 +149,7 @@ struct GeState {
     }
 
     void worker_main() {
+        set_thread_name("mhf-ge");
         if (backend_factory) {
             backend = backend_factory();
             if (backend) {

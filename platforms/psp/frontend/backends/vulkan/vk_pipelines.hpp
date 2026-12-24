@@ -7,6 +7,8 @@
 #include "vk_context.hpp"
 
 #include <cstdint>
+#include <stop_token>
+#include <thread>
 #include <unordered_map>
 
 namespace mhf::psp::vk {
@@ -150,6 +152,7 @@ struct Pipelines {
     VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
 
     std::unordered_map<std::uint64_t, VkPipeline> ge_pipes;
+    std::uint32_t compiled = 0, compile_us = 0; // since the frame log last took them
 
     Pipelines() = default;
     Pipelines(const Pipelines &) = delete;
@@ -160,6 +163,12 @@ struct Pipelines {
     [[nodiscard]] bool rebuild_swapchain_pipelines(const Context &ctx, VkFormat swap_fmt);
 
     [[nodiscard]] VkPipeline get_ge_pipeline(const Context &ctx, GePipelineKey key);
+
+private:
+    [[nodiscard]] VkPipeline create_ge_pipeline(const Context &ctx, const GePipelineKey &key) const;
+    void warm_cache(const Context &ctx, std::stop_token stop) const;
+
+    std::jthread cache_warmer_; // reads the shader modules and the layout: shutdown() joins it first
 };
 
 } // namespace mhf::psp::vk

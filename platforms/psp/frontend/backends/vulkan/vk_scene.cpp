@@ -501,7 +501,7 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
                          static_cast<unsigned long long>(blend_older_.scene), rt_slot != 0u, shadow_slot != 0u,
                          &rt_shadows == &native_shadows_.rt, &sun_shadows == &native_shadows_.sun);
         }
-        if (native_lighting_timing_) {
+        if (native_lighting_trace_) {
             float sun_dir[3]{};
             active_lighting().resolve_sun_dir_world(fin, sun_dir);
             std::fprintf(stderr,
@@ -796,7 +796,7 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                                  query_base + mark);
     };
     if (time_gpu) {
-        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, query_base, native_gpu_query_count());
+        vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, query_base, time_passes ? kGpuAsyncTimestamps : 2u);
         vkCmdWriteTimestamp2(recording_cmd(), VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, native_gpu_queries_,
                              query_base + kGpuFrameBegin);
     }
@@ -970,23 +970,6 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     float exact_terrain_proj[16]{};
     float exact_terrain_vz_scale = 32767.5f;
     float exact_terrain_vz_center = 32767.5f;
-    // Pre-allocate GPU bone palettes for paired skinned draws (monsters, hunter, Palicoes, NPCs).
-    std::uint32_t bone_palette_cap = 0u;
-    if (native_paired && cur_old_buf.skin_address != 0u) {
-        for (const auto &np : native_pairs_) {
-            if (np.has_bone_slerp) ++bone_palette_cap;
-        }
-    }
-    vk::BonePaletteGpu *bone_palettes = nullptr;
-    VkDeviceAddress bone_palettes_addr = 0u;
-    std::uint32_t bone_palette_idx = 0u;
-    if (bone_palette_cap > 0u) {
-        const auto bslice = f.params.allocate(bone_palette_cap * sizeof(vk::BonePaletteGpu), 16);
-        if (bslice.ptr) {
-            bone_palettes = reinterpret_cast<vk::BonePaletteGpu *>(bslice.ptr);
-            bone_palettes_addr = bslice.address;
-        }
-    }
     const auto mul_cam_row3x4 = [](const interpolation::Matrix &cam, const float b[12], float out[12]) noexcept {
         for (int r = 0; r < 3; ++r) {
             const float c0 = cam[r], c1 = cam[4 + r], c2 = cam[8 + r], c3 = cam[12 + r];
@@ -1002,6 +985,37 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     const float back_prev = native_back + obj_motion_dphase;
     const float before_tick = back_prev - 1.0f;
     const auto cam_prior = interpolation::multiply(cam_rt, native_pair_camera_);
+
+    // The bones a paired skinned draw is blended from. Draws in a run with the same ones share a GPU palette.
+    struct PaletteSource {
+        std::uint32_t bones = PreparedDraw::kUnpaired, prior_bones = PreparedDraw::kUnpaired;
+        bool has_prior = false;
+        bool operator==(const PaletteSource &) const = default;
+    };
+    const auto palette_source = [&](const NativePair &pair) {
+        const NativePair *prior = before_tick > 0.0f ? native_prior_pair(pair) : nullptr;
+        return PaletteSource{pair.bones, prior ? prior->bones : PreparedDraw::kUnpaired, prior != nullptr};
+    };
+    vk::BonePaletteGpu *bone_palettes = nullptr;
+    VkDeviceAddress bone_palettes_addr = 0u;
+    std::uint32_t bone_palette_idx = 0u;
+    if (native_paired && cur_old_buf.skin_address != 0u) {
+        std::uint32_t runs = 0u;
+        PaletteSource last{};
+        for (const auto &pair : native_pairs_) {
+            if (pair.bones == PreparedDraw::kUnpaired) continue;
+            const auto source = palette_source(pair);
+            runs += runs == 0u || source != last;
+            last = source;
+        }
+        const auto bslice = runs ? f.params.allocate(runs * sizeof(vk::BonePaletteGpu), 16) : vk::MappedRingBuffer::Slice{};
+        if (bslice.ptr) {
+            bone_palettes = reinterpret_cast<vk::BonePaletteGpu *>(bslice.ptr);
+            bone_palettes_addr = bslice.address;
+        }
+    }
+    PaletteSource last_source{};
+    std::uint32_t last_palette = PreparedDraw::kUnpaired; // unpaired: those bones cannot be blended
 
     // Writes the transform of draw `i`, moved by `pair` if it has one.
     const auto place = [&](std::size_t i, const NativePair *pair, vk::DrawTransform &tr) {
@@ -1022,42 +1036,43 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             pack_3x4(used_world_to_eye, tr.mv_old);
             pack_3x4(interpolation::multiply(cam_rt, pair->prev_view), tr.mv_new);
             tr.pair_info[2] = 1u;
-            if (pair->has_bone_slerp && bone_palettes && bone_palette_idx < bone_palette_cap) {
-                // Built here and copied once: the upload memory is write-combined, so reading it back is very slow.
-                vk::BonePaletteGpu palette{};
-                const bool need_prev = want_obj_motion && obj_motion_dphase > 0.0f;
-                const NativePair *prior = before_tick > 0.0f ? native_prior_pair(*pair) : nullptr;
-                const bool on_prior = prior && prior->has_bone_slerp && prior->bone_count == pair->bone_count;
-                // Without a pair of its own the last frame held it at its scene's pose.
-                const float held_prev = before_tick > 0.0f && !prior ? 1.0f : back_prev;
-                bool ok = true;
-                for (std::uint8_t b = 0; b < pair->bone_count; ++b) {
-                    float eye_b[12]{};
-                    if (!bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], native_back, eye_b)) {
-                        ok = false;
-                        break;
-                    }
-                    mul_cam_row3x4(cam_rt, eye_b, palette.curr[b]);
-                    if (need_prev) {
+            if (pair->bones != PreparedDraw::kUnpaired && bone_palettes) {
+                if (const auto source = palette_source(*pair); source != last_source) {
+                    last_source = source;
+                    // Built here and copied once: the upload memory is write-combined, so reading it back is very slow.
+                    vk::BonePaletteGpu palette{};
+                    const bool need_prev = want_obj_motion && obj_motion_dphase > 0.0f;
+                    const auto &both = native_pair_bones_[pair->bones];
+                    const PairBones *prior = source.prior_bones != PreparedDraw::kUnpaired
+                                                 ? &native_prior_pair_bones_[source.prior_bones] : nullptr;
+                    if (prior && prior->count != both.count) prior = nullptr;
+                    // Without a pair of its own the last frame held it at its scene's pose.
+                    const float held_prev = before_tick > 0.0f && !source.has_prior ? 1.0f : back_prev;
+                    bool ok = true;
+                    for (std::uint8_t b = 0; b < both.count; ++b) {
+                        float eye_b[12]{};
+                        if (!bones::slerp_bone_row_major(both.older[b], both.newer[b], native_back, eye_b)) {
+                            ok = false;
+                            break;
+                        }
+                        mul_cam_row3x4(cam_rt, eye_b, palette.curr[b]);
                         float prev_b[12]{};
-                        if (on_prior && bones::slerp_bone_row_major(prior->bones_old[b], prior->bones_new[b],
-                                                                    before_tick, prev_b)) {
+                        if (need_prev && prior &&
+                            bones::slerp_bone_row_major(prior->older[b], prior->newer[b], before_tick, prev_b)) {
                             mul_cam_row3x4(cam_prior, prev_b, palette.prev[b]);
-                        } else if (bones::slerp_bone_row_major(pair->bones_old[b], pair->bones_new[b], held_prev,
-                                                               prev_b)) {
+                        } else if (need_prev &&
+                                   bones::slerp_bone_row_major(both.older[b], both.newer[b], held_prev, prev_b)) {
                             mul_cam_row3x4(cam_rt, prev_b, palette.prev[b]);
                         } else {
                             std::copy_n(palette.curr[b], 12, palette.prev[b]);
                         }
-                    } else {
-                        std::copy_n(palette.curr[b], 12, palette.prev[b]);
                     }
+                    last_palette = ok ? bone_palette_idx++ : PreparedDraw::kUnpaired;
+                    if (ok) std::memcpy(&bone_palettes[last_palette], &palette, sizeof(palette));
                 }
-                if (ok) {
-                    std::memcpy(&bone_palettes[bone_palette_idx], &palette, sizeof(palette));
-                    tr.pair_info[2] = 1u | 2u | (bone_palette_idx << 8u);
+                if (last_palette != PreparedDraw::kUnpaired) {
+                    tr.pair_info[2] = 1u | 2u | (last_palette << 8u);
                     tr.pair_info[3] = pair->skin_start;
-                    ++bone_palette_idx;
                     used_bone_slerp = true;
                 }
             }
@@ -1306,8 +1321,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             static_to_trace = interpolation::multiply(
                 inv_interp_view, interpolation::multiply(cam_rt, blend_older_.rt_static_view));
         }
-        // Run update_bvh (+ probe GI when enabled) on the hardware async compute queue so BOTH dynamic BVH build
-        // and probe GI overlap place_v2, water_plane, 3D forward rasterization, water, and soft depth.
+        // update_bvh and probe GI run on the async compute queue, beside the placement, scene, water and soft depth
+        // passes; the lighting pass waits for them.
         const bool apply_gi = want_vk_effect(LiveSettings::kVkEffectRtGi);
         const bool run_gi = rt_shadows.ready() && (apply_gi || vk::RayTracedShadows::gi_debug_view() != 0);
         vk::MappedRingBuffer::Slice gislice{};
@@ -1343,32 +1358,34 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 return false;
             }
         }
+        const auto mark_async = [&](VkCommandBuffer cmd, NativeAsyncTimestamp mark) {
+            if (time_passes)
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, native_gpu_queries_, query_base + mark);
+        };
+        if (time_passes)
+            vkCmdResetQueryPool(f.async_bvh_cmd, native_gpu_queries_, query_base + kGpuAsyncTimestamps,
+                                kGpuQueryCount - kGpuAsyncTimestamps);
+        mark_async(f.async_bvh_cmd, kGpuBvhBegin);
         ctx_.checkpoint(f.async_bvh_cmd, vk::Context::Pass::Geometry);
         rt_shadows.update_bvh(f.async_bvh_cmd, ctx_, active_rt_slot(), blend_older_.rt_static_verts,
                               blend_older_.rt_static_batches, blend_older_.rt_static_albedo, blend_older_.rt_dyn_verts,
                               interp_view.data(), static_to_trace.data(), check_static, placed);
+        mark_async(f.async_bvh_cmd, kGpuBvhEnd);
+        mark_async(f.async_cmd, kGpuGiBegin);
+        frame_work_.rt_static_triangles = rt_shadows.take_static_triangles_built();
         if (gislice.ptr) {
             ctx_.checkpoint(f.async_cmd, vk::Context::Pass::Probes);
             rt_shadows.update_gi(f.async_cmd, ctx_, descriptors_, descriptors_.set(), active_rt_slot(), gi_w, gi_h,
                                  interp_view.data(), light, gislice.ptr, gislice.address);
         }
+        mark_async(f.async_cmd, kGpuGiEnd);
         for (const VkCommandBuffer cmd : {f.async_bvh_cmd, f.async_cmd}) {
             if (const VkResult er = vkEndCommandBuffer(cmd); er != VK_SUCCESS) {
                 fail_graphics("vkEndCommandBuffer(async-rt)", er);
                 return false;
             }
         }
-        if (const VkResult gr = vkEndCommandBuffer(f.cmd); gr != VK_SUCCESS) {
-            fail_graphics("vkEndCommandBuffer(pre-3d)", gr);
-            return false;
-        }
-        std::swap(f.cmd, f.pre_cmd);
-        if (const VkResult br = vkBeginCommandBuffer(f.cmd, &bi); br != VK_SUCCESS) {
-            fail_graphics("vkBeginCommandBuffer(post-async-rt)", br);
-            return false;
-        }
-        f.recording = true;
-        f.has_async_rt = true;
+        if (!submit_async_rt()) return false;
         emit_cross_submit_barrier();
         if (isolated_rt) native_shadows_.rt_scene = blend_older_.scene;
         sun_shadows.invalidate();
@@ -2167,9 +2184,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
     const auto finish_scene_lighting = [&] {
         ScopedTimer timer(time_draw_cpu, draw_cpu.lighting_ns);
+        mark_pass(kGpuRasterEnd);
+        if (!submit_before_async_wait()) return false;
         mark_pass(kGpuPostBegin);
         const vk::LightingGpuTiming timing{
-            time_passes && native_lighting_timing_ ? native_gpu_queries_ : VK_NULL_HANDLE,
+            time_passes ? native_gpu_queries_ : VK_NULL_HANDLE,
             query_base + kGpuTimestampCount};
         const bool ok = apply_post_3d(interp_rt_, interp_light_in, pass_hdr, interp_vlights.data(), interp_vl_count,
                                       &interp_view, /*force_skip_aa=*/use_fsr, timing, lighting_params);
@@ -2487,11 +2506,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
             culled += off_screen(rb);
         }
         std::fprintf(stderr, "[vk][native-work] scene=%llu draws=%zu shared_transforms=%zu paired_transforms=%zu "
-                             "transform_kb=%zu palettes=%zu batches=%zu scenery=%u cullable=%u culled=%u indirect_groups=%zu "
+                             "transform_kb=%zu palettes=%u batches=%zu scenery=%u cullable=%u culled=%u indirect_groups=%zu "
                              "water=%u water_visible=%u mirror_share=%.2f rt_dynamic_tris=%u rt_record_us=%.2f\n",
                      static_cast<unsigned long long>(blend_older_.scene), ndraws, shared_transforms, native_pairs_.size(),
                      (transform_count * sizeof(vk::DrawTransform) + ndraws * sizeof(std::uint32_t)) / 1024u,
-                     blend_older_.bone_palettes.size(), blend_older_.batches.size(), scenery, placeable, culled,
+                     bone_palette_idx, blend_older_.batches.size(), scenery, placeable, culled,
                      indirect_groups.size(), water_batches, water_visible, static_cast<double>(mirror_share),
                      rt_place_triangles_, std::chrono::duration<double, std::micro>(rt_elapsed).count());
     }

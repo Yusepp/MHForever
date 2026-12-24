@@ -688,6 +688,17 @@ Matrix multiply(const Matrix &a, const Matrix &b) noexcept {
     return out;
 }
 
+bool same_pose(const Matrix &a, const Matrix &b) noexcept {
+    // A stationary pivot can still turn or scale. Check the basis as well as the origin,
+    // allowing for the game's rounded camera transforms at large scene coordinates.
+    for (std::size_t i = 0; i < 15; ++i) {
+        const float floor = i < 12 ? 1e-3f : 1e-2f;
+        const float tolerance = std::max(floor, 1e-3f * std::max(std::fabs(a[i]), std::fabs(b[i])));
+        if (!(std::fabs(a[i] - b[i]) <= tolerance)) return false;
+    }
+    return true;
+}
+
 Matrix blend_linear(const Matrix &a, const Matrix &b, float t) noexcept {
     Matrix out{};
     for (std::size_t i = 0; i < out.size(); ++i) out[i] = a[i] + (b[i] - a[i]) * t;

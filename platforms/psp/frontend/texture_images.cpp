@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 
+#include "base/thread_name.hpp"
 #include "basisu_transcoder.h"
 #include "texture_bc7_cache.hpp"
 #include "texture_pack.hpp"
@@ -234,7 +235,10 @@ bool write_png(const fs::path &path, std::uint32_t width, std::uint32_t height, 
 Loader::Loader(unsigned threads, std::size_t ready_budget, bool prefer_bc7)
     : ready_budget_(ready_budget), prefer_bc7_(prefer_bc7) {
     threads = std::max(1u, threads);
-    for (unsigned i = 0; i < threads; ++i) threads_.emplace_back([this] { run(); });
+    for (unsigned i = 0; i < threads; ++i) threads_.emplace_back([this] {
+        set_thread_name("mhf-textures");
+        run();
+    });
 }
 
 Loader::~Loader() {
