@@ -18,13 +18,15 @@ jobs:
     # Both build jobs depend on this guard, so skipped pushes use no runners.
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.merged &&
-       (startsWith(github.head_ref, 'feat/') || startsWith(github.head_ref, 'feature/'))) ||
+       (startsWith(github.head_ref, 'feat/') || startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'improve/'))) ||
       (github.event_name == 'push' && !github.event.deleted &&
        (github.ref_type == 'tag' ||
         contains(toJSON(github.event.commits.*.message), '"Merge branch ''feat/') ||
         contains(toJSON(github.event.commits.*.message), '"Merge branch ''feature/') ||
         contains(toJSON(github.event.commits.*.message), '"Merge feat/') ||
-        contains(toJSON(github.event.commits.*.message), '"Merge feature/')))
+        contains(toJSON(github.event.commits.*.message), '"Merge feature/') ||
+        contains(toJSON(github.event.commits.*.message), '"Merge branch ''improve/') ||
+        contains(toJSON(github.event.commits.*.message), '"Merge improve/')))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
