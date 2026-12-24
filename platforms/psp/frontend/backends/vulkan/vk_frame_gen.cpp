@@ -166,7 +166,10 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     if (fg_set_ != VK_NULL_HANDLE && fg_disp_w_ == disp_w && fg_disp_h_ == disp_h && fg_render_w_ == render_w &&
         fg_render_h_ == render_h)
         return true;
-    // The images and keys in use go to the retirer; the other descriptor set takes the new ones.
+    const auto set_index = fg_set_index_ ^ 1u;
+    // A rapid resize can reuse a set still referenced by a recent submission.
+    // Wait before retiring the old images or allocating the new ones.
+    if (!wait_gpu(ctx_.graphics_timeline, fg_set_timeline_[set_index], "frame generation resize wait")) return false;
     release_frame_gen_images();
     reset_frame_gen();
     constexpr VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
@@ -212,9 +215,7 @@ bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp
     for (const auto &r : fg_fill_) info(r.empty() ? fg_fill_[0] : r);
     for (const auto &out : fg_out_) info(out.empty() ? fg_out_[0] : out);
     for (auto &h : fg_hist_) info(h.lo);
-    fg_set_index_ ^= 1u;
-    // Wait if a rapid resize is reusing a set that a recent submission still references.
-    if (!wait_gpu(ctx_.graphics_timeline, fg_set_timeline_[fg_set_index_], "frame generation resize wait")) return false;
+    fg_set_index_ = set_index;
     fg_set_ = fg_sets_[fg_set_index_];
     VkWriteDescriptorSet w[kFgBindings]{};
     for (std::uint32_t i = 0, first = 0; i < kFgBindings; ++i) {
