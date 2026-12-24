@@ -136,6 +136,11 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_mhfu_carve_invulnerability PRIVATE psprecomp_core)
     mhf_target_warnings(test_mhfu_carve_invulnerability)
     add_test(NAME mhfu_carve_invulnerability COMMAND test_mhfu_carve_invulnerability)
+    add_executable(test_mhfu_backward_roll tests/test_backward_roll.cpp)
+    target_include_directories(test_mhfu_backward_roll PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_mhfu_backward_roll PRIVATE psprecomp_core)
+    mhf_target_warnings(test_mhfu_backward_roll)
+    add_test(NAME mhfu_backward_roll COMMAND test_mhfu_backward_roll)
 endif()
 
 # The game itself, built from code recompiled on the developer's machine (never committed, CONTRIBUTING.md).
