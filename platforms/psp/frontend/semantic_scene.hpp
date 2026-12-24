@@ -39,6 +39,7 @@ enum class MaterialClass : std::uint8_t {
     CutoutPuddle = 14, // Alpha-cutout floor whose discarded holes expose a planar reflection puddle
     PoisonWater  = 15, // Toxic water (any water whose own texture is poison purple): drawn as ShallowWater,
                        // shaded as a thick opaque liquid with no mirror and a purple haze over it
+    FireBall     = 16, // Monster/projectile fireballs: keep native sprite intact, layer volumetric enhancement
 };
 
 // Clean-room texture-identity -> MaterialClass registry entry supplied by the game host.
