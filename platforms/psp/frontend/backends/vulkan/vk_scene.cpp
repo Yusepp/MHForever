@@ -1391,6 +1391,10 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         sun_shadows.invalidate();
         if (isolated_sun) native_shadows_.sun_scene = 0u;
     } else {
+        // The host reads the whole slot. Mark skipped async queries unavailable.
+        if (time_passes)
+            vkCmdResetQueryPool(recording_cmd(), native_gpu_queries_, query_base + kGpuAsyncTimestamps,
+                                kGpuQueryCount - kGpuAsyncTimestamps);
         emit_cross_submit_barrier();
         // The sun shadow map follows every native view.
         rt_shadows.invalidate();
