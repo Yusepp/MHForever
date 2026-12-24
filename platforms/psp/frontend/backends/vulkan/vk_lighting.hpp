@@ -164,12 +164,15 @@ struct alignas(16) GatheringCueParams {
     float vz_and_size[4]{};
     float time_and_level[4]{};   // x = elapsed_sec, y = 1 subtle or 2 clear, z = 1 in the dark, w = 0
     float glow[4]{};             // rgb = colour of the light in the cracks
-    std::uint32_t slots[4]{};    // x = depth_slot, y = 1 when u_mat_id has the scene's materials
+    std::uint32_t slots[4]{};    // x = depth slot, y = has material IDs, z = instances, w = spots
     float spots[SceneCamera::kMaxGatheringSpots][4]{}; // xyz = world position, w = its number of lines, 0 = bugs
     static constexpr std::uint32_t kMaxLines = 48u;    // the game needs up to 28 in an area
-    float lines[kMaxLines][2][3]{};                    // world position of both ends, spot after spot
+    float lines[kMaxLines][2][3]{}; // world position of both ends, spot after spot
+    std::uint32_t line_tiles[kMaxLines][2]{}; // 8 by 8 screen tiles
+    float line_depth[kMaxLines][2]{};
+    std::uint32_t spot_tiles[SceneCamera::kMaxGatheringSpots][2]{};
 };
-static_assert(sizeof(GatheringCueParams) == 1616);
+static_assert(sizeof(GatheringCueParams) == 2512);
 
 struct alignas(16) VolFireParams {
     float inv_view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -395,8 +398,8 @@ public:
 
     // Number of LightingComputeParams structs needed per dispatch
     // (11 lighting passes + 3 froxel passes + 2 snow/water + 1 HiZ + 1 weather + 2 combat VFX + 2 volumetric fire
-    // + 1 SSGI source + 4 temporal resolves + 3 gathering cues).
-    static constexpr std::size_t kParamSlotsPerDispatch = 30;
+    // + 1 SSGI source + 4 temporal resolves + 5 gathering cues).
+    static constexpr std::size_t kParamSlotsPerDispatch = 32;
 
 private:
     [[nodiscard]] GatheringCueParams gathering_cue_params(const LightingFrameInput &in, std::uint32_t depth_slot,
