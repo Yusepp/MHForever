@@ -145,6 +145,6 @@
     assign("areas/hunting/volcano/base", {27, 58, 74, 161});
     assign("areas/pokke/farm", {46});
     assign("areas/pokke/hall", {85});
-    assign("areas/pokke/house", {17});
+    assign("areas/pokke/house", {17, 66});
     assign("areas/pokke/kitchen", {13});
-    assign("areas/pokke/village", {66, 139});
+    assign("areas/pokke/village", {139});
