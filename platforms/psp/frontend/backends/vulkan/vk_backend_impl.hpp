@@ -180,6 +180,10 @@ inline constexpr std::array kGpuPasses{
     lighting_gpu_pass("denoise", vk::LightingGpuTiming::Denoise),
     lighting_gpu_pass("composite", vk::LightingGpuTiming::Composite),
     lighting_gpu_pass("weather", vk::LightingGpuTiming::Weather),
+    lighting_gpu_pass("fire", vk::LightingGpuTiming::Fire),
+    lighting_gpu_pass("weather_particles", vk::LightingGpuTiming::WeatherParticles),
+    lighting_gpu_pass("gathering_cues", vk::LightingGpuTiming::GatheringCues),
+    lighting_gpu_pass("combat_vfx", vk::LightingGpuTiming::CombatVfx),
     GpuPass{"upscale", kGpuUpscaleBegin, kGpuUpscaleEnd},
     GpuPass{"hud", kGpuUpscaleEnd, kGpuSceneEnd},
 };

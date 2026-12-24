@@ -205,7 +205,7 @@ enum class AaPass : std::uint8_t { None, Fxaa, Smaa };
 struct LightingGpuTiming {
     enum Pass : std::uint32_t {
         Froxel, Gather, Exposure, Denoise, Composite, Weather, Fire, WeatherParticles, Aa,
-        Gtao, BloomExtract, Ssgi, RtShadows, RtGi, Count
+        Gtao, BloomExtract, Ssgi, RtShadows, RtGi, GatheringCues, CombatVfx, Count
     };
     VkQueryPool pool = VK_NULL_HANDLE;
     std::uint32_t first_query = 0;

@@ -2948,17 +2948,21 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
         if (cue_spots != 0u) {
             ctx.checkpoint(cmd, Context::Pass::Gathering);
+            timing.mark(cmd, LightingGpuTiming::GatheringCues, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
             draw_gathering_cues(cmd, reactive ? gathering_cue_reactive_pipe_[fmt_idx] : gathering_cue_pipe_[fmt_idx],
                                 params_bda + kSlotGatheringCue * sizeof(LightingComputeParams), cue_spots);
+            timing.mark(cmd, LightingGpuTiming::GatheringCues, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
         }
         if (run_combat_pass) {
             ctx.checkpoint(cmd, Context::Pass::Combat);
+            timing.mark(cmd, LightingGpuTiming::CombatVfx, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               reactive ? combat_vfx_reactive_pipe_[fmt_idx] : combat_vfx_pipe_[fmt_idx]);
             const VkDeviceAddress caddr = params_bda + kSlotCombatVfx * sizeof(LightingComputeParams);
             vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(caddr), &caddr);
             vkCmdDraw(cmd, 6u, active_hit_count * 48u, 0u, 0u);
+            timing.mark(cmd, LightingGpuTiming::CombatVfx, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
         }
         vkCmdEndRendering(cmd);
         if (reactive) {
