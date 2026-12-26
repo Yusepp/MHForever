@@ -68,7 +68,8 @@ void main() {
             vec4 g = texelFetch(u_textures[gslot], sg, 0);
             s_ao_cs[ty][tx] = vec2(g.r, g.a);
         }
-        s_depth[ty][tx] = texelFetch(u_textures[dslot], sip, 0).r;
+        float d_raw = texelFetch(u_textures[dslot], sip, 0).r;
+        s_depth[ty][tx] = depth_is_sky(d_raw, p.vz_and_size) ? -1.0 : depth_to_eye_z(d_raw, p.vz_and_size, p.proj_info);
     }
     barrier();
 
@@ -77,16 +78,15 @@ void main() {
 
     ivec2 lpos = ivec2(gl_LocalInvocationID.xy) + ivec2(1);
     vec2 center_ac = s_ao_cs[lpos.y][lpos.x];
-    float d0 = s_depth[lpos.y][lpos.x];
-    if (depth_is_sky(d0, p.vz_and_size)) {
+    float z0 = s_depth[lpos.y][lpos.x];
+    if (z0 < 0.0) {
         imageStore(u_gtao_blur_out, gid, vec4(1.0, 0.5, 0.5, 1.0));
         return;
     }
 
-    float z0 = depth_to_eye_z(d0, p.vz_and_size, p.proj_info);
     // Distance-invariant linear depth edge-stopping (4.5% of view depth, min 12 cm):
     // prevents close-range under-filtering and mid/far-range hunter silhouette halos.
-    float inv_z_sigma = 1.0 / max(z0 * 0.045, 12.0);
+    float inv_z_sigma = 1.44269504089 / max(z0 * 0.045, 12.0);
 
     // 9-tap (3x3) linear-depth bilateral filter on AO (.r) and Contact Shadows (.a),
     // keeping center reconstructed normal (.gb) crisp so specular & rim stay sharp.
@@ -105,10 +105,9 @@ void main() {
 
     for (int i = 0; i < 8; ++i) {
         ivec2 np = lpos + kOffs[i];
-        float dn = s_depth[np.y][np.x];
-        if (depth_is_sky(dn, p.vz_and_size)) continue;
-        float zn = depth_to_eye_z(dn, p.vz_and_size, p.proj_info);
-        float dw = exp(-abs(zn - z0) * inv_z_sigma);
+        float zn = s_depth[np.y][np.x];
+        if (zn < 0.0) continue;
+        float dw = exp2(-abs(zn - z0) * inv_z_sigma);
         float w = kWeights[i] * dw;
         vec2 s = s_ao_cs[np.y][np.x];
         ao_sum += s.x * w;

@@ -181,8 +181,7 @@ void main() {
         vec2 uv_ctr = (vec2(gid.xy) + 0.5) / vec2(kFroxelW, kFroxelH);
         vec2 ndc_ctr = uv_ctr * 2.0 - 1.0;
         vec3 P_psp_ctr = vec3(ndc_ctr.x * p.proj_info.x * z_ctr, -ndc_ctr.y * p.proj_info.y * z_ctr, -z_ctr);
-        vec3 P_world_ctr = (p.inv_view * vec4(P_psp_ctr, 1.0)).xyz;
-        vec3 P_prev = (p.prev_view * vec4(P_world_ctr, 1.0)).xyz;
+        vec3 P_prev = (p.prev_view * vec4(P_psp_ctr, 1.0)).xyz;
         float prev_z = -P_prev.z;
         if (prev_z > near_z && prev_z < far_z) {
             vec2 prev_ndc = vec2(P_prev.x * p.prev_proj_info.x, -P_prev.y * p.prev_proj_info.y) / prev_z;

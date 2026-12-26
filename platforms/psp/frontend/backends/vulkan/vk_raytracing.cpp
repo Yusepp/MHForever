@@ -907,11 +907,7 @@ bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, Bindle
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gi_reduce_pipe_);
     vkCmdDispatch(cmd, 1u, 1u, 1u);
 
-    VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
-    VkDependencyInfo dep_after{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &after, 0, nullptr, 0, nullptr};
-    vkCmdPipelineBarrier2(cmd, &dep_after);
+    gi_barrier_pending_ = true;
     gi_params_for_trace_ = params_bda;
     gi_apply_ = light.apply;
     gi_rays_ = light.rays;
@@ -958,7 +954,13 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
         // The trace pipeline binds the GI & reflection storage images even on frames that skip storing to them.
         if (gi_out_.layout != VK_IMAGE_LAYOUT_GENERAL) push(gi_out_);
         if (refl_out_.layout != VK_IMAGE_LAYOUT_GENERAL) push(refl_out_);
-        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, count, bars.data()};
+        VkMemoryBarrier2 gi_mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+        const VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0,
+                                   gi_barrier_pending_ ? 1u : 0u, gi_barrier_pending_ ? &gi_mem : nullptr,
+                                   0, nullptr, count, bars.data()};
+        gi_barrier_pending_ = false;
         vkCmdPipelineBarrier2(cmd, &dep);
     }
 

@@ -372,8 +372,8 @@ void Kernel::remove_from_wait_queue(Thread &t) {
 namespace {
 // Orders a wait queue by priority when the object asks for it (attr 0x100); FIFO otherwise.
 template <typename Lookup>
-std::vector<int> wake_order(const std::deque<int> &waiters, std::uint32_t attr, Lookup &&lookup) {
-    std::vector<int> order(waiters.begin(), waiters.end());
+void fill_wake_order(std::vector<int> &order, const std::deque<int> &waiters, std::uint32_t attr, Lookup &&lookup) {
+    order.assign(waiters.begin(), waiters.end());
     if ((attr & kAttrPriorityOrder) != 0) {
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
             const auto *ta = lookup(a);
@@ -383,13 +383,13 @@ std::vector<int> wake_order(const std::deque<int> &waiters, std::uint32_t attr, 
             return pa < pb;
         });
     }
-    return order;
 }
 } // namespace
 
 void Kernel::signal_semaphore_waiters(Semaphore &sema) {
     if (sema.waiters.empty()) return;
-    for (const int uid : wake_order(sema.waiters, sema.attr, [&](int u) { return thread(u); })) {
+    fill_wake_order(wake_scratch_, sema.waiters, sema.attr, [&](int u) { return thread(u); });
+    for (const int uid : wake_scratch_) {
         Thread *t = thread(uid);
         if (t == nullptr) {
             continue;
@@ -411,7 +411,8 @@ bool event_matches(std::uint32_t bits, std::uint32_t pattern, std::uint32_t mode
 
 void Kernel::signal_event_flag_waiters(EventFlag &flag) {
     if (flag.waiters.empty()) return;
-    for (const int uid : wake_order(flag.waiters, flag.attr, [&](int u) { return thread(u); })) {
+    fill_wake_order(wake_scratch_, flag.waiters, flag.attr, [&](int u) { return thread(u); });
+    for (const int uid : wake_scratch_) {
         Thread *t = thread(uid);
         if (t == nullptr) {
             continue;
@@ -576,11 +577,14 @@ void Kernel::service_interrupts() {
     const std::uint64_t vblank = now / 16683u;
     if (vblank != last_vblank_) {
         last_vblank_ = vblank;
-        const auto snapshot = vblank_handlers;
-        for (const auto &[sub, h] : snapshot) {
+        vblank_scratch_.clear();
+        for (const auto &[sub, h] : vblank_handlers) {
             if (h.enabled && h.handler != 0) {
-                call_from_interrupt(h.handler, {static_cast<std::uint32_t>(sub), h.argument});
+                vblank_scratch_.push_back({sub, h.handler, h.argument});
             }
+        }
+        for (const VblankCall &c : vblank_scratch_) {
+            call_from_interrupt(c.handler, {static_cast<std::uint32_t>(c.sub), c.argument});
         }
     }
     // Virtual timers.

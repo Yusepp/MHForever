@@ -860,7 +860,11 @@ void Ge::draw_primitive(std::uint32_t data) {
     const unsigned index_format = (vt >> 11u) & 3u;
     const bool through = (vt & (1u << 23u)) != 0;
     const unsigned morphs = ((vt >> 18u) & 7u) + 1u;
-    const VertexLayout layout = layout_for<VertexLayout>(vt);
+    if (vt != last_vt_) {
+        last_layout_ = layout_for<VertexLayout>(vt);
+        last_vt_ = vt;
+    }
+    const VertexLayout &layout = last_layout_;
     const std::uint32_t vsize = layout.size * morphs;
     std::uint32_t vaddr = regs_[kVaddr];
     std::uint32_t iaddr = regs_[kIaddr];

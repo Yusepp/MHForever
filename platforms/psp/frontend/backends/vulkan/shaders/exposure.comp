@@ -4,6 +4,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Subtle SDR-safe Adaptive Eye Exposure (1x1 R16F persistent luminance adaptation, <0.01ms):
 // Keeps caves deep and atmospheric (no milky lift!) while gently easing harsh bright-snow glare.
@@ -65,20 +66,22 @@ void main() {
 
     vec2 dc = uv - vec2(0.5);
     float w = exp(-dot(dc, dc) * 2.2) * (depth_is_sky(d, p.vz_and_size) ? 0.35 : 1.0);
-    s_log_luma[lid] = log2(max(luma, 0.01)) * w;
-    s_weight[lid] = w;
+    float log_luma = subgroupAdd(log2(max(luma, 0.01)) * w);
+    float wave_w = subgroupAdd(w);
+    if (subgroupElect()) {
+        s_log_luma[gl_SubgroupID] = log_luma;
+        s_weight[gl_SubgroupID] = wave_w;
+    }
     barrier();
 
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-        if (lid < stride) {
-            s_log_luma[lid] += s_log_luma[lid + stride];
-            s_weight[lid] += s_weight[lid + stride];
-        }
-        barrier();
-    }
-
     if (lid == 0u) {
-        float avg_luma = exp2(s_log_luma[0] / max(s_weight[0], 1e-4));
+        float total_log = 0.0;
+        float total_w = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            total_log += s_log_luma[s];
+            total_w += s_weight[s];
+        }
+        float avg_luma = exp2(total_log / max(total_w, 1e-4));
         // Keep exposure very close to 1.0 on SDR displays: never wash out dark caves (+6% max),
         // and only gently tame extreme snow/fire glare (-6% max).
         float is_cave = p.sun_dir_view.w;

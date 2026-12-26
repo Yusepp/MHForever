@@ -123,9 +123,9 @@ void main() {
         const int kDirs = 2;
         const int kSteps = 3;
 
+        const vec2 base_dir = vec2(cos(base_angle), sin(base_angle));
         for (int d_idx = 0; d_idx < kDirs; ++d_idx) {
-            float ang = base_angle + float(d_idx) * (3.14159265 / float(kDirs));
-            vec2 dir = vec2(cos(ang), sin(ang));
+            vec2 dir = (d_idx == 0) ? base_dir : vec2(-base_dir.y, base_dir.x);
             float max_sin1 = 0.0;
             float max_sin2 = 0.0;
 

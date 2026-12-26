@@ -4,6 +4,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_image_load_formatted : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Full-resolution unified Linear-HDR -> rich SDR lighting composite (runs after 3D, before 2D HUD):
 // - Smooth bilateral upsampled GTAO + Contact Shadows + smooth view-space normals (zero cave polygon artifacts!)
@@ -116,7 +117,11 @@ vec3 eval_local_env(vec3 R, vec3 U, vec3 L, vec3 sky_lin, vec3 horizon_lin, vec3
     vec3 env = (up >= 0.0) ? sky_env : mix(horizon_lin * 0.75, ground_lin * 0.65, pow(max(-up, 0.0), 0.75));
     if (is_cave) env *= 0.45;
     else if (sun_vis > 0.05) {
-        float sun_spec = pow(clamp(dot(R, L), 0.0, 1.0), 24.0);
+        float rl = clamp(dot(R, L), 0.0, 1.0);
+        float rl2 = rl * rl;
+        float rl4 = rl2 * rl2;
+        float rl8 = rl4 * rl4;
+        float sun_spec = rl8 * rl8 * rl8; // exact pow(rl, 24.0)
         env += sun_lin * (sun_spec * sun_vis * 0.65);
     }
     return env;
@@ -263,8 +268,14 @@ void main() {
                 overlaps = (c_ndc.x + r_ndc.x >= ndc_min.x) && (c_ndc.x - r_ndc.x <= ndc_max.x) &&
                            (c_ndc.y + r_ndc.y >= ndc_min.y) && (c_ndc.y - r_ndc.y <= ndc_max.y);
             }
-            if (overlaps) {
-                atomicOr(s_tile_lights[lid >> 5u], 1u << (lid & 31u));
+            uint bit = overlaps ? (1u << (lid & 31u)) : 0u;
+            uint word_idx = lid >> 5u;
+            // Subgroup-combine within each 32-light word (only 2 words total in 64-thread workgroup).
+            uint lo_mask = subgroupOr(word_idx == 0u ? bit : 0u);
+            uint hi_mask = subgroupOr(word_idx == 1u ? bit : 0u);
+            if (subgroupElect()) {
+                if (lo_mask != 0u) atomicOr(s_tile_lights[0], lo_mask);
+                if (hi_mask != 0u) atomicOr(s_tile_lights[1], hi_mask);
             }
         }
     }
@@ -400,10 +411,12 @@ void main() {
             vec3 rt_sum = vec3(0.0);
             float rt_w = 0.0;
             float inv_range = 1.0 / max(2.0, 0.04 * z_eye);
-            for (int dy = -2; dy <= 2; ++dy) {
+            int dy_start = (ip.y & 1) != 0 ? -1 : -2;
+            int dx_start = (ip.x & 1) != 0 ? -1 : -2;
+            for (int dy = dy_start; dy <= 2; ++dy) {
                 float wy = (ip.y & 1) != 0 ? halfPhase[dy + 2] : (actor_rt ? kSoft[dy + 2] : kGauss[dy + 2]);
                 int ly = lbase.y + dy;
-                for (int dx = -2; dx <= 2; ++dx) {
+                for (int dx = dx_start; dx <= 2; ++dx) {
                     int lx = lbase.x + dx;
                     float ds = s_rtd[ly][lx];
                     float dw = ds > 0.0 ? max(0.0, 1.0 - abs(ds - z_eye) * inv_range) : 0.0;
@@ -605,11 +618,11 @@ void main() {
                 float dist2 = dot(to_l, to_l);
                 float rad = pl.pos_radius.w;
                 if (dist2 >= rad * rad || dist2 < 1e-4) continue;
-                float dist = sqrt(dist2);
-                vec3 ldir = to_l / dist;
-                float dn = dist / rad;
-                float t = clamp(1.0 - dn * dn, 0.0, 1.0);
-                float att = (t * t) / (1.0 + dn * dn * 4.5);
+                float inv_dist = inversesqrt(dist2);
+                vec3 ldir = to_l * inv_dist;
+                float dn2 = dist2 * (1.0 / (rad * rad));
+                float t = clamp(1.0 - dn2, 0.0, 1.0);
+                float att = (t * t) / (1.0 + dn2 * 4.5);
                 // Smooth omnidirectional wrap diffuse (avoids exposing flat low-poly cave triangles!).
                 float wrap_ndotl = clamp((dot(N, ldir) + 0.45) / 1.45, 0.0, 1.0);
                 vec3 light_rad = pl.color_intensity.rgb * (pl.color_intensity.w * att * (0.45 + 0.55 * ao));
@@ -617,7 +630,7 @@ void main() {
                 dyn_accum += diffuse;
                 // Match the dominant-light selection in rt_shadows.comp without another light loop.
                 if (pt_shadow < 1.0 && word == 0u && dist2 >= 25.0) {
-                    float score = pl.color_intensity.w * (t * t) / (1.0 + dn * dn * 2.4);
+                    float score = pl.color_intensity.w * (t * t) / (1.0 + dn2 * 2.4);
                     if (score > best_score) {
                         best_score = score;
                         dominant_diffuse = diffuse;
@@ -893,7 +906,7 @@ void main() {
                 float ds = s_half_d[lc.y][lc.x];
                 vec2 tent = max(vec2(0.0), 1.0 - abs(vec2(mbase + ivec2(dx, dy)) - mpos) / 1.25);
                 float bw = tent.x * tent.y;
-                float w = (bw > 0.0) ? (bw * exp(-abs(ds - d_here) * 3500.0) + 1e-4) : 1e-4;
+                float w = (bw > 0.0) ? (bw * exp2(-abs(ds - d_here) * (3500.0 * 1.44269504089)) + 1e-4) : 1e-4;
                 m_sum += s_half_mist[lc.y][lc.x] * w;
                 mw_sum += w;
             }

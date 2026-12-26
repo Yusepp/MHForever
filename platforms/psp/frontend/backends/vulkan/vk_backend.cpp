@@ -565,6 +565,7 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
     const std::uint32_t pw = w * static_cast<std::uint32_t>(scale_);
     const std::uint32_t ph = h * static_cast<std::uint32_t>(scale_);
     if (rt.color.image == VK_NULL_HANDLE || rt.color.width != pw || rt.color.height != ph) {
+        frame_tex_cache_.clear();
         retire_image(rt.color);
         retire_image(rt.depth);
         rt.address = address;
@@ -749,10 +750,43 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
     setup_.tex_width = static_cast<float>(std::max(info.width, 1u));
     setup_.tex_height = static_cast<float>(std::max(info.height, 1u));
 
+    // Check per-frame texture cache first (RTT entries are never inserted here, and ensure_target()/block_transfer()
+    // clear it on target creation, resize, or VRAM copies).
+    bool rtt_hit = false;
+    bool cache_hit = false;
+    std::uint64_t param_key = 0u;
+    if (info.width > 0 && info.height > 0) {
+        const bool indexed = info.format >= 4u && info.format <= 7u;
+        param_key = static_cast<std::uint64_t>(info.address) * 1315423911ull ^
+                    (static_cast<std::uint64_t>(info.format) << 40u) ^
+                    (static_cast<std::uint64_t>(info.width) << 20u) ^
+                    static_cast<std::uint64_t>(info.height) ^
+                    (static_cast<std::uint64_t>(info.stride) << 48u) ^
+                    (info.swizzled ? 0x8000000000000000ull : 0u);
+        if (indexed) {
+            param_key ^= (static_cast<std::uint64_t>(ge.reg(kClutFormat)) * 0x9E3779B97F4A7C15ull) ^
+                         (ge.clut_generation() * 0xBF58476D1CE4E5B9ull);
+        }
+        if (const auto fit = frame_tex_cache_.find(param_key); fit != frame_tex_cache_.end()) {
+            if (prof_.enabled) ++prof_.tex_hits;
+            setup_.tex_slot = fit->second.tex_slot;
+            setup_.texture_mips = fit->second.texture_mips;
+            setup_.linear_override = fit->second.linear_override;
+            setup_.is_killcam = fit->second.is_killcam;
+            setup_.pack_active = fit->second.pack_active;
+            setup_.material_id = fit->second.material_id;
+            setup_.poison_water = fit->second.poison_water;
+            setup_.tex_mean = fit->second.tex_mean;
+            setup_.tex_data_hash = fit->second.tex_data_hash;
+            setup_.tex_clut_hash = fit->second.tex_clut_hash;
+            std::copy_n(fit->second.uv_xform, 4, setup_.uv_xform);
+            cache_hit = true;
+        }
+    }
+
     // Check if texture lives inside an existing RenderTarget (render-to-texture).
     const std::uint32_t tex_vram = info.address & 0x1FFFFFFFu;
-    bool rtt_hit = false;
-    if (tex_vram >= 0x04000000u && tex_vram < 0x04800000u) {
+    if (!cache_hit && tex_vram >= 0x04000000u && tex_vram < 0x04800000u) {
         const std::uint32_t off = tex_vram & 0x001FFFFFu;
         for (auto &[rt_addr, rt] : targets_) {
             const std::uint32_t bpp = rt.bytes_per_pixel();
@@ -807,34 +841,8 @@ void VkBackend::resolve_texture(const gpu::Ge &ge) {
         }
     }
 
-    if (!rtt_hit && info.width > 0 && info.height > 0) {
-        // Fast per-frame parameter cache: avoids re-hashing the same monster/terrain texture bytes
-        // hundreds of times per frame across skinned multi-part draw calls!
-        const bool indexed = info.format >= 4u && info.format <= 7u;
-        std::uint64_t param_key = static_cast<std::uint64_t>(info.address) * 1315423911ull ^
-                                  (static_cast<std::uint64_t>(info.format) << 40u) ^
-                                  (static_cast<std::uint64_t>(info.width) << 20u) ^
-                                  static_cast<std::uint64_t>(info.height) ^
-                                  (static_cast<std::uint64_t>(info.stride) << 48u) ^
-                                  (info.swizzled ? 0x8000000000000000ull : 0u);
-        if (indexed) {
-            param_key ^= (static_cast<std::uint64_t>(ge.reg(kClutFormat)) * 0x9E3779B97F4A7C15ull) ^
-                         (ge.clut_generation() * 0xBF58476D1CE4E5B9ull);
-        }
-        if (const auto fit = frame_tex_cache_.find(param_key); fit != frame_tex_cache_.end()) {
-            if (prof_.enabled) ++prof_.tex_hits;
-            setup_.tex_slot = fit->second.tex_slot;
-            setup_.texture_mips = fit->second.texture_mips;
-            setup_.linear_override = fit->second.linear_override;
-            setup_.is_killcam = fit->second.is_killcam;
-            setup_.pack_active = fit->second.pack_active;
-            setup_.material_id = fit->second.material_id;
-            setup_.poison_water = fit->second.poison_water;
-            setup_.tex_mean = fit->second.tex_mean;
-            setup_.tex_data_hash = fit->second.tex_data_hash;
-            setup_.tex_clut_hash = fit->second.tex_clut_hash;
-            std::copy_n(fit->second.uv_xform, 4, setup_.uv_xform);
-        } else {
+    if (!cache_hit && !rtt_hit && info.width > 0 && info.height > 0) {
+        {
             if (prof_.enabled) ++prof_.tex_misses;
             // Compute content hash ONCE per unique texture per frame.
             const std::uint64_t h = ge.texture_hash();
@@ -3772,7 +3780,8 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     cur_snap_.light_in = cur_light_in_;
     // Native frames replace view_rot with the sampled camera: fix light 0 in the world with this frame's own.
     vk::to_world_light0(cur_snap_.light_in);
-    cur_snap_.vfx_lights = cur_vfx_lights_;
+    std::swap(cur_snap_.vfx_lights, cur_vfx_lights_);
+    cur_vfx_lights_.clear();
     cur_shadow_verts_.clear();
     cur_shadow_batches_.clear();
     cur_rt_static_verts_.clear();

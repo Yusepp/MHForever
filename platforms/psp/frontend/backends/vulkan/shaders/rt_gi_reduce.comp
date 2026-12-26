@@ -1,6 +1,7 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Ray-traced probe GI (item 10a): averages the irradiance of this frame's updated probes that light surfaces (on,
 // valid, something within reach) toward up, down and the horizon, and blends it into GiAvgBuf over frames (one
@@ -38,23 +39,29 @@ void main() {
         for (int k = 0; k < 4; ++k) side += gi_probe_irradiance(g, slot, kSide[k]) * 0.25;
         n += 1.0;
     }
-    s_up[i] = up;
-    s_down[i] = down;
-    s_side[i] = side;
-    s_n[i] = n;
-    barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-        if (i < stride) {
-            s_up[i] += s_up[i + stride];
-            s_down[i] += s_down[i + stride];
-            s_side[i] += s_side[i + stride];
-            s_n[i] += s_n[i + stride];
-        }
-        barrier();
+    up = subgroupAdd(up);
+    down = subgroupAdd(down);
+    side = subgroupAdd(side);
+    n = subgroupAdd(n);
+    if (subgroupElect()) {
+        s_up[gl_SubgroupID] = up;
+        s_down[gl_SubgroupID] = down;
+        s_side[gl_SubgroupID] = side;
+        s_n[gl_SubgroupID] = n;
     }
-    if (i != 0u || s_n[0] < 4.0) return;
-    float inv = 1.0 / s_n[0];
-    vec3 nu = s_up[0] * inv, nd = s_down[0] * inv, ns = s_side[0] * inv;
+    barrier();
+    if (i != 0u) return;
+    vec3 tu = vec3(0.0), td = vec3(0.0), ts = vec3(0.0);
+    float tn = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tu += s_up[s];
+        td += s_down[s];
+        ts += s_side[s];
+        tn += s_n[s];
+    }
+    if (tn < 4.0) return;
+    float inv = 1.0 / tn;
+    vec3 nu = tu * inv, nd = td * inv, ns = ts * inv;
     GiAvgBuf avg = g.avg;
     // Follows the area's light over about a second (a different sixth of the probes each frame); a new zone starts
     // over.
