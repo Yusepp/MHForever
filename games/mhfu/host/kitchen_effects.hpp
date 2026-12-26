@@ -54,6 +54,7 @@ struct MealEffects {
 struct KitchenOverlayState {
     bool active = false;
     bool has_ing2 = true;
+    bool skills_loaded = false;
     std::uint8_t chef_count = 5u;
     FoodGroup ing1 = FoodGroup::Meat;
     FoodGroup ing2 = FoodGroup::Veggie;

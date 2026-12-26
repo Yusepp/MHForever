@@ -273,6 +273,7 @@ void KitchenOverlayState::mark_open(std::uint64_t now_us, std::uint8_t chefs, Fo
 void KitchenOverlayState::clear() noexcept {
     active = false;
     has_ing2 = true;
+    skills_loaded = false;
     skills.clear();
     opened_at_us = 0u;
     last_seen_us = 0u;
