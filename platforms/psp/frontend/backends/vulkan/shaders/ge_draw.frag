@@ -124,8 +124,17 @@ void main() {
             else { c.rgb += t.rgb; if (rgba) c.a *= t.a; }
             if ((bits & 16u) != 0u) c.rgb *= 2.0;
         } else if (kSpecTextured != 0u && ((bits & 0x40u) != 0u)) {
+            vec2 tex_uv = v_uv;
+            if (kSpecProcMat != 0u && mat_id == 8u) {
+                // Single lightweight upward-scrolling heat wobble anchored at the flame base.
+                float t_fire = p.env_and_flags.w;
+                float tip_w = smoothstep(0.05, 0.75, 1.0 - fract(tex_uv.y * 4.0));
+                float fire_n = fbm2(tex_uv * 11.0 + vec2(0.0, t_fire * 2.4));
+                vec2 wobble = vec2((fire_n - 0.5) * 0.0042, (fire_n - 0.5) * 0.0018) * tip_w;
+                tex_uv = clamp(tex_uv + wobble, vec2(0.001), vec2(0.999));
+            }
             vec4 t = texture(sampler2D(u_textures[p.tex_idx],
-                                       u_samplers[p.sampler_idx]), v_uv, p.jitter_and_lod.z);
+                                       u_samplers[p.sampler_idx]), tex_uv, p.jitter_and_lod.z);
             uint func = bits & 7u;
             bool rgba = (bits & 8u) != 0u;
             if (func == 0u) { c.rgb *= t.rgb; if (rgba) c.a *= t.a; }
@@ -164,6 +173,22 @@ void main() {
             magma = mix(magma, hot_core, smoothstep(0.72, 0.98, heat) * 0.55);
             if (kSpecHdr == 0u) magma = min(magma, vec3(1.12));
             c.rgb = mix(c.rgb, magma * pulse, orig_molten);
+        }
+        // Faithful in-place enhancement for native Fire flipbooks (8): preserves the airy wispy tips and
+        // warm yellow-white luminous core from MHFU's original art while adding subtle breathing & HDR bloom lift.
+        if (kSpecProcMat != 0u && kSpecTextured != 0u && mat_id == 8u) {
+            float t_anim = p.env_and_flags.w;
+            float peak = max(c.r, c.g);
+            float orig_flame = smoothstep(0.10, 0.55, peak);
+            if (orig_flame > 0.001) {
+                float tex_heat = smoothstep(0.28, 0.92, c.r * 0.40 + c.g * 1.10 + c.b * 0.25);
+                float pulse = 0.95 + 0.05 * sin(t_anim * 4.6 + v_uv.x * 12.0 + v_uv.y * 8.0);
+                vec3 rim_keep = c.rgb * vec3(1.02, 0.98, 0.92);
+                vec3 core_lift = mix(c.rgb, vec3(1.52, 1.32, 0.78), tex_heat * 0.42);
+                vec3 enhanced = mix(rim_keep, core_lift, smoothstep(0.32, 0.88, tex_heat)) * pulse;
+                if (kSpecHdr == 0u) enhanced = min(enhanced, vec3(1.08));
+                c.rgb = mix(c.rgb, enhanced, orig_flame);
+            }
         }
         // The footstep splash / water ring occupies one tile in the shared effect atlas:
         // crisp sunlit spray highlight & slightly fuller droplet presence (SDR-safe).

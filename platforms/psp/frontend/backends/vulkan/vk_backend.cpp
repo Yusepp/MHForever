@@ -1211,8 +1211,7 @@ void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, 
     if (hdr_3d && !clear && !setup.through) {
         const auto cls = static_cast<MaterialClass>(setup.material_id);
         const bool overlay = (R(kAlphaBlendEnable) & 1u) != 0 && (R(kZWriteDisable) & 1u) != 0;
-        if (setup.is_additive_vfx || cls == MaterialClass::Fire || cls == MaterialClass::FireBall ||
-            cls == MaterialClass::WaterSparkle)
+        if (setup.is_additive_vfx || cls == MaterialClass::Fire || cls == MaterialClass::WaterSparkle)
             reactive = 0x80u | 114u;
         else if (is_soft_particle || overlay || cls == MaterialClass::WeatherSheet || cls == MaterialClass::HazeIgnore)
             reactive = 114u;
@@ -1372,8 +1371,7 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     }
 
     const auto mat_cls = static_cast<MaterialClass>(setup.material_id);
-    const bool is_non_surface_mat = (mat_cls == MaterialClass::Fire || mat_cls == MaterialClass::FireBall ||
-                                     mat_cls == MaterialClass::WeatherSheet ||
+    const bool is_non_surface_mat = (mat_cls == MaterialClass::Fire || mat_cls == MaterialClass::WeatherSheet ||
                                      mat_cls == MaterialClass::HazeIgnore || mat_cls == MaterialClass::WaterSparkle);
     const bool z_write = (R(kZWriteDisable) & 1u) == 0;
     // Every depth-writing 3D surface (terrain, sand, cliffs, trees, boats, characters — even when PSP has
@@ -1395,7 +1393,8 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
     pkey.motion_write = write_motion ? 1u : 0u;
     pkey.is_water = use_forward_water ? 1u : 0u;
     pkey.spec_proc_mat = !use_forward_water && !clear && !setup.through && textured &&
-                         mat_cls == MaterialClass::Lava && live_->enhanced_lighting.load(std::memory_order_relaxed);
+                         (mat_cls == MaterialClass::Lava || mat_cls == MaterialClass::Fire) &&
+                         live_->enhanced_lighting.load(std::memory_order_relaxed);
     pkey.tessellated = (setup.is_skinned && hdr_3d && !reflection_replay && !use_forward_water && !clear &&
                         !setup.through && !setup.is_additive_vfx && z_write && ctx_.caps.tessellation &&
                         want_vk_effect(LiveSettings::kVkEffectTessellation))
@@ -1703,11 +1702,7 @@ void VkBackend::draw_batch() {
             }
         }
     }
-    // Flat 2D crossed PSP flame quads are skipped when replaced by true 3D volumetric raymarched fire.
-    const bool replace_2d_fire = !clear && !setup_.through && is_shown_target(setup_.target) &&
-                                 mat_cls == MaterialClass::Fire && setup_.is_additive_vfx &&
-                                 enhanced_lighting_active();
-    const bool skip_gpu_draw = replace_2d_fire || skip_guest_gpu_draw;
+    const bool skip_gpu_draw = skip_guest_gpu_draw;
     if (!skip_gpu_draw) {
         if (stall_trace_until_.time_since_epoch().count() != 0 && stall_trace_target_ == UINT32_MAX &&
             !recording_frame().recording && std::chrono::steady_clock::now() < stall_trace_until_ && !gpu_frame_slot_ready()) {
@@ -1877,27 +1872,18 @@ void VkBackend::draw_batch() {
         const float sat = cmax > 1e-4f ? (cmax - cmin) / cmax : 0.0f;
         // Require vivid chromatic VFX (fire, flames, lightning, elemental bursts) so neutral-white
         // water splashes and running dust puffs NEVER spawn strobing point lights at the hunter's feet!
-        const bool is_fireball_light = (mat_cls == MaterialClass::FireBall);
-        if (is_fireball_light || (cmax > 0.34f && sat > 0.18f)) {
-            if (is_fireball_light) {
-                cr = std::max(cr, 1.0f);
-                cg = std::max(cg, 0.48f);
-                cb = std::min(cb, 0.14f);
-            }
+        if (cmax > 0.34f && sat > 0.18f) {
             // Exclude hunter-attached status/charge auras (Poison bubbles, Hammer charge, Demon Mode) from
             // spawning dynamic point lights so they never flood the ground or air with a giant neon halo!
             bool near_hunter = false;
-            if (!is_fireball_light && cur_light_in_.fog_camera.has_hunter_feet) {
+            if (cur_light_in_.fog_camera.has_hunter_feet) {
                 const float hx = cx - cur_light_in_.fog_camera.hunter_feet[0];
                 const float hz = cz - cur_light_in_.fog_camera.hunter_feet[2];
                 near_hunter = (hx * hx + hz * hz) < (145.0f * 145.0f);
             }
             if (!near_hunter) {
-                const float intensity = is_fireball_light
-                                            ? 0.42f
-                                            : std::clamp(0.16f + cmax * 0.10f + sat * 0.06f, 0.16f, 0.32f);
-                const float radius = (is_fireball_light ? 165.0f : 95.0f) +
-                                     std::min<float>(static_cast<float>(batch_world_cnt_) * 0.45f, 60.0f);
+                const float intensity = std::clamp(0.16f + cmax * 0.10f + sat * 0.06f, 0.16f, 0.32f);
+                const float radius = 95.0f + std::min<float>(static_cast<float>(batch_world_cnt_) * 0.45f, 60.0f);
                 const float max_merged = 0.40f;
                 bool merged = false;
                 for (auto &ex : cur_vfx_lights_) {
@@ -1930,37 +1916,6 @@ void VkBackend::draw_batch() {
                     cur_vfx_lights_.push_back(pl);
                 }
             }
-        }
-    }
-    if (mat_cls == MaterialClass::Fire && setup_.is_additive_vfx && batch_world_cnt_ >= 6u &&
-        is_shown_target(setup_.target) && enhanced_lighting_active()) {
-        const float fx = 0.5f * (batch_world_min_[0] + batch_world_max_[0]);
-        const float fby = batch_world_min_[1];
-        const float fz = 0.5f * (batch_world_min_[2] + batch_world_max_[2]);
-        const float frad = std::clamp(0.5f * std::max(batch_world_max_[0] - batch_world_min_[0],
-                                                      batch_world_max_[2] - batch_world_min_[2]),
-                                      3.0f, 110.0f);
-        const float fhgt = std::clamp(batch_world_max_[1] - batch_world_min_[1], 6.0f, 200.0f);
-        bool merged = false;
-        for (std::uint32_t fi = 0u; fi < cur_light_in_.fire_volume_count; ++fi) {
-            auto &ex = cur_light_in_.fire_volumes[fi];
-            const float dx = ex.x - fx;
-            const float dz = ex.z - fz;
-            // Scale merge radius to the flame's own size so nearby tiny candles stay separate!
-            const float merge_r = std::min(30.0f, std::max(frad, ex.radius) * 0.85f);
-            const float merge_y = std::min(55.0f, std::max(fhgt, ex.height) * 0.90f);
-            if (dx * dx + dz * dz < merge_r * merge_r && std::fabs(ex.base_y - fby) < merge_y) {
-                ex.x = 0.5f * (ex.x + fx);
-                ex.z = 0.5f * (ex.z + fz);
-                ex.base_y = std::min(ex.base_y, fby);
-                ex.radius = std::max(ex.radius, frad);
-                ex.height = std::max(ex.height, fhgt);
-                merged = true;
-                break;
-            }
-        }
-        if (!merged && cur_light_in_.fire_volume_count < vk::LightingFrameInput::kMaxFireVolumes) {
-            cur_light_in_.fire_volumes[cur_light_in_.fire_volume_count++] = {fx, fby, fz, frad, fhgt};
         }
     }
     batch_world_sum_[0] = batch_world_sum_[1] = batch_world_sum_[2] = 0.0f;

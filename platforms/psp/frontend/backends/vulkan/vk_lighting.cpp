@@ -421,75 +421,6 @@ bool LightingPipeline::init(const Context &ctx, VkDescriptorSetLayout bindless_l
                            combat_vfx_reactive_pipe_);
             make_particles(shaders::kGatheringCueVertSpv, shaders::kGatheringCueFragSpv, gathering_cue_pipe_,
                            gathering_cue_reactive_pipe_);
-            // True 3D World-Space Volumetric Raymarched Fire pipeline (back-face culled cube, premultiplied alpha).
-            auto fvs = ctx.create_scoped_shader_module(shaders::kVolFireVertSpv);
-            auto ffs = ctx.create_scoped_shader_module(shaders::kVolFireFragSpv);
-            if (fvs && ffs) {
-                VkPipelineShaderStageCreateInfo stages[2]{};
-                stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, fvs, "main", nullptr};
-                stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ffs, "main", nullptr};
-                VkPipelineVertexInputStateCreateInfo vi{}; vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-                VkPipelineInputAssemblyStateCreateInfo ia{}; ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-                ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-                VkPipelineViewportStateCreateInfo vp{}; vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-                vp.viewportCount = 1;
-                vp.scissorCount = 1;
-                VkPipelineRasterizationStateCreateInfo rs{}; rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-                rs.polygonMode = VK_POLYGON_MODE_FILL;
-                rs.cullMode = VK_CULL_MODE_FRONT_BIT; // Draw back faces so each pixel is shaded once even inside box!
-                rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-                rs.lineWidth = 1.0f;
-                VkPipelineMultisampleStateCreateInfo ms{}; ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-                ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-                VkPipelineColorBlendAttachmentState cba{};
-                cba.blendEnable = VK_TRUE;
-                cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE; // premultiplied emission-absorption
-                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-                cba.colorBlendOp = VK_BLEND_OP_ADD;
-                // Accumulate premultiplied coverage too: the half-res result is composited with the same "over".
-                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-                cba.alphaBlendOp = VK_BLEND_OP_ADD;
-                cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-                VkPipelineColorBlendStateCreateInfo cb{}; cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-                cb.attachmentCount = 1;
-                cb.pAttachments = &cba;
-                const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-                VkPipelineDynamicStateCreateInfo dyn{}; dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-                dyn.dynamicStateCount = 2;
-                dyn.pDynamicStates = dyn_states;
-                const VkFormat color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
-                VkPipelineRenderingCreateInfo rci{}; rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-                rci.colorAttachmentCount = 1;
-                rci.pColorAttachmentFormats = &color_fmt;
-                VkGraphicsPipelineCreateInfo gpci{}; gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-                gpci.pNext = &rci;
-                gpci.stageCount = 2;
-                gpci.pStages = stages;
-                gpci.pVertexInputState = &vi;
-                gpci.pInputAssemblyState = &ia;
-                gpci.pViewportState = &vp;
-                gpci.pRasterizationState = &rs;
-                gpci.pMultisampleState = &ms;
-                gpci.pColorBlendState = &cb;
-                gpci.pDynamicState = &dyn;
-                gpci.layout = weather_layout_;
-                vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &gpci, nullptr, &vol_fire_pipe_);
-
-                // Upsampling composite of the half-res fire over the full-res target (old direct-draw blend).
-                auto cvs_full = ctx.create_scoped_shader_module(shaders::kVolFireCompositeVertSpv);
-                auto cfs_full = ctx.create_scoped_shader_module(shaders::kVolFireCompositeFragSpv);
-                if (cvs_full && cfs_full) {
-                    stages[0].module = cvs_full;
-                    stages[1].module = cfs_full;
-                    rs.cullMode = VK_CULL_MODE_NONE;
-                    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-                    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
-                    make_overlay_variants(gpci, rci, vol_fire_composite_pipe_, vol_fire_composite_reactive_pipe_);
-                }
-            }
         }
     }
 
@@ -567,8 +498,6 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     exposure_tex_.destroy_now(ctx, &desc);
     noise3d_tex_.destroy_now(ctx, &desc);
     grade_lut_tex_.destroy_now(ctx, &desc);
-    fire_noise_tex_.destroy_now(ctx, &desc);
-    fire_half_tex_.destroy_now(ctx, &desc);
     exposure_initialized_ = false;
     exposure_reset_ = true;
     smaa_edges_tex_.destroy_now(ctx, &desc);
@@ -612,9 +541,6 @@ void LightingPipeline::shutdown(const Context &ctx, BindlessDescriptors &desc) {
     for (auto &p : combat_vfx_pipe_) kill_pipe(p);
     for (auto &p : gathering_cue_reactive_pipe_) kill_pipe(p);
     for (auto &p : gathering_cue_pipe_) kill_pipe(p);
-    kill_pipe(vol_fire_pipe_);
-    for (auto &p : vol_fire_composite_reactive_pipe_) kill_pipe(p);
-    for (auto &p : vol_fire_composite_pipe_) kill_pipe(p);
     scene_set_views_.fill(VK_NULL_HANDLE);
     if (weather_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx.device, weather_layout_, nullptr);
@@ -1007,23 +933,6 @@ bool TemporalHistory::ensure(const Context &ctx, BindlessDescriptors &desc, cons
 void TemporalHistory::destroy(const Context &ctx, BindlessDescriptors &desc) {
     for (Image &img : images) img.destroy_now(ctx, &desc);
     valid = false;
-}
-
-bool LightingPipeline::ensure_fire_half(const Context &ctx, BindlessDescriptors &desc,
-                                        std::uint32_t w, std::uint32_t h) {
-    if (fire_half_tex_.image != VK_NULL_HANDLE && fire_half_tex_.width == w && fire_half_tex_.height == h) return true;
-    // Only its bindless slot refers to it, so the old image can stay alive for frames still in flight.
-    retirer_->retire(fire_half_tex_, &desc, after_retained_scenes(ctx));
-    if (!fire_half_tex_.create(ctx, &desc, "lighting fire", w, h, VK_FORMAT_R16G16B16A16_SFLOAT,
-                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                               VK_IMAGE_ASPECT_COLOR_BIT)) {
-        return false;
-    }
-    if (fire_half_tex_.bindless_slot == 0u) {
-        fire_half_tex_.destroy_now(ctx, &desc);
-        return false;
-    }
-    return true;
 }
 
 bool LightingPipeline::ensure_smaa_targets(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
@@ -1750,36 +1659,6 @@ void LightingPipeline::fill_grade(LightingComputeParams &p, std::uint32_t mask, 
     p.grade_info[3] = grade_blend_.overlay_row | (weight16(grade_blend_.overlay_weight) << 16u);
 }
 
-bool LightingPipeline::ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc) {
-    if (fire_noise_tex_.image != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u) return true;
-    // Lattice values for vol_fire.frag's smooth value noise: one bilinear fetch returns the
-    // x/y-interpolated values of slices z and z+1, so the shader only mixes the two by f.z.
-    constexpr std::uint32_t kN = 32u;
-    constexpr std::uint32_t kTile = kN + 1u;
-    constexpr std::uint32_t kCols = 8u;
-    constexpr std::uint32_t kAtlasW = kTile * kCols;
-    constexpr std::uint32_t kAtlasH = kTile * (kN / kCols);
-    auto lattice = [](std::uint32_t x, std::uint32_t y, std::uint32_t z) noexcept -> std::uint8_t {
-        std::uint32_t h = (x % kN) * 73856093u ^ (y % kN) * 19349663u ^ (z % kN) * 83492791u;
-        h = (h ^ (h >> 16u)) * 0x7feb352du;
-        h = (h ^ (h >> 15u)) * 0x846ca68bu;
-        return static_cast<std::uint8_t>((h ^ (h >> 16u)) & 0xFFu);
-    };
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(kAtlasW) * kAtlasH * 2u);
-    for (std::uint32_t z = 0u; z < kN; ++z) {
-        const std::uint32_t ox = (z % kCols) * kTile;
-        const std::uint32_t oy = (z / kCols) * kTile;
-        for (std::uint32_t y = 0u; y < kTile; ++y) {
-            for (std::uint32_t x = 0u; x < kTile; ++x) {
-                const std::size_t i = (static_cast<std::size_t>(oy + y) * kAtlasW + ox + x) * 2u;
-                bytes[i] = lattice(x, y, z);
-                bytes[i + 1u] = lattice(x, y, z + 1u);
-            }
-        }
-    }
-    return upload_static_texture(cmd, ctx, desc, fire_noise_tex_, "lighting fire noise", VK_FORMAT_R8G8_UNORM, kAtlasW, kAtlasH, bytes);
-}
-
 bool LightingPipeline::upload_static_texture(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                                              Image &tex, const char *name, VkFormat format, std::uint32_t w,
                                              std::uint32_t h, const std::vector<std::uint8_t> &bytes) {
@@ -2002,7 +1881,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     if (!ensure_targets(ctx, desc, scene_w, scene_h)) return false;
     ensure_noise3d(cmd, ctx, desc);
     ensure_grade_lut(cmd, ctx, desc);
-    ensure_fire_noise(cmd, ctx, desc);
     ensure_fallback_mat(cmd);
     froxel_.ensure_fallback(cmd);
     if (exposure_reset_) froxel_.reset_history();
@@ -2724,16 +2602,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     const bool run_combat_pass = (active_hit_count > 0u);
     const std::uint32_t cue_spots =
         gathering_cue_pipe_[fmt_idx] != VK_NULL_HANDLE ? gathering_cue_spots(in) : 0u;
-    const std::uint32_t fire_w = std::max((scene_w + 1u) / 2u, 1u);
-    const std::uint32_t fire_h = std::max((scene_h + 1u) / 2u, 1u);
-    const std::uint32_t vol_fire_count =
-        (fog_view != nullptr && in.fire_volume_count > 0u && vol_fire_pipe_ != VK_NULL_HANDLE &&
-         vol_fire_composite_pipe_[fmt_idx] != VK_NULL_HANDLE && fire_noise_tex_.bindless_slot != 0u &&
-         ensure_fire_half(ctx, desc, fire_w, fire_h))
-            ? std::min<std::uint32_t>(in.fire_volume_count, static_cast<std::uint32_t>(LightingFrameInput::kMaxFireVolumes))
-            : 0u;
-    const bool run_vol_fire_pass = (vol_fire_count > 0u);
-    const bool run_overlay_vfx = run_vol_fire_pass || run_weather_pass || run_combat_pass || cue_spots != 0u;
+    const bool run_overlay_vfx = run_weather_pass || run_combat_pass || cue_spots != 0u;
 
     auto run_weather = [&](VkImage target_img, VkImageView target_view, VkImageLayout post_layout,
                            VkPipelineStageFlags2 post_stage, VkAccessFlags2 post_access) {
@@ -2741,32 +2610,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         constexpr std::size_t kSlotWeather = 17u;
         constexpr std::size_t kSlotCombatVfx = 18u;
         constexpr std::size_t kSlotGatheringCue = 27u; // takes five slots after the passes
-        constexpr std::size_t kSlotVolFire = 20u;
-        if (run_vol_fire_pass) {
-            VolFireParams vfp{};
-            std::memcpy(vfp.inv_view, base.inv_view, sizeof(vfp.inv_view));
-            std::memcpy(vfp.view, fog_view, sizeof(vfp.view));
-            std::memcpy(vfp.proj_info, base.proj_info, sizeof(vfp.proj_info));
-            std::memcpy(vfp.vz_and_size, base.vz_and_size, sizeof(vfp.vz_and_size));
-            vfp.time_and_count[0] = elapsed_sec;
-            vfp.time_and_count[1] = static_cast<float>(vol_fire_count);
-            vfp.time_and_count[2] = static_cast<float>(fire_w);
-            vfp.time_and_count[3] = static_cast<float>(fire_h);
-            vfp.slots[0] = scene_depth_slot;
-            vfp.slots[1] = fire_noise_tex_.bindless_slot;
-            vfp.slots[2] = base.aux_slots[1];
-            vfp.slots[3] = fire_half_tex_.bindless_slot;
-            for (std::uint32_t fi = 0u; fi < vol_fire_count; ++fi) {
-                const auto &fv = in.fire_volumes[fi];
-                vfp.fire_pos_rad[fi][0] = fv.x;
-                vfp.fire_pos_rad[fi][1] = fv.base_y;
-                vfp.fire_pos_rad[fi][2] = fv.z;
-                vfp.fire_pos_rad[fi][3] = fv.radius;
-                vfp.fire_heights[fi >> 2u][fi & 3u] = fv.height;
-            }
-            static_assert(sizeof(VolFireParams) <= 2 * sizeof(LightingComputeParams));
-            std::memcpy(&slots[kSlotVolFire], &vfp, sizeof(vfp));
-        }
         if (run_weather_pass) {
             WeatherParams wp{};
             std::memcpy(wp.view, fog_view, sizeof(wp.view));
@@ -2857,42 +2700,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         }
 
         timing.mark(cmd, LightingGpuTiming::Weather, false, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-        const VkDeviceAddress fire_addr = params_bda + kSlotVolFire * sizeof(LightingComputeParams);
-        if (run_vol_fire_pass) {
-            ctx.checkpoint(cmd, Context::Pass::Fire);
-            // Ray-march the fire at half resolution; the overlay pass below composites it.
-            timing.mark(cmd, LightingGpuTiming::Fire, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
-            Context::cmd_transition_image(cmd, fire_half_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-                                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            VkRenderingAttachmentInfo fire_att{}; fire_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            fire_att.imageView = fire_half_tex_.view;
-            fire_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            fire_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            fire_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            VkRenderingInfo fri{}; fri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-            fri.renderArea = {{0, 0}, {fire_w, fire_h}};
-            fri.layerCount = 1;
-            fri.colorAttachmentCount = 1;
-            fri.pColorAttachments = &fire_att;
-            vkCmdBeginRendering(cmd, &fri);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, weather_layout_, 0, 1, &bindless_set, 0, nullptr);
-            const VkViewport fvp{0.0f, 0.0f, static_cast<float>(fire_w), static_cast<float>(fire_h), 0.0f, 1.0f};
-            const VkRect2D fsc{{0, 0}, {fire_w, fire_h}};
-            vkCmdSetViewport(cmd, 0, 1, &fvp);
-            vkCmdSetScissor(cmd, 0, 1, &fsc);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vol_fire_pipe_);
-            vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(fire_addr), &fire_addr);
-            vkCmdDraw(cmd, 36u, vol_fire_count, 0u, 0u);
-            vkCmdEndRendering(cmd);
-            Context::cmd_transition_image(cmd, fire_half_tex_.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        }
         Context::cmd_transition_image(cmd, target_img, VK_IMAGE_ASPECT_COLOR_BIT,
                                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -2909,7 +2716,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         ri.layerCount = 1;
         const bool reactive = temporal_reproj_ && temporal_reproj_->motion_view &&
                               (!run_weather_pass || weather_reactive_pipe_[fmt_idx]) &&
-                              (!run_vol_fire_pass || vol_fire_composite_reactive_pipe_[fmt_idx]) &&
                               (!run_combat_pass || combat_vfx_reactive_pipe_[fmt_idx]) &&
                               (cue_spots == 0u || gathering_cue_reactive_pipe_[fmt_idx]);
         VkRenderingAttachmentInfo attachments[] = {color_att, color_att};
@@ -2930,15 +2736,6 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
         VkRect2D sc{{0, 0}, {scene_w, scene_h}};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
-        if (run_vol_fire_pass) {
-            ctx.checkpoint(cmd, Context::Pass::FireBlend);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              reactive ? vol_fire_composite_reactive_pipe_[fmt_idx] : vol_fire_composite_pipe_[fmt_idx]);
-            vkCmdPushConstants(cmd, weather_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(fire_addr), &fire_addr);
-            vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
-            timing.mark(cmd, LightingGpuTiming::Fire, true, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
-        }
         if (run_weather_pass && inst_count > 0u) {
             ctx.checkpoint(cmd, Context::Pass::Weather);
             timing.mark(cmd, LightingGpuTiming::WeatherParticles, false, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);

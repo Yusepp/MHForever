@@ -67,10 +67,6 @@ SHADERS = [
     ("kCombatVfxFragSpv", "combat_vfx.frag"),
     ("kGatheringCueVertSpv", "gathering_cue.vert"),
     ("kGatheringCueFragSpv", "gathering_cue.frag"),
-    ("kVolFireVertSpv", "vol_fire.vert"),
-    ("kVolFireFragSpv", "vol_fire.frag"),
-    ("kVolFireCompositeVertSpv", "vol_fire_composite.vert"),
-    ("kVolFireCompositeFragSpv", "vol_fire_composite.frag"),
     ("kMotionVectorsCompSpv", "motion_vectors.comp"),
     ("kFrameGenCompSpv", "frame_gen.comp"),
 ]
