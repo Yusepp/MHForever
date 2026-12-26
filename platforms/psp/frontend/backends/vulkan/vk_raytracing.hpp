@@ -141,6 +141,7 @@ public:
     void mark_post_barrier_done() noexcept {
         if (out_.image != VK_NULL_HANDLE) out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (gi_written_ && gi_out_.image != VK_NULL_HANDLE) gi_out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (refl_written_ && refl_out_.image != VK_NULL_HANDLE) refl_out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
 
     void invalidate() noexcept {

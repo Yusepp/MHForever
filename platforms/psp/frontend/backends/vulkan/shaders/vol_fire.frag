@@ -122,10 +122,10 @@ vec4 candleEval(vec3 p, float t, float seed) {
     float rad = mix(0.22, 0.44, smoothstep(0.0, 0.26, h)) * (1.0 - smoothstep(0.26, 1.0, h));
     float d = length(q) / max(rad, 0.02);
 
-    float outer = smoothstep(1.0, 0.46, d) * smoothstep(0.0, 0.12, p.y) * (1.0 - smoothstep(1.80, 2.22, p.y));
+    float outer = (1.0 - smoothstep(0.46, 1.0, d)) * smoothstep(0.0, 0.12, p.y) * (1.0 - smoothstep(1.80, 2.22, p.y));
     float inner_sway = sin((t + 0.06) * 4.8 + seed * 12.0 + p.y * 1.8) * 0.08 * sway_mask;
     float d_in = length(p.xz - vec2(inner_sway, sway_z * 0.72)) / max(rad * 0.56, 0.015);
-    float inner = smoothstep(0.90, 0.28, d_in) * smoothstep(0.10, 0.28, h) * (1.0 - smoothstep(0.58, 0.86, h));
+    float inner = (1.0 - smoothstep(0.28, 0.90, d_in)) * smoothstep(0.10, 0.28, h) * (1.0 - smoothstep(0.58, 0.86, h));
 
     float density = max(outer, inner);
     if (density <= 0.005) return vec4(0.0);
@@ -135,7 +135,7 @@ vec4 candleEval(vec3 p, float t, float seed) {
     vec3 core_c  = vec3(1.00, 0.820, 0.280);
     vec3 wick_c  = vec3(0.24, 0.460, 0.960);
 
-    float root_hint = smoothstep(0.18, 0.02, h) * smoothstep(0.85, 0.25, d);
+    float root_hint = (1.0 - smoothstep(0.02, 0.18, h)) * (1.0 - smoothstep(0.25, 0.85, d));
     vec3 col = mix(outer_c, mid_c, smoothstep(0.0, 0.75, 1.0 - d));
     col = mix(col, core_c, inner);
     col = mix(col, wick_c, root_hint * 0.55);
@@ -177,7 +177,7 @@ vec4 spatialFireEval(vec3 pos, float t, float seed, bool is_torch) {
 
         // Radial shaping so the fire gathers thickly at the heart and wisps out at the sides.
         float max_r = is_torch ? 0.68 : 0.90;
-        density *= smoothstep(max_r * 0.96, 0.0, length(local_p.xz));
+        density *= 1.0 - smoothstep(0.0, max_r * 0.96, length(local_p.xz));
     }
 
     // Sparse rising sparks inside the upper column (mirrors Godot campfire.tscn spark ribbons).
@@ -190,7 +190,7 @@ vec4 spatialFireEval(vec3 pos, float t, float seed, bool is_torch) {
         float r = hash31(cell + vec3(seed * 31.0));
         if (r > 0.980) {
             vec3 off = (vec3(hash31(cell + 1.1), hash31(cell + 2.3), hash31(cell + 3.7)) - 0.5) * 0.40;
-            spark_mask = smoothstep(0.11, 0.02, length(cf - off)) * (1.0 - smoothstep(1.95, 2.38, pos.y));
+            spark_mask = (1.0 - smoothstep(0.02, 0.11, length(cf - off))) * (1.0 - smoothstep(1.95, 2.38, pos.y));
         }
     }
 

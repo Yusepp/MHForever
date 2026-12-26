@@ -60,11 +60,11 @@ void main() {
 
     vec4 pr = p.fire_pos_rad[fi];
     float h = p.fire_heights[fi >> 2u][fi & 3u];
-    float rad = pr.w * 1.05;
-    float hgt = h * 0.96;
+    float rad = pr.w * 1.18;
+    float hgt = h * 1.02;
 
     vec3 corner = kCubePos[gl_VertexIndex];
-    vec3 world_pos = pr.xyz + vec3(corner.x * rad, corner.y * hgt - h * 0.03, corner.z * rad);
+    vec3 world_pos = pr.xyz + vec3(corner.x * rad, corner.y * hgt - h * 0.04, corner.z * rad);
     vec3 vp = (p.view * vec4(world_pos, 1.0)).xyz; // PSP view (+Y up, -Z forward)
 
     // Proper homogeneous clip space: z = 0.5 * clip_w maps to NDC z = 0.5 for all points

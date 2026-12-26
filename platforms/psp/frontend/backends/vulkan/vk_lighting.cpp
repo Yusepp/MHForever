@@ -93,7 +93,6 @@ enum PassSlot : std::size_t {
     kPassGtaoDenoise = 4,
     kPassBloomBlur = 5,
     kPassSsgiBlur = 6,
-    kPassFlash = 7,
     kPassComposite = 8,
     kPassAa = 9,
     kPassExposure = 10,
@@ -1993,7 +1992,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
                                 VkImage scene_color, VkImageView scene_color_view, std::uint32_t scene_color_slot,
                                 std::uint32_t scene_depth_slot, std::uint32_t scene_w, std::uint32_t scene_h,
                                 const LightingFrameInput &in, void *params_cpu_ptr, VkDeviceAddress params_bda,
-                                AaPass aa, std::uint32_t hdr_input_slot, std::uint32_t gbuf_normal_slot,
+                                AaPass aa, std::uint32_t hdr_input_slot,
                                 VkDeviceAddress lights_bda, std::uint32_t light_count,
                                 std::uint32_t shadow_map_slot, const float *shadow_from_view,
                                 std::uint32_t rt_shadow_slot, const float *view_mat, float elapsed_sec,
@@ -2120,8 +2119,9 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     // The RT shadow and GI images always share the trace dimensions, even with GI disabled.
     const bool run_temporal_shadow = has_reproj && want_temporal && in.temporal_shadows && rt_shadow_slot != 0u &&
                                      !s_debug_rt_albedo && temporal_shadow_pipe_ != VK_NULL_HANDLE &&
-                                     shadow_hist_.ensure(ctx, desc, "lighting rt shadow history", in.rt_gi_w,
-                                                         in.rt_gi_h, VK_FORMAT_R16G16B16A16_SFLOAT);
+                                     shadow_hist_.ensure(ctx, desc, "lighting rt shadow history",
+                                                         std::max(in.rt_gi_w, 1u), std::max(in.rt_gi_h, 1u),
+                                                         VK_FORMAT_R16G16B16A16_SFLOAT);
     if (!run_temporal_shadow) shadow_hist_.valid = false;
     static const bool s_debug_temporal = [] {
         const char *v = std::getenv("MHF_VK_DEBUG_TEMPORAL");
@@ -2164,7 +2164,7 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     base.aux_slots[1] = BindlessDescriptors::sampler_index(true, false, true, true, 1);
     base.ext_slots[0] = want_ssgi ? ssgi_blur_tex_.bindless_slot : 0u;
     base.ext_slots[1] = need_gtao_pass ? gtao_tex_.bindless_slot : 0u;
-    base.phase1_slots[0] = gbuf_normal_slot;
+    base.phase1_slots[0] = 0u;
     base.phase1_slots[1] = exposure_tex_.bindless_slot;
     base.phase1_slots[2] = (use_hdr_src ? 1u : 0u) | ((exposure_reset_ || !exposure_initialized_) ? 2u : 0u);
     base.phase1_slots[3] = 0u;

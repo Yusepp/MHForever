@@ -57,7 +57,7 @@ void main() {
     if (v_kind < 1.35) {
         // Rain streak: razor-thin refractive core with tapered tail and bright specular droplet head.
         float across = exp(-q.x * q.x * 5.2);
-        float along = smoothstep(1.0, 0.08, abs(q.y));
+        float along = 1.0 - smoothstep(0.08, 1.0, abs(q.y));
         float head = mix(0.45, 1.35, smoothstep(-0.85, 0.70, q.y));
         shape = across * along * head;
     } else if (v_kind < 1.65) {
@@ -67,7 +67,7 @@ void main() {
         // Base elliptical splash ring near the bottom of the quad (q.y > 0.15 in Vulkan Y-down).
         vec2 bq = vec2(q.x, (q.y - 0.38) * 2.4);
         float br = length(bq);
-        float base_ring = exp(-abs(br - 0.58) * 9.0) * smoothstep(1.0, 0.55, br);
+        float base_ring = exp(-abs(br - 0.58) * 9.0) * (1.0 - smoothstep(0.55, 1.0, br));
         // Upward V-shaped spray droplets rising from the impact point (q.y < 0.45).
         float h = clamp((0.45 - q.y) / 1.35, 0.0, 1.0);
         float spread = 0.16 + h * 0.52;
@@ -76,8 +76,8 @@ void main() {
         float jc = q.x * 7.5;
         float jet_l = exp(-(jl * jl));
         float jet_r = exp(-(jr * jr));
-        float jet_c = exp(-(jc * jc)) * smoothstep(0.75, 0.05, h);
-        float crown = (jet_l + jet_r + jet_c * 0.85) * smoothstep(0.0, 0.18, h) * smoothstep(1.0, 0.25, h);
+        float jet_c = exp(-(jc * jc)) * (1.0 - smoothstep(0.05, 0.75, h));
+        float crown = (jet_l + jet_r + jet_c * 0.85) * smoothstep(0.0, 0.18, h) * (1.0 - smoothstep(0.25, 1.0, h));
         shape = clamp(base_ring * 0.90 + crown * 0.85, 0.0, 1.25);
         depth_feather = 24.0;
     } else if (v_kind < 3.5) {
@@ -98,8 +98,9 @@ void main() {
         float turb = 0.72;
         if (p.slots.y != 0u) {
             float t = p.cam_pos_time.w;
-            vec2 nuv1 = fract(v_uv * vec2(0.45, 0.45) + vec2(t * 0.22, t * 0.04));
-            vec2 nuv2 = fract(v_uv * vec2(0.95, 0.85) + vec2(t * 0.36 + 0.37, -t * 0.06 + 0.19));
+            // Stay inside tile 0 of the 8x4 3D noise slice atlas (32x32 tiles) to avoid cross-slice seams.
+            vec2 nuv1 = (fract(v_uv * vec2(0.45, 0.45) + vec2(t * 0.22, t * 0.04)) * 30.0 + 1.0) / vec2(256.0, 128.0);
+            vec2 nuv2 = (fract(v_uv * vec2(0.95, 0.85) + vec2(t * 0.36 + 0.37, -t * 0.06 + 0.19)) * 30.0 + 1.0) / vec2(256.0, 128.0);
             float n1 = texture(sampler2D(u_textures[p.slots.y], u_samplers[p.slots.z]), nuv1).r;
             float n2 = texture(sampler2D(u_textures[p.slots.y], u_samplers[p.slots.z]), nuv2).r;
             turb = smoothstep(0.16, 0.88, n1 * 0.65 + n2 * 0.35);

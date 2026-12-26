@@ -320,7 +320,7 @@ public:
                   std::uint32_t scene_depth_slot, std::uint32_t scene_w, std::uint32_t scene_h,
                   const LightingFrameInput &in,
                   void *params_cpu_ptr, VkDeviceAddress params_bda, AaPass aa = AaPass::Fxaa,
-                  std::uint32_t hdr_input_slot = 0, std::uint32_t gbuf_normal_slot = 0,
+                  std::uint32_t hdr_input_slot = 0,
                   VkDeviceAddress lights_bda = 0, std::uint32_t light_count = 0,
                   std::uint32_t shadow_map_slot = 0, const float *shadow_from_view = nullptr,
                   std::uint32_t rt_shadow_slot = 0, const float *view_mat = nullptr,

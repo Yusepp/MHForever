@@ -103,8 +103,8 @@ public:
         zone_floor_frames_ = 0u;
         fluid_valid_ = false;
         prev_actor_count_ = 0u;
-        uploaded_hf_rev_ = 0u;
-        uploaded_hf_area_ = 0u;
+        uploaded_hf_rev_ = 0xFFFFFFFFu;
+        uploaded_hf_area_ = 0xFFFFu;
     }
 
     // Ensures fallback 3D + 2D fluid + 2D heightfield textures are cleared & in SHADER_READ_ONLY_OPTIMAL.
@@ -183,8 +183,8 @@ private:
     Image fallback_hf_{};
     Buffer hf_stage_[2]; // one per frame in flight, so an upload never overwrites a copy still in flight
     std::uint32_t hf_stage_idx_ = 0u;
-    std::uint32_t uploaded_hf_rev_ = 0u;
-    std::uint16_t uploaded_hf_area_ = 0u;
+    std::uint32_t uploaded_hf_rev_ = 0xFFFFFFFFu;
+    std::uint16_t uploaded_hf_area_ = 0xFFFFu;
 
     int ping_ = 0;
     int fluid_ping_ = 0;

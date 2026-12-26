@@ -172,6 +172,8 @@ namespace {
 
 // IEEE half float for a value in 0..1, rounded to nearest.
 std::uint16_t to_half(float f) noexcept {
+    if (!std::isfinite(f)) f = 0.0f;
+    f = std::clamp(f, 0.0f, 1.0f);
     if (f < 6.103515625e-05f) return static_cast<std::uint16_t>(std::lround(f * 16777216.0f)); // subnormal
     const auto bits = std::bit_cast<std::uint32_t>(f);
     const std::uint32_t exp = ((bits >> 23u) & 0xFFu) - 112u;
@@ -231,7 +233,9 @@ std::optional<GradeLut> parse_cube_lut(std::string_view text) {
         std::istringstream ls(line.substr(first));
         if (std::isdigit(static_cast<unsigned char>(line[first])) || line[first] == '-' || line[first] == '.') {
             float r = 0.0f, g = 0.0f, b = 0.0f;
-            if (!(ls >> r >> g >> b)) return std::nullopt;
+            if (!(ls >> r >> g >> b) || !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                return std::nullopt;
+            }
             values.insert(values.end(), {r, g, b});
             continue;
         }
@@ -241,7 +245,7 @@ std::optional<GradeLut> parse_cube_lut(std::string_view text) {
             ls >> size;
         } else if (key == "DOMAIN_MIN" || key == "DOMAIN_MAX") {
             float a = 0.0f, b = 0.0f, c = 0.0f;
-            ls >> a >> b >> c;
+            if (!(ls >> a >> b >> c)) return std::nullopt;
             const float want = key == "DOMAIN_MIN" ? 0.0f : 1.0f;
             if (a != want || b != want || c != want) return std::nullopt; // only the 0..1 domain
         } else if (key == "LUT_1D_SIZE") {
