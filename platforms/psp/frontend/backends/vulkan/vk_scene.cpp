@@ -1123,11 +1123,16 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
         return PlacedView{used_world_to_eye, &projection};
     };
     placed_views_.clear();
-    for (std::size_t t = 0; t < shared_transforms; ++t)
-        placed_views_.push_back(place(prepared_.shared[t], nullptr, transforms[t]));
+    for (std::size_t t = 0; t < shared_transforms; ++t) {
+        vk::DrawTransform tr{};
+        placed_views_.push_back(place(prepared_.shared[t], nullptr, tr));
+        std::memcpy(&transforms[t], &tr, sizeof(tr));
+    }
     for (std::size_t p = 0; p < native_pairs_.size(); ++p) {
         const auto &pair = native_pairs_[p];
-        placed_views_.push_back(place(pair.draw, native_paired ? &pair : nullptr, transforms[shared_transforms + p]));
+        vk::DrawTransform tr{};
+        placed_views_.push_back(place(pair.draw, native_paired ? &pair : nullptr, tr));
+        std::memcpy(&transforms[shared_transforms + p], &tr, sizeof(tr));
     }
     if (prepared_.terrain_draw < ndraws) {
         const auto &view = placed_views_[prepared_.transform_of[prepared_.terrain_draw]];
@@ -1197,7 +1202,8 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     interp_light_in.has_view_rot = true;
     // Each shared transform's frustum in its draws' own raw coordinates: the game's world, or its eye space where the
     // game folds the camera into every world matrix (quests).
-    std::vector<cull::Frustum> frusta(shared_transforms);
+    auto &frusta = scene_frusta_;
+    frusta.assign(shared_transforms, cull::Frustum{});
     for (std::size_t t = 0; t < shared_transforms; ++t) {
         const auto &vp = blend_older_.viewports[prepared_.shared[t]];
         if (std::fabs(vp[0]) >= 239.0f && std::fabs(vp[1]) >= 135.0f) // a smaller one does not end at the screen's edge
@@ -1475,14 +1481,9 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
     // GPU-driven static terrain culling & multi-draw indirect batching:
     // Group consecutive static terrain draws that share pipeline/dynamic state (differing only in
     // bindless texture / DrawParams), run zone_cull.comp once, and emit 1 vkCmdDrawIndirectCount per group.
-    struct IndirectGroup {
-        std::uint32_t first_batch = 0;
-        std::uint32_t count = 0;
-        std::uint32_t group_id = 0;
-        std::uint32_t cmd_base = 0;
-        VkDeviceAddress params_base_addr = 0;
-    };
-    std::vector<IndirectGroup> indirect_groups;
+    using IndirectGroup = IndirectGroupScratch;
+    auto &indirect_groups = scene_indirect_groups_;
+    indirect_groups.clear();
     bool zone_cull_active = false;
     if (interpolator_.zone_cull_ready() && !blend_older_.batches.empty()) {
         const auto eligible = [&](const RecordedBatch &rb) -> bool {
@@ -1553,8 +1554,10 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                     for (std::uint32_t k = 0; k < g.count; ++k) {
                         const auto &rb = blend_older_.batches[g.first_batch + k];
                         const std::uint32_t slot_i = g.cmd_base + k;
+                        vk::DrawParams dp{};
                         fill_ge_draw_params(rb.setup, blend_older_.width, blend_older_.height, false, pass_hdr,
-                                            jitter_x_ndc, jitter_y_ndc, mip_lod_bias, 0u, false, dp_out[slot_i]);
+                                            jitter_x_ndc, jitter_y_ndc, mip_lod_bias, 0u, false, dp);
+                        std::memcpy(&dp_out[slot_i], &dp, sizeof(dp));
                         vk::ZoneCullBatch cb{};
                         if (rb.placement < frusta.size() && frusta[rb.placement].valid) {
                             std::copy_n(rb.aabb.min, 3, cb.aabb_min);
@@ -1579,15 +1582,11 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
 
     // GPU-driven frustum + water-plane culling & indirect draw compaction for water reflection passes
     // (replays skinned + static batches via vkCmdDrawIndirectCount; MHF_VK_WATER_GPU_CULL=0 disables for A/B testing).
-    struct WaterIndirectGroup {
-        std::uint32_t rep_batch = 0;
-        std::uint32_t count = 0;
-        std::uint32_t group_id = 0;
-        std::uint32_t cmd_base = 0;
-        VkDeviceAddress params_base_addr = 0;
-    };
-    std::vector<WaterIndirectGroup> water_replay_groups;
-    std::vector<WaterIndirectGroup> water_planar_groups;
+    using WaterIndirectGroup = WaterIndirectGroupScratch;
+    auto &water_replay_groups = scene_water_replay_groups_;
+    auto &water_planar_groups = scene_water_planar_groups_;
+    water_replay_groups.clear();
+    water_planar_groups.clear();
     bool water_cull_active = false;
     static const bool s_water_gpu_cull = [] {
         const char *v = std::getenv("MHF_VK_WATER_GPU_CULL");
@@ -1638,10 +1637,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                 return true;
             };
 
-            std::vector<std::uint32_t> replay_indices;
-            std::vector<std::uint32_t> planar_indices;
-            replay_indices.reserve(nb);
-            planar_indices.reserve(nb);
+            auto &replay_indices = scene_water_replay_indices_;
+            auto &planar_indices = scene_water_planar_indices_;
+            replay_indices.clear();
+            planar_indices.clear();
+            if (replay_indices.capacity() < nb) replay_indices.reserve(nb);
+            if (planar_indices.capacity() < nb) planar_indices.reserve(nb);
             for (std::size_t bi = first_water_idx + 1u; bi < nb; ++bi) {
                 const auto &rb = blend_older_.batches[bi];
                 if (rb.v_count != 0 && rb.setup.target == blend_older_.shown_addr &&
@@ -1709,10 +1710,12 @@ bool VkBackend::render_scene_sample(float phase, NativeRenderSample &native) {
                             for (std::uint32_t k = 0; k < g.count; ++k) {
                                 const auto &rb = blend_older_.batches[idxs[cursor++]];
                                 const std::uint32_t slot_i = g.cmd_base + k;
+                                vk::DrawParams dp{};
                                 fill_ge_draw_params(rb.setup, blend_older_.width, blend_older_.height, false, pass_hdr,
                                                     is_mirror ? 0.0f : jitter_x_ndc, is_mirror ? 0.0f : jitter_y_ndc,
                                                     is_mirror ? 0.0f : mip_lod_bias, 0u, /*reflection_replay=*/true,
-                                                    dp_out[slot_i]);
+                                                    dp);
+                                std::memcpy(&dp_out[slot_i], &dp, sizeof(dp));
                                 vk::WaterCullBatch cb{};
                                 cb.first_vertex = rb.v_offset;
                                 cb.vertex_count = rb.v_count;

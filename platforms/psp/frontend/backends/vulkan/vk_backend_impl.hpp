@@ -1657,7 +1657,27 @@ private:
         interpolation::Matrix to_eye; // from raw vertices
         const interpolation::Matrix *projection; // in blend_older_ or the native sample
     };
+    struct IndirectGroupScratch {
+        std::uint32_t first_batch = 0;
+        std::uint32_t count = 0;
+        std::uint32_t group_id = 0;
+        std::uint32_t cmd_base = 0;
+        VkDeviceAddress params_base_addr = 0;
+    };
+    struct WaterIndirectGroupScratch {
+        std::uint32_t rep_batch = 0;
+        std::uint32_t count = 0;
+        std::uint32_t group_id = 0;
+        std::uint32_t cmd_base = 0;
+        VkDeviceAddress params_base_addr = 0;
+    };
     std::vector<PlacedView> placed_views_; // of this native frame, one for each prepared_.shared
+    std::vector<cull::Frustum> scene_frusta_;
+    std::vector<IndirectGroupScratch> scene_indirect_groups_;
+    std::vector<WaterIndirectGroupScratch> scene_water_replay_groups_;
+    std::vector<WaterIndirectGroupScratch> scene_water_planar_groups_;
+    std::vector<std::uint32_t> scene_water_replay_indices_;
+    std::vector<std::uint32_t> scene_water_planar_indices_;
     PreparedScene prepared_;         // the active scene
     PreparedScene pending_prepared_; // the staged one
     std::vector<NativePair> native_pairs_;        // the active scene's pairs; prepared_.draws index them

@@ -172,6 +172,8 @@ private:
     };
     ViewportSetup vp_setup_{};
     bool vp_dirty_{true};
+    std::uint32_t last_vt_{0xFFFFFFFFu};
+    VertexLayout last_layout_{};
 
     // Rasterizer.
     void draw_triangle(const Vertex &a, const Vertex &b, const Vertex &c);

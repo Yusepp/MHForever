@@ -226,6 +226,13 @@ private:
     std::uint64_t last_vblank_{};
     bool in_interrupt_{};
     std::vector<Thread *> expired_scratch_;
+    std::vector<int> wake_scratch_;
+    struct VblankCall {
+        int sub{0};
+        std::uint32_t handler{0};
+        std::uint32_t argument{0};
+    };
+    std::vector<VblankCall> vblank_scratch_;
     std::mutex external_mutex_;
     std::condition_variable external_cv_;
     std::atomic<bool> ge_woken_{false};

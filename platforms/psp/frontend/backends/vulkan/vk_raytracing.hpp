@@ -311,6 +311,7 @@ private:
     std::int32_t gi_epoch_ = 1;
     std::uint32_t gi_frame_ = 0u;
     VkDeviceAddress gi_params_for_trace_ = 0; // set by update_gi, read by this frame's trace()
+    bool gi_barrier_pending_ = false;
     VkDeviceAddress last_gi_params_bda_ = 0;  // valid for downstream passes (e.g. froxel fog) after trace()
 
     Retirer *retirer_ = nullptr;
