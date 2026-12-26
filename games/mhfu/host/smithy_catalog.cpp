@@ -401,7 +401,51 @@ std::vector<std::string> name_words(const std::string &name) {
     return words;
 }
 
+// Expands Capcom's 20-char PSP truncations and inconsistent prefixes so split armor sets share one stem.
+std::vector<std::string> normalize_armor_words(std::vector<std::string> words) {
+    static constexpr std::pair<const char *, const char *> kAliases[] = {
+        {"Boreals", "Borealis"}, {"Hrt", "Heart"},    {"Mastr", "Master"},  {"Puppt", "Puppet"},
+        {"Rd", "Red"},           {"Bl", "Blue"},      {"Blu", "Blue"},      {"Rthan", "Rathian"},
+        {"Rthian", "Rathian"},   {"Spr", "Spirit"},   {"Sprt", "Spirit"},   {"Suprem", "Supreme"},
+        {"Suprm", "Supreme"},    {"Suprme", "Supreme"},
+    };
+    for (std::string &w : words) {
+        for (const auto &[from, to] : kAliases) {
+            if (w == from) {
+                w = to;
+                break;
+            }
+        }
+    }
+    for (std::size_t i = 0; i + 1u < words.size(); ++i) {
+        if (words[i] == "Guard" && words[i + 1u] == "Spirit") {
+            words[i] = "Guardian";
+        } else if (words[i] == "Rath" && words[i + 1u] == "Heart") {
+            words[i] = "Rathian";
+        } else if (words[i] == "Rath" && words[i + 1u] == "Soul") {
+            words[i] = "Rathalos";
+        }
+    }
+    std::vector<std::string> out;
+    out.reserve(words.size() + 1u);
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (words[i] == "Garuga" && (out.empty() || out.back() != "Yian")) out.emplace_back("Yian");
+        out.push_back(std::move(words[i]));
+    }
+    return out;
+}
+
 } // namespace
+
+std::string normalize_armor_name(const std::string &name) {
+    const std::vector<std::string> words = normalize_armor_words(name_words(name));
+    std::string out;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (i > 0u) out.push_back(' ');
+        out += words[i];
+    }
+    return out;
+}
 
 std::vector<ArmorSet> group_armor_sets(const std::vector<ArmorPiece> &armor, const std::vector<std::string> &names) {
     // A part's own words ("Helm", "Greaves"): seen in one part only, or nine times in ten when seen three times or more.
@@ -409,7 +453,7 @@ std::vector<ArmorSet> group_armor_sets(const std::vector<ArmorPiece> &armor, con
     std::map<std::string, std::array<int, kArmorParts>> seen;
     for (std::size_t i = 0; i < armor.size() && i < names.size(); ++i) {
         if (armor[i].id == 0u) continue;
-        words[i] = name_words(names[i]);
+        words[i] = normalize_armor_words(name_words(names[i]));
         for (const std::string &w : words[i]) ++seen[w][static_cast<std::size_t>(armor[i].part)];
     }
     const auto part_word = [&](const std::string &w) {

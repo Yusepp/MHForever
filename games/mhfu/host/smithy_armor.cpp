@@ -57,8 +57,9 @@ std::string set_label(const std::array<std::string, kArmorParts> &names) {
     std::string common;
     std::string common_rank;
     int count = 0;
-    for (const std::string &name : names) {
-        if (name.empty()) continue;
+    for (const std::string &raw_name : names) {
+        if (raw_name.empty()) continue;
+        const std::string name = normalize_armor_name(raw_name);
         std::string rank;
         for (const char *rs : kRankSuffixes) {
             if (name.size() > 2u && name.compare(name.size() - 2u, 2u, rs) == 0) {

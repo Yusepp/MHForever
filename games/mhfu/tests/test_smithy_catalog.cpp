@@ -257,6 +257,8 @@ void test_reads_armor() {
 void test_groups_armor_sets() {
     using mhf::mhfu::ArmorPart;
     using mhf::mhfu::ArmorPiece;
+    using mhf::mhfu::ArmorPart;
+    using mhf::mhfu::ArmorPiece;
     std::vector<ArmorPiece> pieces;
     std::vector<std::string> names;
     const auto add = [&](ArmorPart part, std::uint8_t flags, std::uint8_t rarity, const char *name) {
@@ -311,6 +313,45 @@ void test_groups_armor_sets() {
     MHF_CHECK(find(index("Elm Mail"), mhf::mhfu::kArmorBlademaster)->pieces[1] == index("Elm Helm"));
 }
 
+void test_normalizes_armor_names() {
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("Garuga Vambraces") == "Yian Garuga Vambraces");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("Yian Garuga Helm") == "Yian Garuga Helm");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("RathSoulVambracesZ") == "Rathalos Soul Vambraces Z");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("Rthan Heart Braces U") == "Rathian Heart Braces U");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("RathianHrtVambracesZ") == "Rathian Heart Vambraces Z");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("RdGuildGuardTricorne") == "Red Guild Guard Tricorne");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("BlGuildGuardTricorne") == "Blue Guild Guard Tricorne");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("PupptMastrGlovesShin") == "Puppet Master Gloves Shin");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("BorealsGauntletsGoku") == "Borealis Gauntlets Goku");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("GuardSprtVmbrcesShin") == "Guardian Spirit Vmbrces Shin");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("SuprmSteadfastGuards") == "Supreme Steadfast Guards");
+    MHF_CHECK(mhf::mhfu::normalize_armor_name("SuprmeExtravagantCap") == "Supreme Extravagant Cap");
+
+    using mhf::mhfu::ArmorPart;
+    using mhf::mhfu::ArmorPiece;
+    std::vector<ArmorPiece> pieces;
+    std::vector<std::string> names;
+    const auto add = [&](ArmorPart part, const char *name) {
+        ArmorPiece p;
+        p.part = part;
+        p.id = static_cast<std::uint16_t>(pieces.size() + 1u);
+        p.flags = 15u;
+        p.rarity = 2u;
+        pieces.push_back(p);
+        names.emplace_back(name);
+    };
+    add(ArmorPart::kHead, "Yian Garuga Helm");
+    add(ArmorPart::kChest, "Yian Garuga Mail");
+    add(ArmorPart::kArms, "Garuga Vambraces");
+    add(ArmorPart::kWaist, "Garuga Tasset");
+    add(ArmorPart::kLegs, "Garuga Greaves");
+    const auto sets = mhf::mhfu::group_armor_sets(pieces, names);
+    MHF_CHECK(sets.size() == 2u); // one blademaster + one gunner set containing all 5 pieces
+    if (!sets.empty()) {
+        for (const std::int16_t idx : sets[0].pieces) MHF_CHECK(idx != mhf::mhfu::kNoNode);
+    }
+}
+
 void test_missing_symbols() {
     psprecomp::GuestMemory mem;
     MHF_CHECK(!SmithyCatalog::read(mem, {}).has_value());
@@ -324,6 +365,7 @@ int main() {
     test_progress_and_spoilers();
     test_reads_armor();
     test_groups_armor_sets();
+    test_normalizes_armor_names();
     test_missing_symbols();
     return mhf::test::finish("mhfu_smithy_catalog");
 }
