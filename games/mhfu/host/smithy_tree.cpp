@@ -204,6 +204,7 @@ void SmithyTree::place_extra_row(psprecomp::GuestMemory &memory, std::uint32_t l
     set_rows(memory, list, index + 1u);
     memory.store16(list + kListPage, static_cast<std::uint16_t>(index / kRowsPerPage));
     memory.store16(list + kListCursor, static_cast<std::uint16_t>(index % kRowsPerPage));
+    memory.store32(list + kListSelected, index);
     extra_list_ = list;
     extra_index_ = index;
 }
@@ -234,6 +235,7 @@ bool SmithyTree::focus_list_row(psprecomp::GuestMemory &memory, std::uint32_t li
         if (memory.load8(row + 10u) != type || memory.load16(row + 12u) != id) continue;
         memory.store16(list + kListPage, static_cast<std::uint16_t>(i / kRowsPerPage));
         memory.store16(list + kListCursor, static_cast<std::uint16_t>(i % kRowsPerPage));
+        memory.store32(list + kListSelected, i);
         return true;
     }
     return false;
@@ -245,6 +247,7 @@ void SmithyTree::put_list_spot(psprecomp::GuestMemory &memory, std::uint32_t lis
     const bool fits = std::uint32_t{page} * kRowsPerPage + cursor < memory.load32(list + kListCount);
     memory.store16(list + kListPage, fits ? page : 0u);
     memory.store16(list + kListCursor, fits ? cursor : 0u);
+    memory.store32(list + kListSelected, fits ? std::uint32_t{page} * kRowsPerPage + cursor : 0u);
 }
 
 void SmithyTree::drop_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list) noexcept {
@@ -472,10 +475,12 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
             if (!open_) {
                 std::fprintf(stderr, "[smithy-tree] could not open: the game's tables were not read\n");
             } else if (from_buy) {
-                if (const auto after = pick()) {
+                if (const auto after = pick(); after && after->owned) {
                     const bool upgraded = !armor_ && improve_.load(std::memory_order_relaxed);
                     wishlist_.remove({after->type, after->id});
                     toast((upgraded ? "Upgraded to " : "Forged ") + pick_name(), now_us);
+                } else {
+                    toast("The smithy couldn't make it", now_us);
                 }
             }
             last_poll_us_ = now_us;
@@ -522,6 +527,12 @@ void SmithyTree::poll(psprecomp::GuestMemory &memory, const mhf::psp::Controller
             armor_gunner_ = !armor_gunner_;
             if (armor_search_ != 0u) rebuild_search_trees();
             show_armor(armor_at());
+            if (armor_search_ != 0u && armor_rows_.empty()) {
+                armor_search_ = 0u;
+                show_armor(kNoNode);
+                if (armor_rows_.empty()) step_armor_rarity(1);
+                toast("No discovered set with that skill", now_us);
+            }
         } else {
             move_armor(repeat ? buttons : pressed);
         }
@@ -629,7 +640,7 @@ bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
         progress_.gender = memory.load8(owner + kHunterGender) == 0u ? kArmorMale : kArmorFemale;
     }
     armor_ = armor;
-    if (armor && armor_sets_.empty()) {
+    if (armor && armor_sets_.empty() && (text_res_ != 0u || text_archive_ != nullptr)) {
         read_armor_names(memory);
         armor_sets_ = group_armor_sets(catalog_->armor(), armor_names_);
         read_skill_names(memory);
@@ -662,6 +673,7 @@ bool SmithyTree::open(psprecomp::GuestMemory &memory, bool back) {
     model_control_.store(false, std::memory_order_relaxed);
     model_reset_.store(true, std::memory_order_relaxed);
     model_open_.store(true, std::memory_order_release);
+    if (back && !model_shown_) preview(memory);
     return true;
 }
 
@@ -707,10 +719,14 @@ void SmithyTree::show_class(const psprecomp::GuestMemory &memory, std::uint8_t w
         if (!catalog_->known(cell.node, progress_)) continue;
         const WeaponNode &w = node(cell.node);
         names_[i] = weapon_name(memory, w);
-        // Can be made now: forged, or upgraded from a weapon in the box.
-        ready_[i] = (w.forge.exists && SmithyCatalog::forge_status(w.forge, progress_) == ForgeStatus::kReady) ||
-                    (w.parent != kNoNode && progress_.owns(static_cast<std::size_t>(w.parent)) &&
-                     SmithyCatalog::materials_in_hand(w.upgrade, progress_));
+        // Can be made now on the current list (upgrade on Improve list, forge on Forge list) with enough zenny.
+        const bool has_upgrade_mat =
+            std::any_of(w.upgrade.begin(), w.upgrade.end(), [](const Material &m) { return m.item != 0u; });
+        const bool improve = improve_.load(std::memory_order_relaxed);
+        ready_[i] = zenny_shown_ >= w.price &&
+                    (improve ? (w.parent != kNoNode && progress_.owns(static_cast<std::size_t>(w.parent)) &&
+                                has_upgrade_mat && SmithyCatalog::materials_in_hand(w.upgrade, progress_))
+                             : (w.forge.exists && SmithyCatalog::forge_status(w.forge, progress_) == ForgeStatus::kReady));
     }
     scroll_col_ = scroll_row_ = 0;
     move(0u); // brings the cursor into view
@@ -743,7 +759,7 @@ void SmithyTree::move(std::uint32_t buttons) {
     const auto vertical = [&](bool up) {
         const auto ahead = [&](const TreeCell &c) { return up ? c.row < here.row : c.row > here.row; };
         std::int32_t to = nearest([&](const TreeCell &c) { return ahead(c) && c.column == here.column; }, 1, 0);
-        if (to < 0) to = nearest(ahead, 64, 1);
+        if (to < 0) to = nearest(ahead, 8, 12);
         return to;
     };
     if ((buttons & kUp) != 0u) {
@@ -802,6 +818,7 @@ bool SmithyTree::show_list_row(psprecomp::GuestMemory &memory, const Pick &p) {
     const std::uint32_t list = list_.load(std::memory_order_relaxed);
     memory.store16(list + kListPage, static_cast<std::uint16_t>(*row / kRowsPerPage));
     memory.store16(list + kListCursor, static_cast<std::uint16_t>(*row % kRowsPerPage));
+    memory.store32(list + kListSelected, *row);
     return true;
 }
 
@@ -976,6 +993,7 @@ void SmithyTree::buy(psprecomp::GuestMemory &memory, std::uint64_t now_us) {
     if (!c.materials) return toast("Not enough materials", now_us);
     if (c.zenny < c.cost) return toast("Not enough zenny", now_us);
     const bool improve = !armor_ && improve_.load(std::memory_order_relaxed);
+    if (!improve && progress_.box_full) return toast("Equipment box is full", now_us);
     ListRow box{p->type, p->id}; // the row the game takes: the equipment, or the weapon it is upgraded from
     if (improve) {
         const WeaponNode &from = node(node(cells_[cursor_].node).parent);
@@ -1125,8 +1143,10 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
         // The piece's forge materials, and what the set's skill points come to.
         const std::int16_t at = armor_at();
         if (at != kNoNode && armor_known(at)) {
-            draw_materials(painter, memory, "Forge", catalog_->armor()[static_cast<std::size_t>(at)].forge.materials,
-                           kTreeX, kMatY, 108.0f);
+            const auto &piece = catalog_->armor()[static_cast<std::size_t>(at)];
+            if (piece.forge.exists && SmithyCatalog::forge_status(piece.forge, progress_) != ForgeStatus::kHidden) {
+                draw_materials(painter, memory, "Forge", piece.forge.materials, kTreeX, kMatY, 108.0f);
+            }
         }
         draw_set_skills(painter, kTreeX + 114.0f, kMatY, 110.0f);
     } else if (!cells_.empty() && !names_[cursor_].empty()) {
@@ -1149,11 +1169,13 @@ void SmithyTree::render(mhf::overlay::Painter &painter, const psprecomp::GuestMe
     if (!model_shown_) {
         painter.rect(kHoleX, kHoleY, kHoleW, kHoleH, kMhPanelBg, 0.96f);
         const auto p = pick();
+        const bool improve = !armor_ && improve_.load(std::memory_order_relaxed);
         const char *why = !p ? "" : !p->known ? "????"
-                          : armor_ ? (p->forge->exists ? "Forged from G rank on." : "Not made at the smithy.")
-                          : improve_.load(std::memory_order_relaxed) ? "Only weapons in your box have a model here."
-                          : !p->forge->exists ? "Made by upgrading: no model on this list."
-                                              : "Forged from G rank on.";
+                          : improve ? "Only weapons in your box have a model here."
+                          : !p->forge->exists
+                              ? (armor_ ? "Not made at the smithy." : "Made by upgrading: no model on this list.")
+                          : (p->forge->show == kForgeShowGRank && !progress_.g_rank) ? "Forged from G rank on."
+                              : "Not on the forge list yet.";
         const float tw = painter.measure(why, 6.8f);
         painter.text(kHoleX + (kHoleW - tw) * 0.5f, kHoleY + kHoleH * 0.5f, why, 6.8f, kMhDimText, 0.95f);
     }
@@ -1408,8 +1430,9 @@ void SmithyTree::draw_confirm(mhf::overlay::Painter &painter, const psprecomp::G
     painter.text(bx + 70.0f, y, after, 7.0f, rich ? kMhWhite : kMhErrText, 0.95f);
     y += 10.0f;
     painter.text(bx + 12.0f, y, "Materials", 7.0f, kMhWhite, 0.95f);
-    painter.text(bx + 70.0f, y, c.materials ? "Ready" : "Missing", 7.0f, c.materials ? kMhArrowGreen : kMhErrText, 0.95f,
-                 true);
+    const bool box_full = !improve && progress_.box_full;
+    painter.text(bx + 70.0f, y, box_full ? "Box full" : c.materials ? "Ready" : "Missing", 7.0f,
+                 !box_full && c.materials ? kMhArrowGreen : kMhErrText, 0.95f, true);
 }
 
 // The weapon at the cursor: name, rarity, price, stats.

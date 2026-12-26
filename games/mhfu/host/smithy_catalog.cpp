@@ -296,15 +296,20 @@ bool SmithyCatalog::materials_in_hand(const Materials &materials, const HunterPr
 
 ForgeStatus SmithyCatalog::forge_status(const ForgeRecipe &recipe, const HunterProgress &progress) noexcept {
     if (!recipe.exists || (recipe.show == kForgeShowGRank && !progress.g_rank)) return ForgeStatus::kHidden;
-    if (materials_in_hand(recipe.materials, progress)) return ForgeStatus::kReady;
+    const bool has_mat =
+        std::any_of(recipe.materials.begin(), recipe.materials.end(), [](const Material &m) { return m.item != 0u; });
+    if (has_mat && materials_in_hand(recipe.materials, progress)) return ForgeStatus::kReady;
     bool keys = false;
+    bool all_seen = has_mat;
     for (std::size_t k = 0; k < recipe.materials.size(); ++k) {
         const Material &m = recipe.materials[k];
-        if (m.item == 0u || ((recipe.keys >> k) & 1u) == 0u) continue;
+        if (m.item == 0u) continue;
+        if (!progress.ever_had(m.item)) all_seen = false;
+        if (((recipe.keys >> k) & 1u) == 0u) continue;
         keys = true;
         if (!progress.ever_had(m.item)) return ForgeStatus::kHidden;
     }
-    return keys || recipe.show != 0u ? ForgeStatus::kListed : ForgeStatus::kHidden;
+    return keys || recipe.show != 0u || all_seen ? ForgeStatus::kListed : ForgeStatus::kHidden;
 }
 
 bool SmithyCatalog::known(std::int16_t index, const HunterProgress &progress) const noexcept {
@@ -313,6 +318,26 @@ bool SmithyCatalog::known(std::int16_t index, const HunterProgress &progress) co
     if (progress.owns(static_cast<std::size_t>(index))) return true;
     if (node.parent != kNoNode && progress.owns(static_cast<std::size_t>(node.parent))) return true;
     if (forge_status(node.forge, progress) != ForgeStatus::kHidden) return true;
+    // MH Wilds-style reveal: an upgrade whose parent is already owned or listed at the forge and whose upgrade
+    // materials have all been discovered (gated by G rank for Rare 8+). Avoids floating mid-tree reveals.
+    if (node.parent != kNoNode && (node.rarity < 7u || progress.g_rank)) {
+        const WeaponNode &parent = weapons_[static_cast<std::size_t>(node.parent)];
+        const bool parent_reached = progress.owns(static_cast<std::size_t>(node.parent)) ||
+                                    forge_status(parent.forge, progress) != ForgeStatus::kHidden;
+        if (parent_reached) {
+            bool has_mat = false;
+            bool all_seen = true;
+            for (const Material &m : node.upgrade) {
+                if (m.item == 0u) continue;
+                has_mat = true;
+                if (!progress.ever_had(m.item)) {
+                    all_seen = false;
+                    break;
+                }
+            }
+            if (has_mat && all_seen) return true;
+        }
+    }
     // Before an owned weapon: walk down the upgrades (the tables have no cycles; the depth cap guards against one).
     std::vector<std::int16_t> stack(node.children);
     for (std::size_t steps = 0; !stack.empty() && steps < weapons_.size(); ++steps) {
@@ -344,7 +369,13 @@ std::optional<HunterProgress> read_hunter_progress(const psprecomp::GuestMemory 
     p.owned.assign(catalog.weapons().size(), false);
     p.owned_armor.assign(catalog.armor().size(), false);
     for (std::uint32_t i = 0; i < kEquippedPieces; ++i) mark_owned(memory, gs + kEquipped + i * kPieceSize, catalog, p);
-    for (std::uint32_t i = 0; i < kEquipBoxSlots; ++i) mark_owned(memory, gs + kEquipBox + i * kPieceSize, catalog, p);
+    bool has_empty_slot = false;
+    for (std::uint32_t i = 0; i < kEquipBoxSlots; ++i) {
+        const std::uint32_t piece = gs + kEquipBox + i * kPieceSize;
+        if (memory.load8(piece + 1u) == 0u && memory.load16(piece + 2u) == 0u) has_empty_slot = true;
+        mark_owned(memory, piece, catalog, p);
+    }
+    p.box_full = !has_empty_slot;
     p.g_rank = memory.load16(gs + kProgress) >= kGRankProgress;
     if (memory.load8(gs + kEquipped + 1u) == kGunnerType) p.weapon_type = kGunnerType;
     return p;

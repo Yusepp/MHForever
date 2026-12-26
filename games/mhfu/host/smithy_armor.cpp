@@ -43,18 +43,36 @@ std::uint32_t armor_text_group(ArmorPart part) {
     return kGroupLegs;
 }
 
-// A set's name: the words its pieces' names start with ("Rathalos Helm", "Rathalos Mail" -> "Rathalos"), else the
-// first name.
+// A set's name: the words its pieces' names start with ("Rathalos Helm", "Rathalos Mail" -> "Rathalos"), keeping
+// any shared trailing rank suffix (" S", " U", " X", " Z"). When only one piece is discovered, strips common part nouns.
 std::string set_label(const std::array<std::string, kArmorParts> &names) {
+    static constexpr const char *kPartSuffixes[] = {
+        " Helm",    " Cap",     " Headgear", " Mask",      " Hood",    " Hat",      " Crown",
+        " Mail",    " Vest",    " Suit",     " Plate",     " Jacket",  " Jerkin",   " Tunic",
+        " Vambraces", " Guards", " Braces",   " Gloves",    " Gauntlets", " Fists",
+        " Tassets", " Coat",    " Faulds",   " Waist",     " Belt",    " Sash",     " Skirt",
+        " Greaves", " Leggings", " Boots",   " Sabatons",  " Shoes",   " Treads",   " Pants",
+    };
+    static constexpr const char *kRankSuffixes[] = {" S", " U", " X", " Z"};
     std::string common;
-    bool first = true;
+    std::string common_rank;
+    int count = 0;
     for (const std::string &name : names) {
         if (name.empty()) continue;
-        if (first) {
+        std::string rank;
+        for (const char *rs : kRankSuffixes) {
+            if (name.size() > 2u && name.compare(name.size() - 2u, 2u, rs) == 0) {
+                rank = rs;
+                break;
+            }
+        }
+        ++count;
+        if (count == 1) {
             common = name;
-            first = false;
+            common_rank = rank;
             continue;
         }
+        if (common_rank != rank) common_rank.clear();
         std::size_t n = 0;
         while (n < common.size() && n < name.size() && common[n] == name[n]) ++n;
         // Back to a word boundary: whole words only.
@@ -64,6 +82,20 @@ std::string set_label(const std::array<std::string, kArmorParts> &names) {
         common.resize(n);
     }
     while (!common.empty() && common.back() == ' ') common.pop_back();
+    if (count == 1) {
+        std::string base = common_rank.empty() ? common : common.substr(0u, common.size() - common_rank.size());
+        for (const char *suffix : kPartSuffixes) {
+            const std::size_t slen = std::char_traits<char>::length(suffix);
+            if (base.size() > slen && base.compare(base.size() - slen, slen, suffix) == 0) {
+                base.resize(base.size() - slen);
+                common = base + common_rank;
+                break;
+            }
+        }
+    } else if (!common.empty() && !common_rank.empty() &&
+               (common.size() < 2u || common.compare(common.size() - 2u, 2u, common_rank) != 0)) {
+        common += common_rank;
+    }
     if (!common.empty()) return common;
     for (const std::string &name : names) {
         if (!name.empty()) return name;
@@ -109,10 +141,18 @@ void SmithyTree::show_armor(std::int16_t focus) {
         if (armor_search_ == 0u && set.rarity != armor_rarity_) continue;
         ArmorRow row;
         row.set = s;
+        bool any_known = false;
+        bool has_focus = false;
         for (std::size_t c = 0; c < kArmorParts; ++c) {
             const std::int16_t piece = set.pieces[static_cast<std::size_t>(kColumnParts[c])];
-            if (armor_known(piece)) row.names[c] = armor_name(piece);
+            if (focus != kNoNode && piece == focus) has_focus = true;
+            if (armor_known(piece)) {
+                row.names[c] = armor_name(piece);
+                any_known = true;
+            }
         }
+        // MH Wilds-style progression: hide completely undiscovered sets (0/5 pieces unlocked).
+        if (!any_known && !has_focus) continue;
         set_skills(row);
         if (armor_search_ != 0u && row.searched <= 0) continue;
         row.label = set_label(row.names);
@@ -254,16 +294,29 @@ void SmithyTree::step_search(int step) {
     show_armor(kNoNode);
 }
 
-// L/R: the next rarity with sets for this class.
+// L/R: the next rarity with at least one discovered set for this class and gender.
 void SmithyTree::step_armor_rarity(int step) {
-    const auto has_sets = [&](std::uint8_t rarity) {
+    const auto has_sets = [&](std::uint8_t rarity, bool require_known) {
         return std::any_of(armor_sets_.begin(), armor_sets_.end(), [&](const ArmorSet &set) {
-            return set.rarity == rarity && (set.flags & armor_mask()) != 0u && (set.flags & progress_.gender) != 0u;
+            if (set.rarity != rarity || (set.flags & armor_mask()) == 0u || (set.flags & progress_.gender) == 0u) {
+                return false;
+            }
+            if (!require_known) return true;
+            return std::any_of(set.pieces.begin(), set.pieces.end(),
+                               [&](std::int16_t piece) { return armor_known(piece); });
         });
     };
     for (int i = 1; i <= kRarities; ++i) {
         const auto rarity = static_cast<std::uint8_t>((armor_rarity_ + kRarities + step * i) % kRarities);
-        if (!has_sets(rarity)) continue;
+        if (!has_sets(rarity, true)) continue;
+        armor_rarity_ = rarity;
+        armor_row_ = 0u;
+        armor_scroll_ = 0;
+        return show_armor(kNoNode);
+    }
+    for (int i = 1; i <= kRarities; ++i) {
+        const auto rarity = static_cast<std::uint8_t>((armor_rarity_ + kRarities + step * i) % kRarities);
+        if (!has_sets(rarity, false)) continue;
         armor_rarity_ = rarity;
         armor_row_ = 0u;
         armor_scroll_ = 0;
@@ -271,13 +324,27 @@ void SmithyTree::step_armor_rarity(int step) {
     }
 }
 
-// Up and down move between sets in the same part; left and right between the parts a set has.
+// Up and down move between sets (snapping to the nearest valid part if the row lacks armor_col_); left and right move
+// between the parts a set has.
 void SmithyTree::move_armor(std::uint32_t buttons) {
     if (armor_rows_.empty()) return;
     if ((buttons & kUp) != 0u && armor_row_ > 0u) --armor_row_;
     if ((buttons & kDown) != 0u && armor_row_ + 1u < armor_rows_.size()) ++armor_row_;
     const ArmorSet &set = armor_sets_[armor_rows_[armor_row_].set];
     const auto has = [&](std::size_t c) { return set.pieces[static_cast<std::size_t>(kColumnParts[c])] != kNoNode; };
+    if (!has(armor_col_)) {
+        std::size_t best = armor_col_;
+        std::size_t best_dist = kArmorParts + 1u;
+        for (std::size_t c = 0; c < kArmorParts; ++c) {
+            if (!has(c)) continue;
+            const std::size_t dist = c > armor_col_ ? c - armor_col_ : armor_col_ - c;
+            if (dist < best_dist) {
+                best_dist = dist;
+                best = c;
+            }
+        }
+        armor_col_ = best;
+    }
     if ((buttons & (kLeft | kRight)) != 0u) {
         const bool right = (buttons & kRight) != 0u;
         for (std::size_t c = armor_col_; right ? c + 1u < kArmorParts : c > 0u;) {
@@ -411,7 +478,8 @@ void SmithyTree::draw_armor(mhf::overlay::Painter &painter) {
             }
             constexpr float kBadge = 7.0f;
             if (owned) draw_owned_badge(painter, x + kCellW - kBadge - 1.0f, y + (kRowH - kBadge) * 0.5f, kBadge);
-            if (known && SmithyCatalog::forge_status(a.forge, progress_) == ForgeStatus::kReady) {
+            if (known && zenny_shown_ >= a.price &&
+                SmithyCatalog::forge_status(a.forge, progress_) == ForgeStatus::kReady) {
                 painter.rect(x + kCellW - (owned ? kBadge + 5.0f : 5.0f), y + 2.0f, 3.0f, 3.0f, kMhArrowGreen, 1.0f);
             }
         }

@@ -160,6 +160,35 @@ void test_progress_and_spoilers() {
     MHF_CHECK(!catalog.known(4, *p)); // the parent 1 is not owned and 4 is not forged
     MHF_CHECK(catalog.known(6, *p));
     MHF_CHECK(!SmithyCatalog::materials_in_hand(w[3].upgrade, *p));
+
+    // MH Wilds-style reveal: discovering every upgrade material of node 4 reveals it even without owning parent 1.
+    for (const auto &m : w[4].upgrade) {
+        if (m.item != 0u) {
+            const std::uint32_t word = kGameSys + 0x6AC54u + (m.item / 32u) * 4u;
+            mem.store32(word, mem.load32(word) | (1u << (m.item % 32u)));
+        }
+    }
+    const bool has_upgrade_mat =
+        std::any_of(w[4].upgrade.begin(), w[4].upgrade.end(), [](const auto &m) { return m.item != 0u; });
+    if (has_upgrade_mat) {
+        p = mhf::mhfu::read_hunter_progress(mem, kSymbols, catalog);
+        MHF_CHECK(p.has_value() && catalog.known(4, *p));
+    }
+
+    // Empty forge recipe must not report ForgeStatus::kReady.
+    mhf::mhfu::ForgeRecipe empty_forge{};
+    empty_forge.exists = true;
+    empty_forge.show = 0u;
+    MHF_CHECK(SmithyCatalog::forge_status(empty_forge, *p) == ForgeStatus::kHidden);
+
+    // Keyless show==0 recipe stays listed once all its materials have been discovered, even when none are held.
+    mhf::mhfu::ForgeRecipe keyless_seen{};
+    keyless_seen.exists = true;
+    keyless_seen.show = 0u;
+    keyless_seen.keys = 0u;
+    keyless_seen.materials = {{{kKeyScale, 2u}}};
+    MHF_CHECK(p->count(kKeyScale) == 0u && p->ever_had(kKeyScale));
+    MHF_CHECK(SmithyCatalog::forge_status(keyless_seen, *p) == ForgeStatus::kListed);
 }
 
 // Armor tables sit behind five pointers just before the weapon model classes.
