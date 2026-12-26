@@ -79,7 +79,7 @@ public:
 private:
     MonsterTrackerSymbols symbols_;
     std::uint32_t tracked_quest_mgr_{0};
-    bool quest_start_applied_{false};
+    std::vector<std::uint32_t> quest_start_revealed_;
     bool in_active_quest_{false};
     bool capturable_in_area_{false};
     std::uint16_t player_area_{0};

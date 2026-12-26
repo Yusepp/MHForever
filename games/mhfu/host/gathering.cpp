@@ -233,9 +233,9 @@ void Gathering::read_cue_spots([[maybe_unused]] psp::Runtime &rt, [[maybe_unused
         }
         auto call = ctx;
         call.gpr[4] = stage;
-        call.gpr[5] = cue_area_;
+        call.gpr[5] = area;
         rt.call(call, *region::mh_stage_gathering_nodes);
-        cue_spots_.clear(); // only now: the renderer may read the list while guest code runs
+        std::vector<CueSpot> spots;
         auto node = call.gpr[2];
         for (unsigned i = 0; i < 512 && m.contains(node, kStaticNodeSize); ++i, node += kStaticNodeSize) {
             if (m.load32(node) == 0xbf800000u) break; // x=-1 sentinel
@@ -247,9 +247,29 @@ void Gathering::read_cue_spots([[maybe_unused]] psp::Runtime &rt, [[maybe_unused
                 std::fprintf(stderr, "[gathering] area=%u tool=%u left=%u x=%.0f y=%.0f z=%.0f radius=%.0f\n", area, type,
                              remaining, spot.position[0], spot.position[1], spot.position[2], number(12));
             if ((type != 3 && type != 4) || remaining == 0) continue;
-            if (std::ranges::all_of(spot.position, [](float v) { return std::isfinite(v); })) cue_spots_.push_back(spot);
+            if (std::ranges::all_of(spot.position, [](float v) { return std::isfinite(v); })) spots.push_back(spot);
+        }
+        {
+            std::lock_guard<std::mutex> lock(cue_mutex_);
+            cue_spots_ = std::move(spots);
+            cue_area_.store(area, std::memory_order_release);
         }
     }
+}
+
+void Gathering::clear_cue_spots() noexcept {
+    std::lock_guard<std::mutex> lock(cue_mutex_);
+    cue_spots_.clear();
+    cue_area_.store(0u, std::memory_order_release);
+}
+
+void Gathering::reset_repeat() noexcept {
+    repeat_ = {};
+    repeat_remaining_ = 0xffff;
+    repeat_target_ = 0xffffffffu;
+    reward_received_ = false;
+    hold_crouched_pose_ = false;
+    pose_next_cycle_ = false;
 }
 
 void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
@@ -292,32 +312,36 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         const auto *overlay = rt.active_overlay_at(*region::mh_gathering_probe);
         if (!overlay || !std::string_view(overlay->name).ends_with("_ovl_game_task")) {
             clear_selection();
+            clear_cue_spots();
             radial_ready_ = false;
-            repeat_ = {};
+            reset_repeat();
             tool_repeat_ = {};
             return;
         }
         const auto sys = m.load32(*region::mh_game_sys), manager = m.load32(*region::mh_player_manager);
         if (!m.contains(sys, 0x29) || !m.contains(manager, 0x24)) {
             clear_selection();
+            clear_cue_spots();
             radial_ready_ = false;
-            repeat_ = {};
+            reset_repeat();
             tool_repeat_ = {};
             return;
         }
         const auto slot = m.load8(sys + kGameSysPlayerSlot);
         if (slot >= kPlayerSlots) {
             clear_selection();
+            clear_cue_spots();
             radial_ready_ = false;
-            repeat_ = {};
+            reset_repeat();
             tool_repeat_ = {};
             return;
         }
         const auto player = m.load32(manager + kPlayerManagerPlayers + slot * 4u);
         if (!m.contains(player, 0x696)) {
             clear_selection();
+            clear_cue_spots();
             radial_ready_ = false;
-            repeat_ = {};
+            reset_repeat();
             tool_repeat_ = {};
             return;
         }
@@ -337,25 +361,25 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         update_radial(rt, ctx, sys, player, std::exchange(radial_item, std::uint16_t{0}),
                       std::exchange(radial_combine, std::uint16_t{0}), std::exchange(radial_gesture, std::uint8_t{0}));
         if (!modern_carving || !circle) {
-            repeat_ = {};
+            reset_repeat();
             tool_repeat_ = {};
         }
         if (!automatic_tools && !infinite_tools) tool_repeat_ = {};
         if (!indicators && !quest_box_icons && !automatic_tools && !modern_carving && !infinite_tools) return;
         if ((input_blocked && input_blocked()) || psp::current_dialog(rt).kind != psp::DialogView::Kind::None) {
-            repeat_ = {};
+            reset_repeat();
             tool_repeat_ = {};
             return;
         }
         const auto cockpit = m.load32(*region::mh_cockpit);
         if (!m.contains(cockpit, 0x605) || m.load8(sys + kGameSysMenu) != 0 || m.load8(cockpit + kCockpitMenu) != 0 ||
             m.load8(cockpit + kCockpitWindow) != 0) {
-            repeat_ = {};
+            reset_repeat();
             tool_repeat_ = {};
             return;
         }
         if (m.load8(player + kPlayerReady) > 1) {
-            repeat_ = {};
+            reset_repeat();
             tool_repeat_ = {};
             return;
         }
@@ -383,7 +407,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
                                  repeat_.target == target->index && repeat_.type == target->type;
         if (repeat_.armed || repeat_.working) {
             if (repeat_.player != player || repeat_.area != area || (target && !same_target)) {
-                repeat_ = {};
+                reset_repeat();
             } else if (repeat_.working && action == repeat_.action) {
                 // Keep the target latched through the game's normal gathering or carving animation.
             } else if (repeat_.armed && action == repeat_.action && m.load8(player + kPlayerReady) == 1) {
@@ -392,7 +416,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
             } else if (repeat_.armed && action == 0 && repeatable && same_target) {
                 // Wait for the first action to start; the game's own Circle handling starts it.
             } else {
-                repeat_ = {};
+                reset_repeat();
             }
         } else if (repeatable && circle && action == repeat_action && m.load8(player + kPlayerReady) == 1) {
             // Circle may have started the action just before this hook first observed the target.
@@ -420,7 +444,13 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
         }
         const auto [index, type, remaining, carving, fishing, supply_box, delivery_box] = *target;
         if (repeat_.working && modern_carving) {
-            if (repeat_target_ != index) { repeat_target_ = index; repeat_remaining_ = remaining; reward_received_ = false; }
+            if (repeat_target_ != index) {
+                repeat_target_ = index;
+                repeat_remaining_ = remaining;
+                reward_received_ = false;
+                hold_crouched_pose_ = false;
+                pose_next_cycle_ = false;
+            }
             else if (remaining < repeat_remaining_) {
                 reward_received_ = true; repeat_remaining_ = remaining;
                 hold_crouched_pose_ = remaining != 0; pose_next_cycle_ = false;
@@ -549,10 +579,12 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
 }
 
 unsigned Gathering::pouch_count(std::uint16_t id) const noexcept {
+    if (id == 0u) return 0u;
+    constexpr std::size_t kRealPouchSlots = 24u;
     unsigned n = 0;
-    for (const GatheringItem &item : radial_pouch_)
-        if (item.id == id) n += item.count;
-    return id == 0u ? 0u : n;
+    for (std::size_t i = 0; i < kRealPouchSlots && i < radial_pouch_.size(); ++i)
+        if (radial_pouch_[i].id == id) n += radial_pouch_[i].count;
+    return n;
 }
 
 // MHF_TRACE=actions: each change of the hunter's action (group at +0x298, action at +0x299), with the player bytes
@@ -631,7 +663,7 @@ void Gathering::make_combination(psp::Runtime &rt, psp::Context &ctx, std::uint3
         auto &m = rt.memory();
         if (recipe >= recipes_.size() || recipes_[recipe].result == 0u) return;
         const CombineRecipe r = recipes_[recipe];
-        if (pouch_count(r.a) == 0u || pouch_count(r.b) == 0u) return;
+        if (pouch_count(r.a) == 0u || pouch_count(r.b) == 0u || (r.a == r.b && pouch_count(r.a) < 2u)) return;
         // Only when the result has somewhere to go: not already at stack limit, and either a partial stack of it,
         // an empty pouch slot (first 24 slots only — slot 24 is not a pouch slot), or a slot an ingredient frees.
         constexpr std::size_t kRealPouchSlots = 24u;
@@ -834,7 +866,7 @@ std::string Gathering::hint(psp::Runtime &rt) const {
 std::vector<overlay::HintSprite> Gathering::sprites(psp::Runtime &rt) const {
     const bool is_box = kind_ == GatheringKind::supply_box || kind_ == GatheringKind::delivery_box;
     const bool enabled = is_box ? quest_box_icons : indicators;
-    if (!enabled || !visual_active_ || !art_ || rt.now_us() - updated_ >= kHintLifetimeUs)
+    if (!enabled || !art_ || rt.now_us() - updated_ >= kHintLifetimeUs)
         return {};
     return gathering_sprites(*art_, kind_, alpha_, button_, unavailable_);
 }

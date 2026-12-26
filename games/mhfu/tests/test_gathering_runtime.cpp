@@ -230,10 +230,11 @@ int main() {
     m.store32(player + 0x200, std::uint32_t{0x43fa0000}); // x500 outside radius
     g.update(rt, ctx);
     MHF_CHECK(g.hint(rt).empty());
-    MHF_CHECK(g.sprites(rt).empty()); // no residual hexagon after leaving a target
+    auto fading = g.sprites(rt);
+    MHF_CHECK(fading.size() == 1 && fading[0].alpha < 1.0f); // fades out smoothly after leaving a target
     for (int i = 0; i < 10; ++i)
         g.update(rt, ctx);
-    MHF_CHECK(g.sprites(rt).empty()); // also hidden at the old minimum alpha
+    MHF_CHECK(g.sprites(rt).empty()); // reaches 0 alpha cleanly (no residual hexagon)
     m.store32(player + 0x200, std::uint32_t{0});
     m.store16(corpse + 24, std::uint16_t{1}); // other area
     g.update(rt, ctx);

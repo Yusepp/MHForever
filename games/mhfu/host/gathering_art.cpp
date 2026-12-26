@@ -81,7 +81,7 @@ std::shared_ptr<const std::vector<std::uint32_t>> make_climb_icon() {
 
 std::uint8_t gathering_alpha(std::uint8_t previous, bool active) {
     if (active) return static_cast<std::uint8_t>(previous == 0 ? 15 : std::min(255, int(previous) + 64));
-    return static_cast<std::uint8_t>(previous == 0 ? 0 : std::max(15, int(previous) - 64));
+    return static_cast<std::uint8_t>(previous == 0 ? 0 : std::max(0, int(previous) - 64));
 }
 std::vector<overlay::HintSprite> gathering_sprites(const GatheringArt &art, GatheringKind kind, std::uint8_t alpha,
                                                    bool button, bool unavailable) {

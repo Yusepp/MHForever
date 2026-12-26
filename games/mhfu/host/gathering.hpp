@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -35,8 +36,11 @@ public:
         std::array<float, 3> position{};
         bool bugs = false; // otherwise mining
     };
-    [[nodiscard]] const std::vector<CueSpot> &cue_spots() const noexcept { return cue_spots_; }
-    [[nodiscard]] std::uint16_t cue_area() const noexcept { return cue_area_; }
+    [[nodiscard]] std::vector<CueSpot> cue_spots() const {
+        std::lock_guard<std::mutex> lock(cue_mutex_);
+        return cue_spots_;
+    }
+    [[nodiscard]] std::uint16_t cue_area() const noexcept { return cue_area_.load(std::memory_order_acquire); }
 
     // The radial menu (radial_sets.hpp). While it is open the pouch is read on every update for its counts; an item id
     // put in radial_item is used at the next update from the pouch slot holding it, through the game's own item use,
@@ -76,8 +80,11 @@ public:
 
 private:
     void read_cue_spots(psp::Runtime &rt, const psp::Context &ctx, std::uint32_t player);
+    void clear_cue_spots() noexcept;
+    void reset_repeat() noexcept;
+    mutable std::mutex cue_mutex_;
     std::vector<CueSpot> cue_spots_;
-    std::uint16_t cue_area_ = 0;
+    std::atomic<std::uint16_t> cue_area_{0};
     struct VirtualTool {
         std::uint32_t bag = 0;
         std::uint16_t slot = 0;
