@@ -88,6 +88,7 @@ private:
         std::int16_t applied_max_hp = 0;
         int applied_players = 0; // vanilla, until a hunter count is available
         bool has_hp = false;
+        bool seen_alive = false;
         std::array<TrackedPart, kMaxParts> parts{};
     };
 

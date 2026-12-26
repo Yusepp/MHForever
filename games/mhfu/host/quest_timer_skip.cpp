@@ -279,8 +279,14 @@ void QuestTimerSkip::render_card(mhf::overlay::Painter &painter, int language) c
 
     // 2. Animated 5-second MHFU Hourglass centered below "Timer"
     const float hg_size = 19.0f;
-    const auto hg_px = build_hourglass_sprite(remaining_frames_);
-    painter.image(cx - hg_size * 0.5f, y0 + 8.5f, hg_size, hg_px.data(), 64, 1.0f);
+    static std::uint32_t s_hg_bucket = 0xFFFFFFFFu;
+    static std::vector<std::uint32_t> s_hg_px;
+    const std::uint32_t hg_bucket = remaining_frames_ / 2u;
+    if (hg_bucket != s_hg_bucket) {
+        s_hg_bucket = hg_bucket;
+        s_hg_px = build_hourglass_sprite(remaining_frames_);
+    }
+    painter.image(cx - hg_size * 0.5f, y0 + 8.5f, hg_size, s_hg_px.data(), 64, 1.0f);
 
     // 3. Real remaining countdown seconds (e.g. 60, 59, ..., 20, ..., 1)
     const std::uint32_t secs = remaining_seconds();
@@ -326,8 +332,15 @@ void QuestTimerSkip::render_card(mhf::overlay::Painter &painter, int language) c
     if (!holding_ && hold_progress_ <= 0.0f) {
         painter.image(med_x, med_y, med_size, kIdleMedallion.data(), 96, 1.0f);
     } else {
-        const auto medallion = build_radial_medallion(hold_progress_, holding_);
-        painter.image(med_x, med_y, med_size, medallion.data(), 96, 1.0f);
+        static std::uint32_t s_med_key = 0xFFFFFFFFu;
+        static std::vector<std::uint32_t> s_med_px;
+        const auto q = static_cast<std::uint32_t>(std::lround(std::clamp(hold_progress_, 0.0f, 1.0f) * 64.0f));
+        const std::uint32_t key = (q << 1u) | (holding_ ? 1u : 0u);
+        if (key != s_med_key) {
+            s_med_key = key;
+            s_med_px = build_radial_medallion(static_cast<float>(q) / 64.0f, holding_);
+        }
+        painter.image(med_x, med_y, med_size, s_med_px.data(), 96, 1.0f);
     }
 
     const float cap_w = 11.5f;

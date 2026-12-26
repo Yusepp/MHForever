@@ -158,7 +158,9 @@ float GuildQuestScaling::on_enemy_hp_computed(const psprecomp::GuestMemory &memo
     if (enemy_addr != 0u && aligned_u32(enemy_addr) && memory.contains(enemy_addr, kEnemyMaxHp + 2u)) {
         TrackedEnemy *tracked = find_or_add_enemy(enemy_addr, em_id);
         tracked->vanilla_hp = vanilla_hp;
-        tracked->applied_max_hp = scaled;
+        const std::int16_t raw_hp =
+            static_cast<std::int16_t>(std::clamp(vanilla_hp, 0.0f, static_cast<float>(kMaxEnemyHpS16)));
+        tracked->applied_max_hp = ctx->apply ? scaled : raw_hp;
         tracked->applied_players = ctx->target_players;
         tracked->has_hp = true;
     }
@@ -179,7 +181,7 @@ std::int16_t GuildQuestScaling::on_enemy_stagger_store(const psprecomp::GuestMem
 
     if (enemy_addr != 0u && aligned_u32(enemy_addr) && memory.contains(enemy_addr, kEnemyTrackedBytes)) {
         TrackedEnemy *tracked = find_or_add_enemy(enemy_addr, em_id);
-        tracked->parts[part_index] = TrackedPart{true, vanilla_stagger, scaled};
+        tracked->parts[part_index] = TrackedPart{true, vanilla_stagger, ctx->apply ? scaled : vanilla_stagger};
         if (!tracked->has_hp) tracked->applied_players = ctx->target_players;
     }
     return ctx->apply ? scaled : vanilla_stagger;
@@ -210,19 +212,22 @@ void GuildQuestScaling::sync(psprecomp::GuestMemory &memory, bool enabled) {
         if (enemy.has_hp) {
             const auto current_max = static_cast<std::int16_t>(memory.load16(enemy.addr + kEnemyMaxHp));
             const auto current_hp = static_cast<std::int16_t>(memory.load16(enemy.addr + kEnemyCurrentHp));
-            if (current_max != enemy.applied_max_hp || current_hp <= 0) continue;
+            if (current_hp > 0) enemy.seen_alive = true;
+            if (enemy.seen_alive && current_hp <= 0) continue;
 
-            if (enemy.applied_players != target_players) {
-                const std::int16_t new_max = scale_stat_s16(enemy.vanilla_hp, factors.hp, kMaxEnemyHpS16);
-                if (new_max > 0) {
-                    const std::int16_t new_hp = rescale_current_hp_s16(current_hp, current_max, new_max);
-                    memory.store16(enemy.addr + kEnemyMaxHp, static_cast<std::uint16_t>(new_max));
-                    memory.store16(enemy.addr + kEnemyCurrentHp, static_cast<std::uint16_t>(new_hp));
-                    enemy.applied_max_hp = new_max;
+            if (current_max == enemy.applied_max_hp && current_hp > 0) {
+                if (enemy.applied_players != target_players) {
+                    const std::int16_t new_max = scale_stat_s16(enemy.vanilla_hp, factors.hp, kMaxEnemyHpS16);
+                    if (new_max > 0) {
+                        const std::int16_t new_hp = rescale_current_hp_s16(current_hp, current_max, new_max);
+                        memory.store16(enemy.addr + kEnemyMaxHp, static_cast<std::uint16_t>(new_max));
+                        memory.store16(enemy.addr + kEnemyCurrentHp, static_cast<std::uint16_t>(new_hp));
+                        enemy.applied_max_hp = new_max;
+                    }
+                } else if (current_hp > current_max) {
+                    // Guard against carried-over Elder Dragon HP exceeding a scaled maximum right after spawn.
+                    memory.store16(enemy.addr + kEnemyCurrentHp, static_cast<std::uint16_t>(current_max));
                 }
-            } else if (current_hp > current_max) {
-                // Guard against carried-over Elder Dragon HP exceeding a scaled maximum right after spawn.
-                memory.store16(enemy.addr + kEnemyCurrentHp, static_cast<std::uint16_t>(current_max));
             }
         }
         if (enemy.applied_players != target_players) {

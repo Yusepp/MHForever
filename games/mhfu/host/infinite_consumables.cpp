@@ -25,8 +25,13 @@ void InfiniteConsumables::remove_temp_item(psprecomp::GuestMemory &memory, std::
     if (!slot) return;
     const std::uint32_t addr = pouch_slot_addr(game_sys, *slot);
     if (memory.contains(addr, kSlotSize) && memory.load16(addr) == item_id) {
-        memory.store16(addr, 0u);
-        memory.store16(addr + 2u, 0u);
+        const std::uint16_t count = memory.load16(addr + 2u);
+        if (count <= 1u) {
+            memory.store16(addr, 0u);
+            memory.store16(addr + 2u, 0u);
+        } else {
+            memory.store16(addr + 2u, static_cast<std::uint16_t>(count - 1u));
+        }
     }
     slot.reset();
 }
@@ -73,21 +78,39 @@ void InfiniteConsumables::poll(psprecomp::GuestMemory &memory, bool infinite_whe
     bool has_whetstone = false;
     bool has_paintball = false;
 
+    const auto total_count = [&](const std::array<SlotSnapshot, kPouchSlots> &slots, std::uint16_t target) {
+        std::uint32_t sum = 0u;
+        for (const SlotSnapshot &s : slots) {
+            if (s.id == target) sum += s.count;
+        }
+        return sum;
+    };
+    std::array<SlotSnapshot, kPouchSlots> cur_slots{};
     for (std::size_t i = 0; i < kPouchSlots; ++i) {
         const std::uint32_t addr = pouch_slot_addr(game_sys, i);
-        std::uint16_t id = memory.load16(addr);
-        std::uint16_t count = memory.load16(addr + 2u);
+        cur_slots[i] = {memory.load16(addr), memory.load16(addr + 2u)};
+    }
+
+    for (std::size_t i = 0; i < kPouchSlots; ++i) {
+        const std::uint32_t addr = pouch_slot_addr(game_sys, i);
+        std::uint16_t id = cur_slots[i].id;
+        std::uint16_t count = cur_slots[i].count;
 
         if (in_quest_) {
             const SlotSnapshot prev = prev_slots_[i];
             const bool is_whet = prev.id == kItemWhetstone || prev.id == kItemMiniWhetstone;
             const bool restore_whet = infinite_whetstone && is_whet && prev.count > 0u;
             const bool restore_paint = infinite_paintballs && prev.id == kItemPaintball && prev.count > 0u;
-            if ((restore_whet || restore_paint) && ((id == prev.id && count < prev.count) || (id == 0u && count == 0u))) {
+            const bool dropped_same_slot = id == prev.id && count < prev.count;
+            const bool consumed_last =
+                id == 0u && count == 0u && prev.count == 1u &&
+                total_count(cur_slots, prev.id) < total_count(prev_slots_, prev.id);
+            if ((restore_whet || restore_paint) && (dropped_same_slot || consumed_last)) {
                 id = prev.id;
                 count = prev.count;
                 memory.store16(addr, id);
                 memory.store16(addr + 2u, count);
+                cur_slots[i] = {id, count};
             }
         }
 

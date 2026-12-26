@@ -103,17 +103,23 @@ bool printable_utf8(std::string_view text) {
 
 // The quest text's message `message` in the language the game runs in, std::nullopt when it cannot be read.
 std::optional<std::string> quest_message(const psprecomp::GuestMemory &memory, std::uint32_t message) {
+    if (!region::mh_resource_manager || !region::mh_quest_message_texts ||
+        !memory.contains(*region::mh_resource_manager, 4u)) {
+        return std::nullopt;
+    }
     const std::uint32_t manager = memory.load32(*region::mh_resource_manager);
-    if (!memory.contains(manager + kResourceTable, kResources * kResourceEntry)) return std::nullopt;
+    if (manager == 0u || !memory.contains(manager + kResourceTable, kResources * kResourceEntry)) return std::nullopt;
     std::uint32_t resource = 0;
     for (std::uint32_t i = 0; i < kResources && resource == 0; ++i) {
         if (memory.load32(manager + kResourceTable + i * kResourceEntry) == kQuestText) {
             resource = memory.load32(manager + kResourceTable + i * kResourceEntry + 4);
         }
     }
-    if (!memory.contains(resource + (kSongTextGroup + 2) * 4, 4)) return std::nullopt;
+    if (resource == 0u || !memory.contains(resource + (kSongTextGroup + 2) * 4, 4)) return std::nullopt;
     const std::uint32_t group = resource + memory.load32(resource + (kSongTextGroup + 2) * 4);
-    const std::uint32_t id = memory.load16(*region::mh_quest_message_texts + message * 2);
+    const std::uint32_t text_entry = *region::mh_quest_message_texts + message * 2;
+    if (!memory.contains(text_entry, 2u)) return std::nullopt;
+    const std::uint32_t id = memory.load16(text_entry);
     if (!memory.contains(group + id * 4, 4)) return std::nullopt;
     std::uint32_t offset = 0;
     for (std::uint32_t k = 0; k < 4; ++k) offset |= static_cast<std::uint32_t>(memory.load8(group + id * 4 + k)) << (8 * k);
@@ -168,10 +174,13 @@ std::optional<overlay::SongPanel> HornSongs::read(psp::Runtime &rt) {
         const psp::Program *overlay = rt.active_overlay_at(*region::mh_horn_songs);
         if (overlay == nullptr || !std::string_view(overlay->name).ends_with("_ovl_game_task")) return std::nullopt;
         const psprecomp::GuestMemory &memory = rt.memory();
+        if (!memory.contains(*region::mh_game_sys, 4u)) return std::nullopt;
         const std::uint32_t game_sys = memory.load32(*region::mh_game_sys);
-        if (!memory.contains(game_sys + kGameSysWeapon, 4)) return std::nullopt;
+        if (game_sys == 0u || !memory.contains(game_sys + kGameSysWeapon, 4)) return std::nullopt;
         if constexpr (region::mh_cockpit.has_value()) { // hidden while one of the game's own menus is open over the HUD
-            if (quest_menu_open(memory, game_sys, memory.load32(*region::mh_cockpit))) return std::nullopt;
+            if (!memory.contains(*region::mh_cockpit, 4u)) return std::nullopt;
+            const std::uint32_t cockpit = memory.load32(*region::mh_cockpit);
+            if (cockpit != 0u && quest_menu_open(memory, game_sys, cockpit)) return std::nullopt;
         }
         if (memory.load8(game_sys + kGameSysWeapon + 1) != kBlademasterWeapon) return std::nullopt;
         const std::uint32_t weapon_id = memory.load16(game_sys + kGameSysWeapon + 2);
