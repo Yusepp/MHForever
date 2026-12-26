@@ -93,14 +93,16 @@ vec3 gi_point_light(RtGiParamsBuf pb, uint count, vec3 hit, vec3 n, uint seed) {
     vec3 to_l = pb.p.lights[chosen].pos_radius.xyz - hit;
     float d = length(to_l);
     if (d > 20.0 && !gi_visible(hit + n * 2.0, to_l / d, d - 15.0)) return vec3(0.0);
-    return c * (total / w);
+    // Clamp RIS inverse-probability weight to suppress rare dim-light firefly spikes in probes.
+    return min(c * min(total / w, 8.0), vec3(12.0));
 }
 
 // The light a ray's hit sends back along the ray (radiance, in the probes' units): albedo x (the probes' light there,
 // which adds a bounce + the sun with a shadow ray + one point light with a shadow ray), plus lava's own glow.
 vec3 gi_shade_hit(RtGiParamsBuf pb, RtGiParams g, vec3 hit, vec3 n, vec3 albedo, bool glows, uint seed) {
-    // Indirect light at the hit: the probes' (last updates' bounces, so each update adds one), else a sky guess.
-    vec3 light = g.sky_rgb.rgb * (0.35 + 0.35 * max(n.y, 0.0));
+    // Indirect light at the hit: the probes' (last updates' bounces, so each update adds one), else a sky guess
+    // outdoors or a dark cave floor indoors so stale cave probes never leak outdoor sky light.
+    vec3 light = (g.sun_dir.w > 0.0) ? g.sky_rgb.rgb * (0.35 + 0.35 * max(n.y, 0.0)) : vec3(0.03);
     gi_bounce(g, hit, n, light);
     float ndl = dot(n, g.sun_dir.xyz);
     if (g.sun_dir.w > 0.0 && ndl > 0.0 && gi_visible(hit + n * 2.0, g.sun_dir.xyz, 8000.0)) {
