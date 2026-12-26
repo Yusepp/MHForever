@@ -167,12 +167,12 @@ index c3093d04..adeb1ddb 100644
      vec4 fire_heights[4];
 +    vec4 fire_vel[16];
  };
- 
+
  layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer VolFireParamsBuf {
 @@ -220,11 +221,124 @@ vec4 spatialFireEval(vec3 pos, float t, float seed, bool is_torch) {
      return vec4(emission, density);
  }
- 
+
 -vec2 intersectBox(vec3 ro, vec3 rd) {
 +// Analytic blackbody radiation approximation (Kelvin -> linear RGB) inspired by SIGGRAPH pyro shading.
 +vec3 blackbodyLinear(float heat) {
@@ -298,7 +298,7 @@ index c3093d04..adeb1ddb 100644
      vec3 b = (hi - ro) * inv_rd;
      vec3 tmin = min(a, b);
 @@ -247,11 +361,12 @@ void main() {
- 
+
      vec4 pr = p.fire_pos_rad[fi];
      float h_world = p.fire_heights[fi >> 2u][fi & 3u];
 -    float rad_w = pr.w * 1.18;
@@ -312,13 +312,13 @@ index c3093d04..adeb1ddb 100644
 +    float burst_t = clamp(fv.w - 2.0, 0.0, 1.0);
 +    bool is_candle = !is_fireball && !is_burst && (pr.w < 9.0);
 +    bool is_torch = !is_fireball && !is_burst && !is_candle && (pr.w < 28.0) && (h_world >= pr.w * 2.15);
- 
+
      vec2 uv = gl_FragCoord.xy / max(p.time_and_count.zw, vec2(1.0));
      vec2 ndc = uv * 2.0 - 1.0;
 @@ -259,13 +374,42 @@ void main() {
      vec3 cam_w = p.inv_view[3].xyz;
      vec3 ray_w = normalize(mat3(p.inv_view) * ray_psp);
- 
+
 -    vec3 inv_scale = vec3(1.0 / max(rad_w, 1.0), 2.5 / max(hgt_w, 1.0), 1.0 / max(rad_w, 1.0));
 -    vec3 ro = (cam_w - base_w) * inv_scale;
 -    vec3 rd_unnorm = ray_w * inv_scale;
@@ -356,7 +356,7 @@ index c3093d04..adeb1ddb 100644
 +    }
      float rd_len = length(rd_unnorm);
      vec3 rd = rd_unnorm / max(rd_len, 1e-6);
- 
+
 -    vec2 bounds = intersectBox(ro, rd);
 +    vec2 bounds = intersectBox(ro, rd, box_lo, box_hi);
      float start = max(bounds.x, 0.0);
@@ -364,7 +364,7 @@ index c3093d04..adeb1ddb 100644
      if (end <= start) discard;
 @@ -286,7 +430,7 @@ void main() {
      }
- 
+
      float angle_factor = clamp(1.0 - abs(ray_w.y), 0.0, 1.0);
 -    int steps = int(mix(20.0, 36.0, angle_factor));
 +    int steps = (is_fireball || is_burst) ? 32 : int(mix(20.0, 36.0, angle_factor));
@@ -377,14 +377,14 @@ index c3093d04..adeb1ddb 100644
      float top = is_candle ? 2.22 : 2.44;
 -    float extinction_k = is_candle ? 5.2 : 5.8;
 +    float extinction_k = is_burst ? 6.4 : (is_fireball ? 7.2 : (is_candle ? 5.2 : 5.8));
- 
+
      for (int i = 0; i < 36; ++i) {
          if (i >= steps) break;
          float t = start + (float(i) + jitter) * ds;
          vec3 pos = ro + rd * t;
 -        if (pos.y <= 0.0 || pos.y >= top) continue;
 +        if (!is_fireball && !is_burst && (pos.y <= 0.0 || pos.y >= top)) continue;
- 
+
 -        vec4 ed = is_candle ? candleEval(pos, t_anim, seed) : spatialFireEval(pos, t_anim, seed, is_torch);
 +        vec4 ed = is_burst ? impactBurstEval(pos, burst_t, t_anim, seed)
 +                : (is_fireball ? cometFireballEval(pos, t_anim, seed)
@@ -393,7 +393,7 @@ index c3093d04..adeb1ddb 100644
          if (density > 0.01) {
              float prox = smoothstep(0.0, 0.16, scene_t - t);
 @@ -324,7 +470,9 @@ void main() {
- 
+
      vec3 avg_rad = radiance / max(raw_a, 1e-4);
      float lum = dot(avg_rad, vec3(0.2126, 0.7152, 0.0722));
 -    float mapped_lum = lum / (1.0 + lum * 0.72);
@@ -402,7 +402,7 @@ index c3093d04..adeb1ddb 100644
 +    float mapped_lum = lum / (1.0 + lum * shoulder);
      vec3 col = avg_rad * (mapped_lum / max(lum, 1e-4));
      col = pow(clamp(col, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
- 
+
 diff --git a/platforms/psp/frontend/backends/vulkan/shaders/vol_fire.vert b/platforms/psp/frontend/backends/vulkan/shaders/vol_fire.vert
 index 2db2c6f3..00ffe363 100644
 --- a/platforms/psp/frontend/backends/vulkan/shaders/vol_fire.vert
@@ -416,16 +416,16 @@ index 2db2c6f3..00ffe363 100644
      vec4 fire_heights[4]; // 16 packed heights (cm), 4 per vec4
 +    vec4 fire_vel[16];    // xyz = unit flight dir, w = 1.0 for live projectile fireball (0 = upright flame)
  };
- 
+
  layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer VolFireParamsBuf {
 @@ -60,11 +61,31 @@ void main() {
- 
+
      vec4 pr = p.fire_pos_rad[fi];
      float h = p.fire_heights[fi >> 2u][fi & 3u];
 -    float rad = pr.w * 1.05;
 -    float hgt = h * 0.96;
 +    vec4 fv = p.fire_vel[fi];
- 
+
      vec3 corner = kCubePos[gl_VertexIndex];
 -    vec3 world_pos = pr.xyz + vec3(corner.x * rad, corner.y * hgt - h * 0.03, corner.z * rad);
 +    vec3 world_pos;
@@ -451,7 +451,7 @@ index 2db2c6f3..00ffe363 100644
 +        world_pos = pr.xyz + vec3(corner.x * rad, corner.y * hgt - h * 0.03, corner.z * rad);
 +    }
      vec3 vp = (p.view * vec4(world_pos, 1.0)).xyz; // PSP view (+Y up, -Z forward)
- 
+
      // Proper homogeneous clip space: z = 0.5 * clip_w maps to NDC z = 0.5 for all points
 diff --git a/platforms/psp/frontend/backends/vulkan/vk_lighting.cpp b/platforms/psp/frontend/backends/vulkan/vk_lighting.cpp
 index 3318ea27..f8c85280 100644
@@ -521,7 +521,7 @@ index 8fd094a0..06431008 100644
  };
 -static_assert(sizeof(VolFireParams) == 512);
 +static_assert(sizeof(VolFireParams) == 768);
- 
+
  struct FireVolume {
      float x = 0.0f;
 diff --git a/platforms/psp/frontend/semantic_scene.hpp b/platforms/psp/frontend/semantic_scene.hpp
@@ -531,7 +531,7 @@ index a1e25ca4..ed6ed1ff 100644
 @@ -137,11 +137,20 @@ struct SceneGatheringSpot {
      std::span<const SceneCrackLine> crack; // of a mining spot, in static storage; empty = not known
  };
- 
+
 +// Exact live monster fireball read from game_task.ovl's ProjectileManager (vt=0x089B84F4, act=8).
 +struct SceneFireball {
 +    float x = 0.0f, y = 0.0f, z = 0.0f;    // world center (cm)
