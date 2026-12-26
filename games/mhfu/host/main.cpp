@@ -1537,11 +1537,19 @@ void publish_fog_camera(Runtime &rt, mhf::psp::Frontend &frontend) {
         }
         // Detect hunter evade roll (X) and melee ground-slam attacks (Triangle / Circle) in active quests.
         {
+            static std::uint16_t s_prev_area = 0xFFFFu;
             static std::uint32_t s_prev_btns = 0u;
             static std::uint64_t s_roll_until_us = 0u;
             static std::uint64_t s_attack_impact_us = 0u;
             static std::uint64_t s_last_attack_us = 0u;
             const std::uint32_t btns = mhf::psp::controller_state(rt).buttons;
+            if (pose.ground_area != s_prev_area) {
+                s_prev_area = pose.ground_area;
+                s_prev_btns = btns;
+                s_roll_until_us = 0u;
+                s_attack_impact_us = 0u;
+                s_last_attack_us = 0u;
+            }
             const std::uint32_t pressed = btns & ~s_prev_btns;
             s_prev_btns = btns;
             constexpr std::uint32_t kBtnCross = 0x4000u;
@@ -2467,69 +2475,72 @@ int main(int argc, char **argv) {
                     //   +0x00 open (u32), +0x04 step (0=Meal A, 1=Meal B, 2=confirm, 3=cooking),
                     //   +0x08 ing1_id, +0x0C ing2_id, +0x14 chef_tier (0..4 => 1..5 chefs),
                     //   +0x18 cursor (0..15), +0x20 slots[16] (Today's Meals IDs).
-                    if (stage == 13u && !in_quest_ovl) {
-                        constexpr std::uint32_t kDialogState = 0x09B0AC38u;
-                        constexpr std::uint32_t kDialogFlag = 0x09B0AC40u;
-                        constexpr std::uint32_t kKitchenBase = 0x09CF679Cu;
-                        const auto &pm = rt->memory();
-                        if (pm.contains(kDialogState, 1u) && pm.contains(kDialogFlag, 1u) &&
-                            pm.load8(kDialogState) == 39u && pm.load8(kDialogFlag) == 1u &&
-                            pm.contains(kKitchenBase, 0x60u)) {
-                            const std::uint32_t k_open = pm.load32(kKitchenBase + 0x00u);
-                            const std::uint32_t step = pm.load32(kKitchenBase + 0x04u);
-                            const std::uint32_t ing1_raw = pm.load32(kKitchenBase + 0x08u);
-                            const std::uint32_t ing2_raw = pm.load32(kKitchenBase + 0x0Cu);
-                            const std::uint32_t chef_tier = pm.load32(kKitchenBase + 0x14u);
-                            const std::uint32_t cursor = pm.load32(kKitchenBase + 0x18u);
-                            const std::uint8_t chefs =
-                                static_cast<std::uint8_t>(std::min<std::uint32_t>(chef_tier + 1u, 5u));
-                            const std::uint32_t hover_id =
-                                (cursor < 16u) ? pm.load32(kKitchenBase + 0x20u + cursor * 4u) : 0xFFFFFFFFu;
-                            const std::uint32_t id1 = (step == 0u) ? hover_id : ing1_raw;
-                            const bool has2 = (step >= 1u);
-                            const std::uint32_t id2 = (step == 1u) ? hover_id : ing2_raw;
+                    if constexpr (kFucomplete) {
+                        if (stage == 13u && !in_quest_ovl) {
+                            constexpr std::uint32_t kDialogState = 0x09B0AC38u;
+                            constexpr std::uint32_t kDialogFlag = 0x09B0AC40u;
+                            constexpr std::uint32_t kKitchenBase = 0x09CF679Cu;
+                            const auto &pm = rt->memory();
+                            if (pm.contains(kDialogState, 1u) && pm.contains(kDialogFlag, 1u) &&
+                                pm.load8(kDialogState) == 39u && pm.load8(kDialogFlag) == 1u &&
+                                pm.contains(kKitchenBase, 0x60u)) {
+                                const std::uint32_t k_open = pm.load32(kKitchenBase + 0x00u);
+                                const std::uint32_t step = pm.load32(kKitchenBase + 0x04u);
+                                const std::uint32_t ing1_raw = pm.load32(kKitchenBase + 0x08u);
+                                const std::uint32_t ing2_raw = pm.load32(kKitchenBase + 0x0Cu);
+                                const std::uint32_t chef_tier = pm.load32(kKitchenBase + 0x14u);
+                                const std::uint32_t cursor = pm.load32(kKitchenBase + 0x18u);
+                                const std::uint8_t chefs =
+                                    static_cast<std::uint8_t>(chef_tier >= 4u ? 5u : chef_tier + 1u);
+                                const std::uint32_t hover_id =
+                                    (cursor < 16u) ? pm.load32(kKitchenBase + 0x20u + cursor * 4u) : 0xFFFFFFFFu;
+                                const std::uint32_t id1 = (step == 0u) ? hover_id : ing1_raw;
+                                const bool has2 = (step >= 1u);
+                                const std::uint32_t id2 = (step == 1u) ? hover_id : ing2_raw;
 
-                            // step 0 = Meal A, step 1 = Meal B, step 2 = Yes/No confirm, step 3 = cooking starts.
-                            const bool menu_ready = (k_open == 1u) && (step <= 2u) &&
-                                                    (step >= 1u || ing2_raw == 0xFFFFFFFFu);
-                            if (menu_ready) {
-                                const auto g1 = mhf::mhfu::food_group_for_ingredient(chefs, id1);
-                                const auto g2 = has2 ? mhf::mhfu::food_group_for_ingredient(chefs, id2)
-                                                     : mhf::mhfu::FoodGroup::Meat;
-                                const bool was_active = g_kitchen_effects.active;
-                                g_kitchen_effects.mark_open(now, chefs, g1, g2, has2);
-                                // Refresh live Felyne Chef skills on menu open (GameSys + 0x69703 + slot * 0x70, 3 skills each).
-                                if (!was_active || g_kitchen_effects.skills.empty()) {
-                                    g_kitchen_effects.skills.clear();
-                                    if (region::mh_game_sys && pm.contains(*region::mh_game_sys, 4u)) {
-                                        const std::uint32_t gs = pm.load32(*region::mh_game_sys);
-                                        constexpr std::uint32_t kChefSkillBase = 0x69703u;
-                                        constexpr std::uint32_t kChefStride = 0x70u;
-                                        if (gs != 0u) {
-                                            for (std::uint32_t slot = 0u; slot < chefs; ++slot) {
-                                                const std::uint32_t addr = gs + kChefSkillBase + slot * kChefStride;
-                                                if (!pm.contains(addr, 3u)) continue;
-                                                for (std::uint32_t k = 0u; k < 3u; ++k) {
-                                                    std::string name = mhf::mhfu::felyne_skill_name(pm.load8(addr + k));
-                                                    if (name.empty()) continue;
-                                                    if (std::find(g_kitchen_effects.skills.begin(),
-                                                                  g_kitchen_effects.skills.end(),
-                                                                  name) == g_kitchen_effects.skills.end()) {
-                                                        g_kitchen_effects.skills.push_back(std::move(name));
+                                // step 0 = Meal A, step 1 = Meal B, step 2 = Yes/No confirm, step 3 = cooking starts.
+                                const bool menu_ready = (k_open == 1u) && (step <= 2u) && (chef_tier <= 4u) &&
+                                                        (step >= 1u || ing2_raw == 0xFFFFFFFFu);
+                                if (menu_ready) {
+                                    const auto g1 = mhf::mhfu::food_group_for_ingredient(chefs, id1);
+                                    const auto g2 = has2 ? mhf::mhfu::food_group_for_ingredient(chefs, id2)
+                                                         : mhf::mhfu::FoodGroup::Meat;
+                                    const bool was_active = g_kitchen_effects.active;
+                                    g_kitchen_effects.mark_open(now, chefs, g1, g2, has2);
+                                    // Refresh live Felyne Chef skills once per menu open (GameSys + 0x69703 + slot * 0x70).
+                                    if (!was_active || !g_kitchen_effects.skills_loaded) {
+                                        g_kitchen_effects.skills.clear();
+                                        g_kitchen_effects.skills_loaded = true;
+                                        if (region::mh_game_sys && pm.contains(*region::mh_game_sys, 4u)) {
+                                            const std::uint32_t gs = pm.load32(*region::mh_game_sys);
+                                            constexpr std::uint32_t kChefSkillBase = 0x69703u;
+                                            constexpr std::uint32_t kChefStride = 0x70u;
+                                            if (gs != 0u) {
+                                                for (std::uint32_t slot = 0u; slot < chefs; ++slot) {
+                                                    const std::uint32_t addr = gs + kChefSkillBase + slot * kChefStride;
+                                                    if (!pm.contains(addr, 3u)) continue;
+                                                    for (std::uint32_t k = 0u; k < 3u; ++k) {
+                                                        std::string name = mhf::mhfu::felyne_skill_name(pm.load8(addr + k));
+                                                        if (name.empty()) continue;
+                                                        if (std::find(g_kitchen_effects.skills.begin(),
+                                                                      g_kitchen_effects.skills.end(),
+                                                                      name) == g_kitchen_effects.skills.end()) {
+                                                            g_kitchen_effects.skills.push_back(std::move(name));
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                } else {
+                                    g_kitchen_effects.clear();
                                 }
                             } else {
                                 g_kitchen_effects.clear();
                             }
-                        } else {
+                        } else if (g_kitchen_effects.active) {
                             g_kitchen_effects.clear();
                         }
-                    } else if (g_kitchen_effects.active) {
-                        g_kitchen_effects.clear();
                     }
                     if (in_quest_ovl) {
                         g_quest_timer_skip.poll(rt->memory(), pad.buttons, now,
@@ -2951,9 +2962,13 @@ int main(int argc, char **argv) {
                 if (g_kitchen_effects.visible(now, 650000u)) {
                     const auto [ow, oh] = frontend.overlay_size();
                     const std::uint64_t size_mix = (static_cast<std::uint64_t>(ow) << 32u) ^ static_cast<std::uint64_t>(oh);
+                    std::uint64_t skills_hash = 0xcbf29ce484222325ull;
+                    for (const auto &s : g_kitchen_effects.skills) {
+                        for (const unsigned char c : s) skills_hash = (skills_hash ^ c) * 0x100000001b3ull;
+                        skills_hash = (skills_hash ^ 0xFFu) * 0x100000001b3ull;
+                    }
                     const std::uint64_t kkey =
-                        0x4B49544348454E00ull ^ size_mix ^
-                        (static_cast<std::uint64_t>(g_kitchen_effects.skills.size()) << 28u) ^
+                        0x4B49544348454E00ull ^ size_mix ^ skills_hash ^
                         (static_cast<std::uint64_t>(g_kitchen_effects.has_ing2 ? 1u : 0u) << 24u) ^
                         (static_cast<std::uint64_t>(g_kitchen_effects.chef_count) << 16u) ^
                         (static_cast<std::uint64_t>(g_kitchen_effects.ing1) << 8u) ^

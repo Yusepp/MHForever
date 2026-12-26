@@ -70,7 +70,7 @@ MonsterTracker::MonsterTracker(MonsterTrackerSymbols symbols) noexcept : symbols
 
 void MonsterTracker::clear() noexcept {
     tracked_quest_mgr_ = 0u;
-    quest_start_applied_ = false;
+    quest_start_revealed_.clear();
     in_active_quest_ = false;
     capturable_in_area_ = false;
     player_address_ = 0u;
@@ -113,10 +113,12 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
 
     if (quest_mgr != tracked_quest_mgr_) {
         tracked_quest_mgr_ = quest_mgr;
-        quest_start_applied_ = false;
+        quest_start_revealed_.clear();
     }
 
     player_address_ = 0u;
+    player_area_ = 0u;
+    player_pos_ = {};
     const std::uint8_t slot = memory.load8(game_sys + kGameSysPlayerSlot);
     if (slot < 6u) {
         const std::uint32_t player = memory.load32(player_mgr + kPlayerManagerPlayers + static_cast<std::uint32_t>(slot) * 4u);
@@ -131,7 +133,6 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
         }
     }
 
-    bool marked_any = false;
     for (std::size_t i = 0; i < kMaxEnemySlots; ++i) {
         const std::uint32_t enemy = memory.load32(enemy_mgr + kEnemyManagerSlots + static_cast<std::uint32_t>(i) * 4u);
         if (enemy == 0u || (enemy & 3u) != 0u || !memory.contains(enemy, kEnemyMinSize)) continue;
@@ -165,22 +166,23 @@ void MonsterTracker::poll(psprecomp::GuestMemory &memory, bool quest_start_track
         m.capturable = !is_non_capturable_species(m.species_id) && 4 * hp <= max_hp;
         monsters_.push_back(m);
 
-        if (capturable_indicator && m.capturable && area == player_area_) {
+        if (capturable_indicator && player_address_ != 0u && m.capturable && area == player_area_) {
             capturable_in_area_ = true;
         }
 
-        // Quest-start tracker: paint large monsters for the first 60 seconds (1800 frames), once per quest.
-        if (quest_start_tracker && !quest_start_applied_) {
+        // Quest-start tracker: paint each large monster once per quest (including late-spawning monsters).
+        if (quest_start_tracker &&
+            std::find(quest_start_revealed_.begin(), quest_start_revealed_.end(), enemy) ==
+                quest_start_revealed_.end()) {
             const std::uint8_t active = memory.load8(enemy + kEnemyPaintballActive);
             const std::uint16_t cur_timer = memory.load16(enemy + kEnemyPaintballTimer);
             if (active == 0u || cur_timer < kQuestStartTrackFrames) {
                 memory.store8(enemy + kEnemyPaintballActive, 1u);
                 memory.store16(enemy + kEnemyPaintballTimer, static_cast<std::uint16_t>(kQuestStartTrackFrames));
             }
-            marked_any = true;
+            quest_start_revealed_.push_back(enemy);
         }
     }
-    if (marked_any) quest_start_applied_ = true;
 }
 
 bool MonsterTracker::is_enemy_capturable(std::uint32_t enemy_address) const noexcept {

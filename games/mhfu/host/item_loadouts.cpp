@@ -363,8 +363,8 @@ void ItemLoadouts::load_from_disk() {
             std::size_t idx = 0;
             if (!(iss >> idx) || idx >= kItemLoadoutCount) continue;
             ArmorLoadoutPreset a;
-            a.saved = true;
             a.name = armor_presets_[idx].name;
+            std::size_t parsed = 0u;
             for (std::size_t s = 0; s < kEquipSlots; ++s) {
                 std::uint16_t box_idx = kEquipIndexNone;
                 std::string hex;
@@ -372,7 +372,10 @@ void ItemLoadouts::load_from_disk() {
                 if (!(iss >> box_idx >> hex) || !parse_piece(hex, piece)) break; // a damaged slot ends the set
                 a.box_indices[s] = box_idx;
                 a.pieces[s] = piece;
+                ++parsed;
             }
+            if (parsed == 0u) continue;
+            a.saved = true;
             armor_presets_[idx] = std::move(a);
         }
     }
@@ -716,15 +719,17 @@ LoadoutResult ItemLoadouts::apply_armor_preset(psprecomp::GuestMemory &memory, s
 }
 
 void ItemLoadouts::mark_box_open(std::uint64_t now_us) noexcept {
-    box_seen_us_ = now_us;
+    box_seen_us_.store(now_us, std::memory_order_release);
 }
 
 bool ItemLoadouts::box_open(std::uint64_t now_us) const noexcept {
-    return box_seen_us_ != 0u && now_us >= box_seen_us_ && (now_us - box_seen_us_) <= kBoxHeartbeatUs;
+    const std::uint64_t seen = box_seen_us_.load(std::memory_order_acquire);
+    return seen != 0u && now_us >= seen && (now_us - seen) <= kBoxHeartbeatUs;
 }
 
 bool ItemLoadouts::box_shown(std::uint64_t now_us) const noexcept {
-    return box_open(now_us) || (panel_open_ && now_us >= box_seen_us_ && now_us - box_seen_us_ <= kPanelHeartbeatUs);
+    const std::uint64_t seen = box_seen_us_.load(std::memory_order_acquire);
+    return box_open(now_us) || (panel_open_ && seen != 0u && now_us >= seen && now_us - seen <= kPanelHeartbeatUs);
 }
 
 std::uint32_t ItemLoadouts::game_button_clear_mask() const noexcept {

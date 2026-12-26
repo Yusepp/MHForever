@@ -131,8 +131,9 @@ bool project_world(const std::array<float, 3> &world, const CameraProjection &ca
 
     sx = (0.5f + ndc_x * 0.5f) * static_cast<float>(kOverlayW);
     sy = (0.5f - ndc_y * 0.5f) * static_cast<float>(kOverlayH);
-    sx = std::clamp(sx, 28.0f, static_cast<float>(kOverlayW - 28));
-    sy = std::clamp(sy, 24.0f, static_cast<float>(kOverlayH - 28));
+    if (sx < 8.0f || sx > static_cast<float>(kOverlayW - 8) || sy < 8.0f || sy > static_cast<float>(kOverlayH - 8)) {
+        return false;
+    }
     return true;
 }
 
@@ -176,6 +177,7 @@ std::size_t DamageNumbers::active_count() const {
 }
 
 bool DamageNumbers::render(std::vector<std::uint32_t> &rgba, const CameraProjection &cam, std::uint64_t now_us) {
+    if (rgba.size() < static_cast<std::size_t>(kOverlayW * kOverlayH)) return false;
     std::scoped_lock lock(mutex_);
     std::erase_if(popups_, [now_us](const Popup &p) {
         return now_us < p.birth_us || (now_us - p.birth_us) >= kLifetimeUs;

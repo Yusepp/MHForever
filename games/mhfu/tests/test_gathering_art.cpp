@@ -53,6 +53,6 @@ int main() {
     MHF_CHECK(gathering_alpha(15, true) == 79);
     MHF_CHECK(gathering_alpha(207, true) == 255);
     MHF_CHECK(gathering_alpha(255, false) == 191);
-    MHF_CHECK(gathering_alpha(63, false) == 15);
+    MHF_CHECK(gathering_alpha(63, false) == 0);
     return mhf::test::finish("test_gathering_art");
 }

@@ -114,9 +114,11 @@ std::optional<std::size_t> RadialWheel::step(const Input &in) noexcept {
     if (in.r3_pressed) {
         set_ = (set_ + 1u) % sets_;
         chosen_.reset();
+    } else if (pointed) {
+        chosen_ = pointed;
+    } else if (push < kCentre) {
+        chosen_.reset();
     }
-    if (pointed) chosen_ = pointed;
-    else if (push < kCentre) chosen_.reset();
     return std::nullopt;
 }
 

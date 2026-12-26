@@ -211,7 +211,7 @@ private:
     WishlistLive wish_live_;
     WishView wish_view_;
     std::size_t wish_pos_{0};
-    std::uint64_t box_seen_us_{0};
+    std::atomic<std::uint64_t> box_seen_us_{0};
     std::uint64_t ui_version_ = 0;
     std::uint32_t prev_buttons_{0};
     std::size_t selected_{0};
