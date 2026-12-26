@@ -557,7 +557,15 @@ struct Pool::Impl {
             long n = 0;
             if (r.tls) {
                 const int ret = mbedtls_ssl_read(&r.tls->ssl, reinterpret_cast<unsigned char *>(buf), sizeof buf);
-                if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) return true;
+                if (ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                    r.tls_wants_write = true;
+                    return true;
+                }
+                if (ret == MBEDTLS_ERR_SSL_WANT_READ) {
+                    r.tls_wants_write = false;
+                    return true;
+                }
+                r.tls_wants_write = false;
                 if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue; // TLS 1.3: nothing for us
                 if (ret <= 0) return false;
                 n = ret;
@@ -686,7 +694,7 @@ struct Pool::Impl {
             if (!r->sock) continue;
             short events = 0;
             if (r->stage != Stage::Connecting) events |= POLLIN;
-            if (r->stage == Stage::Connecting || !r->out.empty() || (r->stage == Stage::Handshake && r->tls_wants_write)) {
+            if (r->stage == Stage::Connecting || !r->out.empty() || r->tls_wants_write) {
                 events |= POLLOUT;
             }
             relay_fd_idx[i] = fds.size();

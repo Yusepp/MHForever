@@ -215,6 +215,7 @@ private:
     int next_uid_{0x1000};
     std::uint32_t module_gp_{};
     std::chrono::steady_clock::time_point boot_;
+    mutable std::mutex threads_mutex_;
     std::map<int, std::unique_ptr<Thread>> threads_;
     Thread *current_{};
     std::int64_t back_counter_{0};

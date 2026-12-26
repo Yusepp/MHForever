@@ -170,7 +170,8 @@ int main(int argc, char **argv) {
     std::string texture_pack;          // --texture-pack: a texture pack's folder
     bool pack_mipmaps = false;
     int anisotropy = 16;
-    for (int i = 1; i < argc; ++i) {
+    try {
+        for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--iso" && i + 1 < argc) options.disc_image = argv[++i];
         else if (a == "--exe" && i + 1 < argc) exe = argv[++i];
@@ -224,6 +225,10 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "usage: %s --iso <image.iso> --exe <prepared executable> [--memstick <dir>] [--window]\n", argv[0]);
             return 2;
         }
+    }
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "error: invalid argument: %s\n", e.what());
+        return 2;
     }
     if (texture_pack.empty()) {
         if (const char *pack = std::getenv("MHF_TEXTURE_PACK")) texture_pack = pack;

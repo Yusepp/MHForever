@@ -123,9 +123,13 @@ public:
         samples_per_frame_ = plus_ ? 2048 : 1024;
         const int extra = plus_ ? 0x170 : 0x45;
         full_offset_ = extra + static_cast<int>(fact_offset);
-        data_end_ = std::min<std::uint32_t>(data_offset_ + data_size, size);
+        data_end_ = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(static_cast<std::uint64_t>(data_offset_) + data_size, size));
         int end = static_cast<int>(fact_samples);
-        if (end <= 0) end = static_cast<int>(data_size / bytes_per_frame_) * samples_per_frame_ - full_offset_;
+        if (end <= 0) {
+            const std::uint32_t clamped_size = data_end_ > data_offset_ ? data_end_ - data_offset_ : 0u;
+            end = static_cast<int>(clamped_size / bytes_per_frame_) * samples_per_frame_ - full_offset_;
+        }
         end_sample_ = end - 1;
         if (have_loop) {
             loop_start_ = static_cast<int>(smpl_start) + extra + offset_adjust - full_offset_;

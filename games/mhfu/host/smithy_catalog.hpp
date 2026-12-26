@@ -197,6 +197,10 @@ private:
 // dropped ("Bone Helm", "Bone Mail" -> "Bone"), of one rarity, make a set per class and gender. A piece both classes
 // wear goes to both sets; where a part has two such pieces (Helm, Cap) the blademaster set takes the first. In table
 // order of their first piece.
+// Normalizes truncated or inconsistent armor set words (e.g. "Garuga" -> "Yian Garuga", "Rthian" -> "Rathian",
+// "Puppt Mastr" -> "Puppet Master") so split sets group together and share a consistent label.
+[[nodiscard]] std::string normalize_armor_name(const std::string &name);
+
 [[nodiscard]] std::vector<ArmorSet> group_armor_sets(const std::vector<ArmorPiece> &armor,
                                                      const std::vector<std::string> &names);
 

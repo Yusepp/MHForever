@@ -179,7 +179,10 @@ public:
             const auto status = io_->call("ioctl_read_msr", sensor::kIntelPackageThermStatus);
             return status && target_ ? sensor::intel_package(*status, *target_) : std::nullopt;
         }
-        if (pci_mutex_ && WaitForSingleObject(pci_mutex_.get(), 10) == WAIT_TIMEOUT) return std::nullopt;
+        if (pci_mutex_) {
+            const DWORD wr = WaitForSingleObject(pci_mutex_.get(), 10);
+            if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) return std::nullopt;
+        }
         const auto raw = io_->call("ioctl_read_smn", sensor::kAmdTemperatureSmn);
         if (pci_mutex_) ReleaseMutex(pci_mutex_.get());
         return raw ? std::optional(sensor::amd_tctl(static_cast<std::uint32_t>(*raw))) : std::nullopt;

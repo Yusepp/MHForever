@@ -351,7 +351,8 @@ void Runtime::call(Context &ctx, std::uint32_t address) {
     }
     if (f == nullptr) {
         const std::uint32_t a = address & 0x3FFFFFFFu;
-        if (a < 0x08800000u || a >= 0x0A000000u || (a & 3u) != 0) {
+        const std::uint32_t ram_end = SysMem::kKernelPartitionStart + options_.ram_size;
+        if (a < 0x08800000u || a >= ram_end || (a & 3u) != 0) {
             fatal("call to invalid address " + psprecomp::hex32(address) + " (called from $ra=" +
                   psprecomp::hex32(ctx.gpr[31]) + ")");
         }

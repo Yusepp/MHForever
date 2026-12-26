@@ -219,10 +219,13 @@ struct Interpreter {
         // Allegrex multiply-accumulate (not classified by the vendored decoder).
         if ((d.word >> 26u) == 0u && (funct == 0x1Cu || funct == 0x1Du || funct == 0x2Eu || funct == 0x2Fu)) {
             const bool is_signed = funct == 0x1Cu || funct == 0x2Eu;
-            const std::int64_t a = is_signed ? static_cast<std::int32_t>(r(d.rs)) : static_cast<std::int64_t>(r(d.rs));
-            const std::int64_t b = is_signed ? static_cast<std::int32_t>(r(d.rt)) : static_cast<std::int64_t>(r(d.rt));
             const std::uint64_t acc = (static_cast<std::uint64_t>(ctx.hi) << 32u) | ctx.lo;
-            const auto product = static_cast<std::uint64_t>(a * b);
+            const std::uint64_t product =
+                is_signed
+                    ? static_cast<std::uint64_t>(
+                          static_cast<std::int64_t>(static_cast<std::int32_t>(r(d.rs))) *
+                          static_cast<std::int64_t>(static_cast<std::int32_t>(r(d.rt))))
+                    : static_cast<std::uint64_t>(r(d.rs)) * static_cast<std::uint64_t>(r(d.rt));
             const std::uint64_t res = (funct >= 0x2Eu) ? acc - product : acc + product;
             ctx.lo = static_cast<std::uint32_t>(res);
             ctx.hi = static_cast<std::uint32_t>(res >> 32u);

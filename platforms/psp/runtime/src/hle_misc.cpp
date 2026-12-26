@@ -6,6 +6,7 @@
 #include "psprecomp/common.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace mhf::psp::hle {
@@ -247,10 +248,36 @@ void ImposeGetLanguageMode(Runtime &rt, Context &ctx) {
 }
 
 void DmacMemcpy(Runtime &rt, Context &ctx) {
+    const std::uint32_t dst = arg(ctx, 0);
+    const std::uint32_t src = arg(ctx, 1);
     const std::uint32_t size = arg(ctx, 2);
-    std::vector<std::uint8_t> buffer(size);
-    rt.memory().copy_out(arg(ctx, 1), buffer);
-    rt.memory().copy_in(arg(ctx, 0), buffer);
+    auto &mem = rt.memory();
+    if (size == 0u) {
+        ret(ctx, 0);
+        return;
+    }
+    if (!mem.contains(src, size) || !mem.contains(dst, size)) {
+        ret(ctx, 0x800200D3u); // SCE_KERNEL_ERROR_ILLEGAL_ADDR
+        return;
+    }
+    if (std::uint8_t *dst_ptr = mem.raw_pointer(dst, size)) {
+        if (const std::uint8_t *src_ptr = mem.raw_pointer(src, size)) {
+            std::memmove(dst_ptr, src_ptr, size);
+            ret(ctx, 0);
+            return;
+        }
+    }
+    constexpr std::uint32_t kChunk = 64u * 1024u;
+    std::vector<std::uint8_t> buffer(std::min(size, kChunk));
+    const bool reverse = dst > src && dst < src + size;
+    for (std::uint32_t done = 0; done < size;) {
+        const std::uint32_t n = std::min(size - done, kChunk);
+        const std::uint32_t off = reverse ? (size - done - n) : done;
+        auto slice = std::span(buffer.data(), n);
+        mem.copy_out(src + off, slice);
+        mem.copy_in(dst + off, slice);
+        done += n;
+    }
     ret(ctx, 0);
 }
 

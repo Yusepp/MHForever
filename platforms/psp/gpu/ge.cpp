@@ -179,9 +179,10 @@ Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &o
     // words, a BASE and the JUMP to what the layer holds, which jumps back to the next entry. The game keeps two such
     // lists, one per flip, and what a layer holds may lie right after the table, so the table is measured: it lasts as
     // long as the words are a BASE and a JUMP.
-    layers_start_ = pc;
-    layers_end_ = pc;
-    while (layers_end_ - pc < kMaxLayers * 8u && (rd32(layers_end_) >> 24u) == kBase && (rd32(layers_end_ + 4u) >> 24u) == kJump) {
+    layers_start_ = pc & 0x0FFFFFFFu;
+    layers_end_ = layers_start_;
+    while (layers_end_ - layers_start_ < kMaxLayers * 8u && (rd32(layers_end_) >> 24u) == kBase &&
+           (rd32(layers_end_ + 4u) >> 24u) == kJump) {
         layers_end_ += 8u;
     }
     layer_ = DrawInfo::kNoLayer;
@@ -216,19 +217,22 @@ Ge::ListResult Ge::run_commands(std::uint32_t pc, std::uint32_t stall, const Lis
         ++stats_.commands;
         auto relative = [&](std::uint32_t d) { return (offset_ + (((base_ & 0x000F0000u) << 8u) | d)) & 0x0FFFFFFFu; };
         switch (cmd) {
-        case kJump:
+        case kJump: {
             // The JUMP of an entry of the list's table of layers: what follows is in that layer.
-            if (here >= layers_start_ && here < layers_end_ && ((here - layers_start_) & 7u) == 4u) {
-                layer_ = (here - layers_start_) / 8u;
+            const std::uint32_t masked_here = here & 0x0FFFFFFFu;
+            if (masked_here >= layers_start_ && masked_here < layers_end_ &&
+                ((masked_here - layers_start_) & 7u) == 4u) {
+                layer_ = (masked_here - layers_start_) / 8u;
             }
             pc = relative(data & 0x00FFFFFCu);
             continue;
+        }
         case kBJump: continue; // taken only when the last bounding box was invisible; we draw everything
         case kCall:
             if (call_stack_.size() < 128u) { // cap at 64 nested calls to guard cyclic lists
                 call_stack_.push_back(pc);
                 call_stack_.push_back(offset_);
-                if (!command_tags_.empty()) call_tags_.push_back(draw_tag_at(here));
+                call_tags_.push_back(command_tags_.empty() ? 0u : draw_tag_at(here));
                 pc = relative(data & 0x00FFFFFCu);
             }
             continue;
@@ -812,6 +816,16 @@ std::uint64_t Ge::compute_static_draw_key(std::uint32_t vaddr, std::uint32_t iad
     if (lighting_on) std::copy(world_.m.begin(), world_.m.end(), meta.world);
     meta.light_hash = lhash;
     std::uint64_t h = XXH3_64bits(&meta, sizeof(meta));
+    if ((regs_[kFogEnable] & 1u) != 0u) {
+        struct FogKey {
+            float fog1, fog2;
+            float view[12];
+        } fog_key{};
+        fog_key.fog1 = vp_setup_.fog1;
+        fog_key.fog2 = vp_setup_.fog2;
+        std::copy(view_.m.begin(), view_.m.end(), fog_key.view);
+        h = XXH3_64bits_withSeed(&fog_key, sizeof(fog_key), h);
+    }
     if ((meta.map_mode & 3u) == 1u) {
         h = XXH3_64bits_withSeed(texgen_.m.data(), sizeof(texgen_.m), h);
     }
@@ -1401,7 +1415,12 @@ void Ge::block_transfer(std::uint32_t data) {
     const std::uint32_t sx = regs_[kTransferSrcPos] & 0x3FFu, sy = (regs_[kTransferSrcPos] >> 10u) & 0x3FFu;
     const std::uint32_t dx = regs_[kTransferDstPos] & 0x3FFu, dy = (regs_[kTransferDstPos] >> 10u) & 0x3FFu;
     const std::uint32_t w = (regs_[kTransferSize] & 0x3FFu) + 1u, h = ((regs_[kTransferSize] >> 10u) & 0x3FFu) + 1u;
-    for (std::uint32_t y = 0; y < h; ++y) {
+    const std::uint32_t from_base = src + (sy * src_stride + sx) * bpp;
+    const std::uint32_t from_end = from_base + (h > 0u ? (h - 1u) * src_stride : 0u) * bpp + w * bpp;
+    const std::uint32_t to_base = dst + (dy * dst_stride + dx) * bpp;
+    const bool reverse = (to_base > from_base && to_base < from_end);
+    for (std::uint32_t i = 0; i < h; ++i) {
+        const std::uint32_t y = reverse ? (h - 1u - i) : i;
         const std::uint8_t *from = host(src + ((sy + y) * src_stride + sx) * bpp, w * bpp);
         std::uint8_t *to = host(dst + ((dy + y) * dst_stride + dx) * bpp, w * bpp);
         if (from != nullptr && to != nullptr) std::memmove(to, from, w * bpp);
@@ -1560,9 +1579,16 @@ Ge::TextureInfo Ge::texture_info() const {
     t.height = 1u << std::min<std::uint32_t>((regs_[kTexSize0] >> 8u) & 0xFu, 9u);
     t.swizzled = (regs_[kTexMode] & 1u) != 0;
     static constexpr std::uint32_t bits_for[11] = {16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8};
-    const std::uint32_t bits = bits_for[std::min<std::uint32_t>(t.format, 10u)];
-    const std::uint32_t rows = t.swizzled ? (t.height + 7u) & ~7u : t.height;
-    t.bytes = std::max(t.stride, t.width) * rows * bits / 8u;
+    if (t.format >= 8u && t.format <= 10u) {
+        const std::uint32_t block_bytes = t.format == 8u ? 8u : 16u;
+        const std::uint32_t blocks_per_row = std::max(1u, t.stride / 4u);
+        const std::uint32_t block_rows = (t.height + 3u) / 4u;
+        t.bytes = blocks_per_row * block_rows * block_bytes;
+    } else {
+        const std::uint32_t bits = bits_for[std::min<std::uint32_t>(t.format, 10u)];
+        const std::uint32_t rows = t.swizzled ? (t.height + 7u) & ~7u : t.height;
+        t.bytes = std::max(t.stride, t.width) * rows * bits / 8u;
+    }
     return t;
 }
 

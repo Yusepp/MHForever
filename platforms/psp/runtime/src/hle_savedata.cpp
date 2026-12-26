@@ -244,6 +244,7 @@ std::vector<SfoEntry> parse_sfo(const std::vector<std::uint8_t> &v) {
         const std::size_t at = data_table + get32(v, h + 12);
         if (at + length > v.size() || fmt == 0x0004u) continue; // raw bytes are not text
         if (fmt == 0x0404u) {
+            if (length < 4u || at + 4u > v.size()) continue;
             e.is_int = true;
             e.value = get32(v, at);
         } else {
@@ -775,9 +776,16 @@ SavedataPlan savedata_plan(Runtime &rt, std::uint32_t params) {
                 const auto sys = std::chrono::time_point_cast<std::chrono::seconds>(
                     when - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
                 const std::time_t t = std::chrono::system_clock::to_time_t(sys);
-                char buf[32];
-                std::strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", std::localtime(&t));
-                slot.date = buf;
+                std::tm tm{};
+#if defined(_WIN32)
+                const bool ok = localtime_s(&tm, &t) == 0;
+#else
+                const bool ok = localtime_r(&t, &tm) != nullptr;
+#endif
+                if (ok) {
+                    char buf[32];
+                    if (std::strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", &tm) > 0u) slot.date = buf;
+                }
             }
         }
         return slot;

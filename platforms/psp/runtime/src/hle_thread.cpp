@@ -297,7 +297,11 @@ void SignalSema(Runtime &rt, Context &ctx) {
     }
     auto &s = it->second;
     const int signal = sarg(ctx, 1);
-    if (s.count + signal - static_cast<int>(s.waiters.size()) > s.max) {
+    if (signal <= 0) {
+        ret(ctx, error::kIllegalCount);
+        return;
+    }
+    if (static_cast<std::int64_t>(s.count) + signal - static_cast<std::int64_t>(s.waiters.size()) > s.max) {
         ret(ctx, error::kSemaOverflow);
         return;
     }

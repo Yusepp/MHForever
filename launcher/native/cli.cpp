@@ -462,7 +462,8 @@ int let_friends_add() {
                         friends::format_friend_code(request["code"].as_string()).c_str());
             std::fflush(stdout);
             char line[32] = {};
-            const char answer = std::fgets(line, sizeof line, stdin) != nullptr ? static_cast<char>(std::tolower(line[0])) : 'd';
+            const char answer =
+                std::fgets(line, sizeof line, stdin) != nullptr ? static_cast<char>(std::tolower(static_cast<unsigned char>(line[0]))) : 'd';
             if (answer == 'a') session.hub().accept_request(key);
             else if (answer == 'b') session.hub().block_request(key);
             else session.hub().decline_request(key);
