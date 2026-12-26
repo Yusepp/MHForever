@@ -917,7 +917,7 @@ void main() {
                              uv).rgb;
         float warm_fire = clamp((bloom.r - bloom.b * 1.35) * 3.0, 0.0, 1.0);
         if (warm_fire > 0.05) {
-            float phase = p.sun_screen.w * 0.22;
+            float phase = p.env_time.x * 6.6;
             vec2 heat_off = vec2(sin(uv.y * 55.0 + phase) * 0.0014,
                                  -abs(cos(uv.x * 42.0 - phase * 0.8)) * 0.0018) * warm_fire;
             vec3 bloom_haze = texture(sampler2D(u_textures[p.aux_slots.x],

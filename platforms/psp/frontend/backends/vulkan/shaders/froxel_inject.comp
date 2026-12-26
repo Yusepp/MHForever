@@ -69,11 +69,6 @@ float ign3(vec3 p) {
 }
 
 
-float slice_depth(float s, float near_z, float far_z) {
-    return near_z * pow(far_z / near_z, s / kFroxelD);
-}
-
-
 void main() {
     ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
     if (gid.x >= int(kFroxelW) || gid.y >= int(kFroxelH) || gid.z >= int(kFroxelD)) return;

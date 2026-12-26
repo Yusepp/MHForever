@@ -66,6 +66,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Wa
 layout(push_constant) uniform DrawPush {
     DrawParamsBuf params;
     uint draw_idx;
+    uint motion_on;
 } pc;
 
 layout(constant_id = 0) const uint kSpecClear = 0u;
@@ -181,14 +182,15 @@ bool alpha_compare(uint f, uint a, uint b) {
 const float kSkyReflection = 0.8;
 
 void main() {
-    DrawParams p = pc.params.items[pc.draw_idx];
+    DrawParams p = pc.params.items[v_draw_idx];
     o_obj_motion = vec4(v_obj_motion, min(float((p.alpha_bits >> 24u) & 0x7Fu) / 127.0, 0.9)); // reactive (ge_draw.frag)
     uint mat_id = p.material.w & 0xFu;
     bool shallow = (p.material.z & 1u) != 0u;
     bool cutout_puddle = (p.material.z & 2u) != 0u;
 
     if (kSpecZRange != 0u && ((p.tex_func_bits & 0x100u) != 0u)) {
-        float z_psp = gl_FragCoord.z * 65535.0;
+        bool rev_z = (pc.motion_on & 8u) != 0u;
+        float z_psp = (rev_z ? (1.0 - gl_FragCoord.z) : gl_FragCoord.z) * 65535.0;
         if (z_psp < p.fog_and_zmin.w || z_psp > p.zmax_pad.x + 0.5) discard;
     }
 

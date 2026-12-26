@@ -29,10 +29,6 @@ const int kFroxelH = 90;
 #include "froxel_grid.glsl"
 const int kFroxelD = kFroxelSlices;
 
-float slice_depth(float s, float near_z, float far_z) {
-    return near_z * pow(far_z / near_z, s / float(kFroxelD));
-}
-
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= kFroxelW || gid.y >= kFroxelH) return;

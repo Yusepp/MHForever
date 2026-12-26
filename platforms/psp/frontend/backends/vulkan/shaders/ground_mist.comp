@@ -148,11 +148,6 @@ void main() {
             vec3 mist_shadow, mist_crest, scat_lin;
             fog_mist_colours(p.fog_color.rgb, p.scatter_color.rgb, p.mist_tint.rgb, surge, mist_shadow, mist_crest, scat_lin);
 
-            float rt_sun = 1.0;
-            uint visibility_slot = p.rt_gi.w;
-            if (visibility_slot != 0u && !is_cave) {
-                rt_sun = texture(sampler2D(u_textures[visibility_slot], u_samplers[p.aux_slots.y]), uv).a;
-            }
             uint nslot = p.shadow_info.w;
             uint lsamp = p.aux_slots.y;
 
@@ -183,8 +178,10 @@ void main() {
             dens_scale *= cliff_fade * mix(0.55, 1.0, smoothstep(250.0, 850.0, max_t));
             // Mist lies on land: none past the map's edge / cliff-void borders or over lakes and pools.
             dens_scale *= 1.0 - smoothstep(0.0, 0.25, void_frac);
-            uint mist_mat = texelFetch(u_mat_id, clamp(ip, ivec2(0), textureSize(u_mat_id, 0) - ivec2(1)), 0).r & 0xFu;
-            if (!is_sky && (mist_mat == 1u || mist_mat == 2u)) dens_scale = 0.0;
+            if (!is_sky && dens_scale > 0.005) {
+                uint mist_mat = texelFetch(u_mat_id, clamp(ip, ivec2(0), textureSize(u_mat_id, 0) - ivec2(1)), 0).r & 0xFu;
+                if (mist_mat == 1u || mist_mat == 2u) dens_scale = 0.0;
+            }
 
             // Clip the visible segment to the local fog volume, including cameras inside it.
             float start_t = 28.0;
@@ -201,6 +198,11 @@ void main() {
             float g_trans = 1.0;
 
             if (dens_scale > 0.005 && end_t > start_t) {
+                float rt_sun = 1.0;
+                uint visibility_slot = p.rt_gi.w;
+                if (visibility_slot != 0u && !is_cave) {
+                    rt_sun = texture(sampler2D(u_textures[visibility_slot], u_samplers[p.aux_slots.y]), uv).a;
+                }
                 float since = clamp(p.mist_motion.x, 0.0, 0.1);
                 vec2 wind_now = fog_wind_drift(p.env_time.x, kFogWindGround).xz;
                 vec2 ambient_drift = (since > 1e-5)
