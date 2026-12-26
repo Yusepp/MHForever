@@ -82,11 +82,11 @@ vec3 view_pos_at(RtShadowParams p, ivec2 q, ivec2 full_max) {
     return vec3(nq.x * p.proj_info.x * zq, -nq.y * p.proj_info.y * zq, -zq);
 }
 
-bool trace_shadow_ray(vec3 origin, vec3 dir, float tmax) {
+bool trace_shadow_ray(vec3 origin, vec3 dir, float tmax, uint mask) {
     rayQueryInitializeEXT(
         g_ray, u_tlas,
         gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-        0x01, origin, 0.0, dir, tmax); // dynamic instance only (kRtMaskDynamic)
+        mask, origin, 0.0, dir, tmax);
     while (rayQueryProceedEXT(g_ray)) {}
     return rayQueryGetIntersectionTypeEXT(g_ray, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
@@ -96,7 +96,7 @@ float trace_ao_ray(vec3 origin, vec3 dir, float tmax) {
     rayQueryInitializeEXT(
         g_ray, u_tlas,
         gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-        0x01, origin, 3.5, dir, tmax); // dynamic instance only (kRtMaskDynamic)
+        0xFF, origin, 6.0, dir, tmax); // static + dynamic geometry; 6 cm bias skips coplanar decals
     while (rayQueryProceedEXT(g_ray)) {}
     if (rayQueryGetIntersectionTypeEXT(g_ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         return 1.0;
@@ -211,7 +211,7 @@ void main() {
             float t = (float(s) + jz) * 0.5;
             float dist = mix(220.0, march_far, t);
             vec3 sp = cam_world + ray_world * dist;
-            if (trace_shadow_ray(sp, L, 3500.0)) vsum += 0.5;
+            if (trace_shadow_ray(sp, L, 3500.0, 0x01u)) vsum += 0.5;
         }
         vol_vis = vsum;
     }
@@ -354,7 +354,7 @@ void main() {
             vec2 d = kDisk4[i];
             vec2 rot = vec2(d.x * ca - d.y * sa, d.x * sa + d.y * ca) * p.sun_dir_world.w;
             vec3 ray_dir = normalize(L + T * rot.x + B * rot.y);
-            if (trace_shadow_ray(base_origin + ray_dir * 5.5, ray_dir, 4500.0)) {
+            if (trace_shadow_ray(base_origin + ray_dir * 5.5, ray_dir, 4500.0, 0x01u)) {
                 sun_lit += 0.25;
             }
         }
@@ -367,6 +367,7 @@ void main() {
         vec3 P_ydown = vec3(P_psp.x, -P_psp.y, P_psp.z);
         float best_score = 0.0;
         vec3 best_pos_ydown = vec3(0.0);
+        float best_rad = 400.0;
         for (uint i = 0u; i < n_lights; ++i) {
             ViewPointLight pl = p.lights.items[i];
             vec3 to_l = pl.pos_radius.xyz - P_ydown;
@@ -380,6 +381,7 @@ void main() {
             if (score > best_score) {
                 best_score = score;
                 best_pos_ydown = pl.pos_radius.xyz;
+                best_rad = rad;
             }
         }
         if (best_score > 0.03) {
@@ -392,12 +394,12 @@ void main() {
                 vec3 lup = (abs(ldir.y) > 0.96) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
                 vec3 lT = normalize(cross(lup, ldir));
                 vec3 lB = cross(ldir, lT);
-                float cone = min(14.0 / ldist, 0.09);
+                float cone = clamp((best_rad * 0.035) / ldist, 0.015, 0.14);
                 float ssum = 0.0;
                 for (int s = 0; s < 2; ++s) {
                     float sign_s = (s == 0) ? -1.0 : 1.0;
                     vec3 jitter_dir = normalize(ldir + (lT * ca + lB * sa) * (cone * sign_s));
-                    if (trace_shadow_ray(base_origin + jitter_dir * 3.5, jitter_dir, ldist - 14.0)) {
+                    if (trace_shadow_ray(base_origin + jitter_dir * 6.0, jitter_dir, ldist - 16.0, 0xFFu)) {
                         ssum += 0.5;
                     }
                 }

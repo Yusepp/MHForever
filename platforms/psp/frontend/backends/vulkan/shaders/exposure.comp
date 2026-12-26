@@ -82,16 +82,17 @@ void main() {
             total_w += s_weight[s];
         }
         float avg_luma = exp2(total_log / max(total_w, 1e-4));
-        // Keep exposure very close to 1.0 on SDR displays: never wash out dark caves (+6% max),
-        // and only gently tame extreme snow/fire glare (-6% max).
+        // Keep exposure balanced on SDR displays: adapt clearly when leaving caves into snow
+        // while keeping dark interiors moody and taming extreme fire/snow glare.
         float is_cave = p.sun_dir_view.w;
         float target_key = (is_cave > 0.5) ? 0.14 : 0.22;
-        float target_exp = clamp(target_key / max(avg_luma, 0.05), 0.94, 1.06);
+        float target_exp = clamp(target_key / max(avg_luma, 0.05), 0.84, 1.18);
         float prev_exp = imageLoad(u_exp_out, ivec2(0, 0)).r;
         if ((p.phase1_slots.z & 2u) != 0u || !(prev_exp > 0.5 && prev_exp < 2.0)) {
             prev_exp = target_exp;
         }
-        float adapted = mix(prev_exp, target_exp, 0.04);
+        float adapt_rate = (target_exp < prev_exp) ? 0.08 : 0.035;
+        float adapted = mix(prev_exp, target_exp, adapt_rate);
         imageStore(u_exp_out, ivec2(0, 0), vec4(adapted, avg_luma, 0.0, 1.0));
     }
 }
