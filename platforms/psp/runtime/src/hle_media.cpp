@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -68,6 +69,7 @@ struct AudioChannel {
         count -= 2u;
     }
 };
+std::mutex g_channels_mutex;
 std::array<AudioChannel, kChannels> g_channels{};
 
 void enqueue_pcm(Runtime &rt, AudioChannel &c, std::uint32_t buffer, std::uint32_t left_volume,
@@ -111,6 +113,7 @@ void enqueue_pcm(Runtime &rt, AudioChannel &c, std::uint32_t buffer, std::uint32
 }
 
 void AudioChReserve(Runtime &, Context &ctx) {
+    std::lock_guard lock(g_channels_mutex);
     int ch = sarg(ctx, 0);
     if (ch < 0) {
         for (int i = kChannels - 1; i >= 0; --i) {
@@ -136,6 +139,7 @@ void AudioChReserve(Runtime &, Context &ctx) {
 }
 
 void AudioChRelease(Runtime &, Context &ctx) {
+    std::lock_guard lock(g_channels_mutex);
     const int ch = sarg(ctx, 0);
     if (ch >= 0 && ch < kChannels) g_channels[static_cast<std::size_t>(ch)].reserved = false;
     ret(ctx, 0);
@@ -143,28 +147,38 @@ void AudioChRelease(Runtime &, Context &ctx) {
 
 void output_blocking(Runtime &rt, Context &ctx) {
     const int ch = sarg(ctx, 0);
-    if (ch < 0 || ch >= kChannels || !g_channels[static_cast<std::size_t>(ch)].reserved) {
-        ret(ctx, 0x80260003u);
-        return;
+    std::uint64_t wait_until = 0;
+    std::uint32_t samples = 0;
+    {
+        std::lock_guard lock(g_channels_mutex);
+        if (ch < 0 || ch >= kChannels || !g_channels[static_cast<std::size_t>(ch)].reserved) {
+            ret(ctx, 0x80260003u);
+            return;
+        }
+        auto &c = g_channels[static_cast<std::size_t>(ch)];
+        const std::uint64_t now = k(rt).now_us();
+        const std::uint64_t duration = static_cast<std::uint64_t>(c.samples) * 1'000'000u / kSampleRate;
+        // `busy_until` is when everything queued so far will have played. The game may run up to kLead ahead of real
+        // time (the hardware queues a block too), and after a short stall it catches up without blocking, so the output
+        // stream keeps its real-time rate; after a long pause it restarts from now.
+        constexpr std::uint64_t kLead = 20'000, kResync = 100'000;
+        if (c.busy_until + kResync < now) c.busy_until = now;
+        if (c.busy_until > now + kLead) wait_until = c.busy_until - kLead;
+        c.busy_until += duration;
+        samples = c.samples;
     }
-    auto &c = g_channels[static_cast<std::size_t>(ch)];
-    const std::uint64_t now = k(rt).now_us();
-    const std::uint64_t duration = static_cast<std::uint64_t>(c.samples) * 1'000'000u / kSampleRate;
-    // `busy_until` is when everything queued so far will have played. The game may run up to kLead ahead of real
-    // time (the hardware queues a block too), and after a short stall it catches up without blocking, so the output
-    // stream keeps its real-time rate; after a long pause it restarts from now.
-    constexpr std::uint64_t kLead = 20'000, kResync = 100'000;
-    if (c.busy_until + kResync < now) c.busy_until = now;
-    if (c.busy_until > now + kLead) k(rt).wait(Kernel::WaitType::Delay, 0, c.busy_until - kLead);
-    c.busy_until += duration;
-    ret(ctx, c.samples);
+    if (wait_until != 0) k(rt).wait(Kernel::WaitType::Delay, 0, wait_until);
+    ret(ctx, samples);
 }
 
 // (channel, left volume, right volume, buffer)
 void output_panned_blocking(Runtime &rt, Context &ctx) {
     const int ch = sarg(ctx, 0);
-    if (ch >= 0 && ch < kChannels && g_channels[static_cast<std::size_t>(ch)].reserved) {
-        enqueue_pcm(rt, g_channels[static_cast<std::size_t>(ch)], arg(ctx, 3), arg(ctx, 1), arg(ctx, 2));
+    {
+        std::lock_guard lock(g_channels_mutex);
+        if (ch >= 0 && ch < kChannels && g_channels[static_cast<std::size_t>(ch)].reserved) {
+            enqueue_pcm(rt, g_channels[static_cast<std::size_t>(ch)], arg(ctx, 3), arg(ctx, 1), arg(ctx, 2));
+        }
     }
     output_blocking(rt, ctx);
 }
@@ -172,19 +186,24 @@ void output_panned_blocking(Runtime &rt, Context &ctx) {
 // (channel, volume, buffer)
 void output_mono_volume_blocking(Runtime &rt, Context &ctx) {
     const int ch = sarg(ctx, 0);
-    if (ch >= 0 && ch < kChannels && g_channels[static_cast<std::size_t>(ch)].reserved) {
-        enqueue_pcm(rt, g_channels[static_cast<std::size_t>(ch)], arg(ctx, 2), arg(ctx, 1), arg(ctx, 1));
+    {
+        std::lock_guard lock(g_channels_mutex);
+        if (ch >= 0 && ch < kChannels && g_channels[static_cast<std::size_t>(ch)].reserved) {
+            enqueue_pcm(rt, g_channels[static_cast<std::size_t>(ch)], arg(ctx, 2), arg(ctx, 1), arg(ctx, 1));
+        }
     }
     output_blocking(rt, ctx);
 }
 
 void AudioSetChannelDataLen(Runtime &, Context &ctx) {
+    std::lock_guard lock(g_channels_mutex);
     const int ch = sarg(ctx, 0);
     if (ch >= 0 && ch < kChannels) g_channels[static_cast<std::size_t>(ch)].samples = arg(ctx, 1);
     ret(ctx, 0);
 }
 
 void AudioGetChannelRestLength(Runtime &rt, Context &ctx) {
+    std::lock_guard lock(g_channels_mutex);
     const int ch = sarg(ctx, 0);
     if (ch < 0 || ch >= kChannels) {
         ret(ctx, 0);
@@ -221,20 +240,23 @@ std::size_t mix_audio(Runtime &, std::int16_t *out, std::size_t frames) {
     // Each channel is a real-time stream that the game fills in blocks (256 frames for the voice mixer, 2048 for
     // decoded music). A channel is only consumed once it holds two blocks, so the arrival jitter of its blocks never
     // reaches the output; when it runs dry it is paused and refills instead of clicking.
-    for (std::size_t i = 0; i < frames; ++i) {
-        std::int32_t left = 0, right = 0;
-        for (auto &c : hle::g_channels) {
-            const std::size_t prebuffer = std::max<std::size_t>(2u * c.samples, 1024u);
-            if (!c.primed && c.count / 2u >= prebuffer) c.primed = true;
-            if (!c.primed) continue;
-            if (c.count < 2u) {
-                c.primed = false;
-                continue;
+    {
+        std::lock_guard lock(hle::g_channels_mutex);
+        for (std::size_t i = 0; i < frames; ++i) {
+            std::int32_t left = 0, right = 0;
+            for (auto &c : hle::g_channels) {
+                const std::size_t prebuffer = std::max<std::size_t>(2u * c.samples, 1024u);
+                if (!c.primed && c.count / 2u >= prebuffer) c.primed = true;
+                if (!c.primed) continue;
+                if (c.count < 2u) {
+                    c.primed = false;
+                    continue;
+                }
+                c.pop_frame(left, right);
             }
-            c.pop_frame(left, right);
+            out[i * 2] = static_cast<std::int16_t>(std::clamp(left, -32768, 32767));
+            out[i * 2 + 1] = static_cast<std::int16_t>(std::clamp(right, -32768, 32767));
         }
-        out[i * 2] = static_cast<std::int16_t>(std::clamp(left, -32768, 32767));
-        out[i * 2 + 1] = static_cast<std::int16_t>(std::clamp(right, -32768, 32767));
     }
     // Debugging: MHF_AUDIO_DUMP=<file> records the mixed output as raw 16-bit stereo at 44.1 kHz.
     struct CloseFile {

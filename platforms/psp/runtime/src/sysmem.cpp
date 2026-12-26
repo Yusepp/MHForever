@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <vector>
 
 namespace mhf::psp {
@@ -44,10 +45,14 @@ std::optional<SysMem::Block> SysMem::allocate(int partition, const std::string &
                                         ? kAlignment
                                         : std::max(kAlignment, address_or_alignment);
     const std::uint32_t rounded = align_up(size, kAlignment);
+    if (rounded < size) {
+        return std::nullopt;
+    }
     std::optional<std::uint32_t> chosen;
     if (placement == Placement::Address) {
         const std::uint32_t start = align_down(address_or_alignment, kAlignment);
-        if (start >= range->start && start + rounded <= range->end && !overlaps(start, start + rounded)) {
+        if (start >= range->start && start <= range->end && range->end - start >= rounded &&
+            !overlaps(start, start + rounded)) {
             chosen = start;
         }
     } else {
@@ -102,9 +107,13 @@ std::optional<SysMem::Block> SysMem::allocate(int partition, const std::string &
 
 std::optional<SysMem::Block> SysMem::reserve(int partition, const std::string &name, std::uint32_t address,
                                              std::uint32_t size) {
+    if (size == 0u || address > std::numeric_limits<std::uint32_t>::max() - size) {
+        return std::nullopt;
+    }
     const std::uint32_t start = align_down(address, kAlignment);
-    const std::uint32_t end = align_up(address + size, kAlignment);
-    if (overlaps(start, end)) {
+    const std::uint32_t raw_end = address + size;
+    const std::uint32_t end = align_up(raw_end, kAlignment);
+    if (end < raw_end || end <= start || overlaps(start, end)) {
         return std::nullopt;
     }
     Block block;
@@ -169,7 +178,8 @@ std::uint32_t SysMem::total_free(int partition) const {
             used += block.size;
         }
     }
-    return (range->end - range->start) - used;
+    const std::uint32_t total = range->end - range->start;
+    return used < total ? total - used : 0u;
 }
 
 } // namespace mhf::psp

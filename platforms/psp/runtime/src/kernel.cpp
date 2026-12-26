@@ -124,7 +124,10 @@ std::int32_t Kernel::create_thread(const std::string &name, std::uint32_t entry,
         std::fill(p, p + t->stack_size, std::uint8_t{0xFF});
     }
     const int uid = t->uid;
-    threads_.emplace(uid, std::move(t));
+    {
+        std::lock_guard lock(threads_mutex_);
+        threads_.emplace(uid, std::move(t));
+    }
     return uid;
 }
 
@@ -139,6 +142,8 @@ std::int32_t Kernel::start_thread(int uid, std::uint32_t arg_size, std::uint32_t
     t->ctx = Context{};
     std::uint32_t sp = t->stack_base + t->stack_size - kThreadTopReserve;
     if (arg_size != 0 && arg_pointer != 0) {
+        const std::uint32_t usable = t->stack_size > kThreadTopReserve + 64u ? t->stack_size - kThreadTopReserve - 64u : 0u;
+        if (arg_size > usable || align16(arg_size) > usable) return static_cast<std::int32_t>(0x80020195u); // SCE_KERNEL_ERROR_ILLEGAL_SIZE
         sp -= align16(arg_size);
         std::vector<std::uint8_t> args(arg_size);
         runtime_.memory().copy_out(arg_pointer, args);
@@ -248,7 +253,10 @@ std::int32_t Kernel::delete_thread(int uid) {
         return static_cast<std::int32_t>(error::kIllegalThreadId);
     }
     sysmem_.free(t->stack_block);
-    threads_.erase(uid);
+    {
+        std::lock_guard lock(threads_mutex_);
+        threads_.erase(uid);
+    }
     return 0;
 }
 
@@ -296,6 +304,7 @@ void Kernel::dump_threads(std::FILE *out) const {
     static const char *const waits[] = {"-", "delay", "sleep", "sema", "eventflag", "lwmutex", "threadend", "vblank",
                                         "gesync", "generic"};
     static_assert(std::size(waits) == static_cast<std::size_t>(WaitType::Generic) + 1u);
+    std::lock_guard lock(threads_mutex_);
     for (const auto &[uid, t] : threads_) {
         std::fprintf(out, "[threads] %5d %-24s prio %3d %-9s wait %-9s obj %6d ra %08X sp %08X entry %08X\n", uid,
                      t->name.c_str(), t->priority, states[static_cast<int>(t->state)],
@@ -426,16 +435,20 @@ void Kernel::signal_lw_mutex_waiters(LwMutex &mutex) {
     if (mutex.waiters.empty() || mem.load32(mutex.workarea) != 0) {
         return;
     }
-    const int uid = mutex.waiters.front();
-    mutex.waiters.pop_front();
-    Thread *t = thread(uid);
-    if (t == nullptr) {
+    while (!mutex.waiters.empty()) {
+        const int uid = mutex.waiters.front();
+        mutex.waiters.pop_front();
+        Thread *t = thread(uid);
+        if (t == nullptr) {
+            mem.store32(mutex.workarea + 12, static_cast<std::uint32_t>(mutex.waiters.size()));
+            continue;
+        }
+        mem.store32(mutex.workarea + 0, t->wait_value[0]);
+        mem.store32(mutex.workarea + 4, static_cast<std::uint32_t>(uid));
+        mem.store32(mutex.workarea + 12, static_cast<std::uint32_t>(mutex.waiters.size()));
+        wake(*t, 0);
         return;
     }
-    mem.store32(mutex.workarea + 0, t->wait_value[0]);
-    mem.store32(mutex.workarea + 4, static_cast<std::uint32_t>(uid));
-    mem.store32(mutex.workarea + 12, static_cast<std::uint32_t>(mutex.waiters.size()));
-    wake(*t, 0);
 }
 
 void Kernel::cancel_waiters(std::deque<int> &waiters, std::uint32_t result) {
@@ -499,6 +512,7 @@ void Kernel::destroy_finished_fibers() {
         }
         if (t.state == ThreadState::Dead && !t.fiber) {
             sysmem_.free(t.stack_block);
+            std::lock_guard lock(threads_mutex_);
             it = threads_.erase(it);
         } else {
             ++it;

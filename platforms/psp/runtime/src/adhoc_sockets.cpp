@@ -584,6 +584,7 @@ std::int64_t Sockets::ptp_accept(int id, Mac &peer, std::uint16_t &port) {
     if (s->accept_job == 1) return as_status(sockerr::kWouldBlock);
     const int request = ::ptp_listen_has_request(listener);
     if (request < 0) {
+        std::lock_guard lock(io_);
         s->close_handle();
         ++reconnects_;
         s->backoff();

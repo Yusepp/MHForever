@@ -288,6 +288,7 @@ std::int64_t do_write(Runtime &rt, int fd, std::uint32_t address, std::uint32_t 
 }
 
 std::int64_t do_seek(Runtime &rt, int fd, std::int64_t offset, int whence) {
+    if (whence < 0 || whence > 2) return static_cast<std::int32_t>(error::kIoInvalidArgument);
     OpenFile *f = file(rt, fd);
     if (f == nullptr) return static_cast<std::int32_t>(error::kIoBadFile);
     if (f->file == nullptr) {
@@ -662,8 +663,10 @@ void IoDevctl(Runtime &rt, Context &ctx) {
     if (cmd == 0x02425818u && arg(ctx, 2) != 0) {
         // Memory stick free space: {max clusters, free clusters, max sectors?, sector size, sectors per cluster}.
         const std::uint32_t info = rt.memory().load32(arg(ctx, 2));
-        const std::uint32_t values[] = {0x10000u, 0x8000u, 0x8000u, 512u, 64u};
-        for (std::uint32_t i = 0; i < 5; ++i) rt.memory().store32(info + i * 4, values[i]);
+        if (info != 0u && rt.memory().contains(info, 20u)) {
+            const std::uint32_t values[] = {0x10000u, 0x8000u, 0x8000u, 512u, 64u};
+            for (std::uint32_t i = 0; i < 5; ++i) rt.memory().store32(info + i * 4, values[i]);
+        }
     } else if (cmd == 0x02415821u && arg(ctx, 2) != 0) {
         // Register a memory stick insert/eject callback: the stick is always in, which the system reports at once
         // by notifying the new callback with "inserted" (1).
