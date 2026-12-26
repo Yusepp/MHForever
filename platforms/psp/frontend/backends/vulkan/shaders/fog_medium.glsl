@@ -23,11 +23,11 @@ vec3 fog_wind_drift(float seconds, float speed) {
 float sample_vapor_noise(uint nslot, uint lsamp, vec3 uvw) {
     vec3 f = fract(uvw);
     float zf = f.z * 32.0;
-    float z0 = floor(zf);
-    float z1 = mod(z0 + 1.0, 32.0);
+    uint z0 = uint(floor(zf)) & 31u;
+    uint z1 = (z0 + 1u) & 31u;
     float zt = fract(zf);
-    vec2 tile0 = vec2(mod(z0, 8.0), floor(z0 / 8.0));
-    vec2 tile1 = vec2(mod(z1, 8.0), floor(z1 / 8.0));
+    vec2 tile0 = vec2(float(z0 & 7u), float(z0 >> 3u));
+    vec2 tile1 = vec2(float(z1 & 7u), float(z1 >> 3u));
     vec2 local_uv = (f.xy * 30.0 + 1.0) / 32.0;
     vec2 uv0 = (tile0 + local_uv) / vec2(8.0, 4.0);
     vec2 uv1 = (tile1 + local_uv) / vec2(8.0, 4.0);

@@ -743,7 +743,16 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
 
     FroxelInjectParams ip{};
     std::memcpy(ip.inv_view, inv_view, sizeof(ip.inv_view));
-    std::memcpy(ip.prev_view, history_valid_ ? prev_view_ : view_mat, sizeof(ip.prev_view));
+    // Precompute prev_view_from_curr_view = prev_view * inv_view (column-major) once on CPU
+    // instead of multiplying two mat4s per froxel (921,600/frame).
+    const float *pv = history_valid_ ? prev_view_ : view_mat;
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; ++k) s += pv[k * 4 + row] * inv_view[col * 4 + k];
+            ip.prev_view[col * 4 + row] = s;
+        }
+    }
     if (shadow_from_view) {
         std::memcpy(ip.shadow_from_view, shadow_from_view, sizeof(ip.shadow_from_view));
     }

@@ -212,6 +212,8 @@ void main() {
                 // Resolve vertical density changes and long grazing paths within the old sample budget.
                 int steps = clamp(int(ceil(span * (abs(ray_w.y) / 12.0 + 1.0 / 90.0))), 2, 20);
                 float dt = span / float(steps);
+                float dt_log2 = dt * (0.02 * 1.44269504089);
+                vec3 scat_scale = scat_lin * (rt_sun * p.scatter_color.a * 0.35);
                 float jitter = fract(52.9829189 * fract(dot(vec2(gid), vec2(0.06711056, 0.00583715))));
                 for (int i = 0; i < steps; ++i) {
                     float t_k = start_t + (float(i) + mix(0.2, 0.8, jitter)) * dt;
@@ -254,11 +256,11 @@ void main() {
 
                     // Extinction per centimetre, calibrated to eight legacy samples over a 4 m path.
                     float density = density_w * env_w * dens_scale * (1.0 - smoothstep(0.45, 1.0, lf));
-                    float alpha = 1.0 - exp(-min(density, 0.16) * dt * 0.02);
+                    float alpha = 1.0 - exp2(-min(density, 0.16) * dt_log2);
                     if (alpha > 0.0) {
                         float lit = clamp(0.42 + 0.42 * lf * (0.50 + 0.50 * rt_sun) + sim_vort * 0.40, 0.0, 1.0);
                         vec3 lcol = mix(mist_shadow, mist_crest, lit)
-                                  + scat_lin * (rt_sun * mix(0.25, 0.75, lf) * p.scatter_color.a * 0.35);
+                                  + scat_scale * mix(0.25, 0.75, lf);
                         g_scatter += g_trans * lcol * alpha;
                         g_trans *= (1.0 - alpha);
                         if (g_trans < 0.40) break;

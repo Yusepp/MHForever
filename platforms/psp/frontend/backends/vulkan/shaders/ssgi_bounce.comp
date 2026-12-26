@@ -82,19 +82,32 @@ void main() {
 
     vec3 bounce_sum = vec3(0.0);
     float w_sum = 0.0;
+    const float c0 = cos(base_ang);
+    const float s0 = sin(base_ang);
+    const float kInvSqrt2 = 0.70710678;
+    const vec2 dirs[8] = vec2[8](
+        vec2(c0, s0),
+        vec2((c0 - s0) * kInvSqrt2, (c0 + s0) * kInvSqrt2),
+        vec2(-s0, c0),
+        vec2((-c0 - s0) * kInvSqrt2, (c0 - s0) * kInvSqrt2),
+        vec2(-c0, -s0),
+        vec2((-c0 + s0) * kInvSqrt2, (-c0 - s0) * kInvSqrt2),
+        vec2(s0, -c0),
+        vec2((c0 + s0) * kInvSqrt2, (-c0 + s0) * kInvSqrt2)
+    );
+    const float inv_z0_k = (4.2 * 1.44269504089) / max(z0, 4.0);
     const int kTaps = 8;
     for (int i = 0; i < kTaps; ++i) {
-        float ang = base_ang + float(i) * 0.78539816; // 45 deg
-        float rad = max_rad * (0.28 + 0.72 * (float(i & 3) + 0.5) * 0.25);
-        vec2 suv = clamp(uv0 + vec2(cos(ang), sin(ang) * 1.77) * rad, vec2(0.002), vec2(0.998));
+        float t = 0.28 + 0.72 * (float(i & 3) + 0.5) * 0.25;
+        float rad = max_rad * t;
+        vec2 suv = clamp(uv0 + vec2(dirs[i].x, dirs[i].y * 1.77) * rad, vec2(0.002), vec2(0.998));
         // The 4x4 block's colour and depth (ssgi_source.comp), from one small image.
         vec4 src = texelFetch(u_textures[cslot], clamp(ivec2(suv * vec2(p.aux_slots.zw)), ivec2(0), quarter_max), 0);
         if (src.a < 0.0) continue;
 
         float zs = src.a;
         // Only bounce light between surfaces that are actually close in 3D space (prevents sky/distant bleed).
-        float z_diff = abs(zs - z0) / max(z0, 4.0);
-        float depth_w = exp(-z_diff * 4.2);
+        float depth_w = exp2(-abs(zs - z0) * inv_z0_k);
         if (depth_w < 0.03) continue;
 
         vec3 sc = src.rgb;
@@ -106,7 +119,7 @@ void main() {
         float sat = (cmax - cmin) / max(cmax, 1e-4);
         float energy = smoothstep(0.32, 0.90, luma) * (0.40 + 1.35 * sat);
 
-        float w = depth_w * (1.0 - rad / max(max_rad, 1e-4) * 0.45);
+        float w = depth_w * (1.0 - t * 0.45);
         bounce_sum += sc * (energy * w);
         w_sum += w;
     }
