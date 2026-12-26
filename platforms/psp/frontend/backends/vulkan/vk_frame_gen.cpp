@@ -162,7 +162,7 @@ void VkBackend::release_frame_gen_images() {
 
 bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp_h, std::uint32_t render_w,
                                         std::uint32_t render_h) {
-    if (fg_sets_[0] == VK_NULL_HANDLE) return false;
+    if (fg_sets_[0] == VK_NULL_HANDLE || output_count(native_fg_) == 0u) return false;
     if (fg_set_ != VK_NULL_HANDLE && fg_disp_w_ == disp_w && fg_disp_h_ == disp_h && fg_render_w_ == render_w &&
         fg_render_h_ == render_h)
         return true;

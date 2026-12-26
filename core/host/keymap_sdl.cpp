@@ -91,7 +91,7 @@ SDL_Scancode scancode_for_code(std::string_view code) {
         const int digit = code[6] - '0';
         return digit == 0 ? SDL_SCANCODE_KP_0 : static_cast<SDL_Scancode>(SDL_SCANCODE_KP_1 + (digit - 1));
     }
-    if (code.size() >= 2 && code[0] == 'F') { // F1..F12
+    if (code.size() >= 2 && code.size() <= 3 && code[0] == 'F') { // F1..F12
         int n = 0;
         for (std::size_t i = 1; i < code.size(); ++i) {
             if (code[i] < '0' || code[i] > '9') return SDL_SCANCODE_UNKNOWN;

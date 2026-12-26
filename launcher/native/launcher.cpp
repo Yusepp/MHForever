@@ -170,7 +170,8 @@ Launcher::SavesFolderChange Launcher::set_saves_folder(const fs::path &folder) {
     if (!same) {
         // A folder inside the current one would be copied into itself.
         const fs::path from = fs::weakly_canonical(saves_dir_, ec), to = fs::weakly_canonical(target, ec);
-        if (std::mismatch(from.begin(), from.end(), to.begin(), to.end()).first == from.end()) {
+        if (!from.empty() && !to.empty() &&
+            std::mismatch(from.begin(), from.end(), to.begin(), to.end()).first == from.end()) {
             result.error = "That folder is inside the current saves folder. Choose one outside it.";
             return result;
         }
@@ -813,7 +814,8 @@ fs::path Launcher::find_executable(const CatalogEntry &entry) {
         std::error_code ec;
         if (!fs::is_regular_file(c, ec)) continue;
         if (entry.dev_executable_size != 0 && fs::file_size(c, ec) != entry.dev_executable_size) continue;
-        return fs::weakly_canonical(c, ec);
+        const fs::path canon = fs::weakly_canonical(c, ec);
+        return ec ? c : canon;
     }
     return {};
 }
@@ -1228,7 +1230,8 @@ bool Launcher::set_executable(const fs::path &path) {
         if (e.dev_executable_size == 0 || e.dev_executable_size != size) continue;
         const auto sha1 = sha1_file(path, size, nullptr);
         if (sha1 && *sha1 == e.dev_executable_sha1) {
-            data_["executablePath"] = platform::to_utf8(fs::weakly_canonical(path, ec));
+            const fs::path canon = fs::weakly_canonical(path, ec);
+            data_["executablePath"] = platform::to_utf8(ec ? path : canon);
             save();
             return true;
         }
