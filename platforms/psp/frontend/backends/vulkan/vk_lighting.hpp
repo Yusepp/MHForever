@@ -174,26 +174,6 @@ struct alignas(16) GatheringCueParams {
 };
 static_assert(sizeof(GatheringCueParams) == 2512);
 
-struct alignas(16) VolFireParams {
-    float inv_view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    float view[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    float proj_info[4]{};
-    float vz_and_size[4]{};
-    float time_and_count[4]{};    // x = elapsed_sec (120 Hz), y = float(fire_count), zw = half-res fire target size
-    std::uint32_t slots[4]{};     // x = depth_slot, y = fire_noise_slot, z = linear_sampler, w = fire_half_slot
-    float fire_pos_rad[16][4]{};  // xyz = world base center (cm), w = radius_xz (cm)
-    float fire_heights[4][4]{};   // 16 packed heights (cm)
-};
-static_assert(sizeof(VolFireParams) == 512);
-
-struct FireVolume {
-    float x = 0.0f;
-    float base_y = 0.0f;
-    float z = 0.0f;
-    float radius = 30.0f;
-    float height = 60.0f;
-};
-
 // Shared by the three SMAA 1x passes (shaders/smaa_common.glsl).
 struct alignas(16) SmaaComputeParams {
     std::uint32_t slots[4]{};    // x = color, y = edges, z = blend weights, w = area texture
@@ -258,9 +238,6 @@ struct LightingFrameInput {
     VkImage rt_refl_defer_img = VK_NULL_HANDLE;
     FogActor fog_actors[FroxelFog::kMaxActors]{};
     std::uint32_t fog_actor_count = 0u;
-    static constexpr std::size_t kMaxFireVolumes = 16;
-    FireVolume fire_volumes[kMaxFireVolumes]{};
-    std::uint32_t fire_volume_count = 0u;
 };
 
 // light0_dir to world space: transpose(view_rot) * light0 (view_rot is the world -> view rotation).
@@ -417,8 +394,6 @@ private:
     // The composite's grade rows and weights for this frame (GradeBlend), or none when grading is off.
     void fill_grade(LightingComputeParams &p, std::uint32_t mask, std::uint64_t frame_index, WeatherKind weather,
                     float weather_intensity, float fog_surge) noexcept;
-    bool ensure_fire_noise(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc);
-    bool ensure_fire_half(const Context &ctx, BindlessDescriptors &desc, std::uint32_t w, std::uint32_t h);
     bool ensure_smaa_targets(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                              std::uint32_t full_w, std::uint32_t full_h);
     // Runs the three SMAA passes from `color_slot` (sampled, exactly w x h) into the storage set `out_set`.
@@ -502,9 +477,6 @@ private:
     std::array<VkPipeline, 2> combat_vfx_pipe_{};
     std::array<VkPipeline, 2> gathering_cue_reactive_pipe_{};
     std::array<VkPipeline, 2> gathering_cue_pipe_{};
-    VkPipeline vol_fire_pipe_ = VK_NULL_HANDLE;
-    std::array<VkPipeline, 2> vol_fire_composite_reactive_pipe_{};
-    std::array<VkPipeline, 2> vol_fire_composite_pipe_{};
 
     static constexpr std::uint32_t kSnowGridSize = 512u;
     static constexpr float kSnowWorldSize = 2400.0f; // 24m x 24m rolling snow heightfield (4.6875 cm/texel)
@@ -532,9 +504,6 @@ private:
     Image noise3d_tex_;    // 256x128 R8_UNORM (8x4 tile atlas of 32x32x32 Perlin-Worley vapor noise, 32 KB)
     Image grade_lut_tex_;  // 1024 x (32 * biomes) RGBA16F colour grade LUT atlas (vk_grading.hpp, 4 MB)
     std::uint32_t shared_grade_lut_slot_ = 0; // borrow from guest lighting_ to avoid duplicate 5 MB LUT atlas
-    // 264x132 RG8 (8x4 atlas of 33x33 tiles: 32^3 value-noise lattice, +1 wrap texel; R = slice z, G = slice z+1)
-    Image fire_noise_tex_;
-    Image fire_half_tex_;  // half-res RGBA16F premultiplied volumetric fire (composited over the scene)
     WeatherWind weather_wind_{}; // the weather particles' gusting drift
     bool exposure_reset_ = true;
     bool exposure_initialized_ = false;
