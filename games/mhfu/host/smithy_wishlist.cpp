@@ -108,16 +108,23 @@ const Materials *wish_cost(const SmithyCatalog &catalog, const Wish &wish, std::
 bool wish_ready(const SmithyCatalog &catalog, const Wish &wish, std::span<const Wish> wishes,
                 const HunterProgress &progress) noexcept {
     const Materials *cost = wish_cost(catalog, wish, wishes, progress);
-    if (!cost || !SmithyCatalog::materials_in_hand(*cost, progress)) return false;
+    const auto has_mat = [](const Materials &mats) {
+        return std::any_of(mats.begin(), mats.end(), [](const Material &m) { return m.item != 0u; });
+    };
     if (is_weapon(wish)) {
         const std::int16_t index = SmithyCatalog::node_index(wish.type, wish.id);
         if (index == kNoNode || static_cast<std::size_t>(index) >= catalog.weapons().size()) return false;
         const WeaponNode &n = catalog.weapons()[static_cast<std::size_t>(index)];
         if (cost == &n.upgrade) {
-            return n.parent != kNoNode && progress.owns(static_cast<std::size_t>(n.parent));
+            const bool can_upgrade = n.parent != kNoNode && progress.owns(static_cast<std::size_t>(n.parent)) &&
+                                     has_mat(n.upgrade) && SmithyCatalog::materials_in_hand(n.upgrade, progress);
+            if (can_upgrade) return true;
+            // Direct forge still counts when the player already has its forge materials.
+            return n.forge.exists && SmithyCatalog::forge_status(n.forge, progress) == ForgeStatus::kReady;
         }
+        return n.forge.exists && SmithyCatalog::forge_status(n.forge, progress) == ForgeStatus::kReady;
     }
-    return true;
+    return cost && has_mat(*cost) && SmithyCatalog::materials_in_hand(*cost, progress);
 }
 
 std::vector<WishNeed> wish_needs(const SmithyCatalog &catalog, std::span<const Wish> wishes,

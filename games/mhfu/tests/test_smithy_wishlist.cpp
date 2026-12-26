@@ -78,6 +78,10 @@ void test_costs_and_needs() {
     MHF_CHECK(!mhf::mhfu::wish_ready(catalog, w2, std::vector<Wish>{w2}, rich));
     rich.owned[1] = true;
     MHF_CHECK(mhf::mhfu::wish_ready(catalog, w2, std::vector<Wish>{w2}, rich));
+    // Direct forge materials in hand mark w1 ready even when parent w0 is owned and upgrade mats are missing.
+    HunterProgress forge_ready = hunter(true);
+    forge_ready.held[kScale] = 1u;
+    MHF_CHECK(mhf::mhfu::wish_ready(catalog, w1, std::vector<Wish>{w1}, forge_ready));
 }
 
 // The line stops at the first weapon the hunter owns.
