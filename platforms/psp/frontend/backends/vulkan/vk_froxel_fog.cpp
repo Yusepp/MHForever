@@ -299,8 +299,8 @@ void FroxelFog::shutdown(const Context &ctx) {
     zone_floor_frames_ = 0u;
     fluid_valid_ = false;
     prev_actor_count_ = 0u;
-    uploaded_hf_rev_ = 0u;
-    uploaded_hf_area_ = 0u;
+    uploaded_hf_rev_ = 0xFFFFFFFFu;
+    uploaded_hf_area_ = 0xFFFFu;
 }
 
 void FroxelFog::ensure_fallback(VkCommandBuffer cmd) {
@@ -319,18 +319,23 @@ void FroxelFog::ensure_fallback(VkCommandBuffer cmd) {
                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     fallback_vol_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    Context::cmd_transition_image(cmd, fallback_fluid_.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    VkClearColorValue ccv2{};
-    ccv2.float32[0] = 0.0f; ccv2.float32[1] = 0.0f; ccv2.float32[2] = 0.0f; ccv2.float32[3] = 0.0f;
-    vkCmdClearColorImage(cmd, fallback_fluid_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &ccv2, 1, &rng);
-    Context::cmd_transition_image(cmd, fallback_fluid_.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    fallback_fluid_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    auto clear_zero = [&](Image &t) {
+        if (t.image == VK_NULL_HANDLE) return;
+        Context::cmd_transition_image(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkClearColorValue cz{};
+        vkCmdClearColorImage(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cz, 1, &rng);
+        Context::cmd_transition_image(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        t.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    };
+    clear_zero(fallback_fluid_);
+    clear_zero(fluid_state_[0]);
+    clear_zero(ambient_tex_);
 
     auto clear_hf = [&](Image &t) {
         if (t.image == VK_NULL_HANDLE) return;

@@ -160,6 +160,12 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
     const float vx = (win_w - draw_w) * 0.5f;
     const float vy = (win_h - draw_h) * 0.5f;
     const bool fills_swapchain = (vx <= 0.5f && vy <= 0.5f && draw_w >= win_w - 1.0f && draw_h >= win_h - 1.0f);
+    VkViewport vp{vx, vy, draw_w, draw_h, 0.0f, 1.0f};
+    VkRect2D sc{{static_cast<std::int32_t>(vx), static_cast<std::int32_t>(vy)},
+                {static_cast<std::uint32_t>(draw_w), static_cast<std::uint32_t>(draw_h)}};
+    if (fills_swapchain) {
+        sc = {{0, 0}, swapchain_.extent};
+    }
 
     VkRenderingAttachmentInfo att{};
     att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -178,9 +184,6 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
 
     vkCmdBeginRendering(cmd, &ri);
 
-    VkViewport vp{vx, vy, draw_w, draw_h, 0.0f, 1.0f};
-    VkRect2D sc{{static_cast<std::int32_t>(vx), static_cast<std::int32_t>(vy)},
-                {static_cast<std::uint32_t>(draw_w), static_cast<std::uint32_t>(draw_h)}};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &sc);
 

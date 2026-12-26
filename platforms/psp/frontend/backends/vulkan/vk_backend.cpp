@@ -1178,7 +1178,7 @@ void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, 
     dp.target_size[0] = static_cast<float>(rt_w);
     dp.target_size[1] = static_cast<float>(rt_h);
     dp.zmax_pad[0] = static_cast<float>(maxz);
-    {
+    if (setup.is_skinned && hdr_3d && !reflection_replay) {
         const float *pr = (recording_native_ && blend_older_.light_in.proj[0] != 0.0f)
                               ? blend_older_.light_in.proj
                               : (has_cur_view_mat_ ? cur_light_in_.proj : last_light_in_.proj);
@@ -1188,6 +1188,8 @@ void VkBackend::fill_ge_draw_params(const DrawSetup &setup, std::uint32_t rt_w, 
             std::clamp(std::lround(std::fabs(pr[5]) * 4096.0f), 0l, 65535l));
         const std::uint32_t packed_proj = p00_u | (p11_u << 16u);
         dp.zmax_pad[1] = std::bit_cast<float>(packed_proj);
+    } else {
+        dp.zmax_pad[1] = 0.0f;
     }
     dp.tex_idx = textured ? setup.tex_slot : 0u;
     dp.sampler_idx = vk::BindlessDescriptors::sampler_index(linear, setup.texture_mips, clamp_s, clamp_t, aniso);
