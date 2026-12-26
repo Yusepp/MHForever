@@ -130,6 +130,7 @@ struct HunterProgress {
     std::uint8_t gender{kArmorMale | kArmorFemale}; // owned one-gender pieces tell; the tree reads the game's own
     std::uint8_t weapon_type{kBlademasterType};       // of the equipped weapon
     bool g_rank{false};
+    bool box_full{false}; // all 1000 equipment box slots occupied
 
     [[nodiscard]] std::uint32_t count(std::uint16_t item) const noexcept {
         return item < held.size() ? held[item] : 0u;
