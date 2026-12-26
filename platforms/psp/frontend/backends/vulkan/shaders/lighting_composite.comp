@@ -590,8 +590,9 @@ void main() {
             col_lin += col_lin * hemi * (p.ground_bounce.a * (0.40 + 0.60 * ao_mat));
         }
 
-        // 3. Outdoor sun key with warm/cool temperature separation + subtle uniform Blinn-Phong specular
-        // (uses biome spec_contact.x/y without material branching; gated by direct sun visibility only).
+        // 3. Outdoor sun key with warm/cool temperature separation (decoupled from indirect SSAO, gated by direct
+        // contact & sun visibility). Do NOT apply uniform Blinn-Phong specular to arbitrary depth-reconstructed
+        // normals: PSP low-poly terrain facets catch sharp plastic-like highlights across all biomes.
         float ndotl = clamp(dot(N, L), 0.0, 1.0);
         float cave_key_scale = (bid == 3u) ? 0.15 : (is_cave ? 0.45 : 1.0);
         float key_boost = clamp(1.0 + (ndotl - 0.35) * p.bloom_rim.w * sun_vis * cave_key_scale, 0.88, 1.14);
@@ -604,14 +605,6 @@ void main() {
             }
         }
         col_lin *= key_boost * sun_tint;
-        if (!is_cave && p.spec_contact.x > 0.001 && sun_vis > 0.01 && ndotl > 0.01) {
-            vec3 H = normalize(L + V);
-            float ndoth = clamp(dot(N, H), 0.0, 1.0);
-            float shininess = clamp(p.spec_contact.y, 12.0, 64.0);
-            float sun_spec = pow(ndoth, shininess) * ndotl * sun_vis * (p.spec_contact.x * 0.22);
-            vec3 sc_lin = srgb_to_linear_hdr(max(p.scatter_color.rgb, vec3(0.0)));
-            col_lin += sc_lin * (sun_spec * (0.45 + 0.55 * ao_mat));
-        }
 
         // 3b. World-space Tiled Dynamic Point Lights (highlight-preserving soft-add: never blows out bright snow,
         // while vividly lighting dark caves, night quests, torches, fireballs, and elemental combat hits!).
@@ -642,21 +635,13 @@ void main() {
                 float wrap_ndotl = clamp((dot(N, ldir) + 0.45) / 1.45, 0.0, 1.0);
                 vec3 light_rad = pl.color_intensity.rgb * (pl.color_intensity.w * att * (0.45 + 0.55 * ao));
                 vec3 diffuse = light_rad * albedo_est * wrap_ndotl;
-                vec3 pt_spec = vec3(0.0);
-                if (p.spec_contact.x > 0.001 && dot(N, ldir) > 0.0) {
-                    vec3 lh = normalize(ldir + V);
-                    float pt_ndoth = clamp(dot(N, lh), 0.0, 1.0);
-                    float pt_gloss = clamp(p.spec_contact.y * 0.85, 10.0, 48.0);
-                    pt_spec = light_rad * (pow(pt_ndoth, pt_gloss) * p.spec_contact.x * 0.24);
-                }
-                vec3 contrib = diffuse + pt_spec;
-                dyn_accum += contrib;
+                dyn_accum += diffuse;
                 // Match the dominant-light selection in rt_shadows.comp without another light loop.
                 if (pt_shadow < 1.0 && word == 0u && dist2 >= 25.0) {
                     float score = pl.color_intensity.w * (t * t) / (1.0 + dn2 * 2.4);
                     if (score > best_score) {
                         best_score = score;
-                        dominant_diffuse = contrib;
+                        dominant_diffuse = diffuse;
                     }
                 }
             }
