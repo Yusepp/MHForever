@@ -446,7 +446,22 @@ void VkBackend::present_worker_main(std::stop_token stop) {
                 due = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(show_clock.due(
                     job.content_ns, steady_ns(ready_at), job.min_step_ns, job.spacing.count())));
             else if (ready_at > due + kFgGridSlack) due = ready_at;
+#ifdef _WIN32
+            {
+                constexpr auto kSpinMargin = std::chrono::microseconds(1500);
+                auto cur = std::chrono::steady_clock::now();
+                if (due - cur > kSpinMargin) {
+                    std::this_thread::sleep_until(due - kSpinMargin);
+                    cur = std::chrono::steady_clock::now();
+                }
+                while (cur < due) {
+                    std::this_thread::yield();
+                    cur = std::chrono::steady_clock::now();
+                }
+            }
+#else
             std::this_thread::sleep_until(due);
+#endif
             grid = due;
             // Auto at the full refresh: FIFO shows each frame for one refresh, so only the backlog is held back.
             const auto shown_in_time = [&] {
@@ -458,7 +473,22 @@ void VkBackend::present_worker_main(std::stop_token stop) {
         } else {
             grid = {};
             show_clock.reset();
+#ifdef _WIN32
+            {
+                constexpr auto kSpinMargin = std::chrono::microseconds(1500);
+                auto cur = std::chrono::steady_clock::now();
+                if (job.not_before - cur > kSpinMargin) {
+                    std::this_thread::sleep_until(job.not_before - kSpinMargin);
+                    cur = std::chrono::steady_clock::now();
+                }
+                while (cur < job.not_before) {
+                    std::this_thread::yield();
+                    cur = std::chrono::steady_clock::now();
+                }
+            }
+#else
             std::this_thread::sleep_until(job.not_before);
+#endif
         }
         auto completion = queue_present(job);
         completion.ready_at = ready_at;

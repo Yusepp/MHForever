@@ -1225,8 +1225,26 @@ void VkBackend::native_render_worker_main(std::stop_token stop) {
                     gpu_watch_wake_.notify_one();
                 }
             }
+#ifdef _WIN32
+            bool updated = false;
+            if (due) {
+                constexpr auto kSpinMargin = std::chrono::microseconds(1500);
+                const auto cur = Clock::now();
+                const auto sleep_to = (*due - cur > kSpinMargin) ? (*due - kSpinMargin) : cur;
+                updated = sleep_to > cur && native_render_wake_.wait_until(lock, stop, sleep_to, changed);
+                if (!updated && !changed() && !stop.stop_requested()) {
+                    lock.unlock();
+                    while (Clock::now() < *due && !stop.stop_requested()) std::this_thread::yield();
+                    lock.lock();
+                    updated = changed();
+                }
+            } else {
+                updated = native_render_wake_.wait(lock, stop, changed);
+            }
+#else
             const bool updated = due ? native_render_wake_.wait_until(lock, stop, *due, changed)
                                      : native_render_wake_.wait(lock, stop, changed);
+#endif
             if (native_lock_trace_) {
                 acquired = Clock::now();
                 requested = acquired;
