@@ -111,12 +111,12 @@ void main() {
     float trust = smoothstep(1.0, 6.0, samples) / (1.0 + 240.0 * noise);
     vec3 current = phase == 2u ? mean : mix(prior, mean, trust);
 
-    // Keep a longer history for noisy estimates. React immediately to disocclusion,
-    // fire and changes larger than the local sampling uncertainty.
-    vec3 radius = vec3(0.025) + 2.0 * sqrt(error2);
+    // Keep a longer history for noisy estimates. React to disocclusion, fire, and sustained changes
+    // without snapping on single-ray window/crack variance spikes.
+    vec3 radius = vec3(0.035) + 2.5 * sqrt(error2);
     vec3 change = abs(hist.rgb - current) / radius;
-    float reject = smoothstep(1.0, 3.0, max(change.r, max(change.g, change.b)));
-    float limit = mix(5.0, kMaxLen, smoothstep(0.0001, 0.008, noise));
+    float reject = smoothstep(2.0, 5.0, max(change.r, max(change.g, change.b)));
+    float limit = mix(8.0, kMaxLen, smoothstep(0.0001, 0.008, noise));
     float keep = (1.0 - reject) * (1.0 - clamp(reactive, 0.0, 1.0));
     float len = 1.0 + min(hist.w, limit - 1.0) * keep;
     vec3 previous = clamp(hist.rgb, current - radius, current + radius);

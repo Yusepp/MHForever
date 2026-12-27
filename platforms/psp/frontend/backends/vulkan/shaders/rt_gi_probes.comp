@@ -65,8 +65,11 @@ void main() {
     while (rayQueryProceedEXT(g_ray)) {}
     float t_hit = -1.0;
     if (rayQueryGetIntersectionTypeEXT(g_ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-        // Escaped: the sky above the horizon, its dimmer bounce below.
-        radiance = g.sky_rgb.rgb * (dir.y >= 0.0 ? 1.0 : 0.35);
+        // Escaped: outdoors, the sky above the horizon and its dimmer bounce below; indoors/caves, keep
+        // escaped rays restrained so windows and single-sided PSP wall cracks do not cause 30x probe spikes.
+        radiance = g.sun_dir.w > 0.0
+            ? g.sky_rgb.rgb * (dir.y >= 0.0 ? 1.0 : 0.35)
+            : g.sky_rgb.rgb * 0.12;
     } else {
         float t = rayQueryGetIntersectionTEXT(g_ray, true);
         bool is_static = rayQueryGetIntersectionInstanceCustomIndexEXT(g_ray, true) == 0;
