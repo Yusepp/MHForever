@@ -268,14 +268,45 @@ std::uint64_t VkBackend::pair_native_draws(const InterpSnapshot &scene, const Na
     return previous.scene;
 }
 
+// Monotone cubic Hermite (Fritsch-Carlson) interpolation between p1 (t=0) and p2 (t=1), using optional neighbors
+// p0 and p3 for C1-continuous velocity across 30 Hz ticks without overshoot on ease-in/ease-out camera moves.
+static float hermite_sample(float p0, float p1, float p2, float p3, bool has_p0, bool has_p3, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float d = p2 - p1;
+    if (std::fabs(d) < 1e-6f) return std::lerp(p1, p2, t);
+    const auto tangent = [d](float d_adj, bool has_adj) {
+        if (!has_adj) return d;
+        if (d * d_adj <= 0.0f) return 0.0f; // reversal or stop: clamp tangent to prevent overshoot
+        // Weighted harmonic mean preserves monotonicity and smooth ease-out deceleration.
+        return 2.0f * (d_adj * d) / (d_adj + d);
+    };
+    const float m1 = tangent(has_p0 ? (p1 - p0) : 0.0f, has_p0);
+    const float m2 = tangent(has_p3 ? (p3 - p2) : 0.0f, has_p3);
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    return (2.0f * t3 - 3.0f * t2 + 1.0f) * p1 + (t3 - 2.0f * t2 + t) * m1 +
+           (-2.0f * t3 + 3.0f * t2) * p2 + (t3 - t2) * m2;
+}
+
 // The view between two cameras. `turn_from` and `turn_to`, if given: around the same target, but turned as between those
-// two instead. Validate its endpoints against the game camera before applying it to a GE scene.
+// two instead. When `before`/`after` are given (without `turn_from`), interpolates with monotone cubic Hermite for
+// C1-smooth ease-out zooms (e.g. village dialog framing). Validate its endpoints against the game camera before
+// applying it to a GE scene.
 static std::optional<interpolation::Matrix> evaluate_render_camera(
     const RenderCameraInput &older, const RenderCameraInput &newer, float phase,
-    const RenderCameraInput *turn_from = nullptr, const RenderCameraInput *turn_to = nullptr) {
+    const RenderCameraInput *turn_from = nullptr, const RenderCameraInput *turn_to = nullptr,
+    const RenderCameraInput *before = nullptr, const RenderCameraInput *after = nullptr) {
     using Vec3 = std::array<float, 3>;
     const auto sample = [phase](const Vec3 &a, const Vec3 &b) {
         return Vec3{std::lerp(a[0], b[0], phase), std::lerp(a[1], b[1], phase), std::lerp(a[2], b[2], phase)};
+    };
+    const auto sample_smooth = [phase](const Vec3 *p0, const Vec3 &p1, const Vec3 &p2, const Vec3 *p3) {
+        if (!p0 && !p3) return Vec3{std::lerp(p1[0], p2[0], phase), std::lerp(p1[1], p2[1], phase), std::lerp(p1[2], p2[2], phase)};
+        return Vec3{
+            hermite_sample(p0 ? (*p0)[0] : 0.0f, p1[0], p2[0], p3 ? (*p3)[0] : 0.0f, p0 != nullptr, p3 != nullptr, phase),
+            hermite_sample(p0 ? (*p0)[1] : 0.0f, p1[1], p2[1], p3 ? (*p3)[1] : 0.0f, p0 != nullptr, p3 != nullptr, phase),
+            hermite_sample(p0 ? (*p0)[2] : 0.0f, p1[2], p2[2], p3 ? (*p3)[2] : 0.0f, p0 != nullptr, p3 != nullptr, phase),
+        };
     };
     const auto cross = [](const Vec3 &a, const Vec3 &b) {
         return Vec3{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
@@ -288,15 +319,24 @@ static std::optional<interpolation::Matrix> evaluate_render_camera(
     };
     const auto &from = turn_from ? *turn_from : older;
     const auto &to = turn_to ? *turn_to : newer;
-    const auto target = sample(older.target, newer.target);
-    auto eye = sample(from.eye, to.eye);
+    const bool use_hermite = !turn_from && (before != nullptr || after != nullptr);
+    const auto target = use_hermite
+                            ? sample_smooth(before ? &before->target : nullptr, older.target, newer.target,
+                                            after ? &after->target : nullptr)
+                            : sample(older.target, newer.target);
+    auto eye = use_hermite
+                   ? sample_smooth(before ? &before->eye : nullptr, from.eye, to.eye, after ? &after->eye : nullptr)
+                   : sample(from.eye, to.eye);
     if (turn_from) {
         const auto around = sample(from.target, to.target);
         for (std::size_t i = 0; i < eye.size(); ++i) eye[i] += target[i] - around[i];
     }
     Vec3 back{eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]};
     if (!normalize(back)) return std::nullopt;
-    auto right = cross(sample(from.up, to.up), back);
+    auto right = cross(use_hermite ? sample_smooth(before ? &before->up : nullptr, from.up, to.up,
+                                                   after ? &after->up : nullptr)
+                                   : sample(from.up, to.up),
+                       back);
     if (!normalize(right)) return std::nullopt;
     const std::array basis{right, cross(back, right), back};
     auto view = interpolation::identity();
@@ -389,6 +429,12 @@ void VkBackend::publish_native_scene(std::uint64_t guest_flip, std::chrono::stea
         const auto &cameras = live_->render_cameras;
         window.current = cameras[source % cameras.size()];
         window.previous = cameras[(source - 1u) % cameras.size()];
+        if (source >= 2u) {
+            window.before = cameras[(source - 2u) % cameras.size()];
+            window.has_before = window.before.flip + 2u == source && window.before.has_look_at &&
+                                window.before.area == window.current.area &&
+                                window.before.camera == window.current.camera;
+        }
         cur_snap_.scene_lights = live_->semantic_frame;
     }
     const auto &current = window.current;
@@ -846,9 +892,24 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     const bool at_endpoint = window.endpoint_only || (!turning && (window.stationary || phase >= 1.0f));
     // The first turn of the player's own catches up from the last scripted view.
     const auto *turn_from = !turn ? nullptr : window.previous.steered ? &window.current : &window.previous;
+    // Peek the next camera flip when continuous so ease-out zooms get symmetric C1 Hermite tangents at zero latency.
+    std::optional<RenderCameraInput> after_cam;
+    if (!window.endpoint_only && !turning) {
+        RenderCameraInput next{};
+        {
+            std::lock_guard<std::mutex> lock(live_->semantic_mutex);
+            next = live_->render_cameras[(window.current.flip + 1u) % live_->render_cameras.size()];
+        }
+        if (next.flip == window.current.flip + 1u && next.has_look_at &&
+            next.area == window.current.area && next.camera == window.current.camera) {
+            after_cam = next;
+        }
+    }
+    const RenderCameraInput *before_ptr = (window.has_before && !turning) ? &window.before : nullptr;
+    const RenderCameraInput *after_ptr = after_cam ? &*after_cam : nullptr;
     const auto view = at_endpoint ? std::optional{window.current.view}
                                   : evaluate_render_camera(window.previous, window.current, phase, turn_from,
-                                                           turn ? &*turn : nullptr);
+                                                           turn ? &*turn : nullptr, before_ptr, after_ptr);
     if (!view) {
         window.expires = now;
         return;
@@ -861,8 +922,21 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
     };
     if (window.projection_blend && !at_endpoint) {
         sample.current_projection = &window.current.projection;
-        for (std::size_t i = 0; i < sample.sampled_projection.size(); ++i)
-            sample.sampled_projection[i] = std::lerp(window.previous.projection[i], window.current.projection[i], phase);
+        sample.sampled_projection = window.current.projection;
+        const bool has_p0 = before_ptr &&
+                            (before_ptr->projection == window.previous.projection ||
+                             perspective_zoom_between(before_ptr->projection, window.previous.projection));
+        const bool has_p3 = after_ptr &&
+                            (after_ptr->projection == window.current.projection ||
+                             perspective_zoom_between(window.current.projection, after_ptr->projection));
+        // Interpolate reciprocal x/y perspective scale (tan(fov/2)) with monotone Hermite so zoom speed stays even.
+        for (const std::size_t idx : {std::size_t{0}, std::size_t{5}}) {
+            const float p1 = 1.0f / window.previous.projection[idx];
+            const float p2 = 1.0f / window.current.projection[idx];
+            const float p0 = has_p0 ? (1.0f / before_ptr->projection[idx]) : 0.0f;
+            const float p3 = has_p3 ? (1.0f / after_ptr->projection[idx]) : 0.0f;
+            sample.sampled_projection[idx] = 1.0f / hermite_sample(p0, p1, p2, p3, has_p0, has_p3, phase);
+        }
     }
     if (native_frames_[0].cmd != VK_NULL_HANDLE) {
         submit_recorded_without_present();
