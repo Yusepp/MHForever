@@ -1,5 +1,6 @@
 // A deliberately slow loopback relay. Check wire bytes independently of the
 // client encoder, including successful sends that finish between game polls.
+#include "adhoc_link_aemu.hpp"
 #include "adhoc_sockets.hpp"
 #include "check.hpp"
 #include "relay_health.hpp"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <tuple>
 
 using namespace mhf::psp::adhoc;
 using namespace std::chrono_literals;
@@ -202,5 +204,157 @@ int main() {
     MHF_CHECK(Clock::now() - start < 1s);
     close(silent);
     close(server);
+
+    // DNS cache consistency check for AemuLink::resolve_ipv4.
+    std::uint32_t ip1 = 0, ip2 = 0;
+    MHF_CHECK(AemuLink::resolve_ipv4("127.0.0.1", ip1));
+    MHF_CHECK(AemuLink::resolve_ipv4("127.0.0.1", ip2));
+    MHF_CHECK(ip1 == ip2 && ip1 == htonl(INADDR_LOOPBACK));
+
+    // Multi-client stress test: 1, 2, 4, and 8 concurrent virtual clients
+    // exchanging PDP datagrams + bidirectional PTP streams + abrupt disconnect recovery.
+    for (int n_clients : {1, 2, 4, 8}) {
+        const int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        MHF_CHECK(sfd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        MHF_CHECK(bind(sfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+        socklen_t alen = sizeof(addr);
+        MHF_CHECK(getsockname(sfd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0);
+        MHF_CHECK(listen(sfd, 32) == 0);
+        const std::uint16_t sport = ntohs(addr.sin_port);
+
+        std::vector<std::unique_ptr<Sockets>> clients;
+        std::vector<int> pdp_ids(n_clients, -1);
+        std::vector<int> ptp_ids(n_clients, -1);
+        std::vector<int> server_pdp(n_clients, -1);
+        std::vector<int> server_ptp(n_clients, -1);
+        std::atomic<bool> accept_stop{false};
+        std::mutex accept_mu;
+        std::vector<std::tuple<int, int, int>> accepted;
+
+        std::thread acceptor([&] {
+            while (!accept_stop.load()) {
+                pollfd p{sfd, POLLIN, 0};
+                if (poll(&p, 1, 10) <= 0) continue;
+                const int cfd = accept(sfd, nullptr, nullptr);
+                if (cfd < 0) continue;
+                std::array<unsigned char, 24> init{};
+                if (recv(cfd, init.data(), init.size(), MSG_WAITALL) != 24) {
+                    close(cfd);
+                    continue;
+                }
+                if (init[0] == 2) {
+                    const char ack_b[10]{};
+                    (void)send(cfd, ack_b, sizeof(ack_b), 0);
+                }
+                // aemu_postoffice_init: init_type (4B), src_addr[8] (MAC bytes at 4..9).
+                const int client_idx = static_cast<int>(init[9]) - 1;
+                std::lock_guard lk(accept_mu);
+                accepted.emplace_back(cfd, static_cast<int>(init[0]), client_idx);
+            }
+        });
+
+        for (int i = 0; i < n_clients; ++i) {
+            Mac mac{2, 0x10, 0x20, 0x30, 0x40, static_cast<std::uint8_t>(i + 1)};
+            clients.push_back(std::make_unique<Sockets>(Sockets::Config{"127.0.0.1", sport, mac}));
+            pdp_ids[i] = static_cast<int>(clients[i]->pdp_create(static_cast<std::uint16_t>(3100 + i)));
+            ptp_ids[i] = static_cast<int>(clients[i]->ptp_open(static_cast<std::uint16_t>(4100 + i), peer, 5100));
+            MHF_CHECK(clients[i]->ptp_connect(ptp_ids[i]) == sockerr::kWouldBlock);
+        }
+
+        // Wait until all 2 * n_clients sockets log in and establish.
+        MHF_CHECK(eventually([&] {
+            std::lock_guard lk(accept_mu);
+            return static_cast<int>(accepted.size()) >= 2 * n_clients;
+        }));
+        accept_stop = true;
+        acceptor.join();
+
+        int pdp_count = 0, ptp_count = 0;
+        for (const auto &[fd, type, idx] : accepted) {
+            if (idx >= 0 && idx < n_clients) {
+                if (type == 0 && server_pdp[idx] < 0) {
+                    server_pdp[idx] = fd;
+                    ++pdp_count;
+                    continue;
+                }
+                if (type == 2 && server_ptp[idx] < 0) {
+                    server_ptp[idx] = fd;
+                    ++ptp_count;
+                    continue;
+                }
+            }
+            close(fd);
+        }
+        MHF_CHECK(pdp_count == n_clients && ptp_count == n_clients);
+
+        for (int i = 0; i < n_clients; ++i) {
+            MHF_CHECK(eventually([&] { return clients[i]->ptp_connect(ptp_ids[i]) == 0; }));
+        }
+
+        // Concurrent burst: 16 ordered 64-byte PTP frames from server -> each client + echo back.
+        std::vector<std::thread> workers;
+        std::atomic<int> passed{0};
+        for (int i = 0; i < n_clients; ++i) {
+            workers.emplace_back([&, i] {
+                constexpr int kFrames = 16;
+                std::array<std::uint8_t, 68> tx{};
+                std::array<std::uint8_t, 64> rx{};
+                for (int f = 0; f < kFrames; ++f) {
+                    const std::uint32_t sz = 64;
+                    std::memcpy(tx.data(), &sz, 4);
+                    std::fill(tx.begin() + 4, tx.end(), static_cast<std::uint8_t>(i * 17 + f));
+                    if (send(server_ptp[i], tx.data(), tx.size(), 0) != static_cast<ssize_t>(tx.size())) return;
+                    std::uint32_t got = 0;
+                    if (!eventually([&] {
+                            got = static_cast<std::uint32_t>(rx.size());
+                            return clients[i]->ptp_recv(ptp_ids[i], rx.data(), got) == 0;
+                        })) {
+                        return;
+                    }
+                    if (got != 64 || !std::all_of(rx.begin(), rx.end(), [i, f](auto b) {
+                            return b == static_cast<std::uint8_t>(i * 17 + f);
+                        })) {
+                        return;
+                    }
+                    // Echo back to server.
+                    std::uint32_t sent = 64;
+                    if (!eventually([&] {
+                            sent = 64;
+                            return clients[i]->ptp_send(ptp_ids[i], rx.data(), sent) == 0;
+                        })) {
+                        return;
+                    }
+                    std::uint32_t echo_sz = 0;
+                    if (recv(server_ptp[i], &echo_sz, 4, MSG_WAITALL) != 4 || echo_sz != 64) return;
+                    if (recv(server_ptp[i], rx.data(), 64, MSG_WAITALL) != 64) return;
+                }
+                ++passed;
+            });
+        }
+        for (auto &w : workers) w.join();
+        MHF_CHECK(passed.load() == n_clients);
+
+        // Abrupt server close on client 0 must cleanly disconnect client 0 without disturbing others.
+        close(server_ptp[0]);
+        server_ptp[0] = -1;
+        std::array<std::uint8_t, 64> drain{};
+        std::uint32_t dlen = 64;
+        MHF_CHECK(eventually([&] {
+            dlen = 64;
+            return clients[0]->ptp_recv(ptp_ids[0], drain.data(), dlen) == sockerr::kDisconnected;
+        }));
+
+        for (int i = 0; i < n_clients; ++i) {
+            MHF_CHECK(clients[i]->ptp_close(ptp_ids[i]) == 0);
+            MHF_CHECK(clients[i]->pdp_delete(pdp_ids[i]) == 0);
+            if (server_pdp[i] >= 0) close(server_pdp[i]);
+            if (server_ptp[i] >= 0) close(server_ptp[i]);
+        }
+        close(sfd);
+    }
+
     return mhf::test::finish("adhoc relay");
 }

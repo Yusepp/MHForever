@@ -287,7 +287,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     const auto num = [&](const char *key, double lo, double hi) {
         if (partial[key].is_number()) s[key] = std::clamp(std::round(partial[key].as_number()), lo, hi);
     };
-    num("scale", 1, 10); // whole multiples of the PSP's 480x272, as PPSSPP offers
+    num("scale", 1, 11); // resolution tiers (11 = 900p, sorted between 720p and 1080p in UI)
     if (partial["fps"].is_number()) { // 1 = Auto, 0 = Off (uncapped), or a 30..360 fps cap on native frames
         const double v = std::round(partial["fps"].as_number());
         s["fps"] = v == 1.0 ? 1.0 : (v <= 0.0) ? 0.0 : std::clamp(v, 30.0, 360.0);

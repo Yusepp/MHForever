@@ -1207,7 +1207,6 @@ constexpr std::string_view kActionLabels[] = {"Cross", "Circle", "Square", "Tria
 constexpr std::size_t kPadButtons = 12; // the pad actions before the stick
 constexpr std::string_view kStickChoices[] = {"left", "right", ""};
 
-constexpr int kMaxScale = 10;                 // 1x..10x the PSP's 480x272
 constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
 
 constexpr int kUpscalerChoices[] = {0, LiveSettings::kUpscalerFsr4}; // the menu's upscaler_mode values: Off, FSR4
@@ -1610,8 +1609,8 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
                                      menu_item(Kind::Toggle, kFineVolume, "Fine adjustment (0.1%)", impl.fine_volume)},
                            "Changes apply immediately. Default step is 1%.", {}};
 
-    overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
-    for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(resolution_name(n));
+    overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", resolution_order_index(impl.render_scale));
+    for (int n = 0; n < kResolutionTierCount; ++n) scale.options.push_back(resolution_name(resolution_scale_at(n)));
     const Resolution res = native_resolution(impl.render_scale, impl.live.wide_aspect.load(std::memory_order_relaxed));
     const bool fsr_on = LiveSettings::normalize_upscaler(impl.live.upscaler_mode.load(std::memory_order_relaxed)) != 0;
     scale.detail = std::to_string(res.width) + " x " + std::to_string(res.height) +
@@ -2617,7 +2616,7 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             }
             break;
         case kScale:
-            impl.render_scale = e.value + 1;
+            impl.render_scale = resolution_scale_at(e.value);
             impl.live.scale = impl.render_scale; // the drawing thread applies it at the next picture
             refresh_menu(impl);                  // the size shown beside the label follows
             break;
