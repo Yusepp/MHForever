@@ -2159,10 +2159,10 @@ bool LightingPipeline::dispatch(VkCommandBuffer cmd, const Context &ctx, Bindles
     auto *slots = reinterpret_cast<LightingComputeParams *>(params_cpu_ptr);
     slots[kPassGtao]        = base; slots[kPassGtao].aux_slots[2]        = gtao_tex_.width;       slots[kPassGtao].aux_slots[3]        = gtao_tex_.height;
     // The GTAO and SSGI noise offsets. With the temporal filter they move on every dispatch by the golden-ratio
-    // IGN step (Jimenez 2014), so each native frame adds new samples. Without it GTAO follows the 30 Hz game
-    // frame and SSGI stays still, as before.
+    // IGN step (Jimenez 2014), so each native frame adds new samples. Without it both stay static to prevent
+    // frame-to-frame noise flicker on contact shadows, window recesses, fire, and torches.
     const float temporal_seed = want_temporal ? static_cast<float>(native_frame_counter_++ & 63u) * 5.588238f : 0.0f;
-    slots[kPassGtao].sun_screen[3] = want_temporal ? temporal_seed : static_cast<float>(in.frame_index & 63u) * 7.31f;
+    slots[kPassGtao].sun_screen[3] = temporal_seed;
     slots[kPassBloom]       = base; slots[kPassBloom].aux_slots[2]       = bloom_tex_.width;      slots[kPassBloom].aux_slots[3]       = bloom_tex_.height;
     slots[kPassSsgi]        = base; slots[kPassSsgi].aux_slots[2]        = ssgi_tex_.width;       slots[kPassSsgi].aux_slots[3]        = ssgi_tex_.height;
     slots[kPassSsgi].tex_slots[0] = ssgi_source_tex_.bindless_slot; // the taps read the quarter-res copy
