@@ -249,7 +249,8 @@ int set(const std::vector<std::string> &args) {
                 return 2;
             }
             partial[name] = static_cast<double>(number);
-        } else if (name == "cloudSaveUrl" || name == "cloudSaveToken" || name == "cloudSaveDevice") {
+        } else if (name == "cloudSaveUrl" || name == "cloudSaveToken" || name == "cloudSaveDevice" ||
+                   name == "menuKey" || name == "menuPad") {
             partial[name] = value;
         } else if (name == "graphicsBackend") {
             // Vulkan is the only hardware renderer; older values are accepted and ignored.

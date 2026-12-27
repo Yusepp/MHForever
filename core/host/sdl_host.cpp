@@ -63,6 +63,8 @@ struct SdlHost::Impl {
     bool text_input{};
     KeyScancodes bindings = resolve_keymap(KeyBindings{});
     PadMapping pad = resolve_padmap(PadBindings{});
+    SDL_Scancode menu_key = SDL_SCANCODE_ESCAPE;
+    std::vector<PadSource> menu_pad_sources;
     bool capture = false;
     std::vector<CapturedInput> captured;
     bool trigger_down[2] = {false, false}; // left, right: a trigger counts as pressed once, past this much of its travel
@@ -70,7 +72,7 @@ struct SdlHost::Impl {
     double mouse_x = 0.0, mouse_y = 0.0; // the held mouse's motion, added up (set_relative_mouse)
 };
 
-SdlHost::SdlHost() : impl_(std::make_unique<Impl>()) {}
+SdlHost::SdlHost() : impl_(std::make_unique<Impl>()) { set_menu_bindings("Escape", "start+back"); }
 SdlHost::~SdlHost() = default;
 
 bool SdlHost::create_renderer(unsigned long long flags) {
@@ -173,6 +175,34 @@ void SdlHost::set_padmap(const PadBindings &bindings) {
     impl_->pad = resolve_padmap(bindings, &unknown);
     for (const std::string &name : unknown) {
         std::fprintf(stderr, "[host] unknown controller input \"%s\": using the default for that button\n", name.c_str());
+    }
+}
+
+void SdlHost::set_menu_bindings(std::string_view key_code, std::string_view pad_combo) {
+    if (key_code.empty()) {
+        impl_->menu_key = SDL_SCANCODE_UNKNOWN;
+    } else {
+        KeyBindings single;
+        single.start = std::string(key_code);
+        impl_->menu_key = resolve_keymap(single).start;
+    }
+    impl_->menu_pad_sources.clear();
+    if (pad_combo.empty()) return;
+    std::size_t start = 0;
+    while (start <= pad_combo.size()) {
+        const std::size_t plus = pad_combo.find('+', start);
+        const std::string_view part =
+            pad_combo.substr(start, plus == std::string_view::npos ? std::string_view::npos : plus - start);
+        if (!part.empty()) {
+            PadBindings single;
+            single.start = std::string(part);
+            const PadMapping resolved = resolve_padmap(single);
+            if (resolved.buttons[6].count > 0) {
+                impl_->menu_pad_sources.push_back(resolved.buttons[6].list[0]);
+            }
+        }
+        if (plus == std::string_view::npos) break;
+        start = plus + 1;
     }
 }
 
@@ -411,6 +441,9 @@ GamepadState SdlHost::input(bool keyboard) const {
     s.right = held(k.right);
     s.left_x = (held(k.stick_right) ? 1.0f : 0.0f) - (held(k.stick_left) ? 1.0f : 0.0f);
     s.left_y = (held(k.stick_down) ? 1.0f : 0.0f) - (held(k.stick_up) ? 1.0f : 0.0f);
+    if (keyboard && impl_->menu_key != SDL_SCANCODE_UNKNOWN && keys[impl_->menu_key]) {
+        s.menu_hotkey = true;
+    }
     for (const auto &gp : impl_->gamepads) {
         SDL_Gamepad *g = gp.get();
         const PadMapping &p = impl_->pad; // the player's bindings, in the order of kPadActions
@@ -423,6 +456,18 @@ GamepadState SdlHost::input(bool keyboard) const {
         s.start |= pad_pressed(g, p.buttons[6]);
         s.select |= pad_pressed(g, p.buttons[7]);
         s.guide |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_GUIDE);
+        if (!impl_->menu_pad_sources.empty()) {
+            bool all_held = true;
+            for (const PadSource &src : impl_->menu_pad_sources) {
+                const bool down = src.trigger ? SDL_GetGamepadAxis(g, src.axis) > 16000
+                                              : SDL_GetGamepadButton(g, src.button);
+                if (!down) {
+                    all_held = false;
+                    break;
+                }
+            }
+            s.menu_hotkey |= all_held;
+        }
         s.mark |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_LEFT_STICK) &&
                   SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
         s.right_stick_click |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_STICK);

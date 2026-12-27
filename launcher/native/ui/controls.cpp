@@ -266,6 +266,25 @@ void Shell::pad_rows(Ui &ui, Layout &l, int parent) {
         next["stick"] = std::string(kSticks[i]);
         set_setting("pad", std::move(next));
     });
+    const std::string menu_key = state_["settings"]["menuKey"].is_string() ? state_["settings"]["menuKey"].as_string() : "Escape";
+    const Row mk = setting_row(ui, l, parent, "Open menu (keyboard)", "Key that opens the in-game menu.");
+    static constexpr const char *kMenuKeys[] = {"Escape", "F1", "F2", "Tab"};
+    int mk_at = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (menu_key == kMenuKeys[i]) mk_at = i;
+    }
+    segmented(ui, l, mk.row, "gs.menuKey", {{"Esc"}, {"F1"}, {"F2"}, {"Tab"}}, mk_at,
+              [this](int i) { set_setting("menuKey", Json(std::string(kMenuKeys[i]))); });
+
+    const std::string menu_pad = state_["settings"]["menuPad"].is_string() ? state_["settings"]["menuPad"].as_string() : "start+back";
+    const Row mp = setting_row(ui, l, parent, "Open menu (controller)", "Button or combo that opens the in-game menu.");
+    static constexpr const char *kMenuPads[] = {"start+back", "guide", "left_stick+right_stick", "left_shoulder+right_shoulder"};
+    int mp_at = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (menu_pad == kMenuPads[i]) mp_at = i;
+    }
+    segmented(ui, l, mp.row, "gs.menuPad", {{"Start+Select"}, {"Guide"}, {"L3+R3"}, {"LB+RB"}}, mp_at,
+              [this](int i) { set_setting("menuPad", Json(std::string(kMenuPads[i]))); });
 }
 
 } // namespace mhf::launcher::ui

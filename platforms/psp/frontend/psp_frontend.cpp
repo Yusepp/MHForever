@@ -107,6 +107,8 @@ struct Frontend::Impl {
     std::unique_ptr<overlay::MenuRenderer> menu_layouter; // the mouse needs to know where everything is drawn
     bool menu_requested{};
     bool guide_down{};
+    std::string menu_key{"Escape"};
+    std::string menu_pad{"start+back"};
     // The open menu between polls (step_menu).
     std::chrono::steady_clock::time_point menu_started;
     overlay::MenuLayout menu_layout;
@@ -578,6 +580,12 @@ bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int ren
 }
 
 void Frontend::set_controls_file(const std::string &path) { impl_->controls_file = std::filesystem::path(path); }
+
+void Frontend::set_menu_bindings(const std::string &key_code, const std::string &pad_combo) {
+    impl_->menu_key = key_code;
+    impl_->menu_pad = pad_combo;
+    impl_->host.set_menu_bindings(key_code, pad_combo);
+}
 
 void Frontend::set_texture_pack(const std::string &folder, const std::string &game_id, bool mipmaps, int anisotropy) {
     impl_->live.texture_pack_folder = folder;
@@ -1051,7 +1059,7 @@ void update_dialogs(Frontend::Impl &impl, Runtime &rt) {
                 else if (k.kind == K::Escape) impl.game_key_events.push_back({G::Escape, {}});
                 continue;
             }
-            if (k.kind == K::Escape) impl.menu_requested = true;
+            if (k.kind == K::Escape && (impl.menu_key.empty() || impl.menu_key == "Escape")) impl.menu_requested = true;
             continue;
         }
         switch (k.kind) {
@@ -3275,8 +3283,9 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                 update_dialogs(*impl, *runtime);
                 watch_friends(*impl, *runtime);
                 show_songs(*impl, *runtime);
-                if (pad.guide && !impl->guide_down) impl->menu_requested = true;
-                impl->guide_down = pad.guide;
+                const bool menu_pressed = pad.menu_hotkey;
+                if (menu_pressed && !impl->guide_down) impl->menu_requested = true;
+                impl->guide_down = menu_pressed;
                 if (impl->menu_requested && current_dialog(*runtime).kind == DialogView::Kind::None) {
                     set_controller_state(*runtime, idle); // nothing stays pressed while the menu is up
                     open_menu(*impl, *runtime);

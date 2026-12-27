@@ -19,6 +19,7 @@ struct GamepadState {
     bool south{}, east{}, west{}, north{};      // face buttons (A/B/X/Y on Xbox layout: south = A)
     bool left_shoulder{}, right_shoulder{};
     bool start{}, select{}, guide{};
+    bool menu_hotkey{}; // configurable in-game menu key or controller button combo (default: Esc / Start+Select)
     bool mark{}; // L3 and R3 held together: a diagnostic log mark, not a game input
     bool up{}, down{}, left{}, right{};
     float left_x{}, left_y{};                   // -1..1
@@ -75,6 +76,9 @@ public:
     // KeyBindings{} and PadBindings{}; the launcher passes the player's choices, see docs/07-launcher-ux.md section 5.
     void set_keymap(const KeyBindings &bindings);
     void set_padmap(const PadBindings &bindings);
+    // Configurable key code ("Escape", "F1", ...) and controller combo ("start+back", "guide", ...).
+    // Empty disables that side. All '+'-separated sources in pad_combo must be held simultaneously.
+    void set_menu_bindings(std::string_view key_code, std::string_view pad_combo);
 
     // Processes pending events. Returns false once the user asked to close the window.
     bool poll();

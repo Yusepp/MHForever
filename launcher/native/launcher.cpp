@@ -1510,6 +1510,12 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
     plan.args.push_back(host::format_keymap(key_bindings_from(s["keys"])));
     plan.args.push_back("--padmap");
     plan.args.push_back(host::format_padmap(pad_bindings_from(s["pad"])));
+    if (std::string_view(entry->game) == "mhfu") {
+        plan.args.push_back("--menu-key");
+        plan.args.push_back(s["menuKey"].is_string() ? s["menuKey"].as_string() : std::string("Escape"));
+        plan.args.push_back("--menu-pad");
+        plan.args.push_back(s["menuPad"].is_string() ? s["menuPad"].as_string() : std::string("start+back"));
+    }
     plan.args.push_back("--controls-file"); // where the game writes what the player changes in its menu
     plan.args.push_back(platform::to_utf8(controls_file()));
     const std::string server = s["adhocServer"].as_string();

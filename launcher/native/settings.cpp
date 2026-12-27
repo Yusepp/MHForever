@@ -92,6 +92,8 @@ Json make_default_settings() {
     s["checkUpdates"] = true; // ask GitHub for a newer release when the launcher starts
     s["musicVolume"] = 100;
     s["sfxVolume"] = 100;
+    s["menuKey"] = "Escape";
+    s["menuPad"] = "start+back";
     // The language the game speaks and reads: empty keeps the game's own language screen at every start, and one of
     // the languages of the disc makes the game start in it (the game's screen is answered, see `--language` in
     // docs/06-mhfu-module.md). The regional releases offer their own set, so anything else is ignored.
@@ -372,6 +374,8 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     if (partial["cloudSaveUrl"].is_string()) launcher_settings["cloudSaveUrl"] = partial["cloudSaveUrl"];
     if (partial["cloudSaveToken"].is_string()) launcher_settings["cloudSaveToken"] = partial["cloudSaveToken"];
     if (partial["cloudSaveDevice"].is_string()) launcher_settings["cloudSaveDevice"] = partial["cloudSaveDevice"];
+    if (partial["menuKey"].is_string()) s["menuKey"] = partial["menuKey"];
+    if (partial["menuPad"].is_string()) s["menuPad"] = partial["menuPad"];
     if (partial["adhocServer"].is_string() && valid_server(partial["adhocServer"].as_string())) launcher_settings["adhocServer"] = partial["adhocServer"];
     if (partial["adhocRoom"].is_string()) { // "" or a valid code; anything else is ignored
         const std::string text = partial["adhocRoom"].as_string(), code = net::normalize_room_code(text);

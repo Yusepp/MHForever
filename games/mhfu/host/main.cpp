@@ -1975,6 +1975,8 @@ int main(int argc, char **argv) {
     bool guild_quest_scaling = false; // --guild-quest-scaling: dynamic 1P-4P scaling for Guild Hall/Event quests
     mhf::host::KeyBindings keyboard; // --keymap: the launcher's keyboard bindings
     mhf::host::PadBindings controller; // --padmap: the launcher's controller bindings
+    std::string menu_key{"Escape"};    // --menu-key: keyboard code that opens the in-game menu
+    std::string menu_pad{"start+back"}; // --menu-pad: controller button/combo that opens the in-game menu
     std::string controls_file;         // --controls-file: where the in-game menu writes the bindings the player changes
     std::string texture_pack;          // --texture-pack: a texture pack's folder (MHF_TEXTURE_PACK too; the argument wins)
     bool pack_mipmaps = false;         // --pack-mipmaps: mip levels made for the pack's images that ship none
@@ -2097,6 +2099,8 @@ int main(int argc, char **argv) {
         }
         else if (a == "--keymap" && i + 1 < argc) keyboard = mhf::host::parse_keymap(argv[++i]);
         else if (a == "--padmap" && i + 1 < argc) controller = mhf::host::parse_padmap(argv[++i]);
+        else if (a == "--menu-key" && i + 1 < argc) menu_key = argv[++i];
+        else if (a == "--menu-pad" && i + 1 < argc) menu_pad = argv[++i];
         else if (a == "--controls-file" && i + 1 < argc) controls_file = argv[++i];
         else if (a == "--texture-pack" && i + 1 < argc) texture_pack = argv[++i];
         else if (a == "--pack-mipmaps") pack_mipmaps = true;
@@ -2422,6 +2426,7 @@ int main(int argc, char **argv) {
         }
         if (window && frontend.open(window_title(options.disc_image).c_str(), false, 2, !software, render_scale, fullscreen, smooth_textures, target_fps, keyboard, controller)) {
             frontend.set_controls_file(controls_file);
+            frontend.set_menu_bindings(menu_key, menu_pad);
             frontend.set_friends_files(friends_file, friend_actions_file);
             if (!texture_pack.empty()) frontend.set_texture_pack(texture_pack, product_code, pack_mipmaps, anisotropy);
             frontend.set_shadow_cave_zones({std::begin(kShadowCaveZones), std::end(kShadowCaveZones)});
