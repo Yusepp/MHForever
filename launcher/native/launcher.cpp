@@ -917,7 +917,7 @@ Json Launcher::state() {
 void Launcher::import_game_controls() {
     std::error_code ec;
     if (!fs::is_regular_file(controls_file(), ec)) return;
-    Json keys, pad, room, server, music, sfx, song_place, options;
+    Json keys, pad, room, server, music, sfx, song_place, menu_key, menu_pad, options;
     {
         std::ifstream in(controls_file());
         for (std::string line; std::getline(in, line);) {
@@ -964,6 +964,10 @@ void Launcher::import_game_controls() {
                 else if (error == std::errc{} && end == text.data() + text.size()) options[setting] = value;
             } else if (name == "horn-songs-place") { // where the game's Video tab put the hunting horn's songs (or dragged them)
                 song_place = text;
+            } else if (name == "menu-key") {
+                menu_key = text;
+            } else if (name == "menu-pad") {
+                menu_pad = text;
             } else if (name == "padmap") {
                 const host::PadBindings parsed = host::parse_padmap(text);
                 for (const std::string_view action : host::kPadActions) {
@@ -980,6 +984,8 @@ void Launcher::import_game_controls() {
     if (music.is_number()) partial["musicVolume"] = music; // apply_settings keeps them within 0..100
     if (sfx.is_number()) partial["sfxVolume"] = sfx;
     if (song_place.is_string()) partial["hornSongsPlace"] = song_place; // apply_settings checks the name
+    if (menu_key.is_string()) partial["menuKey"] = menu_key;
+    if (menu_pad.is_string()) partial["menuPad"] = menu_pad;
     if (options.is_object()) {
         for (const auto &[setting, value] : options.as_object()) partial[setting] = value;
     }

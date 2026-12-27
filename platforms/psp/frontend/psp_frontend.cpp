@@ -1090,7 +1090,7 @@ void update_dialogs(Frontend::Impl &impl, Runtime &rt) {
 }
 
 enum MenuId {
-    kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
+    kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kMenuKey, kMenuPad, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kWidescreen,
     kVkPreset, kVkFsrMode, kVkFsrQuality, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights,
@@ -1807,6 +1807,24 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
         if (impl.pad.stick == kStickChoices[i]) stick.value = static_cast<int>(i);
     }
     controls.items.push_back(stick);
+    {
+        static constexpr const char *kMenuKeyCodes[] = {"Escape", "F1", "F2", "Tab"};
+        overlay::MenuItem mk = menu_item(Kind::Choice, kMenuKey, "Open menu (keyboard)");
+        mk.options = {"Esc", "F1", "F2", "Tab"};
+        mk.value = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (impl.menu_key == kMenuKeyCodes[i]) mk.value = i;
+        }
+        controls.items.push_back(std::move(mk));
+        static constexpr const char *kMenuPadCombos[] = {"start+back", "guide", "left_stick+right_stick", "left_shoulder+right_shoulder"};
+        overlay::MenuItem mp = menu_item(Kind::Choice, kMenuPad, "Open menu (controller)");
+        mp.options = {"Start+Select", "Guide", "L3+R3", "LB+RB"};
+        mp.value = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (impl.menu_pad_binding == kMenuPadCombos[i]) mp.value = i;
+        }
+        controls.items.push_back(std::move(mp));
+    }
     controls.items.push_back(menu_item(Kind::Button, kRestorePad, "Restore controller defaults"));
     v.tabs = {game};
     if (!qol.items.empty()) v.tabs.push_back(std::move(qol));
@@ -1928,6 +1946,7 @@ void save_controls(const Frontend::Impl &impl) {
             return;
         }
         out << "keymap=" << host::format_keymap(impl.keys) << "\npadmap=" << host::format_padmap(impl.pad) << "\n";
+        out << "menu-key=" << impl.menu_key << "\nmenu-pad=" << impl.menu_pad_binding << "\n";
         out << "music-volume=" << impl.music_volume << "\nsfx-volume=" << impl.sfx_volume << "\n";
         if (impl.song_spot) out << "horn-songs-place=" << overlay::format_song_spot(*impl.song_spot) << "\n";
         if (impl.songs_offered) out << "horn-songs=" << (impl.songs_on ? "true" : "false") << "\n";
@@ -2664,6 +2683,20 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
             impl.pad.stick = std::string(kStickChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kStickChoices)) - 1)]);
             apply_bindings(impl);
             break;
+        case kMenuKey: {
+            static constexpr const char *kMenuKeyCodes[] = {"Escape", "F1", "F2", "Tab"};
+            impl.menu_key = kMenuKeyCodes[std::clamp(e.value, 0, 3)];
+            impl.host.set_menu_bindings(impl.menu_key, impl.menu_pad_binding);
+            save_controls(impl);
+            break;
+        }
+        case kMenuPad: {
+            static constexpr const char *kMenuPadCombos[] = {"start+back", "guide", "left_stick+right_stick", "left_shoulder+right_shoulder"};
+            impl.menu_pad_binding = kMenuPadCombos[std::clamp(e.value, 0, 3)];
+            impl.host.set_menu_bindings(impl.menu_key, impl.menu_pad_binding);
+            save_controls(impl);
+            break;
+        }
         case kFrameGen:
             impl.frame_gen = kFrameGenChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kFrameGenChoices)) - 1)];
             impl.frame_gen_known = true;
