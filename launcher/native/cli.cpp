@@ -36,7 +36,7 @@ namespace {
 // The settings `--set` changes (the others, such as the controls, are changed in the game's own menu).
 constexpr const char *kBoolSettings[] = {"fullscreen", "smoothTextures", "packMipmaps", "trueWeaponValues", "fastSupplyBox",
                                          "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout", "analogCamera", "mouseCamera",
-                                         "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
+                                         "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "backwardRoll", "keyQuestMarkers", "betterSharpness",
                                          "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
                                          "projectedShadows", "wholeMapShadows", "enhancedLighting", "widescreen",
                                          "perfOverlayKernelMetrics", "cloudSaveEnabled"};
@@ -60,14 +60,14 @@ void usage() {
                  "        bool: fullscreen, smoothTextures, packMipmaps, trueWeaponValues, fastSupplyBox, guildQuestScaling,\n"
                  "              questAutoclear, smithyBrowse, smithyLayout, analogCamera, mouseCamera, hornSongs,\n"
                  "              gatheringAssistance, infiniteGatheringTools, questBoxIcons, modernCarving,\n"
-                 "              invulnerableCarveQuest, keyQuestMarkers, betterSharpness, skipQuestClearTimer,\n"
+                 "              invulnerableCarveQuest, backwardRoll, keyQuestMarkers, betterSharpness, skipQuestClearTimer,\n"
                  "              itemPouchLoadouts, smithyTrees, capturableIndicator, questStartTracker, infiniteWhetstone,\n"
                  "              damageNumbers, radialMenu, comboBooksFromBox, infinitePaintballs, projectedShadows, wholeMapShadows,\n"
                  "              enhancedLighting, vkAo, vkContactShadows, vkVolumetricFog, vkBloom, vkSsgi, vkSpecular,\n"
                  "              vkSoftParticles, vkFxaa, vkVignette, vkKillcamDof, vkSunShadows, vkDynamicLights,\n"
                  "              vkFroxelFog, vkRayTracing, vkWaterReflections, vkWeather, vkCombatVfx, vkTemporalFilter, vkSoftShadows, vkColorGrading,\n"
                  "              vkRtGi, vkRtGiContact, vkTessellation, widescreen\n"
-                 "        num:  scale 1-10, fps 0 (Off), 1 (Auto) or 30-360, hudSize 50-100, musicVolume 0-100, sfxVolume 0-100,\n"
+                 "        num:  scale 1-11, fps 0 (Off), 1 (Auto) or 30-360, hudSize 50-100, musicVolume 0-100, sfxVolume 0-100,\n"
                  "              analogCameraTurnSpeed 50-200, analogCameraTiltSpeed 50-200, mouseCameraSpeed 25-300, rumble 0-3,\n"
                  "              gatheringCues 0-2,\n"
                  "              anisotropy 1/2/4/8/16, shadowQuality 0-2, shadowDarkness 0-100, upscaler 0/2, fsrQuality 0-5,\n"

@@ -942,11 +942,12 @@ void Launcher::import_game_controls() {
             } else if (name == "horn-songs" || name == "hud-size" || name.starts_with("option.")) {
                 // What the game's in-game menu changes while playing: switches ("true", "false") and percentages, under
                 // the launcher's own names. Only these settings; apply_settings checks each value.
-                static constexpr std::string_view kGameOptions[] = {"gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "keyQuestMarkers", "betterSharpness",
+                static constexpr std::string_view kGameOptions[] = {"gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "backwardRoll", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "keyQuestMarkers", "betterSharpness",
                                                                     "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator",
                                                                     "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
                                                                     "analogCamera", "analogCameraTurnSpeed", "analogCameraTiltSpeed",
                                                                     "mouseCamera", "mouseCameraSpeed", "rumble", "gatheringCues", "packMipmaps", "anisotropy",
+                                                                    "scale", "fullscreen", "smoothTextures",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality", "aaMode", "enhancedLighting",
                                                                     "frameGen", "fps",
                                                                     "perfOverlay", "perfOverlayLevel", "perfOverlayKernelMetrics",
@@ -1399,6 +1400,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
             {"questBoxIcons", "--quest-box-icons"},
             {"modernCarving", "--modern-carving"},
             {"invulnerableCarveQuest", "--invulnerable-carve-quest"},
+            {"backwardRoll", "--backward-roll"},
             {"keyQuestMarkers", "--key-quest-markers"},
             {"betterSharpness", "--better-sharpness"},
             {"skipQuestClearTimer", "--skip-quest-clear-timer"},
@@ -1447,7 +1449,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
     if (s["enhancedLighting"].as_bool()) plan.args.push_back("--enhanced-lighting");
     {
         const int aa_mode = s["aaMode"].is_number()
-                                ? std::clamp(static_cast<int>(s["aaMode"].as_number()), 0, 3)
+                                ? std::clamp(static_cast<int>(s["aaMode"].as_number()), 0, 2)
                                 : (s["vkFxaa"].as_bool(true) ? 1 : 0);
         plan.args.push_back("--aa-mode");
         plan.args.push_back(std::to_string(aa_mode));

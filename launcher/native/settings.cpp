@@ -72,6 +72,7 @@ Json make_default_settings() {
     s["questBoxIcons"] = false; // contextual icons near base camp Blue Supply Box and Red Delivery Box
     s["modernCarving"] = false; // holding Circle repeats gathering, carving, mining, and bug-catching
     s["invulnerableCarveQuest"] = false; // ignores hits, roars and wind while carving after Quest Clear
+    s["backwardRoll"] = false; // allows rolling backward out of attacks instead of snapping to a side roll
     s["betterSharpness"] = false; // segmented gauge next to the sharpness icon
     s["keyQuestMarkers"] = false; // a gold key beside progression quests
     s["hornSongs"] = false; // the hunting horn's songs over the quest HUD
@@ -329,7 +330,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     }
     for (const char *key : {"fullscreen", "smoothTextures", "packMipmaps", "projectedShadows", "wholeMapShadows", "enhancedLighting",
                             "widescreen", "perfOverlayKernelMetrics", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
-                            "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
+                            "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "backwardRoll", "keyQuestMarkers", "betterSharpness",
                             "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
                             "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",
                             "fucDrinkBuff", "fdxHoldToGather", "fdxTrueRaw", "fdxLaoEarlyKill", "fdxSnsDebuff", "fdxFileReplacer",

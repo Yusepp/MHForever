@@ -251,6 +251,9 @@ struct Frontend::Impl {
     std::string qol_note;                           // transient feedback line shown in the QoL tab subtitle
     std::function<bool()> mouse_look;               // set_mouse_look
     bool hud_size_changed{}; // the Display tab changed the HUD's size: the controls file keeps it
+    bool scale_changed{};    // the Display tab changed internal resolution: the controls file keeps it
+    bool fullscreen_changed{}; // the Display tab changed fullscreen: the controls file keeps it
+    bool smooth_changed{};   // the Graphics tab changed texture smoothing: the controls file keeps it
     bool widescreen_known{}; // widescreen came from the launcher or the Display tab changed it: the controls file keeps it
     bool pack_filter_changed{}; // the Graphics tab changed the texture pack's mipmaps or anisotropic filtering: kept too
     bool shadows_known{}; // the old projected shadows' settings came from the launcher: the controls file keeps them
@@ -1921,6 +1924,9 @@ void save_controls(const Frontend::Impl &impl) {
         if (impl.song_spot) out << "horn-songs-place=" << overlay::format_song_spot(*impl.song_spot) << "\n";
         if (impl.songs_offered) out << "horn-songs=" << (impl.songs_on ? "true" : "false") << "\n";
         if (impl.hud_size_changed) out << "hud-size=" << impl.live.hud_size.load() << "\n";
+        if (impl.scale_changed) out << "option.scale=" << impl.render_scale << "\n";
+        if (impl.fullscreen_changed) out << "option.fullscreen=" << (impl.host.window_rect().fullscreen ? "true" : "false") << "\n";
+        if (impl.smooth_changed) out << "option.smoothTextures=" << (impl.live.smooth_textures.load() ? "true" : "false") << "\n";
         if (impl.widescreen_known) out << "option.widescreen=" << (impl.live.widescreen ? "true" : "false") << "\n";
         if (impl.pack_filter_changed) {
             out << "option.packMipmaps=" << (impl.live.texture_pack_mipmaps ? "true" : "false") << "\n";
@@ -2477,8 +2483,16 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         case kFineVolume: impl.fine_volume = e.value != 0; refresh_menu(impl); break;
         case kMusic: impl.music_volume = e.value / 10.0; apply_volumes(impl, rt); break;
         case kSfx: impl.sfx_volume = e.value / 10.0; apply_volumes(impl, rt); break;
-        case kFullscreen: impl.host.toggle_fullscreen(); break;
-        case kSmooth: impl.live.smooth_textures = e.value != 0; break;
+        case kFullscreen:
+            impl.host.toggle_fullscreen();
+            impl.fullscreen_changed = true;
+            save_controls(impl);
+            break;
+        case kSmooth:
+            impl.live.smooth_textures = e.value != 0;
+            impl.smooth_changed = true;
+            save_controls(impl);
+            break;
         case kTexturePack:
             impl.live.texture_pack = e.value != 0;
             refresh_menu(impl); // its mipmaps and anisotropic filtering show with it
@@ -2618,6 +2632,8 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         case kScale:
             impl.render_scale = resolution_scale_at(e.value);
             impl.live.scale = impl.render_scale; // the drawing thread applies it at the next picture
+            impl.scale_changed = true;
+            save_controls(impl);
             refresh_menu(impl);                  // the size shown beside the label follows
             break;
         case kServer:
