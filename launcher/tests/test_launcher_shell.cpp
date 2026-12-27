@@ -49,8 +49,8 @@ public:
     }
     void add_game() override { calls.emplace_back("add_game"); }
     void pick_executable(std::function<void(Json)> done) override { done(st); }
-    bool play(const std::string &id) override {
-        calls.push_back("play " + id);
+    bool play(const std::string &id, bool skip_cloud = false) override {
+        calls.push_back(std::string(skip_cloud ? "play_offline " : "play ") + id);
         return true;
     }
     void copy_text(const std::string &text) override { calls.push_back("copy " + text); }

@@ -53,8 +53,13 @@ public:
     // busy.
     bool add_game(const std::filesystem::path &iso);
     // Starts the game `game` and follows it until it ends (events launch..., then exited or launchFailed). False when
-    // busy.
-    bool play(const std::string &game);
+    // busy. When `skip_cloud` is true, bypasses the pre-launch Cloud Save check (e.g., Play Offline).
+    bool play(const std::string &game, bool skip_cloud = false);
+    // Cloud Save actions (run on background threads).
+    void cloud_ping(Reply done);
+    void cloud_sync_now(const std::string &game, Reply done);
+    void cloud_resolve(const std::string &game, const std::string &slot_key, const std::string &choice,
+                       bool launch_after, Reply done);
     Json set_executable(const std::filesystem::path &file);
 
     // Saves of a PSP or PPSSPP: `scan_saves` looks in `folder` (nothing: the player cancelled) for those of `game`'s copy

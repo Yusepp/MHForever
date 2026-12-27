@@ -646,6 +646,29 @@ std::string Launcher::disc_id_for(const std::string &game_id) {
     return chosen_copy(data_, game_id, &e) != nullptr ? std::string(e->disc_id) : std::string();
 }
 
+std::string Launcher::sfo_disc_id_for(const std::string &game_id) {
+    const std::lock_guard lock(mutex_);
+    const CatalogEntry *e = nullptr;
+    if (chosen_copy(data_, game_id, &e) == nullptr || e == nullptr) return {};
+    if (std::string_view(e->edition) == "fuc") {
+        const Json s = settings_for(data_, e->disc_id);
+        if (const std::string reg = s["fucSaveRegion"].as_string(); !reg.empty()) return upper_ascii(reg);
+    }
+    return *e->sfo_disc_id != '\0' ? upper_ascii(e->sfo_disc_id) : std::string();
+}
+
+cloud::CloudConfig Launcher::cloud_config() {
+    const std::lock_guard lock(mutex_);
+    const Json &s = data_["settings"];
+    cloud::CloudConfig cfg;
+    cfg.enabled = s["cloudSaveEnabled"].as_bool(false);
+    cfg.server_url = s["cloudSaveUrl"].as_string();
+    cfg.token = s["cloudSaveToken"].as_string();
+    cfg.device_name = s["cloudSaveDevice"].as_string();
+    if (cfg.device_name.empty()) cfg.device_name = cloud::default_device_name();
+    return cfg;
+}
+
 bool Launcher::select_game(const std::string &disc_id) {
     std::lock_guard lock(mutex_);
     for (const auto &g : data_["games"].as_array()) {

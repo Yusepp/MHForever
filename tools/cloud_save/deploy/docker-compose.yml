@@ -1,0 +1,11 @@
+services:
+  mhf-cloud:
+    build:
+      context: ../../..
+      dockerfile: tools/cloud_save/deploy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8480:8480"
+    volumes:
+      - ./data:/data
+    command: ["--bind", "0.0.0.0:8480", "--data", "/data", "--keep", "20"]

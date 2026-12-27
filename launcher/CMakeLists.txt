@@ -116,7 +116,7 @@ add_executable(mhf_launcher_cli
     ${_launcher_sources}
 )
 target_include_directories(mhf_launcher_cli PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(mhf_launcher_cli PRIVATE mhf_core mhf_crash mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS} mhf_launcher_friends)
+target_link_libraries(mhf_launcher_cli PRIVATE mhf_core mhf_crash mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS} mhf_launcher_friends mhf_launcher_cloud)
 target_compile_definitions(mhf_launcher_cli PRIVATE MHF_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(mhf_launcher_cli PROPERTIES OUTPUT_NAME MHForever-cli)
 if(WIN32)
@@ -149,10 +149,27 @@ add_custom_command(
     DEPENDS ${PROJECT_SOURCE_DIR}/assets/branding/icon-128.png ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
     COMMENT "Embedding the launcher's logo"
     VERBATIM)
+# Cloud Save (launcher/native/cloud/): deterministic save bundling, 3-way sync, and HTTP/1.1 client.
+add_library(mhf_launcher_cloud STATIC native/cloud/bundle.cpp native/cloud/http.cpp native/cloud/sync.cpp)
+target_include_directories(mhf_launcher_cloud PUBLIC native)
+if(WIN32)
+    target_link_libraries(mhf_launcher_cloud PUBLIC ws2_32)
+endif()
+mhf_target_warnings(mhf_launcher_cloud)
+
+# Self-hostable Cloud Save server (Linux/Unix).
+if(UNIX AND NOT APPLE)
+    add_executable(mhf_cloud_server ${PROJECT_SOURCE_DIR}/tools/cloud_save/server.cpp native/json.cpp native/hash.cpp)
+    target_include_directories(mhf_cloud_server PRIVATE native)
+    target_link_libraries(mhf_cloud_server PRIVATE mhf_launcher_cloud pthread)
+    set_target_properties(mhf_cloud_server PROPERTIES OUTPUT_NAME mhf-cloud-server)
+    mhf_target_warnings(mhf_cloud_server)
+endif()
+
 # The launcher without its window (service.hpp); the window's dialogs are SDL's.
 add_library(mhf_launcher_service STATIC native/service.cpp ${_launcher_sources})
 target_include_directories(mhf_launcher_service PUBLIC native ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(mhf_launcher_service PUBLIC mhf_core mhf_psp_tools mhf_prx mhf_texture_pack ${CMAKE_DL_LIBS})
+target_link_libraries(mhf_launcher_service PUBLIC mhf_core mhf_psp_tools mhf_prx mhf_texture_pack mhf_launcher_cloud ${CMAKE_DL_LIBS})
 target_compile_definitions(mhf_launcher_service PUBLIC MHF_VERSION_STRING="${PROJECT_VERSION}")
 if(WIN32)
     target_link_libraries(mhf_launcher_service PUBLIC comdlg32 dwmapi bcrypt shell32 ole32 ws2_32)
@@ -272,7 +289,7 @@ if(MHF_BUILD_TESTS)
                                  native/install/prx_decryptor.cpp native/fuc_config.cpp native/fdx_config.cpp
                                  native/probe.cpp native/service.cpp native/crash_report.cpp)
     target_include_directories(test_launcher PRIVATE native ${CMAKE_CURRENT_BINARY_DIR})
-    target_link_libraries(test_launcher PRIVATE mhf_core mhf_psp_tools mhf_prx mhf_texture_pack)
+    target_link_libraries(test_launcher PRIVATE mhf_core mhf_psp_tools mhf_prx mhf_texture_pack mhf_launcher_cloud)
     if(WIN32)
         target_link_libraries(test_launcher PRIVATE comdlg32 dwmapi bcrypt shell32 ole32 ws2_32) # platform.cpp, data_dir.cpp, probe.cpp
     endif()
@@ -308,6 +325,16 @@ if(MHF_BUILD_TESTS)
     target_compile_definitions(test_launcher_ui PRIVATE MHF_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
     mhf_target_warnings(test_launcher_ui)
     add_test(NAME launcher_ui COMMAND test_launcher_ui)
+    # Cloud Save: bundling, PARAM.SFO parsing, 3-way sync decision, and HTTP round-trip.
+    add_executable(test_cloud tests/test_cloud.cpp native/json.cpp native/hash.cpp)
+    target_include_directories(test_cloud PRIVATE native ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_cloud PRIVATE mhf_launcher_cloud)
+    mhf_target_warnings(test_cloud)
+    add_test(NAME launcher_cloud COMMAND test_cloud)
+    if(TARGET mhf_cloud_server)
+        add_dependencies(test_cloud mhf_cloud_server)
+        target_compile_definitions(test_cloud PRIVATE MHF_CLOUD_SERVER_BIN="$<TARGET_FILE:mhf_cloud_server>")
+    endif()
     # The frame and Home over a fake launcher.
     add_executable(test_launcher_shell tests/test_launcher_shell.cpp)
     target_include_directories(test_launcher_shell PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)

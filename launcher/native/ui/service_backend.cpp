@@ -109,6 +109,17 @@ void ServiceBackend::probe_server(const std::string &server, std::function<void(
     service_.probe_server(server, later(std::move(done)));
 }
 
+void ServiceBackend::cloud_ping(std::function<void(Json)> done) { service_.cloud_ping(later(std::move(done))); }
+
+void ServiceBackend::cloud_sync_now(const std::string &game_id, std::function<void(Json)> done) {
+    service_.cloud_sync_now(game_id, later(std::move(done)));
+}
+
+void ServiceBackend::cloud_resolve(const std::string &game_id, const std::string &slot_key, const std::string &choice,
+                                   bool launch_after, std::function<void(Json)> done) {
+    service_.cloud_resolve(game_id, slot_key, choice, launch_after, later(std::move(done)));
+}
+
 void ServiceBackend::saves_folder(bool reset, std::function<void(Json)> done) {
     if (reset) return done(service_.saves_folder(std::nullopt, true));
     open_folder("Choose where to keep your saves",

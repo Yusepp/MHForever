@@ -130,6 +130,24 @@ void Shell::event(const Json &e) {
         l.phase = e["phase"].as_string();
         l.started = l.phase == "running" || !launch_.live ? now_ : launch_.live->started;
         launch_.set(std::move(l));
+    } else if (type == "cloudConflict") {
+        Launch l;
+        l.phase = "cloudConflict";
+        l.game = e["game"].as_string();
+        l.conflicts = e["conflicts"];
+        launch_.set(std::move(l));
+    } else if (type == "cloudOffline") {
+        Launch l;
+        l.phase = "cloudOffline";
+        l.game = e["game"].as_string();
+        l.message = e["message"].as_string();
+        launch_.set(std::move(l));
+    } else if (type == "cloudSynced") {
+        const int up = static_cast<int>(e["uploaded"].as_number(0));
+        const int conflicts = static_cast<int>(e["conflicts"].as_number(0));
+        if (conflicts > 0) say("Cloud Save conflict — open Settings to resolve");
+        else if (e["offline"].as_bool(false)) say("Cloud Save offline — changes saved locally");
+        else if (up > 0) say("Cloud Save uploaded");
     } else if (type == "exited") {
         if (launch_.live) {
             Launch l = *launch_.live;
@@ -223,7 +241,8 @@ void Shell::start_at(Screen screen, GameTab tab) {
 void Shell::back() {
     if (verify_.live && (verify_.live->phase == "done" || verify_.live->phase == "failed")) verify_.set(std::nullopt);
     else if (launch_.live && (launch_.live->phase == "failed" || launch_.live->phase == "exited" ||
-                              launch_.live->phase == "crashed"))
+                              launch_.live->phase == "crashed" || launch_.live->phase == "cloudConflict" ||
+                              launch_.live->phase == "cloudOffline"))
         launch_.set(std::nullopt);
     else if (profile_open_) profile_open_ = false;
     else if (friends_open_) friends_open_ = false;
@@ -714,7 +733,68 @@ void Shell::verify_overlay(Ui &ui, Layout &l, int o, const Verify &v) {
 
 void Shell::launch_overlay(Ui &ui, Layout &l, int o, const Launch &v) {
     const bool live = launch_.live.has_value();
-    if (v.phase == "failed") {
+    if (v.phase == "cloudOffline") {
+        const int badge = badge_big(l, o, true);
+        icon(l, badge, Icon::Alert, 50, kOnAccent);
+        overlay_title(ui, l, o, "Cloud Save unreachable");
+        overlay_line(ui, l, o, v.message.empty() ? "Could not reach your Cloud Save server." : v.message, 520);
+        if (live) {
+            const int buttons = l.add(o, row_box(12));
+            play_button(ui, l, buttons, "cloud.offline", "Play offline", [this, game = v.game] {
+                backend_.play(game, true);
+            }, {.nav_default = true});
+            ghost_button(ui, l, buttons, "cloud.retry", "Retry", [this, game = v.game] { backend_.play(game, false); });
+            ghost_button(ui, l, buttons, "cloud.cancel", "Cancel", [this] { launch_.set(std::nullopt); });
+        }
+    } else if (v.phase == "cloudConflict") {
+        const int badge = badge_big(l, o, true);
+        icon(l, badge, Icon::Alert, 50, kOnAccent);
+        overlay_title(ui, l, o, "Cloud Save conflict");
+        overlay_line(ui, l, o, "Both this device and the cloud changed since the last sync. The one you replace is backed up locally first.", 580);
+        const auto &arr = v.conflicts.as_array();
+        if (!arr.empty()) {
+            const Json &c = arr.front();
+            const std::string slot = c["slotKey"].as_string();
+            const Json &rem = c["remote"];
+            const auto fmt_kb = [](double b) {
+                const long kb = std::max(1L, static_cast<long>(b / 1024.0));
+                return std::to_string(kb) + " KB";
+            };
+            const int cards = l.add(o, row_box(16));
+            const auto make_card = [&](std::string heading, std::string sub, std::string detail, std::string meta) {
+                Box card = column_box(6);
+                card.width = std::min(270.0f, width_ * 0.42f);
+                card.padding = Insets(16, 18);
+                card.paint = [](Canvas &cv, const Rect &r) {
+                    cv.fill(r, 16, hex(0x1b1815, 0.94f));
+                    cv.stroke(r, 16, 1, kLine);
+                };
+                const int box = l.add(cards, std::move(card));
+                text(ui, l, box, std::move(heading), body(700, 14), kAccent);
+                if (!sub.empty()) text(ui, l, box, std::move(sub), body(700, 15), kInk);
+                if (!detail.empty()) paragraph(ui, l, box, std::move(detail), body(400, 13), kInk, 1.35f);
+                paragraph(ui, l, box, std::move(meta), body(400, 12), kMute, 1.35f);
+            };
+            make_card("THIS DEVICE", c["localTitle"].as_string(slot), c["localDetail"].as_string(),
+                      fmt_kb(c["localSize"].as_number(0)));
+            make_card("CLOUD · v" + std::to_string(static_cast<long long>(rem["version"].as_number(0))),
+                      rem["sfoTitle"].as_string(slot), rem["sfoDetail"].as_string(),
+                      rem["deviceName"].as_string() + " · " + rem["updatedAt"].as_string() + " · " +
+                          fmt_kb(rem["sizeBytes"].as_number(0)));
+            if (live) {
+                const int buttons = l.add(o, row_box(12));
+                const auto resolve = [this, game = v.game, slot](const char *choice) {
+                    backend_.cloud_resolve(game, slot, choice, true, [this](Json r) {
+                        if (!r["ok"].as_bool(false)) say(r["error"].as_string("Could not resolve conflict"));
+                    });
+                };
+                play_button(ui, l, buttons, "cloud.keepCloud", "Keep Cloud", [resolve] { resolve("cloud"); },
+                            {.nav_default = true});
+                ghost_button(ui, l, buttons, "cloud.keepLocal", "Keep This Device", [resolve] { resolve("local"); });
+                ghost_button(ui, l, buttons, "cloud.cancel", "Cancel", [this] { launch_.set(std::nullopt); });
+            }
+        }
+    } else if (v.phase == "failed") {
         const int badge = badge_big(l, o, true);
         icon(l, badge, Icon::Alert, 50, kOnAccent);
         overlay_title(ui, l, o, "The game couldn't start");
@@ -771,12 +851,13 @@ void Shell::launch_overlay(Ui &ui, Layout &l, int o, const Launch &v) {
     } else {
         ring(ui, l, o);
         overlay_title(ui, l, o, "Getting ready");
-        const int current = v.phase == "checking" ? 0 : 1;
+        const int current = v.phase == "cloudSync" ? 0 : v.phase == "checking" ? 1 : 2;
         Box steps = column_box(12);
         steps.align = Align::Start;
         const int s = l.add(o, std::move(steps));
-        static constexpr const char *kSteps[] = {"Checking your files", "Starting the game", "Opening the window"};
-        for (int i = 0; i < 3; ++i) {
+        static constexpr const char *kSteps[] = {"Syncing cloud saves", "Checking your files", "Starting the game",
+                                                 "Opening the window"};
+        for (int i = 0; i < 4; ++i) {
             step(ui, l, s, std::string("launch.step.") + std::to_string(i), kSteps[i],
                  i < current ? StepState::Done : i == current ? StepState::Now : StepState::Todo);
         }
