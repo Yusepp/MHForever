@@ -367,6 +367,10 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     }
     if (partial["copyImage"].is_bool()) launcher_settings["copyImage"] = partial["copyImage"];
     if (partial["checkUpdates"].is_bool()) launcher_settings["checkUpdates"] = partial["checkUpdates"];
+    if (partial["cloudSaveEnabled"].is_bool()) launcher_settings["cloudSaveEnabled"] = partial["cloudSaveEnabled"];
+    if (partial["cloudSaveUrl"].is_string()) launcher_settings["cloudSaveUrl"] = partial["cloudSaveUrl"];
+    if (partial["cloudSaveToken"].is_string()) launcher_settings["cloudSaveToken"] = partial["cloudSaveToken"];
+    if (partial["cloudSaveDevice"].is_string()) launcher_settings["cloudSaveDevice"] = partial["cloudSaveDevice"];
     if (partial["adhocServer"].is_string() && valid_server(partial["adhocServer"].as_string())) launcher_settings["adhocServer"] = partial["adhocServer"];
     if (partial["adhocRoom"].is_string()) { // "" or a valid code; anything else is ignored
         const std::string text = partial["adhocRoom"].as_string(), code = net::normalize_room_code(text);
