@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -26,12 +27,33 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::uint16_t kDefaultPort = 27312;
-constexpr auto kPollInterval = std::chrono::milliseconds(5);
+constexpr auto kPollActiveInterval = std::chrono::milliseconds(2);
+constexpr auto kPollIdleInterval = std::chrono::milliseconds(10);
 constexpr auto kPingInterval = std::chrono::seconds(2); // the server drops a client silent for 30 s
 constexpr auto kRetryInterval = std::chrono::seconds(2);
 // Leave time for a TCP connect inside the game's 15 second Netconf wait.
 constexpr auto kMaxRetryInterval = std::chrono::seconds(8);
+constexpr auto kDnsCacheTtl = std::chrono::minutes(5);
 
+struct DnsCacheEntry {
+    std::uint32_t address = 0;
+    Clock::time_point expires{};
+};
+
+std::mutex dns_cache_mutex;
+std::unordered_map<std::string, DnsCacheEntry> dns_cache;
+
+std::chrono::milliseconds jittered_retry(std::chrono::seconds base) {
+    // Deterministic-free ±20% jitter so multiple dropped hunters don't reconnect in lockstep.
+    static thread_local std::uint64_t seed =
+        static_cast<std::uint64_t>(Clock::now().time_since_epoch().count()) ^
+        reinterpret_cast<std::uintptr_t>(&seed);
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    const std::int64_t base_ms = std::chrono::duration_cast<std::chrono::milliseconds>(base).count();
+    const std::int64_t spread = base_ms / 5; // ±20%
+    const std::int64_t offset = static_cast<std::int64_t>((seed >> 32u) % static_cast<std::uint64_t>(spread * 2 + 1)) - spread;
+    return std::chrono::milliseconds(std::max<std::int64_t>(250, base_ms + offset));
+}
 
 } // namespace
 
@@ -43,13 +65,37 @@ bool AemuLink::resolve_ipv4(const std::string &host, std::uint32_t &address) {
     }();
     if (startup != 0) return false;
 #endif
+    const auto now = Clock::now();
+    std::uint32_t stale_ip = 0;
+    bool have_stale = false;
+    {
+        std::lock_guard lock(dns_cache_mutex);
+        if (const auto it = dns_cache.find(host); it != dns_cache.end()) {
+            if (now < it->second.expires) {
+                address = it->second.address;
+                return true;
+            }
+            stale_ip = it->second.address;
+            have_stale = true;
+        }
+    }
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo *found = nullptr;
-    if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || found == nullptr) return false;
+    if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || found == nullptr) {
+        if (have_stale) {
+            address = stale_ip;
+            return true;
+        }
+        return false;
+    }
     const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(found, &freeaddrinfo);
     address = reinterpret_cast<const sockaddr_in *>(addresses->ai_addr)->sin_addr.s_addr;
+    {
+        std::lock_guard lock(dns_cache_mutex);
+        dns_cache[host] = {address, now + kDnsCacheTtl};
+    }
     return true;
 }
 
@@ -152,16 +198,17 @@ void AemuLink::run() {
     while (!stop_) {
         if (session == nullptr) {
             if (Clock::now() < next_attempt) {
-                std::this_thread::sleep_for(kPollInterval);
+                std::this_thread::sleep_for(kPollIdleInterval);
                 continue;
             }
             session = open_session();
             if (!session) {
-                next_attempt = Clock::now() + retry;
+                next_attempt = Clock::now() + jittered_retry(retry);
                 retry = std::min(retry * 2, kMaxRetryInterval);
                 continue;
             }
             online_ = true;
+            retry = kRetryInterval;
             last_ping = Clock::now();
         }
 
@@ -193,10 +240,12 @@ void AemuLink::run() {
         }
 
         // What the server says.
+        bool had_activity = !commands.empty();
         for (int budget = 0; budget < 64 && !lost; ++budget) {
             adhocctl_event event{};
             adhocctl_get_event(session.get(), &event);
             if (event.type == ADHOCCTL_CLIENT_EVENT_WOULD_BLOCK) break;
+            had_activity = true;
             LinkEvent e;
             switch (event.type) {
             case ADHOCCTL_CLIENT_EVENT_SCAN:
@@ -232,17 +281,22 @@ void AemuLink::run() {
             if (result == ADHOCCTL_CALL_SUCCESS) retry = kRetryInterval;
         }
         if (lost) {
-            std::fprintf(stderr, "[net] lost the ad hoc server\n");
+            if (!commands.empty()) {
+                std::fprintf(stderr, "[net] lost the ad hoc server (%zu pending command(s) dropped)\n",
+                             commands.size());
+            } else {
+                std::fprintf(stderr, "[net] lost the ad hoc server\n");
+            }
             session.reset();
             online_ = false;
             LinkEvent e;
             e.kind = LinkEvent::Kind::Error;
             push(std::move(e));
-            next_attempt = Clock::now() + retry;
+            next_attempt = Clock::now() + jittered_retry(retry);
             retry = std::min(retry * 2, kMaxRetryInterval);
             continue;
         }
-        std::this_thread::sleep_for(kPollInterval);
+        std::this_thread::sleep_for(had_activity ? kPollActiveInterval : kPollIdleInterval);
     }
     online_ = false;
 }

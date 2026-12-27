@@ -632,6 +632,7 @@ std::uint32_t Sockets::ptp_recv(int id, std::uint8_t *buffer, std::uint32_t &len
     const int result = ::ptp_recv(handle, reinterpret_cast<char *>(buffer), &received, true);
     if (result == AEMU_POSTOFFICE_CLIENT_OK) {
         last_rx_ = Clock::now();
+        s->retry = kLoginRetry;
         length = static_cast<std::uint32_t>(received);
         return 0;
     }
