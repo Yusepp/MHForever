@@ -881,7 +881,7 @@ bool LightingPipeline::ensure_mist_target(const Context &ctx, BindlessDescriptor
     if (!mist_tex_.empty() && mist_tex_.width == hw && mist_tex_.height == hh) return true;
     if (!mist_tex_.empty()) {
         if (retirer_ != nullptr) {
-            retirer_->retire(mist_tex_, after_retained_scenes(ctx));
+            retirer_->retire(mist_tex_, &desc, after_retained_scenes(ctx));
         } else {
             if (ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value) != VK_SUCCESS) return false;
             mist_tex_.destroy_now(ctx, &desc);
