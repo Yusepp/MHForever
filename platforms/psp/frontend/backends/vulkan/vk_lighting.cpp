@@ -879,9 +879,14 @@ bool LightingPipeline::ensure_targets(const Context &ctx, BindlessDescriptors &d
 bool LightingPipeline::ensure_mist_target(const Context &ctx, BindlessDescriptors &desc,
                                           std::uint32_t hw, std::uint32_t hh) {
     if (!mist_tex_.empty() && mist_tex_.width == hw && mist_tex_.height == hh) return true;
-    if (!mist_tex_.empty() && ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value) != VK_SUCCESS)
-        return false;
-    mist_tex_.destroy_now(ctx, &desc);
+    if (!mist_tex_.empty()) {
+        if (retirer_ != nullptr) {
+            retirer_->retire(mist_tex_, after_retained_scenes(ctx));
+        } else {
+            if (ctx.wait_timeline(ctx.graphics_timeline, ctx.graphics_timeline_value) != VK_SUCCESS) return false;
+            mist_tex_.destroy_now(ctx, &desc);
+        }
+    }
     if (!mist_tex_.create(ctx, &desc, "lighting ground mist", hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT,
                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
         return false;
