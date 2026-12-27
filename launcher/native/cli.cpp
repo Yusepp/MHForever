@@ -537,8 +537,22 @@ int play(const std::vector<std::string> &args) {
             std::fprintf(stderr, "[cloud] auth error: %s\n", rep.error.c_str());
             return 1;
         } else if (!rep.conflicts.empty()) {
-            std::fprintf(stderr, "[cloud] conflict detected for %s — open the MHForever launcher window to choose which save to keep.\n",
+            std::fprintf(stderr, "[cloud] conflict detected for %s — opening MHForever to choose which save to keep.\n",
                          rep.conflicts.front().slot_key.c_str());
+#if defined(_WIN32)
+            const fs::path gui = platform::executable_dir() / "MHForever.exe";
+#else
+            const fs::path gui = platform::executable_dir() / "MHForever";
+#endif
+            std::error_code gec;
+            if (fs::is_regular_file(gui, gec)) {
+                std::string gerr;
+                const fs::path glog = launcher.data_dir() / "cloud-conflict.log";
+                if (auto gproc = platform::Process::start(gui, {"--resolve-cloud"}, platform::executable_dir(), glog, gerr)) {
+                    while (!gproc->poll()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    return 0;
+                }
+            }
             return 1;
         } else if (rep.downloaded > 0 || rep.uploaded > 0) {
             std::fprintf(stderr, "[cloud] synced (%d downloaded, %d uploaded)\n", rep.downloaded, rep.uploaded);

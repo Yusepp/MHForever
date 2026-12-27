@@ -129,6 +129,7 @@ public:
     // The rail's logo: premultiplied RGBA pixels (the Canvas's format), kept by the shell.
     void set_logo(std::vector<std::uint32_t> pixels, int width, int height);
 
+    void play();
     // What the frame shows, for tests.
     [[nodiscard]] Screen screen() const { return screen_; }
     [[nodiscard]] bool profile_open() const { return profile_open_; }
@@ -245,7 +246,6 @@ private:
     void set_settings(const Json &partial);
     void add_copy();
     void locate_executable();
-    void play();
     void install_update();
     void copy_code();
 

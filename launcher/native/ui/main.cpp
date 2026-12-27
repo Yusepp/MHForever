@@ -103,6 +103,7 @@ int main(int argc, char **argv) {
     using ui::App;
     std::string shot;
     bool show_gallery = false;
+    bool resolve_cloud = false;
     int width = 1280, height = 800;
     float density = 1.0f;
     double seconds = 0.0;
@@ -114,6 +115,7 @@ int main(int argc, char **argv) {
         else if (a == "--density" && i + 1 < argc) density = std::strtof(argv[++i], nullptr);
         else if (a == "--time" && i + 1 < argc) seconds = std::strtod(argv[++i], nullptr);
         else if (a == "--gallery") show_gallery = true;
+        else if (a == "--resolve-cloud") resolve_cloud = true;
         else if (a == "--screen" && i + 1 < argc) screen = argv[++i];
     }
     if (!shot.empty()) {
@@ -154,6 +156,7 @@ int main(int argc, char **argv) {
     } else {
         launcher = std::make_unique<Launcher>(app);
         launcher->backend.start();
+        if (resolve_cloud) launcher->shell->play();
     }
     const int code = app.run();
     launcher.reset(); // the Service first: what its threads report later is dropped
