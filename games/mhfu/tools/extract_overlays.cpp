@@ -151,8 +151,13 @@ int main(int argc, char** argv) {
             }
             const auto bytes = data_bin->read(file.id, header->file_size());
             const fs::path out_file = out_dir / header->name;
-            std::ofstream(out_file, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()),
-                                                             static_cast<std::streamsize>(bytes.size()));
+            std::ofstream out(out_file, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            if (!out) {
+                std::fprintf(stderr, "error: failed to write overlay %s\n", out_file.string().c_str());
+                return 1;
+            }
+            out.close();
             manifest << "\n[[overlay]]\n"
                      << "name = \"" << header->name << "\"\n"
                      << "file_id = " << file.id << "\n"

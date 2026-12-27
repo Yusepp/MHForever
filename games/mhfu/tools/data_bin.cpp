@@ -110,6 +110,9 @@ std::optional<DataBin> DataBin::open(Reader reader, std::uint64_t total_size,
         };
         // The first entry is the first block of file 0, i.e. the header length in blocks.
         auto probe = reader(0, 4);
+        if (probe.size() < 4) {
+            continue;
+        }
         decode(probe, 0);
         const std::uint32_t header_blocks = load_le32(probe.data());
         if (header_blocks == 0 || header_blocks >= total_blocks) {
