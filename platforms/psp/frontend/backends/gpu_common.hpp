@@ -146,7 +146,7 @@ struct LiveSettings {
     mutable std::mutex semantic_mutex;
     SemanticSceneFrame semantic_frame{};
     SceneCamera scene_camera{};
-    std::array<RenderCameraInput, 3> render_cameras{};
+    std::array<RenderCameraInput, 4> render_cameras{};
 };
 
 namespace gpu_common {

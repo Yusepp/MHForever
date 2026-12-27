@@ -1121,7 +1121,8 @@ private:
     bool last_shown_unlit_ = false; // the shown guest frame holds 3D whose lighting the native renderer replaced
     int unlit_holds_ = 0;           // consecutive guest frames held back for that reason
     struct NativeCameraWindow {
-        RenderCameraInput previous, current;
+        RenderCameraInput before{}, previous, current;
+        bool has_before = false;
         interpolation::Matrix inverse_current;
         std::chrono::steady_clock::time_point start, end, expires;
         float last_phase = -1.0f;
