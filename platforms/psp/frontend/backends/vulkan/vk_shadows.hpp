@@ -43,10 +43,10 @@ static_assert(sizeof(ShadowDrawParams) == 96);
 class SunShadowMap {
 public:
     static constexpr std::uint32_t kMapSize = 2048u;
-    // Cascade 1 (far map): same size, centre and light basis as cascade 0, 5x the footprint (105 m) and 2.5x the
+    // Cascade 1 (far map): same size, centre and light basis as cascade 0, 4x the footprint (112 m) and 2.5x the
     // depth range, so its clip coordinates are cascade 0's scaled: xy * kFarXy, (z - 0.5) * kFarZ + 0.5.
     // sun_shadow_common.glsl far_cascade_clip() mirrors both.
-    static constexpr float kFarXy = 0.20f;
+    static constexpr float kFarXy = 0.25f;
     static constexpr float kFarZ = 0.4f;
 
     SunShadowMap() = default;

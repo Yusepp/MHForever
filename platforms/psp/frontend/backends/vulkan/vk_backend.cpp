@@ -316,6 +316,8 @@ void VkBackend::retire_image(vk::Image &res) {
     if (res.view != VK_NULL_HANDLE) {
         lighting_.invalidate_scene_view(res.view);
         if (native_lighting_) native_lighting_->invalidate_scene_view(res.view);
+        rt_shadows_.invalidate_mat_view(res.view);
+        native_shadows_.rt.invalidate_mat_view(res.view);
     }
     if (res.bindless_slot != 0) {
         if (res.bindless_slot == last_shown_slot_) last_shown_slot_ = 0;
@@ -3527,6 +3529,9 @@ void VkBackend::apply_live_scale() {
     const int req = live_->scale.exchange(0, std::memory_order_relaxed);
     if (req >= 1 && req <= kResolutionTierCount && req != scale_) {
         submit_recorded_without_present();
+        // Drain both graphics and async compute queues before retiring render targets and changing scale,
+        // so rapid live scale switches cannot race with in-flight RT/descriptor updates.
+        if (ctx_.wait_idle() != VK_SUCCESS) return;
         std::fprintf(stderr, "[vk][render-scale] previous=%d current=%d\n", scale_, req);
         scale_ = req;
         reset_interp_state();

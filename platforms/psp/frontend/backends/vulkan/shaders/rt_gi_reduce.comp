@@ -34,10 +34,17 @@ void main() {
         GiProbeState st = g.state.probes[slot];
         if (st.cell_epoch.w != int(g.phase.y)) continue;
         if ((st.flags & (kGiProbeOff | kGiProbeStale | kGiProbeSurface)) != kGiProbeSurface) continue;
-        up += gi_probe_irradiance(g, slot, vec3(0.0, 1.0, 0.0));
-        down += gi_probe_irradiance(g, slot, vec3(0.0, -1.0, 0.0));
-        for (int k = 0; k < 4; ++k) side += gi_probe_irradiance(g, slot, kSide[k]) * 0.25;
-        n += 1.0;
+        vec3 pu = gi_probe_irradiance(g, slot, vec3(0.0, 1.0, 0.0));
+        vec3 pd = gi_probe_irradiance(g, slot, vec3(0.0, -1.0, 0.0));
+        vec3 ps = vec3(0.0);
+        for (int k = 0; k < 4; ++k) ps += gi_probe_irradiance(g, slot, kSide[k]) * 0.25;
+        // Outdoors, weight by upward luminance so occluded wall/rock probes do not pull the open-sky reference down.
+        // Wide-open sunlit terrain then evaluates near 1.0x instead of showing a brighter disk around the camera.
+        float w = (g.sun_dir.w > 0.0) ? clamp(dot(pu, vec3(0.2126, 0.7152, 0.0722)), 0.05, 8.0) : 1.0;
+        up += pu * w;
+        down += pd * w;
+        side += ps * w;
+        n += w;
     }
     up = subgroupAdd(up);
     down = subgroupAdd(down);
@@ -71,8 +78,8 @@ void main() {
         nd = mix(nd, avg.down.rgb, kKeep);
         ns = mix(ns, avg.side.rgb, kKeep);
     }
-    avg.up = vec4(nu, s_n[0]);
-    avg.down = vec4(nd, s_n[0]);
-    avg.side = vec4(ns, s_n[0]);
+    avg.up = vec4(nu, tn);
+    avg.down = vec4(nd, tn);
+    avg.side = vec4(ns, tn);
     avg.info = ivec4(int(g.phase.y), 0, 0, 0);
 }

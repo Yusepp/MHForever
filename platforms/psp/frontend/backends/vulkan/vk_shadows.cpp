@@ -279,22 +279,22 @@ bool SunShadowMap::render(VkCommandBuffer cmd, const Context &ctx, BindlessDescr
     const float uy = lz * rx - lx * rz;
     const float uz = lx * ry - ly * rx;
 
-    // 3. Focus point: 450 cm in front of the camera in world space, texel-snapped in light space!
+    // 3. Focus point: 500 cm in front of the camera in world space, texel-snapped in light space!
     const float tx = view_mat[12], ty = view_mat[13], tz = view_mat[14];
     const float cam_x = -(view_mat[0] * tx + view_mat[1] * ty + view_mat[2] * tz);
     const float cam_y = -(view_mat[4] * tx + view_mat[5] * ty + view_mat[6] * tz);
     const float cam_z = -(view_mat[8] * tx + view_mat[9] * ty + view_mat[10] * tz);
     // Camera forward in world space = -row 2 of view rotation.
     const float fwd_x = -view_mat[2], fwd_y = -view_mat[6], fwd_z = -view_mat[10];
-    float cx = cam_x + fwd_x * 380.0f;
-    float cy = cam_y + fwd_y * 380.0f;
-    float cz = cam_z + fwd_z * 380.0f;
+    float cx = cam_x + fwd_x * 500.0f;
+    float cy = cam_y + fwd_y * 500.0f;
+    float cz = cam_z + fwd_z * 500.0f;
 
-    const float half_xy = 1050.0f; // 21m x 21m (~1.0 cm/texel) crisp shadow coverage around hunter & monster
+    const float half_xy = 1400.0f; // 28m x 28m (~1.37 cm/texel) crisp shadow coverage with wider blend margin
     const float half_z  = 2400.0f; // 48m depth range along sun ray
 
     // Texel-snap center along right & up axes to prevent shadow crawling when moving!
-    // Snap to the far cascade's texel (5 near texels) so both cascades share the centre and stay stable.
+    // Snap to the far cascade's texel (4 near texels) so both cascades share the centre and stay stable.
     const float texel_world = (2.0f * half_xy) / (kFarXy * static_cast<float>(kMapSize));
     const float c_r = std::floor((cx * rx + cy * ry + cz * rz) / texel_world) * texel_world;
     const float c_u = std::floor((cx * ux + cy * uy + cz * uz) / texel_world) * texel_world;
