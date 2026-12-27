@@ -5,11 +5,14 @@
 #include "bundle.hpp"
 #include "json.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace mhf::launcher::cloud {
@@ -143,6 +146,33 @@ private:
     bool apply_download_atomic(const std::filesystem::path &saves_dir, const std::string &disc_id,
                                const SlotManifest &remote, std::string &error) const;
     CloudConfig config_;
+};
+
+// Lightweight watcher for the game loop: detects save folder mtime/size changes without hashing every tick,
+// waits `debounce_ms` after the last write so the game finishes flushing, then uploads in the background.
+class LiveSaveWatcher {
+public:
+    LiveSaveWatcher(CloudConfig config, std::filesystem::path saves_dir, std::string disc_id,
+                    std::string sfo_disc_id = {}, int debounce_ms = 3000);
+    ~LiveSaveWatcher();
+    LiveSaveWatcher(const LiveSaveWatcher &) = delete;
+    LiveSaveWatcher &operator=(const LiveSaveWatcher &) = delete;
+
+    void poll();
+
+private:
+    std::string snapshot_signature() const;
+    CloudConfig config_;
+    std::filesystem::path saves_dir_;
+    std::string disc_id_;
+    std::string sfo_disc_id_;
+    std::chrono::milliseconds debounce_;
+    std::string last_sig_;
+    std::string pending_sig_;
+    std::chrono::steady_clock::time_point pending_since_{};
+    bool has_pending_ = false;
+    std::atomic<bool> uploading_{false};
+    std::thread worker_;
 };
 
 } // namespace mhf::launcher::cloud

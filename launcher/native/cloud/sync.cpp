@@ -675,4 +675,80 @@ bool CloudClient::restore_snapshot(const std::filesystem::path &saves_dir, const
     return true;
 }
 
+LiveSaveWatcher::LiveSaveWatcher(CloudConfig config, std::filesystem::path saves_dir, std::string disc_id,
+                                 std::string sfo_disc_id, int debounce_ms)
+    : config_(std::move(config)),
+      saves_dir_(std::move(saves_dir)),
+      disc_id_(std::move(disc_id)),
+      sfo_disc_id_(std::move(sfo_disc_id)),
+      debounce_(std::max(500, debounce_ms)) {
+    if (config_.enabled && !disc_id_.empty() && !config_.server_url.empty()) {
+        last_sig_ = snapshot_signature();
+    }
+}
+
+LiveSaveWatcher::~LiveSaveWatcher() {
+    if (worker_.joinable()) worker_.join();
+}
+
+std::string LiveSaveWatcher::snapshot_signature() const {
+    const std::filesystem::path savedata_root = saves_dir_ / disc_id_ / "PSP" / "SAVEDATA";
+    std::error_code ec;
+    if (!std::filesystem::exists(savedata_root, ec) || !std::filesystem::is_directory(savedata_root, ec)) return {};
+    std::vector<std::string> parts;
+    for (const auto &dir : std::filesystem::directory_iterator(savedata_root, ec)) {
+        if (!dir.is_directory(ec)) continue;
+        const std::string fname = dir.path().filename().string();
+        if (fname.find(".cloud-") != std::string::npos) continue;
+        if (!folder_matches_disc(fname, disc_id_, sfo_disc_id_)) continue;
+        for (const auto &f : std::filesystem::recursive_directory_iterator(
+                 dir.path(), std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (!f.is_regular_file(ec)) continue;
+            const auto sz = f.file_size(ec);
+            const auto mt = f.last_write_time(ec).time_since_epoch().count();
+            parts.push_back(fname + "/" + f.path().filename().string() + ":" + std::to_string(sz) + ":" +
+                            std::to_string(mt));
+        }
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string out;
+    for (const auto &p : parts) {
+        out += p;
+        out.push_back('|');
+    }
+    return out;
+}
+
+void LiveSaveWatcher::poll() {
+    if (!config_.enabled || disc_id_.empty() || config_.server_url.empty()) return;
+    if (uploading_.load()) return;
+    if (worker_.joinable()) worker_.join();
+
+    const std::string cur = snapshot_signature();
+    const auto now = std::chrono::steady_clock::now();
+    if (cur == last_sig_) {
+        has_pending_ = false;
+        return;
+    }
+    if (!has_pending_ || cur != pending_sig_) {
+        has_pending_ = true;
+        pending_sig_ = cur;
+        pending_since_ = now;
+        return;
+    }
+    if (now - pending_since_ < debounce_) return;
+
+    last_sig_ = cur;
+    has_pending_ = false;
+    uploading_.store(true);
+    worker_ = std::thread([this] {
+        CloudClient client(config_);
+        const SyncReport rep = client.sync_after_exit(saves_dir_, disc_id_, sfo_disc_id_);
+        if (rep.uploaded > 0) std::fprintf(stderr, "[cloud] auto-uploaded %d save(s) in-game\n", rep.uploaded);
+        else if (rep.offline) std::fprintf(stderr, "[cloud] auto-upload deferred (offline)\n");
+        else if (!rep.conflicts.empty()) std::fprintf(stderr, "[cloud] auto-upload hit conflict\n");
+        uploading_.store(false);
+    });
+}
+
 } // namespace mhf::launcher::cloud

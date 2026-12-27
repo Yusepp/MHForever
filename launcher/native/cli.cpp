@@ -577,6 +577,7 @@ int play(const std::vector<std::string> &args) {
     FriendsSession friends(launcher);
     const auto started = std::chrono::steady_clock::now();
     auto looked = started;
+    cloud::LiveSaveWatcher cloud_watcher(ccfg, launcher.saves_dir(), cloud_disc, cloud_sfo);
     int code = 0;
     while (true) {
         if (auto exited = process->poll()) {
@@ -590,6 +591,7 @@ int play(const std::vector<std::string> &args) {
                 launcher.import_game_controls();
                 friends.reload(); // the game may have changed its room
             }
+            cloud_watcher.poll();
         }
         for (const auto &[action, key] : launcher.take_friend_actions()) friends.hub().game_action(action, key);
         friends.step(true);
