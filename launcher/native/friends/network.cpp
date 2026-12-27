@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 namespace mhf::launcher::friends {
@@ -31,11 +33,17 @@ std::optional<Event> event_of(const Json &j) {
     e.pubkey = j["pubkey"].as_string();
     e.sig = j["sig"].as_string();
     e.content = j["content"].as_string();
-    e.created_at = static_cast<std::int64_t>(j["created_at"].as_number());
-    e.kind = static_cast<int>(j["kind"].as_number());
-    if (static_cast<double>(e.created_at) != j["created_at"].as_number() || static_cast<double>(e.kind) != j["kind"].as_number()) {
-        return std::nullopt; // not integers: the id would not hash the same
+    const double raw_created = j["created_at"].as_number();
+    const double raw_kind = j["kind"].as_number();
+    if (!std::isfinite(raw_created) || !std::isfinite(raw_kind) ||
+        std::trunc(raw_created) != raw_created || std::trunc(raw_kind) != raw_kind ||
+        raw_created < static_cast<double>(std::numeric_limits<std::int64_t>::min()) || raw_created >= 9223372036854775808.0 ||
+        raw_kind < static_cast<double>(std::numeric_limits<int>::min()) ||
+        raw_kind > static_cast<double>(std::numeric_limits<int>::max())) {
+        return std::nullopt; // out of range or not integers: casting would be UB
     }
+    e.created_at = static_cast<std::int64_t>(raw_created);
+    e.kind = static_cast<int>(raw_kind);
     for (const Json &tag : j["tags"].as_array()) {
         if (!tag.is_array()) return std::nullopt;
         std::vector<std::string> t;
