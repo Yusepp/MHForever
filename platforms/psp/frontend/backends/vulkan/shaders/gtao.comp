@@ -120,12 +120,20 @@ void main() {
         float inv_r2 = 1.0 / (radius_world * radius_world);
 
         float visibility = 0.0;
-        const int kDirs = 2;
+        const int kDirs = 3;
         const int kSteps = 3;
 
+        // 3 evenly-spaced 60-degree directions from a single cos/sin pair (zero trig in loop).
         const vec2 base_dir = vec2(cos(base_angle), sin(base_angle));
+        const float kCos60 = 0.5;
+        const float kSin60 = 0.8660254;
+        const vec2 dirs[3] = vec2[3](
+            base_dir,
+            vec2(base_dir.x * kCos60 - base_dir.y * kSin60, base_dir.x * kSin60 + base_dir.y * kCos60),
+            vec2(base_dir.x * kCos60 + base_dir.y * kSin60, -base_dir.x * kSin60 + base_dir.y * kCos60)
+        );
         for (int d_idx = 0; d_idx < kDirs; ++d_idx) {
-            vec2 dir = (d_idx == 0) ? base_dir : vec2(-base_dir.y, base_dir.x);
+            vec2 dir = dirs[d_idx];
             float max_sin1 = 0.0;
             float max_sin2 = 0.0;
 
