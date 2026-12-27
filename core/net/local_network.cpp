@@ -34,7 +34,12 @@ class LocalRoom final : public Room {
 public:
     LocalRoom(std::shared_ptr<LocalNetwork::State> state, std::string code, MemberId self)
         : state_(std::move(state)), code_(std::move(code)), self_(self) {}
-    ~LocalRoom() override { leave(); }
+    ~LocalRoom() override {
+        try {
+            leave();
+        } catch (...) {
+        }
+    }
 
     MemberId self() const override { return self_; }
 

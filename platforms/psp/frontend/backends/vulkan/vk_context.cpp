@@ -744,6 +744,11 @@ void Context::shutdown() {
         vkDestroyInstance(instance, nullptr);
         instance = VK_NULL_HANDLE;
     }
+    graphics_queue = VK_NULL_HANDLE;
+    physical_device = VK_NULL_HANDLE;
+    window = nullptr;
+    graphics_timeline_value = 0;
+    compute_timeline_value = 0;
 }
 
 void Context::cmd_transition_image(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,

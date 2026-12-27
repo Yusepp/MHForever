@@ -364,9 +364,19 @@ void install_handlers(const std::filesystem::path &folder) {
     std::wmemcpy(g_folder, w.c_str(), w.size() + 1);
     g_request = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (g_request == nullptr || g_done == nullptr) return;
+    if (g_request == nullptr || g_done == nullptr) {
+        if (g_request != nullptr) { CloseHandle(g_request); g_request = nullptr; }
+        if (g_done != nullptr) { CloseHandle(g_done); g_done = nullptr; }
+        return;
+    }
     const HANDLE thread = CreateThread(nullptr, 256 * 1024, writer, nullptr, 0, nullptr);
-    if (thread == nullptr) return;
+    if (thread == nullptr) {
+        CloseHandle(g_request);
+        g_request = nullptr;
+        CloseHandle(g_done);
+        g_done = nullptr;
+        return;
+    }
     CloseHandle(thread);
     LoadLibraryW(L"dbghelp.dll"); // now, not in the middle of a crash
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);

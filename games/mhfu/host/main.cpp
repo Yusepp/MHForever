@@ -2477,6 +2477,7 @@ int main(int argc, char **argv) {
                     //   +0x18 cursor (0..15), +0x20 slots[16] (Today's Meals IDs).
                     if constexpr (kFucomplete) {
                         if (stage == 13u && !in_quest_ovl) {
+                            // ponytail: FUComplete-only live overlay addresses; move to symbols.toml on next codegen pass.
                             constexpr std::uint32_t kDialogState = 0x09B0AC38u;
                             constexpr std::uint32_t kDialogFlag = 0x09B0AC40u;
                             constexpr std::uint32_t kKitchenBase = 0x09CF679Cu;

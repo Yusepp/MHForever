@@ -79,9 +79,19 @@ struct Accessibility::Impl {
     std::mutex mutex; // the snapshot: AccessKit asks for the tree from its own thread on Linux
     Snapshot shown;
 #if defined(_WIN32)
-    accesskit_windows_subclassing_adapter *adapter = nullptr;
+    struct AdapterDeleter {
+        void operator()(accesskit_windows_subclassing_adapter *a) const noexcept {
+            if (a != nullptr) accesskit_windows_subclassing_adapter_free(a);
+        }
+    };
+    std::unique_ptr<accesskit_windows_subclassing_adapter, AdapterDeleter> adapter;
 #else
-    accesskit_unix_adapter *adapter = nullptr;
+    struct AdapterDeleter {
+        void operator()(accesskit_unix_adapter *a) const noexcept {
+            if (a != nullptr) accesskit_unix_adapter_free(a);
+        }
+    };
+    std::unique_ptr<accesskit_unix_adapter, AdapterDeleter> adapter;
 #endif
 
     // The whole tree (a few dozen nodes: always sent whole).
@@ -144,10 +154,10 @@ struct Accessibility::Impl {
     void send() {
 #if defined(_WIN32)
         if (accesskit_windows_queued_events *events =
-                accesskit_windows_subclassing_adapter_update_if_active(adapter, make_tree, this))
+                accesskit_windows_subclassing_adapter_update_if_active(adapter.get(), make_tree, this))
             accesskit_windows_queued_events_raise(events);
 #else
-        accesskit_unix_adapter_update_if_active(adapter, make_tree, this);
+        accesskit_unix_adapter_update_if_active(adapter.get(), make_tree, this);
 #endif
     }
 };
@@ -157,20 +167,14 @@ Accessibility::Accessibility(SDL_Window *window, std::string title, Ui &ui, Post
     Impl *i = impl_.get();
 #if defined(_WIN32)
     auto *hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-    i->adapter = accesskit_windows_subclassing_adapter_new(hwnd, Impl::make_tree, i, Impl::act, i);
+    i->adapter.reset(accesskit_windows_subclassing_adapter_new(hwnd, Impl::make_tree, i, Impl::act, i));
 #else
-    i->adapter = accesskit_unix_adapter_new(Impl::make_tree, i, Impl::act, i, Impl::deactivated, i);
+    i->adapter.reset(accesskit_unix_adapter_new(Impl::make_tree, i, Impl::act, i, Impl::deactivated, i));
     window_moved();
 #endif
 }
 
-Accessibility::~Accessibility() {
-#if defined(_WIN32)
-    if (impl_->adapter) accesskit_windows_subclassing_adapter_free(impl_->adapter);
-#else
-    if (impl_->adapter) accesskit_unix_adapter_free(impl_->adapter);
-#endif
-}
+Accessibility::~Accessibility() = default;
 
 void Accessibility::update(float density) {
     if (!impl_->adapter) return;
@@ -185,7 +189,7 @@ void Accessibility::update(float density) {
 
 void Accessibility::window_focus([[maybe_unused]] bool focused) {
 #if !defined(_WIN32)
-    if (impl_->adapter) accesskit_unix_adapter_update_window_focus_state(impl_->adapter, focused);
+    if (impl_->adapter) accesskit_unix_adapter_update_window_focus_state(impl_->adapter.get(), focused);
 #endif
 }
 
@@ -201,7 +205,7 @@ void Accessibility::window_moved() {
                                static_cast<double>(y + height + bottom)};
     const accesskit_rect inner{static_cast<double>(x), static_cast<double>(y), static_cast<double>(x + width),
                                static_cast<double>(y + height)};
-    accesskit_unix_adapter_set_root_window_bounds(impl_->adapter, outer, inner);
+    accesskit_unix_adapter_set_root_window_bounds(impl_->adapter.get(), outer, inner);
 #endif
 }
 

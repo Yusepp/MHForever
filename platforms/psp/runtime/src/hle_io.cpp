@@ -15,6 +15,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -194,7 +195,17 @@ std::uint32_t do_open(Runtime &rt, const std::string &path, std::uint32_t flags)
         else if ((flags & kOpenTruncate) != 0 || !exists) mode = (flags & kOpenRead) != 0 ? "w+b" : "wb";
         else mode = "r+b";
     }
+#if defined(_WIN32)
+    (void)mode;
+    const wchar_t *wmode = (flags & kOpenWrite) != 0
+        ? ((flags & kOpenAppend) != 0 ? ((flags & kOpenRead) != 0 ? L"a+b" : L"ab")
+           : ((flags & kOpenTruncate) != 0 || !exists) ? ((flags & kOpenRead) != 0 ? L"w+b" : L"wb")
+           : L"r+b")
+        : L"rb";
+    HostFile f(_wfopen(host->c_str(), wmode));
+#else
     HostFile f(std::fopen(host->string().c_str(), mode));
+#endif
     if (f == nullptr) return error::kIoFileNotFound;
     auto &s = state(rt);
     const int fd = allocate_fd(s);
@@ -294,7 +305,10 @@ std::int64_t do_seek(Runtime &rt, int fd, std::int64_t offset, int whence) {
     if (f->file == nullptr) {
         const std::int64_t base = whence == 0 ? 0 : whence == 1 ? static_cast<std::int64_t>(f->position)
                                                                 : static_cast<std::int64_t>(f->image_size);
-        if (base + offset < 0) return static_cast<std::int32_t>(error::kIoInvalidArgument);
+        if (base < 0 || (offset < 0 && base < -offset) ||
+            (offset > 0 && base > std::numeric_limits<std::int64_t>::max() - offset)) {
+            return static_cast<std::int32_t>(error::kIoInvalidArgument);
+        }
         f->position = static_cast<std::uint64_t>(base + offset);
         return static_cast<std::int64_t>(f->position);
     }
@@ -331,17 +345,24 @@ std::vector<std::uint8_t> make_stat(const fs::path &p) {
     const bool dir = fs::is_directory(p, ec);
     const std::uint32_t mode = dir ? 0x11FFu : 0x21FFu;
     const std::uint32_t attr = dir ? 0x10u : 0x20u;
-    const std::uint64_t size = dir ? 0u : static_cast<std::uint64_t>(fs::file_size(p, ec));
+    std::uint64_t size = 0;
+    if (!dir) {
+        const auto sz = fs::file_size(p, ec);
+        if (!ec) size = static_cast<std::uint64_t>(sz);
+    }
     std::memcpy(out.data() + 0, &mode, 4);
     std::memcpy(out.data() + 4, &attr, 4);
     std::memcpy(out.data() + 8, &size, 8);
+    ec.clear();
     const auto ftime = fs::last_write_time(p, ec);
-    const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
-    const std::time_t t = std::chrono::system_clock::to_time_t(sys);
-    write_datetime(out, 0x10, t);
-    write_datetime(out, 0x20, t);
-    write_datetime(out, 0x30, t);
+    if (!ec) {
+        const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+            ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+        const std::time_t t = std::chrono::system_clock::to_time_t(sys);
+        write_datetime(out, 0x10, t);
+        write_datetime(out, 0x20, t);
+        write_datetime(out, 0x30, t);
+    }
     return out;
 }
 

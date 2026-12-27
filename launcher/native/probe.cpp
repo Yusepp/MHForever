@@ -1,6 +1,7 @@
 #include "probe.hpp"
 
 #include <chrono>
+#include <memory>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -76,28 +77,42 @@ std::optional<int> probe_server(const std::string &server, int timeout_ms) {
     const std::string port = colon == std::string::npos ? std::to_string(kAdhocctlPort) : server.substr(colon + 1);
     if (host.empty()) return std::nullopt;
 
+    struct AddrInfoDeleter {
+        void operator()(addrinfo *p) const noexcept {
+            if (p != nullptr) freeaddrinfo(p);
+        }
+    };
+    struct SocketCloser {
+        Socket fd = kNoSocket;
+        explicit SocketCloser(Socket s) : fd(s) {}
+        SocketCloser(const SocketCloser &) = delete;
+        SocketCloser &operator=(const SocketCloser &) = delete;
+        ~SocketCloser() {
+            if (fd != kNoSocket) close_socket(fd);
+        }
+    };
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo *found = nullptr;
     if (getaddrinfo(host.c_str(), port.c_str(), &hints, &found) != 0) return std::nullopt;
+    const std::unique_ptr<addrinfo, AddrInfoDeleter> addresses(found);
     // Only connecting is timed (each address on its own): resolving the name can be slow without the server being far.
     const auto start = std::chrono::steady_clock::now();
     std::optional<int> result;
-    for (const addrinfo *a = found; a != nullptr && !result; a = a->ai_next) {
-        const Socket s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-        if (s == kNoSocket) continue;
+    for (const addrinfo *a = addresses.get(); a != nullptr && !result; a = a->ai_next) {
+        const SocketCloser s(socket(a->ai_family, a->ai_socktype, a->ai_protocol));
+        if (s.fd == kNoSocket) continue;
         const auto attempt = std::chrono::steady_clock::now();
         const int left = timeout_ms - static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now() - start).count());
-        if (left > 0 && set_nonblocking(s) &&
-            (connect(s, a->ai_addr, static_cast<int>(a->ai_addrlen)) == 0 || (connect_pending() && wait_connected(s, left)))) {
+        if (left > 0 && set_nonblocking(s.fd) &&
+            (connect(s.fd, a->ai_addr, static_cast<int>(a->ai_addrlen)) == 0 ||
+             (connect_pending() && wait_connected(s.fd, left)))) {
             result = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now() - attempt).count());
         }
-        close_socket(s);
     }
-    freeaddrinfo(found);
     return result;
 }
 

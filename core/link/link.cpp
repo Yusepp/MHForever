@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <random>
+#include <utility>
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -85,13 +87,31 @@ std::string random_token() {
 
 // ---------------------------------------------------------------- Connection
 
+struct UniqueSocket {
+    Socket fd = kNoSocket;
+    UniqueSocket() = default;
+    explicit UniqueSocket(Socket s) : fd(s) {}
+    UniqueSocket(const UniqueSocket &) = delete;
+    UniqueSocket &operator=(const UniqueSocket &) = delete;
+    UniqueSocket(UniqueSocket &&other) noexcept : fd(std::exchange(other.fd, kNoSocket)) {}
+    UniqueSocket &operator=(UniqueSocket &&other) noexcept {
+        if (this != &other) {
+            if (fd != kNoSocket) close_socket(fd);
+            fd = std::exchange(other.fd, kNoSocket);
+        }
+        return *this;
+    }
+    ~UniqueSocket() {
+        if (fd != kNoSocket) close_socket(fd);
+    }
+    operator Socket() const noexcept { return fd; }
+    Socket get() const noexcept { return fd; }
+};
+
 struct Connection::Impl {
-    Socket socket = kNoSocket;
+    UniqueSocket socket;
     std::string pending; // bytes received that do not make a whole line yet
     std::mutex send_mutex;
-    ~Impl() {
-        if (socket != kNoSocket) close_socket(socket);
-    }
 };
 
 Connection::Connection(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -138,12 +158,9 @@ std::optional<std::string> Connection::receive(int timeout_ms) {
 // ---------------------------------------------------------------- Server
 
 struct Server::Impl {
-    Socket listener = kNoSocket;
+    UniqueSocket listener;
     std::uint16_t port = 0;
     std::string token;
-    ~Impl() {
-        if (listener != kNoSocket) close_socket(listener);
-    }
 };
 
 Server::Server(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -152,8 +169,8 @@ Server::~Server() = default;
 std::unique_ptr<Server> Server::start() {
     start_sockets();
     auto impl = std::make_unique<Impl>();
-    impl->listener = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (impl->listener == kNoSocket) return nullptr;
+    impl->listener = UniqueSocket(::socket(AF_INET, SOCK_STREAM, 0));
+    if (impl->listener.get() == kNoSocket) return nullptr;
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -183,11 +200,20 @@ std::unique_ptr<Connection> Server::accept(int timeout_ms) {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
         if (!wait_readable(impl_->listener, static_cast<int>(std::max<long long>(left.count(), 0)))) return nullptr;
         const Socket client = ::accept(impl_->listener, nullptr, nullptr);
-        if (client == kNoSocket) continue;
+        if (client == kNoSocket) {
+#if defined(_WIN32)
+            const int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAECONNRESET) continue;
+#else
+            const int err = errno;
+            if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR || err == ECONNABORTED) continue;
+#endif
+            return nullptr;
+        }
         const int on = 1;
         ::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&on), sizeof on);
         auto impl = std::make_unique<Connection::Impl>();
-        impl->socket = client;
+        impl->socket = UniqueSocket(client);
         auto connection = std::make_unique<Connection>(std::move(impl));
         // The first line must be the token; anyone else is dropped.
         const auto hello = connection->receive(1000);
@@ -208,20 +234,17 @@ std::unique_ptr<Connection> connect(const std::string &address) {
     }
     const std::string token = address.substr(colon + 1);
     start_sockets();
-    const Socket s = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (s == kNoSocket) return nullptr;
+    UniqueSocket s(::socket(AF_INET, SOCK_STREAM, 0));
+    if (s.get() == kNoSocket) return nullptr;
     sockaddr_in peer{};
     peer.sin_family = AF_INET;
     peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     peer.sin_port = htons(static_cast<std::uint16_t>(port));
-    if (::connect(s, reinterpret_cast<sockaddr *>(&peer), sizeof peer) != 0) {
-        close_socket(s);
-        return nullptr;
-    }
+    if (::connect(s, reinterpret_cast<sockaddr *>(&peer), sizeof peer) != 0) return nullptr;
     const int on = 1;
     ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&on), sizeof on);
     auto impl = std::make_unique<Connection::Impl>();
-    impl->socket = s;
+    impl->socket = std::move(s);
     auto connection = std::make_unique<Connection>(std::move(impl));
     if (!connection->send("hello " + token)) return nullptr;
     return connection;

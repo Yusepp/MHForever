@@ -58,8 +58,19 @@ ServiceBackend::ServiceBackend(App &app, std::function<void(const Json &)> event
       events_(std::move(events)),
       service_(
           platform::executable_dir(),
-          [&app, events = events_](const Json &e) { app.post([events, e] { events(e); }); },
-          [&app] { app.post([&app] { app.quit(); }); }) {}
+          [gate = gate_, events = events_](const Json &e) {
+              const std::lock_guard lock(gate->mutex);
+              if (gate->app != nullptr) gate->app->post([events, e] { events(e); });
+          },
+          [gate = gate_] {
+              const std::lock_guard lock(gate->mutex);
+              if (gate->app != nullptr) {
+                  gate->app->post([gate] {
+                      const std::lock_guard inner(gate->mutex);
+                      if (gate->app != nullptr) gate->app->quit();
+                  });
+              }
+          }) {}
 
 void ServiceBackend::start() {
     service_.start();
@@ -67,7 +78,9 @@ void ServiceBackend::start() {
     link_ = std::make_unique<friends::Link>(service_.state(), [this, gate = gate_] {
         const std::lock_guard lock(gate->mutex);
         if (gate->app == nullptr) return;
-        gate->app->post([this] {
+        gate->app->post([this, gate] {
+            const std::lock_guard inner(gate->mutex);
+            if (gate->app == nullptr || !link_) return;
             for (Json &e : link_->take()) {
                 Json wrapped;
                 wrapped["type"] = "friends";

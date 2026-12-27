@@ -3469,8 +3469,9 @@ void VkBackend::maybe_save_vk_snapshot(vk::Image &src, std::uint32_t vis_w, std:
                            stage_buf.buffer, 1, &reg);
     transition_resource(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    const std::uint64_t before_sig = ctx_.graphics_timeline_value;
     submit_recorded_without_present();
-    if (graphics_failed_) {
+    if (ctx_.graphics_timeline_value == before_sig) {
         stage_buf.destroy_now(ctx_);
         return;
     }
