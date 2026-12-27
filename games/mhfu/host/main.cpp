@@ -2371,7 +2371,7 @@ int main(int argc, char **argv) {
             };
         }
         // In a window the in-game menu can turn true weapon values on later, so they are looked after on every poll.
-        if (true_weapon_values || (window && kTrueWeaponValuesMapped && !kFucomplete)) {
+        if (true_weapon_values || (window && kTrueWeaponValuesMapped)) {
             // Headless runs then always have a host poll, so the kernel no longer reports a deadlock (kernel.cpp).
             extra = [rt = &runtime, previous = std::move(extra)]() {
                 show_true_weapon_values(*rt);
@@ -3012,7 +3012,7 @@ int main(int argc, char **argv) {
             }
             // The enhancements the in-game menu changes while playing; the launcher keeps what is chosen there.
             const auto percent = [](float speed) { return static_cast<int>(std::lround(speed * 100.0f)); };
-            if (kTrueWeaponValuesMapped && !kFucomplete) {
+            if (kTrueWeaponValuesMapped) {
                 frontend.add_game_option({"trueWeaponValues", "Show true weapon values",
                                           "Displays attack and element without the game's display multipliers.", false,
                                           g_true_weapon_values ? 1 : 0, 0, 1, 1, "",
