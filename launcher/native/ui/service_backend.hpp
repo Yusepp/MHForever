@@ -33,7 +33,11 @@ public:
     Json select_game(const std::string &disc_id) override { return service_.select_game(disc_id); }
     void add_game() override;
     void pick_executable(std::function<void(Json)> done) override;
-    bool play(const std::string &game_id) override { return service_.play(game_id); }
+    bool play(const std::string &game_id, bool skip_cloud = false) override { return service_.play(game_id, skip_cloud); }
+    void cloud_ping(std::function<void(Json)> done) override;
+    void cloud_sync_now(const std::string &game_id, std::function<void(Json)> done) override;
+    void cloud_resolve(const std::string &game_id, const std::string &slot_key, const std::string &choice,
+                       bool launch_after, std::function<void(Json)> done) override;
     void copy_text(const std::string &text) override;
     void show_file(const std::string &file) override;
     void export_identity(std::function<void(bool)> done) override;

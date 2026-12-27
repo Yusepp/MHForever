@@ -1,5 +1,6 @@
 #include "service.hpp"
 
+#include "cloud/sync.hpp"
 #include "cpu_sensor.hpp"
 #include "crash_report.hpp"
 #include "platform.hpp"
@@ -38,6 +39,11 @@ struct Service::Shared {
     std::mutex saves_mutex;
     std::string pending_disc;
     std::vector<Launcher::SaveCandidate> pending_saves;
+
+    // Cloud Save conflicts waiting for player resolution (KeepLocal / KeepCloud).
+    std::mutex cloud_mutex;
+    std::string cloud_disc;
+    std::vector<cloud::SyncConflict> pending_conflicts;
 
     // Texture packs: the folder the last review was of and the copy it was for; a copy running, and asked to stop.
     std::mutex pack_mutex;
@@ -235,10 +241,24 @@ bool Service::add_game(const fs::path &iso) {
     return true;
 }
 
-bool Service::play(const std::string &game) {
-    if (game.empty() || shared_->busy.exchange(true)) return false;
+static Json conflicts_to_json(const std::vector<cloud::SyncConflict> &list) {
+    Json::Array arr;
+    for (const auto &c : list) {
+        Json item;
+        item["slotKey"] = c.slot_key;
+        item["localSize"] = static_cast<std::int64_t>(c.local_size);
+        item["localTitle"] = c.local_sfo.title;
+        item["localDetail"] = c.local_sfo.detail;
+        item["remote"] = c.remote.to_json();
+        arr.push_back(std::move(item));
+    }
+    return arr;
+}
+
+static bool start_play_impl(const std::shared_ptr<Service::Shared> &shared, const std::string &game, bool skip_cloud) {
+    if (game.empty() || shared->busy.exchange(true)) return false;
     // A running game keeps going after the launcher closes; this thread then ends with it.
-    std::thread([s = shared_, game] {
+    std::thread([s = shared, game, skip_cloud] {
         const auto phase = [&](const char *p) {
             Json e;
             e["type"] = "launch";
@@ -252,6 +272,47 @@ bool Service::play(const std::string &game) {
             s->emit(e);
             s->busy = false;
         };
+        const cloud::CloudConfig ccfg = s->launcher.cloud_config();
+        const std::string cloud_disc = s->launcher.disc_id_for(game);
+        const std::string cloud_sfo = s->launcher.sfo_disc_id_for(game);
+        if (ccfg.enabled && !skip_cloud && !cloud_disc.empty() && !ccfg.server_url.empty()) {
+            phase("cloudSync");
+            cloud::CloudClient client(ccfg);
+            const cloud::SyncReport rep = client.sync_before_play(s->launcher.saves_dir(), cloud_disc, cloud_sfo);
+            if (rep.offline) {
+                Json e;
+                e["type"] = "cloudOffline";
+                e["game"] = game;
+                e["message"] = rep.error.empty() ? "Could not reach the Cloud Save server." : rep.error;
+                s->emit(e);
+                s->busy = false;
+                return;
+            }
+            if (rep.auth_error) return fail(rep.error);
+            if (!rep.conflicts.empty()) {
+                {
+                    std::lock_guard lock(s->cloud_mutex);
+                    s->cloud_disc = cloud_disc;
+                    s->pending_conflicts = rep.conflicts;
+                }
+                Json e;
+                e["type"] = "cloudConflict";
+                e["game"] = game;
+                e["conflicts"] = conflicts_to_json(rep.conflicts);
+                s->emit(e);
+                s->busy = false;
+                return;
+            }
+            if (!rep.ok && !rep.error.empty()) {
+                Json e;
+                e["type"] = "cloudOffline";
+                e["game"] = game;
+                e["message"] = rep.error;
+                s->emit(e);
+                s->busy = false;
+                return;
+            }
+        }
         phase("checking");
         auto plan = s->launcher.plan_launch(game);
         if (!plan.error.empty()) return fail(plan.error);
@@ -311,9 +372,20 @@ bool Service::play(const std::string &game) {
         }
         s->launcher.import_game_controls();
         if (seconds >= 5) s->launcher.record_session(seconds);
+        if (ccfg.enabled && !cloud_disc.empty() && !ccfg.server_url.empty()) {
+            cloud::CloudClient client(ccfg);
+            const cloud::SyncReport rep = client.sync_after_exit(s->launcher.saves_dir(), cloud_disc, cloud_sfo);
+            Json ce;
+            ce["type"] = "cloudSynced";
+            ce["uploaded"] = rep.uploaded;
+            ce["offline"] = rep.offline;
+            ce["conflicts"] = static_cast<int>(rep.conflicts.size());
+            ce["error"] = rep.error;
+            s->emit(ce);
+        }
         Json e;
         if (report) {
-            e = Shared::crashed_event(*report, false);
+            e = Service::Shared::crashed_event(*report, false);
         } else {
             e["type"] = "exited";
             e["code"] = code;
@@ -324,6 +396,101 @@ bool Service::play(const std::string &game) {
         s->busy = false;
     }).detach();
     return true;
+}
+
+bool Service::play(const std::string &game, bool skip_cloud) { return start_play_impl(shared_, game, skip_cloud); }
+
+void Service::cloud_ping(Reply done) {
+    std::thread([s = shared_, done = std::move(done)] {
+        const cloud::CloudConfig cfg = s->launcher.cloud_config();
+        cloud::CloudClient client(cfg);
+        const cloud::PingResult pr = client.ping(2500);
+        Json r;
+        r["ok"] = pr.ok;
+        r["latencyMs"] = pr.latency_ms;
+        r["error"] = pr.error;
+        done(r);
+    }).detach();
+}
+
+void Service::cloud_sync_now(const std::string &game, Reply done) {
+    std::thread([s = shared_, game, done = std::move(done)] {
+        const cloud::CloudConfig cfg = s->launcher.cloud_config();
+        const std::string disc = s->launcher.disc_id_for(game);
+        const std::string sfo = s->launcher.sfo_disc_id_for(game);
+        Json r;
+        if (!cfg.enabled || cfg.server_url.empty()) {
+            r["ok"] = false;
+            r["error"] = "Enable Cloud Save and enter a server URL first.";
+            done(r);
+            return;
+        }
+        if (disc.empty()) {
+            r["ok"] = false;
+            r["error"] = "Add a game first.";
+            done(r);
+            return;
+        }
+        cloud::CloudClient client(cfg);
+        const cloud::SyncReport rep = client.sync_before_play(s->launcher.saves_dir(), disc, sfo);
+        if (!rep.conflicts.empty()) {
+            std::lock_guard lock(s->cloud_mutex);
+            s->cloud_disc = disc;
+            s->pending_conflicts = rep.conflicts;
+        }
+        r["ok"] = rep.ok;
+        r["offline"] = rep.offline;
+        r["downloaded"] = rep.downloaded;
+        r["uploaded"] = rep.uploaded;
+        r["conflicts"] = conflicts_to_json(rep.conflicts);
+        r["error"] = rep.error;
+        done(r);
+    }).detach();
+}
+
+void Service::cloud_resolve(const std::string &game, const std::string &slot_key, const std::string &choice,
+                            bool launch_after, Reply done) {
+    std::thread([s = shared_, game, slot_key, choice, launch_after, done = std::move(done)] {
+        std::string disc;
+        std::optional<cloud::SyncConflict> found;
+        {
+            std::lock_guard lock(s->cloud_mutex);
+            disc = s->cloud_disc;
+            for (const auto &c : s->pending_conflicts) {
+                if (c.slot_key == slot_key) {
+                    found = c;
+                    break;
+                }
+            }
+        }
+        Json r;
+        if (!found) {
+            r["ok"] = false;
+            r["error"] = "Conflict no longer pending.";
+            done(r);
+            return;
+        }
+        cloud::CloudClient client(s->launcher.cloud_config());
+        const auto ch = choice == "local" ? cloud::ConflictChoice::KeepLocal : cloud::ConflictChoice::KeepCloud;
+        const cloud::SyncReport rep = client.resolve_conflict(s->launcher.saves_dir(), disc, *found, ch);
+        r["ok"] = rep.ok;
+        r["error"] = rep.error;
+        r["uploaded"] = rep.uploaded;
+        r["downloaded"] = rep.downloaded;
+        if (rep.ok) {
+            std::vector<cloud::SyncConflict> remaining;
+            {
+                std::lock_guard lock(s->cloud_mutex);
+                for (const auto &c : s->pending_conflicts) {
+                    if (c.slot_key != slot_key) remaining.push_back(c);
+                }
+                s->pending_conflicts = remaining;
+            }
+            r["remaining"] = conflicts_to_json(remaining);
+            if (launch_after && remaining.empty()) start_play_impl(s, game, true);
+        }
+        done(r);
+    }).detach();
 }
 
 Json Service::set_executable(const fs::path &file) {

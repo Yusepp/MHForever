@@ -3,6 +3,7 @@
 // The launcher's state and actions, independent of the UI toolkit: the library of the player's copies, settings,
 // local identity, play statistics, and launching the game. Persisted in launcher.json in the per-user data folder.
 
+#include "cloud/sync.hpp"
 #include "install/executable_preparation.hpp"
 #include "json.hpp"
 
@@ -185,6 +186,10 @@ public:
     SaveImport import_saves(const std::string &disc_id, const std::vector<SaveCandidate> &chosen);
     // The disc id of the player's copy of `game_id` (empty when there is none).
     std::string disc_id_for(const std::string &game_id);
+    // The SFO disc id prefix used by saves for `game_id` (for patched editions like Freedom DX / FUComplete).
+    std::string sfo_disc_id_for(const std::string &game_id);
+    // Current Cloud Save configuration from launcher settings.
+    [[nodiscard]] cloud::CloudConfig cloud_config();
 
 private:
     void load();

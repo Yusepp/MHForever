@@ -18,7 +18,9 @@ namespace {
 
 // The launcher's own settings: everything else is kept per copy of a game.
 bool is_launcher_setting(const std::string &key) {
-    return key == "copyImage" || key == "adhocServer" || key == "adhocRoom" || key == "checkUpdates" || key == "friendRelays";
+    return key == "copyImage" || key == "adhocServer" || key == "adhocRoom" || key == "checkUpdates" ||
+           key == "friendRelays" || key == "cloudSaveEnabled" || key == "cloudSaveUrl" || key == "cloudSaveToken" ||
+           key == "cloudSaveDevice";
 }
 
 Json make_default_settings() {
@@ -134,6 +136,10 @@ Json make_default_settings() {
         relays.array().push_back(url);
     }
     s["friendRelays"] = relays;
+    s["cloudSaveEnabled"] = false;
+    s["cloudSaveUrl"] = "";
+    s["cloudSaveToken"] = "";
+    s["cloudSaveDevice"] = "";
     return s;
 }
 

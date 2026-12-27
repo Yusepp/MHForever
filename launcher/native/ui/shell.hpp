@@ -40,7 +40,32 @@ public:
     // Asks for the decrypted executable (developer builds); `done` gets the state after.
     virtual void pick_executable(std::function<void(Json)> done) = 0;
     // Starts the game (events launch..., then exited or launchFailed); false when busy.
-    virtual bool play(const std::string &game_id) = 0;
+    virtual bool play(const std::string &game_id, bool skip_cloud = false) = 0;
+    // Cloud Save: ping server, manual sync check, conflict resolution.
+    virtual void cloud_ping(std::function<void(Json)> done) {
+        Json r;
+        r["ok"] = false;
+        r["error"] = "Unsupported";
+        done(r);
+    }
+    virtual void cloud_sync_now(const std::string &game_id, std::function<void(Json)> done) {
+        (void)game_id;
+        Json r;
+        r["ok"] = false;
+        r["error"] = "Unsupported";
+        done(r);
+    }
+    virtual void cloud_resolve(const std::string &game_id, const std::string &slot_key, const std::string &choice,
+                               bool launch_after, std::function<void(Json)> done) {
+        (void)game_id;
+        (void)slot_key;
+        (void)choice;
+        (void)launch_after;
+        Json r;
+        r["ok"] = false;
+        r["error"] = "Unsupported";
+        done(r);
+    }
     virtual void copy_text(const std::string &text) = 0;
     // Opens the folder `file` is in, with the file selected where the file manager can do that.
     virtual void show_file(const std::string &file) = 0;
@@ -125,12 +150,14 @@ public:
         Json game;
     };
     struct Launch {
-        std::string phase; // checking, starting, running, exited, crashed, failed
+        std::string phase; // cloudSync, cloudConflict, cloudOffline, checking, starting, running, exited, crashed, failed
         double started = 0, seconds = 0;
         std::string message;
         std::string report; // crashed, and failed after a crash: the crash report's zip
         std::string what;   // crashed: what happened, in a line
         bool earlier = false; // crashed: found at start, from a run before this one
+        std::string game;     // cloudConflict / cloudOffline: game id to resume or retry
+        Json conflicts;       // cloudConflict: array of {slotKey, localSize, localTitle, localDetail, remote}
     };
     struct Updating {
         std::string phase; // downloading, verifying, installing, ready, failed
@@ -184,6 +211,7 @@ private:
     // Settings (settings_page.cpp).
     void settings(Ui &ui, Layout &layout, int parent);
     void online_section(Ui &ui, Layout &layout, int parent);
+    void cloud_section(Ui &ui, Layout &layout, int parent);
     // Game settings (game_settings.cpp, controls.cpp).
     void game_settings(Ui &ui, Layout &layout, int parent);
     void game_tabs(Ui &ui, Layout &layout, int parent);
@@ -251,6 +279,9 @@ private:
     bool custom_open_ = false, measured_ = false;
     std::string custom_, custom_measured_; // the other server typed in, and the last one measured
     std::map<std::string, int> pings_;    // ms, or kMeasuring / kNoAnswer (settings_page.cpp)
+    // Cloud Save settings state.
+    std::string cloud_url_, cloud_token_, cloud_device_, cloud_status_;
+    bool cloud_busy_ = false, cloud_ok_ = false;
     // Game settings: what the page keeps while it is open (reset each time it opens), and the installs and copies that
     // go on after it closes.
     struct Progress {

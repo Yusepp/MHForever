@@ -1,0 +1,19 @@
+[Unit]
+Description=MHForever Cloud Save Server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mhf-cloud
+Group=mhf-cloud
+ExecStart=/usr/local/bin/mhf-cloud-server --bind 0.0.0.0:8480 --data /var/lib/mhf-cloud --keep 20
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mhf-cloud
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
