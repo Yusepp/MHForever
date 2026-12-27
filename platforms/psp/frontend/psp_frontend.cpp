@@ -108,7 +108,7 @@ struct Frontend::Impl {
     bool menu_requested{};
     bool guide_down{};
     std::string menu_key{"Escape"};
-    std::string menu_pad{"start+back"};
+    std::string menu_pad_binding{"start+back"};
     // The open menu between polls (step_menu).
     std::chrono::steady_clock::time_point menu_started;
     overlay::MenuLayout menu_layout;
@@ -583,7 +583,7 @@ void Frontend::set_controls_file(const std::string &path) { impl_->controls_file
 
 void Frontend::set_menu_bindings(const std::string &key_code, const std::string &pad_combo) {
     impl_->menu_key = key_code;
-    impl_->menu_pad = pad_combo;
+    impl_->menu_pad_binding = pad_combo;
     impl_->host.set_menu_bindings(key_code, pad_combo);
 }
 

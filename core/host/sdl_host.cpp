@@ -441,7 +441,7 @@ GamepadState SdlHost::input(bool keyboard) const {
     s.right = held(k.right);
     s.left_x = (held(k.stick_right) ? 1.0f : 0.0f) - (held(k.stick_left) ? 1.0f : 0.0f);
     s.left_y = (held(k.stick_down) ? 1.0f : 0.0f) - (held(k.stick_up) ? 1.0f : 0.0f);
-    if (keyboard && impl_->menu_key != SDL_SCANCODE_UNKNOWN && keys[impl_->menu_key]) {
+    if (keyboard && held(impl_->menu_key)) {
         s.menu_hotkey = true;
     }
     for (const auto &gp : impl_->gamepads) {
