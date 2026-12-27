@@ -1,3 +1,4 @@
+#include "cloud/sync.hpp"
 #include "cli.hpp"
 
 #include "crash_report.hpp"
@@ -38,7 +39,7 @@ constexpr const char *kBoolSettings[] = {"fullscreen", "smoothTextures", "packMi
                                          "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "keyQuestMarkers", "betterSharpness",
                                          "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
                                          "projectedShadows", "wholeMapShadows", "enhancedLighting", "widescreen",
-                                         "perfOverlayKernelMetrics"};
+                                         "perfOverlayKernelMetrics", "cloudSaveEnabled"};
 
 // A switch `--set` takes: those above and each Vulkan effect (vulkan_effects.hpp).
 bool is_bool_setting(std::string_view name) {
@@ -248,6 +249,8 @@ int set(const std::vector<std::string> &args) {
                 return 2;
             }
             partial[name] = static_cast<double>(number);
+        } else if (name == "cloudSaveUrl" || name == "cloudSaveToken" || name == "cloudSaveDevice") {
+            partial[name] = value;
         } else if (name == "graphicsBackend") {
             // Vulkan is the only hardware renderer; older values are accepted and ignored.
             if (value != "opengl" && value != "vulkan" && value != "software") {
@@ -522,6 +525,27 @@ int play(const std::vector<std::string> &args) {
     }
     Launcher launcher(platform::executable_dir());
     if (!choose_copy(launcher, disc_id)) return 2;
+    const cloud::CloudConfig ccfg = launcher.cloud_config();
+    const std::string cloud_disc = launcher.disc_id_for("");
+    const std::string cloud_sfo = launcher.sfo_disc_id_for("");
+    if (ccfg.enabled && !cloud_disc.empty() && !ccfg.server_url.empty()) {
+        cloud::CloudClient client(ccfg);
+        const cloud::SyncReport rep = client.sync_before_play(launcher.saves_dir(), cloud_disc, cloud_sfo);
+        if (rep.offline) {
+            std::fprintf(stderr, "[cloud] offline (%s); playing with local saves.\n", rep.error.c_str());
+        } else if (rep.auth_error) {
+            std::fprintf(stderr, "[cloud] auth error: %s\n", rep.error.c_str());
+            return 1;
+        } else if (!rep.conflicts.empty()) {
+            std::fprintf(stderr, "[cloud] conflict detected for %s — open the MHForever launcher window to choose which save to keep.\n",
+                         rep.conflicts.front().slot_key.c_str());
+            return 1;
+        } else if (rep.downloaded > 0 || rep.uploaded > 0) {
+            std::fprintf(stderr, "[cloud] synced (%d downloaded, %d uploaded)\n", rep.downloaded, rep.uploaded);
+        } else {
+            std::fprintf(stderr, "[cloud] up to date\n");
+        }
+    }
     auto plan = launcher.plan_launch("");
     if (!plan.error.empty()) {
         std::fprintf(stderr, "error: %s\n", plan.error.c_str());
@@ -576,6 +600,13 @@ int play(const std::vector<std::string> &args) {
     }
     launcher.import_game_controls();
     if (seconds >= 5) launcher.record_session(seconds);
+    if (ccfg.enabled && !cloud_disc.empty() && !ccfg.server_url.empty()) {
+        cloud::CloudClient client(ccfg);
+        const cloud::SyncReport rep = client.sync_after_exit(launcher.saves_dir(), cloud_disc, cloud_sfo);
+        if (rep.offline) std::fprintf(stderr, "[cloud] offline on exit; changes saved locally.\n");
+        else if (!rep.conflicts.empty()) std::fprintf(stderr, "[cloud] conflict on exit — open launcher to resolve.\n");
+        else if (rep.uploaded > 0) std::fprintf(stderr, "[cloud] uploaded %d save(s).\n", rep.uploaded);
+    }
     return 0;
 }
 
