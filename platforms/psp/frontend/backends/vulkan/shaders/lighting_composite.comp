@@ -601,14 +601,17 @@ void main() {
         // contact & sun visibility). Do NOT apply uniform Blinn-Phong specular to arbitrary depth-reconstructed
         // normals: PSP low-poly terrain facets catch sharp plastic-like highlights across all biomes.
         float ndotl = clamp(dot(N, L), 0.0, 1.0);
+        // Jimenez / RE Engine micro-shadowing: subtle crevice occlusion inside direct sunlight.
+        float micro_sh = mix(1.0, clamp(ndotl + 2.0 * ao_mat * ao_mat - 1.0, 0.0, 1.0), 0.40);
+        float sun_vis_ms = sun_vis * micro_sh;
         float cave_key_scale = (bid == 3u) ? 0.15 : (is_cave ? 0.45 : 1.0);
-        float key_boost = clamp(1.0 + (ndotl - 0.35) * p.bloom_rim.w * sun_vis * cave_key_scale, 0.88, 1.14);
+        float key_boost = clamp(1.0 + (ndotl - 0.35) * p.bloom_rim.w * sun_vis_ms * cave_key_scale, 0.88, 1.14);
         vec3 sun_tint = vec3(1.0);
-        if (!is_cave && sun_vis > 0.01) {
+        if (!is_cave && sun_vis_ms > 0.01) {
             vec3 sc_lin = srgb_to_linear_hdr(max(p.scatter_color.rgb, vec3(0.0)));
             float sc_luma = dot(sc_lin, vec3(0.2126, 0.7152, 0.0722));
             if (sc_luma > 1e-4) {
-                sun_tint = mix(vec3(1.0), clamp(sc_lin / sc_luma, vec3(0.80), vec3(1.20)), 0.22 * ndotl * sun_vis);
+                sun_tint = mix(vec3(1.0), clamp(sc_lin / sc_luma, vec3(0.80), vec3(1.20)), 0.22 * ndotl * sun_vis_ms);
             }
         }
         col_lin *= key_boost * sun_tint;
@@ -787,11 +790,14 @@ void main() {
             }
             dbg_refl = env_col;
             float f_pow = pow(1.0 - ndotv_env, 5.0);
+            // Lagarde / Frostbite / RE Engine specular occlusion: stops metal & wet wood from glowing in dark pockets.
+            float spec_occ = clamp(pow(ndotv_env + ao_mat, exp2(-16.0 * ((mat_id == 5u) ? 0.28 : 0.18) - 1.0)) - 1.0 + ao_mat,
+                                   0.0, 1.0);
             if (mat_id == 5u) {
                 // Polished metal: metallic tinted Fresnel environment reflection (distinguishable from wood & water).
                 vec3 f0_metal = mix(vec3(0.08), albedo_est, 0.78);
                 vec3 fresnel = f0_metal + (vec3(1.0) - f0_metal) * f_pow;
-                float spec_w = clamp(p.spec_contact.x * 1.4, 0.0, 0.35) * (0.35 + 0.65 * ao_mat);
+                float spec_w = clamp(p.spec_contact.x * 1.4, 0.0, 0.35) * spec_occ;
                 col_lin += env_col * fresnel * spec_w;
             } else {
                 // Verified outdoor wood during rain: gradual wet darkening + dielectric wet-coat Fresnel gleam.
@@ -799,7 +805,7 @@ void main() {
                 if (wet_face > 0.01) {
                     col_lin *= mix(1.0, 0.78, wet_face);
                     float fresnel = 0.04 + 0.96 * f_pow;
-                    float spec_w = clamp(p.spec_contact.x * 1.2, 0.0, 0.30) * wet_face * (0.40 + 0.60 * ao_mat);
+                    float spec_w = clamp(p.spec_contact.x * 1.2, 0.0, 0.30) * wet_face * spec_occ;
                     col_lin += env_col * (fresnel * spec_w);
                 }
             }
@@ -938,11 +944,18 @@ void main() {
         col_lin = col_lin * froxel.a + froxel.rgb;
     }
 
-    // 5c. Subtle aerial perspective desaturation on distant outdoor geometry (adds scale/depth in haze).
+    // 5c. Warm/cool aerial perspective in-scattering on distant outdoor geometry (Iceborne / Wilds look).
     if (!is_sky && !is_cave && z_eye > 1600.0) {
         float aerial = smoothstep(1600.0, 7500.0, z_eye) * 0.24;
         float aluma = dot(col_lin, vec3(0.2126, 0.7152, 0.0722));
-        col_lin = mix(col_lin, vec3(aluma), aerial);
+        vec2 ndc_a = uv * 2.0 - 1.0;
+        vec3 view_ray_a = normalize(vec3(ndc_a.x * p.proj_info.x, ndc_a.y * p.proj_info.y, -1.0));
+        float sun_phase = (p.sun_dir_view.w < 0.5) ? max(dot(view_ray_a, normalize(p.sun_dir_view.xyz)), 0.0) : 0.0;
+        float fwd_glow = sun_phase * sun_phase * sun_phase * sun_phase;
+        vec3 fog_a = srgb_to_linear_hdr(max(p.fog_color.rgb, vec3(0.0)));
+        vec3 scat_a = srgb_to_linear_hdr(max(p.scatter_color.rgb, vec3(0.0)));
+        vec3 aerial_tint = mix(vec3(aluma), mix(fog_a, scat_a, fwd_glow * 0.65) * max(aluma * 1.25, 0.12), 0.32 + 0.28 * fwd_glow);
+        col_lin = mix(col_lin, aerial_tint, aerial);
     }
 
     // 6. Selective HDR emissive bloom + subtle rising heat-shimmer on warm fire/lava halos.
