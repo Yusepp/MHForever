@@ -3178,6 +3178,26 @@ void Frontend::attach(Runtime &rt, std::function<void()> extra) {
                 impl->live.wide_aspect.store(aspect, std::memory_order_relaxed);
             }
             sync_perf_monitor(*impl, *runtime);
+    if (!impl->friends_file.empty()) {
+        static auto cloud_toast_looked = std::chrono::steady_clock::time_point{};
+        const auto now_t = std::chrono::steady_clock::now();
+        if (now_t - cloud_toast_looked >= std::chrono::seconds(1)) {
+            cloud_toast_looked = now_t;
+            const std::filesystem::path toast_path = impl->friends_file.parent_path() / "cloud_toast.txt";
+            std::error_code tec;
+            if (std::filesystem::is_regular_file(toast_path, tec)) {
+                std::ifstream tin(toast_path);
+                std::string title, msg;
+                if (std::getline(tin, title)) {
+                    std::getline(tin, msg);
+                    if (!title.empty() && title.back() == '\r') title.pop_back();
+                    if (!msg.empty() && msg.back() == '\r') msg.pop_back();
+                    post_toast(*runtime, std::move(title), std::move(msg));
+                }
+                std::filesystem::remove(toast_path, tec);
+            }
+        }
+    }
             const host::GamepadState pad = impl->host.input();
             if (!pad.east) impl->game_hint_input_latched = false;
             // Mouse look holds the mouse only while the game has the input: a menu, a system dialog or moving the

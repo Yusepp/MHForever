@@ -699,6 +699,10 @@ const DialogView &current_dialog(Runtime &rt) {
     return g_toast.kind != DialogView::Kind::None ? g_toast : g_view;
 }
 
+void post_toast(Runtime &rt, std::string title, std::string message) {
+    hle::show_toast(rt, std::move(title), std::move(message));
+}
+
 void dialog_key(Runtime &rt, DialogKey key) {
     using namespace hle;
     const bool keyboard = g_view.kind == DialogView::Kind::Keyboard;

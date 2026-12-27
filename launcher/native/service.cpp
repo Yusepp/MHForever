@@ -323,7 +323,8 @@ static bool start_play_impl(const std::shared_ptr<Service::Shared> &shared, cons
         phase("starting");
         const auto started = std::chrono::steady_clock::now();
         auto looked = started;
-        cloud::LiveSaveWatcher cloud_watcher(ccfg, s->launcher.saves_dir(), cloud_disc, cloud_sfo);
+        cloud::LiveSaveWatcher cloud_watcher(ccfg, s->launcher.saves_dir(), cloud_disc, cloud_sfo, 3000,
+                                             s->launcher.data_dir() / "cloud_toast.txt");
         bool running = false;
         int code = 0;
         while (true) {

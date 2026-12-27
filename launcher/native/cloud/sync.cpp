@@ -676,11 +676,12 @@ bool CloudClient::restore_snapshot(const std::filesystem::path &saves_dir, const
 }
 
 LiveSaveWatcher::LiveSaveWatcher(CloudConfig config, std::filesystem::path saves_dir, std::string disc_id,
-                                 std::string sfo_disc_id, int debounce_ms)
+                                 std::string sfo_disc_id, int debounce_ms, std::filesystem::path toast_file)
     : config_(std::move(config)),
       saves_dir_(std::move(saves_dir)),
       disc_id_(std::move(disc_id)),
       sfo_disc_id_(std::move(sfo_disc_id)),
+      toast_file_(std::move(toast_file)),
       debounce_(std::max(500, debounce_ms)) {
     if (config_.enabled && !disc_id_.empty() && !config_.server_url.empty()) {
         last_sig_ = snapshot_signature();
@@ -744,9 +745,16 @@ void LiveSaveWatcher::poll() {
     worker_ = std::thread([this] {
         CloudClient client(config_);
         const SyncReport rep = client.sync_after_exit(saves_dir_, disc_id_, sfo_disc_id_);
-        if (rep.uploaded > 0) std::fprintf(stderr, "[cloud] auto-uploaded %d save(s) in-game\n", rep.uploaded);
-        else if (rep.offline) std::fprintf(stderr, "[cloud] auto-upload deferred (offline)\n");
-        else if (!rep.conflicts.empty()) std::fprintf(stderr, "[cloud] auto-upload hit conflict\n");
+        if (rep.uploaded > 0) {
+            std::fprintf(stderr, "[cloud] auto-uploaded %d save(s) in-game\n", rep.uploaded);
+            if (!toast_file_.empty()) write_file_atomic(toast_file_, "Cloud Save\nSynced to server\n");
+        } else if (rep.offline) {
+            std::fprintf(stderr, "[cloud] auto-upload deferred (offline)\n");
+            if (!toast_file_.empty()) write_file_atomic(toast_file_, "Cloud Save\nOffline — saved locally\n");
+        } else if (!rep.conflicts.empty()) {
+            std::fprintf(stderr, "[cloud] auto-upload hit conflict\n");
+            if (!toast_file_.empty()) write_file_atomic(toast_file_, "Cloud Save\nConflict — check launcher\n");
+        }
         uploading_.store(false);
     });
 }

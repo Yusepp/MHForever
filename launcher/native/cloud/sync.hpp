@@ -153,7 +153,7 @@ private:
 class LiveSaveWatcher {
 public:
     LiveSaveWatcher(CloudConfig config, std::filesystem::path saves_dir, std::string disc_id,
-                    std::string sfo_disc_id = {}, int debounce_ms = 3000);
+                    std::string sfo_disc_id = {}, int debounce_ms = 3000, std::filesystem::path toast_file = {});
     ~LiveSaveWatcher();
     LiveSaveWatcher(const LiveSaveWatcher &) = delete;
     LiveSaveWatcher &operator=(const LiveSaveWatcher &) = delete;
@@ -166,6 +166,7 @@ private:
     std::filesystem::path saves_dir_;
     std::string disc_id_;
     std::string sfo_disc_id_;
+    std::filesystem::path toast_file_;
     std::chrono::milliseconds debounce_;
     std::string last_sig_;
     std::string pending_sig_;

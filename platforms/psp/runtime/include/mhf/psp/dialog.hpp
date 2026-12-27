@@ -47,6 +47,8 @@ struct DialogView {
 
 // The dialog to draw now (Kind::None when no dialog is open).
 [[nodiscard]] const DialogView &current_dialog(Runtime &rt);
+// Shows a brief corner toast notice (same style as save-complete notifications).
+void post_toast(Runtime &rt, std::string title, std::string message);
 
 // Keyboard input while a dialog is open (physical keyboard; the gamepad goes through the controller state).
 enum class DialogKey { Enter, Escape, Backspace, Left, Right, Up, Down };

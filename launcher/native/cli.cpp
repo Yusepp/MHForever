@@ -577,7 +577,8 @@ int play(const std::vector<std::string> &args) {
     FriendsSession friends(launcher);
     const auto started = std::chrono::steady_clock::now();
     auto looked = started;
-    cloud::LiveSaveWatcher cloud_watcher(ccfg, launcher.saves_dir(), cloud_disc, cloud_sfo);
+    cloud::LiveSaveWatcher cloud_watcher(ccfg, launcher.saves_dir(), cloud_disc, cloud_sfo, 3000,
+                                         launcher.data_dir() / "cloud_toast.txt");
     int code = 0;
     while (true) {
         if (auto exited = process->poll()) {
