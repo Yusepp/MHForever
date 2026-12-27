@@ -179,7 +179,7 @@ void Shell::hero(Ui &ui, Layout &l, int parent, const Json *game) {
         if (g["verification"].as_string() == "verified") chip(ui, l, cr, "Copy verified", false, Icon::Check, kOk);
         else chip(ui, l, cr, "Unverified dump", true, Icon::Alert);
         chip(ui, l, cr, g["region"].as_string() + " · " + g["discId"].as_string() + " · v" + g["version"].as_string());
-        chip(ui, l, cr, "Native · " + resolution(std::clamp(static_cast<int>(state_["settings"]["scale"].as_number(1)), 1, 10)));
+        chip(ui, l, cr, "Native · " + resolution(std::clamp(static_cast<int>(state_["settings"]["scale"].as_number(1)), 1, mhf::kResolutionTierCount)));
         paragraph(ui, l, b, g["title"].as_string(), display(800, h1, -0.035f), kInk, 0.95f);
         lead("Your own copy, running natively on PC. No emulator.");
         const bool found = state_["executable"]["found"].as_bool(true);

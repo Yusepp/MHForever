@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
         CHECK(l.state()["settings"]["friendRelays"].as_array()[0].as_string() == "wss://relay.example.org");
         CHECK(s["pseudonym"].as_string() == "Hunter");
         Json partial;
-        partial["scale"] = 11;
+        partial["scale"] = 12;
         partial["musicVolume"] = -5;
         partial["fullscreen"] = true;
         partial["fps"] = 100; // any cap from 30 to 360, 1 for Auto or 0 for Off
@@ -203,7 +203,7 @@ int main(int argc, char **argv) {
         l.set_friends(friends, blocked);
         l.set_pseudonym("Rathalos\x01Slayer");
         s = l.state();
-        CHECK(s["settings"]["scale"].as_number() == 10);
+        CHECK(s["settings"]["scale"].as_number() == 11);
         CHECK(s["settings"]["musicVolume"].as_number() == 0);
         CHECK(s["settings"]["fullscreen"].as_bool());
         CHECK(s["settings"]["fps"].as_number() == 100);

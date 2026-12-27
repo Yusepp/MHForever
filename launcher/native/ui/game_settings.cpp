@@ -336,9 +336,12 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
     {
         const int sec = section(ui, l, parent, "Display");
         rise(l, sec, 0.03);
-        const int scale = std::clamp(static_cast<int>(s["scale"].as_number(1)), 1, 10);
+        const int scale = std::clamp(static_cast<int>(s["scale"].as_number(1)), 1, kResolutionTierCount);
         Choices scales;
-        for (int i = 1; i <= 10; ++i) scales.emplace_back(Json(static_cast<double>(i)), resolution_name(i));
+        for (int i = 0; i < kResolutionTierCount; ++i) {
+            const int tier = resolution_scale_at(i);
+            scales.emplace_back(Json(static_cast<double>(tier)), resolution_name(tier));
+        }
         choice_row(ui, l, sec, "scale", "Internal resolution",
                    resolution(scale) + (upscaler != 0 ? " (FSR4 output)" : (scale == 4 ? " (recommended)" : "")),
                    scales, Json(1.0));

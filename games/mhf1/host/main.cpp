@@ -184,7 +184,7 @@ int main(int argc, char **argv) {
         else if (a == "--seconds" && i + 1 < argc) seconds = std::stod(argv[++i]);
         else if (a == "--window") window = true;
         else if (a == "--fullscreen") fullscreen = true;
-        else if (a == "--scale" && i + 1 < argc) render_scale = std::clamp(std::stoi(argv[++i]), 1, 10);
+        else if (a == "--scale" && i + 1 < argc) render_scale = std::clamp(std::stoi(argv[++i]), 1, 11);
         else if (a == "--fps" && i + 1 < argc) { // auto (1), 0 = Off (uncapped), or a 30..360 fps cap on native frames
             const std::string_view value = argv[++i];
             const int v = value == "auto" ? 1 : std::stoi(std::string(value));
