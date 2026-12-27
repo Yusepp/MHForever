@@ -131,44 +131,48 @@ void main() {
         g.depth.texels[at] = packHalf2x16(mom);
     }
     if (i == 0u) {
-        // Classify and relocate from this update's rays (grid spacings).
-        uint down = 0u, down_escaped = 0u, near_hits = 0u, any_hit = 0u;
-        float closest = 1e9, closest_up = 1e9;
-        vec3 closest_dir = vec3(0.0);
-        for (uint r = 0u; r < kRays; ++r) {
-            float t = s_t[r];
-            vec3 d = s_dir[r];
-            if (d.y < -0.35) {
-                ++down;
-                if (t == -1.0) ++down_escaped;
-            }
-            if (t < 0.0) continue; // escaped, or a character (which moves: probes neither dodge nor judge by it)
-            ++any_hit;
-            if (t < 0.5) ++near_hits;
-            if (t < closest) {
-                closest = t;
-                closest_dir = d;
-            }
-            if (d.y > 0.35) closest_up = min(closest_up, t);
-        }
-        uint flags = 0u;
+        // Classify and relocate once when a probe first enters this cell/epoch.
+        // Re-relocating on every randomly rotated ray batch causes probes near walls,
+        // windows, and single-sided cracks to oscillate, wipe history, and pop in/out.
+        uint flags = had ? state.flags : 0u;
         vec3 next = offset;
-        const float kLimit = 0.45;   // the farthest a probe moves from its cell centre, per axis
-        const float kClearance = 0.3; // how far a probe keeps from a surface
-        // Looking down into the void: the probe is under the terrain (single-sided ground has nothing below it).
-        bool below = down > 0u && down_escaped * 2u > down;
-        // Nearly every ray stops right away: inside a rock or a closed prop.
-        bool enclosed = near_hits * 10u > kRays * 9u;
-        if (below && closest_up < 1e8) {
-            // Step up through the ground it is under, if that stays in the cell.
-            next.y += (closest_up + kClearance) * g.grid.x;
-        } else if (!below && !enclosed && closest < kClearance) {
-            next -= closest_dir * ((kClearance - closest) * g.grid.x);
+        if (!had) {
+            uint down = 0u, down_escaped = 0u, near_hits = 0u, any_hit = 0u;
+            float closest = 1e9, closest_up = 1e9;
+            vec3 closest_dir = vec3(0.0);
+            for (uint r = 0u; r < kRays; ++r) {
+                float t = s_t[r];
+                vec3 d = s_dir[r];
+                if (d.y < -0.35) {
+                    ++down;
+                    if (t == -1.0) ++down_escaped;
+                }
+                if (t < 0.0) continue; // escaped, or a character (which moves: probes neither dodge nor judge by it)
+                ++any_hit;
+                if (t < 0.5) ++near_hits;
+                if (t < closest) {
+                    closest = t;
+                    closest_dir = d;
+                }
+                if (d.y > 0.35) closest_up = min(closest_up, t);
+            }
+            const float kLimit = 0.45;   // the farthest a probe moves from its cell centre, per axis
+            const float kClearance = 0.3; // how far a probe keeps from a surface
+            // Looking down into the void: the probe is under the terrain (single-sided ground has nothing below it).
+            bool below = down > 0u && down_escaped * 2u > down;
+            // Nearly every ray stops right away: inside a rock or a closed prop.
+            bool enclosed = near_hits * 10u > kRays * 9u;
+            if (below && closest_up < 1e8) {
+                // Step up through the ground it is under, if that stays in the cell.
+                next.y += (closest_up + kClearance) * g.grid.x;
+            } else if (!below && !enclosed && closest < kClearance) {
+                next -= closest_dir * ((kClearance - closest) * g.grid.x);
+            }
+            next = clamp(next, vec3(-kLimit * g.grid.x), vec3(kLimit * g.grid.x));
+            flags = 0u;
+            if ((below && next.y <= offset.y + 1.0) || enclosed) flags |= kGiProbeOff;
+            if (any_hit > 0u && closest < kGiMaxDepth) flags |= kGiProbeSurface;
         }
-        next = clamp(next, vec3(-kLimit * g.grid.x), vec3(kLimit * g.grid.x));
-        if ((below && next.y <= offset.y + 1.0) || enclosed) flags |= kGiProbeOff;
-        if (distance(next, offset) > 0.05 * g.grid.x) flags |= kGiProbeStale;
-        if (any_hit > 0u && closest < kGiMaxDepth) flags |= kGiProbeSurface;
         GiProbeState out_state;
         out_state.cell_epoch = ivec4(cell, int(g.phase.y));
         out_state.offset = next;
