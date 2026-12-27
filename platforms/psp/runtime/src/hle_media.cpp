@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -82,7 +83,9 @@ void enqueue_pcm(Runtime &rt, AudioChannel &c, std::uint32_t buffer, std::uint32
         return static_cast<std::int16_t>(std::clamp<std::int64_t>((sample * vol) >> 15, -32768, 32767));
     };
     auto &mem = rt.memory();
-    const std::uint32_t bytes = c.samples * (mono ? 2u : 4u);
+    const std::uint64_t bytes64 = static_cast<std::uint64_t>(c.samples) * (mono ? 2u : 4u);
+    if (bytes64 > std::numeric_limits<std::uint32_t>::max()) return;
+    const auto bytes = static_cast<std::uint32_t>(bytes64);
     if (const std::uint8_t *raw = mem.raw_pointer(buffer, bytes)) {
         if (mono) {
             for (std::uint32_t i = 0; i < c.samples; ++i) {
@@ -269,6 +272,8 @@ std::size_t mix_audio(Runtime &, std::int16_t *out, std::size_t frames) {
         return std::unique_ptr<std::FILE, CloseFile>(path != nullptr ? std::fopen(path, "wb") : nullptr);
     }();
     if (dump) {
+        static std::mutex dump_mutex;
+        std::lock_guard lock(dump_mutex);
         std::fwrite(out, sizeof(std::int16_t), frames * 2, dump.get());
         std::fflush(dump.get());
     }

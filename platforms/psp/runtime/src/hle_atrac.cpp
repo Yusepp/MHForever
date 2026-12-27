@@ -63,7 +63,9 @@ public:
 
     // Parses the RIFF header. Returns 0 or an sceAtrac error code.
     std::uint32_t open(psprecomp::GuestMemory &mem, std::uint32_t buffer, std::uint32_t size) {
+        constexpr std::uint32_t kMaxAtracFileSize = 64u * 1024u * 1024u;
         if (size < 72) return kErrorSizeTooSmall;
+        if (size > kMaxAtracFileSize || mem.raw_pointer(buffer, size) == nullptr) return kErrorSizeTooSmall;
         file_.resize(size);
         mem.copy_out(buffer, std::span(file_.data(), size));
         buffer_ = buffer;
