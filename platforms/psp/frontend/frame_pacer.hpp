@@ -35,8 +35,9 @@ public:
 
     // The display, for Auto: under VRR it caps at refresh - refresh^2/3600 (NVIDIA Reflex's margin: 171 fps at
     // 180 Hz, 138 at 144 Hz), so frames stay inside the VRR range and never queue behind V-Sync.
+    // On fixed-refresh displays (vrr=false), cap at refresh_hz so Auto does not burn GPU rendering dropped frames.
     void set_display(bool vrr, double refresh_hz) noexcept {
-        auto_cap_fps_ = vrr && refresh_hz >= 30.0 ? refresh_hz - refresh_hz * refresh_hz / 3600.0 : 0.0;
+        auto_cap_fps_ = refresh_hz >= 30.0 ? (vrr ? refresh_hz - refresh_hz * refresh_hz / 3600.0 : refresh_hz) : 0.0;
         refresh_fps_ = refresh_hz;
         display_fps_ = auto_cap_fps_ > 0.0 ? auto_cap_fps_ : refresh_hz;
         update_period();
