@@ -34,10 +34,19 @@ constexpr auto kRetryInterval = std::chrono::seconds(2);
 // Leave time for a TCP connect inside the game's 15 second Netconf wait.
 constexpr auto kMaxRetryInterval = std::chrono::seconds(8);
 constexpr auto kDnsCacheTtl = std::chrono::minutes(5);
+constexpr auto kMaxDnsStaleAge = std::chrono::minutes(30);
+constexpr std::size_t kMaxDnsCacheEntries = 64;
 
 struct DnsCacheEntry {
     std::uint32_t address = 0;
     Clock::time_point expires{};
+    Clock::time_point stale_until{};
+};
+
+struct AddrInfoDeleter {
+    void operator()(addrinfo *p) const noexcept {
+        if (p != nullptr) freeaddrinfo(p);
+    }
 };
 
 std::mutex dns_cache_mutex;
@@ -75,8 +84,10 @@ bool AemuLink::resolve_ipv4(const std::string &host, std::uint32_t &address) {
                 address = it->second.address;
                 return true;
             }
-            stale_ip = it->second.address;
-            have_stale = true;
+            if (now < it->second.stale_until) {
+                stale_ip = it->second.address;
+                have_stale = true;
+            }
         }
     }
     addrinfo hints{};
@@ -90,11 +101,15 @@ bool AemuLink::resolve_ipv4(const std::string &host, std::uint32_t &address) {
         }
         return false;
     }
-    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(found, &freeaddrinfo);
+    const std::unique_ptr<addrinfo, AddrInfoDeleter> addresses(found);
     address = reinterpret_cast<const sockaddr_in *>(addresses->ai_addr)->sin_addr.s_addr;
     {
         std::lock_guard lock(dns_cache_mutex);
-        dns_cache[host] = {address, now + kDnsCacheTtl};
+        if (dns_cache.size() >= kMaxDnsCacheEntries) {
+            std::erase_if(dns_cache, [&](const auto &kv) { return now >= kv.second.stale_until; });
+            if (dns_cache.size() >= kMaxDnsCacheEntries) dns_cache.clear();
+        }
+        dns_cache[host] = {address, now + kDnsCacheTtl, now + kMaxDnsStaleAge};
     }
     return true;
 }

@@ -105,7 +105,12 @@ struct Sockets::Socket {
         state = PtpState::Closed;
     }
 
-    ~Socket() { close_handle(); }
+    ~Socket() {
+        abort = true;
+        if (worker.joinable()) worker.join();
+        if (accept_worker.joinable()) accept_worker.join();
+        close_handle();
+    }
 
     Mac accepted_mac{};
     int accepted_port = 0;
@@ -437,35 +442,45 @@ std::uint32_t Sockets::pdp_send(int id, const Mac &destination, std::uint16_t po
     if (!s || s->kind != Socket::Kind::Pdp) return sockerr::kInvalidSocketId;
     if (port == 0) return sockerr::kInvalidPort;
     if (is_zero(destination)) return sockerr::kInvalidAddr;
-    void *handle = s->handle;
-    if (handle == nullptr) {
-        start_relay_login(*s);
-        return sockerr::kWouldBlock;
-    }
     if (length > AEMU_POSTOFFICE_PDP_BLOCK_MAX) return sockerr::kInvalidArg;
     aemu_postoffice_pdp header{};
     std::memcpy(header.addr, destination.data(), 6);
     header.port = to_wire(port);
     header.size = length;
-    std::lock_guard lock(io_);
-    const auto status = transmit(s, &header, sizeof(header), data, length);
-    if (status != sockerr::kDisconnected) return status;
-    discard(*s);
-    ++reconnects_;
-    s->close_handle();
-    s->backoff();
-    return sockerr::kWouldBlock;
+    std::uint32_t status = 0;
+    bool need_login = false;
+    {
+        std::lock_guard lock(io_);
+        if (s->handle.load() == nullptr) {
+            need_login = true;
+        } else {
+            status = transmit(s, &header, sizeof(header), data, length);
+            if (status == sockerr::kDisconnected) {
+                discard(*s);
+                ++reconnects_;
+                s->close_handle();
+                s->backoff();
+                return sockerr::kWouldBlock;
+            }
+        }
+    }
+    if (need_login) {
+        start_relay_login(*s);
+        return sockerr::kWouldBlock;
+    }
+    return status;
 }
 
 std::uint32_t Sockets::pdp_recv(int id, Mac &source, std::uint16_t &port, std::uint8_t *buffer, std::uint32_t &length) {
     const auto s = find(id);
     if (!s || s->kind != Socket::Kind::Pdp) return sockerr::kInvalidSocketId;
-    void *handle = s->handle;
+    std::unique_lock lock(io_);
+    void *handle = s->handle.load();
     if (handle == nullptr) {
+        lock.unlock();
         start_relay_login(*s);
         return sockerr::kWouldBlock;
     }
-    std::lock_guard lock(io_);
     monitor(s);
     const int next = ::pdp_peek_next_size(handle);
     if (next == AEMU_POSTOFFICE_CLIENT_SESSION_DEAD) {
@@ -582,13 +597,18 @@ std::int64_t Sockets::ptp_accept(int id, Mac &peer, std::uint16_t &port) {
         return new_id;
     }
     if (s->accept_job == 1) return as_status(sockerr::kWouldBlock);
-    const int request = ::ptp_listen_has_request(listener);
-    if (request < 0) {
+    int request = 0;
+    {
         std::lock_guard lock(io_);
-        s->close_handle();
-        ++reconnects_;
-        s->backoff();
-    } else if (request > 0) {
+        if (s->handle.load() != listener) return as_status(sockerr::kWouldBlock);
+        request = ::ptp_listen_has_request(listener);
+        if (request < 0) {
+            s->close_handle();
+            ++reconnects_;
+            s->backoff();
+        }
+    }
+    if (request > 0) {
         s->accept_job = 1;
         s->accept_worker = std::thread([&socket = *s, listener] {
             Handshake job{socket.abort};
@@ -608,14 +628,16 @@ std::uint32_t Sockets::ptp_send(int id, const std::uint8_t *data, std::uint32_t 
     const auto s = find(id);
     if (!s || s->kind == Socket::Kind::Pdp || s->kind == Socket::Kind::PtpListen) return s ? sockerr::kNotConnected : sockerr::kInvalidSocketId;
     if (s->state != PtpState::Established && s->state != PtpState::SynSent) return sockerr::kNotConnected;
-    void *handle = s->handle;
-    if (handle == nullptr) return sockerr::kWouldBlock; // the pairing is still going on
     const std::uint32_t chunk = std::min<std::uint32_t>(length, AEMU_POSTOFFICE_PTP_BLOCK_MAX);
     const aemu_postoffice_ptp_data header{chunk};
     std::lock_guard lock(io_);
+    if (s->handle.load() == nullptr) return sockerr::kWouldBlock; // the pairing is still going on
     const auto status = transmit(s, &header, sizeof(header), data, chunk);
     if (status == 0) length = chunk;
-    if (status == sockerr::kDisconnected) s->state = PtpState::Closed;
+    if (status == sockerr::kDisconnected) {
+        discard(*s);
+        s->state = PtpState::Closed;
+    }
     return status;
 }
 
@@ -623,10 +645,10 @@ std::uint32_t Sockets::ptp_recv(int id, std::uint8_t *buffer, std::uint32_t &len
     const auto s = find(id);
     if (!s || s->kind == Socket::Kind::Pdp || s->kind == Socket::Kind::PtpListen) return s ? sockerr::kNotConnected : sockerr::kInvalidSocketId;
     if (s->state != PtpState::Established && s->state != PtpState::SynSent) return sockerr::kNotConnected;
-    void *handle = s->handle;
-    if (handle == nullptr) return sockerr::kWouldBlock;
     int received = static_cast<int>(length);
     std::lock_guard lock(io_);
+    void *handle = s->handle.load();
+    if (handle == nullptr) return sockerr::kWouldBlock;
     monitor(s);
     s->last_poll = Clock::now();
     const int result = ::ptp_recv(handle, reinterpret_cast<char *>(buffer), &received, true);
@@ -644,10 +666,12 @@ std::uint32_t Sockets::ptp_recv(int id, std::uint8_t *buffer, std::uint32_t &len
 std::uint32_t Sockets::ptp_flush(int id) {
     const auto s = find(id);
     if (!s || s->kind == Socket::Kind::Pdp || s->kind == Socket::Kind::PtpListen) return s ? sockerr::kNotConnected : sockerr::kInvalidSocketId;
-    void *handle = s->handle;
-    if (s->state == PtpState::Closed && handle != nullptr) return sockerr::kDisconnected;
-    if (handle == nullptr || s->state != PtpState::Established) return 0;
+    if (s->state != PtpState::Established) {
+        return (s->state == PtpState::Closed && s->handle.load() != nullptr) ? sockerr::kDisconnected : 0u;
+    }
     std::lock_guard lock(io_);
+    void *handle = s->handle.load();
+    if (handle == nullptr) return 0;
     if (s->failed) return sockerr::kDisconnected;
     if (!s->frame.empty()) return sockerr::kWouldBlock;
     const int room = ::ptp_send_buf_not_full(handle);
