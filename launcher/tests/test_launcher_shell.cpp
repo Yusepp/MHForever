@@ -483,7 +483,9 @@ void test_game_settings() {
     h.click(shell, "gs.tab.Display");
     h.settle(shell, 0.3);
     h.click(shell, "gs.scale.3");
-    MHF_CHECK(backend.settings_sent["scale"].as_number() == 4);
+    MHF_CHECK(backend.settings_sent["scale"].as_number() == 11); // 900p sits between 720p and 1080p
+    h.click(shell, "gs.scale.4");
+    MHF_CHECK(backend.settings_sent["scale"].as_number() == 4); // 1080p keeps saved scale 4
     h.shot("game-display");
 
     // FSR4 chosen but missing: the license first, then the install with its progress.
