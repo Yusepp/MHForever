@@ -134,6 +134,19 @@ int main() {
         MHF_CHECK(m.newer_of[3] == Matching::kFollowCamera && m.rejected == 1);
     }
 
+    // A unique draw (e.g. enraged boss monster charge) moving 250 cm in one 30 Hz tick stays paired,
+    // while teleports (5000 cm above) are still rejected.
+    {
+        Matcher matcher;
+        const std::vector<std::size_t> order{0, 1, 2};
+        auto older = frame(scene, camera(0, 0, 0), order);
+        Scene moved = scene;
+        moved.props[3] = at(-650.0f, 0, -720.0f);
+        auto newer = frame(moved, camera(0, 0, 0), order);
+        const Matching &m = matcher.match(older, newer, CutThresholds{});
+        MHF_CHECK(m.newer_of[3] == 3 && m.rejected == 0);
+    }
+
     // A cut: the camera turned 50 degrees in one frame from standing still.
     {
         Matcher matcher;

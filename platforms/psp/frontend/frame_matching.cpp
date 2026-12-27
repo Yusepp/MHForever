@@ -386,6 +386,8 @@ const Matching &Matcher::match(
     if (out.camera_found && thresholds.max_own_motion > 0.0f) {
         const Matrix &c = out.camera;
         const float max_own_sq = thresholds.max_own_motion * thresholds.max_own_motion;
+        const float unique_lim = std::max(thresholds.max_own_motion, thresholds.max_unique_own_motion);
+        const float max_unique_sq = unique_lim * unique_lim;
         float max_own_found_sq = 0.0f;
         float max_rej_found_sq = 0.0f;
         // Only the translation column of view times world is used; summarize()
@@ -404,7 +406,8 @@ const Matching &Matcher::match(
                 const float d = after_column[row] - predicted;
                 distance_sq += d * d;
             }
-            if (distance_sq > max_own_sq) {
+            const float limit_sq = shared_[i] != 0u ? max_own_sq : max_unique_sq;
+            if (distance_sq > limit_sq) {
                 out.newer_of[i] = Matching::kFollowCamera;
                 ++out.rejected;
                 if (distance_sq > max_rej_found_sq) max_rej_found_sq = distance_sq;

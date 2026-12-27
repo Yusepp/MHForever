@@ -148,6 +148,13 @@ public:
         for (int i = 0; i < kRingSlots; ++i) tlas_valid_[i] = false;
     }
 
+    void invalidate_mat_view(VkImageView view) noexcept {
+        if (view == VK_NULL_HANDLE) return;
+        for (auto &e : mat_cache_) {
+            if (e.view == view) e.view = VK_NULL_HANDLE;
+        }
+    }
+
     void reset_zone_cache() noexcept {
         zone_chunks_.clear();
         zone_static_verts_.clear();

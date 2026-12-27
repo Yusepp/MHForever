@@ -448,18 +448,18 @@ void main() {
             vec2 suv = sc.xy * 0.5 + 0.5;
             float edge = max(abs(sc.x), abs(sc.y));
             uint far_slot = p.shadow_info.y >> 8u;
-            // Cascade 0 hands over to cascade 1 across 0.8-0.9 of its half-size (without a far map: fades to lit).
-            float far_w = far_slot != 0u ? smoothstep(0.8, 0.9, edge) : smoothstep(0.82, 0.99, edge);
+            // Cascade 0 hands over to cascade 1 across 0.60-0.98 of its half-size (without a far map: fades to lit).
+            float far_w = far_slot != 0u ? smoothstep(0.60, 0.98, edge) : smoothstep(0.82, 0.99, edge);
             if (sc.z <= 0.0 || sc.z >= 1.0) far_w = 1.0;
             float near_lit = 1.0;
             if (far_w < 1.0) {
                 if ((p.ext_slots.w & 1024u) != 0u) {
                     // Contact-hardening soft shadow (PCSS): sharp where the caster touches the receiver, wider with the
-                    // caster's height above it. The map is orthographic (vk_shadows.cpp): 1.025 units per texel, depth
+                    // caster's height above it. The map is orthographic (vk_shadows.cpp): 1.37 units per texel, depth
                     // over 4800 units, so the penumbra is linear in the blocker-receiver depth gap.
                     const float kTexel = 1.0 / 2048.0;
                     const float kDepthUnits = 4800.0;
-                    const float kUnitsPerTexel = 2100.0 / 2048.0;
+                    const float kUnitsPerTexel = 2800.0 / 2048.0;
                     float ang = ign(vec2(ip)) * 6.2831853;
                     float ca = cos(ang), sa = sin(ang);
                     mat2 rot = mat2(ca, sa, -sa, ca);

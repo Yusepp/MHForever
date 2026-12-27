@@ -166,7 +166,7 @@ vec3 gi_sample(RtGiParams g, vec3 pos, vec3 n, vec3 v, out float conf) {
     ivec3 lo = g.origin_cell.xyz;
     ivec3 hi = lo + ivec3(g.dims.xyz) - 1;
     vec3 edge = min(gp - vec3(lo), vec3(hi) - gp);
-    float fade = clamp(min(min(edge.x, edge.y), edge.z) * 0.5, 0.0, 1.0);
+    float fade = smoothstep(0.0, 5.0, min(edge.x, edge.z)) * smoothstep(0.0, 2.5, edge.y);
     vec3 sum = vec3(0.0);
     float wsum = 0.0;
     float covered = 0.0;
@@ -230,7 +230,7 @@ vec3 gi_sample_medium(RtGiParams g, vec3 pos, out float conf) {
     ivec3 lo = g.origin_cell.xyz;
     ivec3 hi = lo + ivec3(g.dims.xyz) - 1;
     vec3 edge = min(gp - vec3(lo), vec3(hi) - gp);
-    float fade = clamp(min(min(edge.x, edge.y), edge.z) * 0.5, 0.0, 1.0);
+    float fade = smoothstep(0.0, 5.0, min(edge.x, edge.z)) * smoothstep(0.0, 2.5, edge.y);
     if (fade <= 0.0) {
         conf = 0.0;
         return vec3(0.0);

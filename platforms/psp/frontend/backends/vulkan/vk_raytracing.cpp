@@ -648,6 +648,9 @@ bool RayTracedShadows::update_bvh(VkCommandBuffer cmd, const Context &ctx, int f
 bool RayTracedShadows::ensure_output(const Context &ctx, BindlessDescriptors &desc, std::uint32_t hw, std::uint32_t hh) {
     if (out_.bindless_slot != 0u && out_.width == hw && out_.height == hh &&
         gi_out_.bindless_slot != 0u && refl_out_.bindless_slot != 0u) return true;
+    // Wait for graphics and async compute before resizing outputs and rewriting rt_sets_[0..1],
+    // since ensure_output may be called while the other ring slot is still running on the GPU.
+    if (out_.image != VK_NULL_HANDLE && ctx.wait_idle() != VK_SUCCESS) return false;
     // Lighting samples the slots, and a retained scene may still record them. The GI & reflection outputs always
     // exist when RT is active so the shader bindings remain valid even when skipped on a frame.
     retirer_->retire(out_, &desc, after_retained_scenes(ctx));
@@ -722,12 +725,12 @@ void RayTracedShadows::refresh_rt_set(const Context &ctx, int fs) {
 
 namespace {
 
-// The probe grid (rt_gi_common.glsl): a camera-centred 24 x 8 x 24 clipmap, 2.5 m apart.
+// The probe grid (rt_gi_common.glsl): a camera-centred 24 x 8 x 24 clipmap, 4.0 m apart (±48 m X/Z, ±16 m Y).
 constexpr std::uint32_t kGiDims[3]{24u, 8u, 24u};
 constexpr std::uint32_t kGiProbes = kGiDims[0] * kGiDims[1] * kGiDims[2];
 constexpr std::uint32_t kGiIrrTexels = 36u;   // 6 x 6 octahedral
 constexpr std::uint32_t kGiDepthTexels = 64u; // 8 x 8 octahedral
-constexpr float kGiSpacing = 250.0f;
+constexpr float kGiSpacing = 400.0f;
 constexpr float kGiHysteresis = 0.95f; // per probe update
 constexpr float kGiRayLength = 6000.0f;
 
