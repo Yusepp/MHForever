@@ -231,6 +231,16 @@ void test_live_server_roundtrip(const fs::path &tmp) {
     assert(hist && hist->size() == 3);
     assert((*hist)[0].version == 3);
     assert((*hist)[2].version == 1);
+
+    // 8. Cross-edition sync: FUComplete (ULJM05500-FUC with sfo_disc_id ULES01213) shares slot with ULES01213
+    const fs::path dev_fuc = tmp / "dev_fuc";
+    write_bytes(dev_fuc / "ULJM05500-FUC/PSP/SAVEDATA/ULES01213/DATA.BIN", "fuc-eu-save");
+    auto rf1 = b.sync_before_play(dev_fuc, "ULJM05500-FUC", "ULES01213");
+    assert(rf1.ok && rf1.uploaded == 1);
+    const fs::path dev_eu = tmp / "dev_eu";
+    auto rf2 = a.sync_before_play(dev_eu, "ULES01213", "");
+    assert(rf2.ok && rf2.downloaded == 1);
+    assert(read_bytes(dev_eu / "ULES01213/PSP/SAVEDATA/ULES01213/DATA.BIN") == "fuc-eu-save");
 }
 #endif
 

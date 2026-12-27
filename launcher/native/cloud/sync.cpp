@@ -497,8 +497,9 @@ bool CloudClient::apply_download_atomic(const std::filesystem::path &saves_dir, 
 
 SyncReport CloudClient::sync_before_play(const std::filesystem::path &saves_dir, const std::string &disc_id,
                                          const std::string &sfo_disc_id) const {
+    const std::string cloud_disc = sfo_disc_id.empty() ? disc_id : sfo_disc_id;
     SyncReport report;
-    auto remote_list = list_slots(disc_id, report.error, &report.offline, &report.auth_error);
+    auto remote_list = list_slots(cloud_disc, report.error, &report.offline, &report.auth_error);
     if (!remote_list) return report;
 
     std::map<std::string, SlotManifest, std::less<>> remote_map;
@@ -514,7 +515,7 @@ SyncReport CloudClient::sync_before_play(const std::filesystem::path &saves_dir,
             if (!it.is_directory(ec)) continue;
             const std::string fname = it.path().filename().string();
             if (fname.find(".cloud-") != std::string::npos) continue;
-            if (folder_matches_disc(fname, disc_id, sfo_disc_id)) slot_keys.insert(disc_id + "/" + fname);
+            if (folder_matches_disc(fname, disc_id, sfo_disc_id)) slot_keys.insert(cloud_disc + "/" + fname);
         }
     }
 
@@ -617,6 +618,7 @@ SyncReport CloudClient::resolve_conflict(const std::filesystem::path &saves_dir,
 
 SyncReport CloudClient::sync_after_exit(const std::filesystem::path &saves_dir, const std::string &disc_id,
                                         const std::string &sfo_disc_id) const {
+    const std::string cloud_disc = sfo_disc_id.empty() ? disc_id : sfo_disc_id;
     SyncReport report;
     const std::filesystem::path savedata_root = saves_dir / disc_id / "PSP" / "SAVEDATA";
     std::error_code ec;
@@ -632,7 +634,7 @@ SyncReport CloudClient::sync_after_exit(const std::filesystem::path &saves_dir, 
         if (fname.find(".cloud-") != std::string::npos) continue;
         if (!folder_matches_disc(fname, disc_id, sfo_disc_id)) continue;
 
-        const std::string slot_key = disc_id + "/" + fname;
+        const std::string slot_key = cloud_disc + "/" + fname;
         const BundleResult bundle = pack_folder(it.path());
         if (!bundle.ok) continue;
 
