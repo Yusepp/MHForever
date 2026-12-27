@@ -9,6 +9,8 @@
 
 #include "vk_backend_impl.hpp"
 
+#include "base/resolution.hpp"
+
 #include <fstream>
 
 namespace mhf::psp {
@@ -3523,7 +3525,7 @@ void VkBackend::reset_resolution_history() noexcept {
 
 void VkBackend::apply_live_scale() {
     const int req = live_->scale.exchange(0, std::memory_order_relaxed);
-    if (req >= 1 && req <= 10 && req != scale_) {
+    if (req >= 1 && req <= kResolutionTierCount && req != scale_) {
         submit_recorded_without_present();
         std::fprintf(stderr, "[vk][render-scale] previous=%d current=%d\n", scale_, req);
         scale_ = req;

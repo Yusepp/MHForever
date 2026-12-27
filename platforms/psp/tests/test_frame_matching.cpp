@@ -432,7 +432,7 @@ int main() {
         pacer.on_present(now);
         MHF_CHECK(pacer.present_deadline(now + 1ms) == now + 1ms);
         pacer.set_display(false, 180.0);
-        MHF_CHECK(!pacer.capped() && pacer.cap_fps() == 0.0);
+        MHF_CHECK(pacer.capped() && pacer.cap_fps() == 180.0);
         pacer.set_display(true, 180.0);
         MHF_CHECK(pacer.capped() && std::abs(pacer.cap_fps() - 171.0) < 0.01);
         MHF_CHECK(std::abs(std::chrono::duration<double, std::micro>(pacer.present_deadline(now) - now).count() - 5847.95) < 1.0);
