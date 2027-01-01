@@ -1,6 +1,7 @@
 #include "app.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -135,6 +136,32 @@ App::App(std::vector<std::filesystem::path> font_dirs) : canvas_(std::move(font_
     ui_.clipboard_set = [](const std::string &text) { SDL_SetClipboardText(text.c_str()); };
 }
 
+float App::ui_scale() const {
+    if (!window_) return 1.0f;
+    const float display = SDL_GetWindowDisplayScale(window_.get());
+    const float density = SDL_GetWindowPixelDensity(window_.get());
+    return std::max({1.0f, display, density});
+}
+
+float App::coord_scale() const {
+    if (!window_) return 1.0f;
+    const float density = std::max(1.0f, SDL_GetWindowPixelDensity(window_.get()));
+    return std::max(1.0f, ui_scale() / density);
+}
+
+void App::apply_min_size() {
+    if (!window_) return;
+    const float cs = coord_scale();
+    int min_w = static_cast<int>(std::lround(static_cast<float>(kMinWidth) * cs));
+    int min_h = static_cast<int>(std::lround(static_cast<float>(kMinHeight) * cs));
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_.get()), &usable) && usable.w > 0 && usable.h > 0) {
+        min_w = std::min(min_w, std::max(320, usable.w));
+        min_h = std::min(min_h, std::max(240, usable.h));
+    }
+    SDL_SetWindowMinimumSize(window_.get(), min_w, min_h);
+}
+
 bool App::open() {
     window_.reset(SDL_CreateWindow("MHForever", kWidth, kHeight,
                                    SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN));
@@ -142,7 +169,19 @@ bool App::open() {
         std::fprintf(stderr, "[launcher] SDL_CreateWindow: %s\n", SDL_GetError());
         return false;
     }
-    SDL_SetWindowMinimumSize(window_.get(), kMinWidth, kMinHeight);
+    // On Windows/X11, window coordinates are physical pixels while display_scale carries OS DPI scaling (1.5x, 2x at 4K).
+    if (const float cs = coord_scale(); cs > 1.01f) {
+        int w = static_cast<int>(std::lround(static_cast<float>(kWidth) * cs));
+        int h = static_cast<int>(std::lround(static_cast<float>(kHeight) * cs));
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_.get()), &usable) && usable.w > 0 && usable.h > 0) {
+            w = std::min(w, std::max(kMinWidth, usable.w - 32));
+            h = std::min(h, std::max(kMinHeight, usable.h - 48));
+        }
+        SDL_SetWindowSize(window_.get(), w, h);
+        SDL_SetWindowPosition(window_.get(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    }
+    apply_min_size();
     renderer_.reset(SDL_CreateRenderer(window_.get(), nullptr));
     if (!renderer_) {
         std::fprintf(stderr, "[launcher] SDL_CreateRenderer: %s\n", SDL_GetError());
@@ -165,24 +204,26 @@ void App::build(float width, float height, double seconds) {
     ui_.finish(layout_);
 }
 
-void App::draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int height, float density, double seconds, bool page) {
-    background_.draw(renderer, density, seconds);
-    if (!page_) return;
-    const int pw = static_cast<int>(static_cast<float>(width) * density), ph = static_cast<int>(static_cast<float>(height) * density);
-    if (!page && texture && texture->w == pw && texture->h == ph) {
+void App::draw(SDL_Renderer *renderer, TexturePtr &texture, int pixel_w, int pixel_h, float scale, double seconds,
+               bool page) {
+    background_.draw(renderer, scale, seconds);
+    if (!page_ || pixel_w <= 0 || pixel_h <= 0) return;
+    const float safe_scale = std::max(1.0f, scale);
+    if (!page && texture && texture->w == pixel_w && texture->h == pixel_h) {
         SDL_RenderTexture(renderer, texture.get(), nullptr, nullptr);
         return;
     }
-    build(static_cast<float>(width), static_cast<float>(height), seconds);
-    canvas_.begin(pixels_, pw, ph, density);
+    build(static_cast<float>(pixel_w) / safe_scale, static_cast<float>(pixel_h) / safe_scale, seconds);
+    canvas_.begin(pixels_, pixel_w, pixel_h, safe_scale);
     ui::draw(layout_, canvas_);
     canvas_.end();
-    if (!texture || texture->w != pw || texture->h != ph) {
-        texture.reset(SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, pw, ph));
+    if (!texture || texture->w != pixel_w || texture->h != pixel_h) {
+        texture.reset(SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, pixel_w, pixel_h));
         if (!texture) return;
         SDL_SetTextureBlendMode(texture.get(), SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+        SDL_SetTextureScaleMode(texture.get(), SDL_SCALEMODE_NEAREST); // 1:1 device pixels: never bilinear-blur text
     }
-    SDL_UpdateTexture(texture.get(), nullptr, pixels_.data(), pw * 4);
+    SDL_UpdateTexture(texture.get(), nullptr, pixels_.data(), pixel_w * 4);
     SDL_RenderTexture(renderer, texture.get(), nullptr, nullptr);
 }
 
@@ -230,49 +271,64 @@ void App::key(const SDL_KeyboardEvent &k) {
     }
 }
 
-void App::handle(const SDL_Event &e) {
-    if (capture(ui_, e, swallow_up_)) return;
+bool App::handle(const SDL_Event &e) {
+    if (capture(ui_, e, swallow_up_)) return true;
+    const float cs = coord_scale();
     switch (e.type) {
     case SDL_EVENT_MOUSE_MOTION:
         ui_.input_at(static_cast<double>(e.motion.timestamp - std::min(e.motion.timestamp, start_ns_)) * 1e-9);
-        ui_.pointer_move(e.motion.x, e.motion.y, e.motion.which == SDL_TOUCH_MOUSEID);
-        break;
+        return ui_.pointer_move(e.motion.x / cs, e.motion.y / cs, e.motion.which == SDL_TOUCH_MOUSEID);
     case SDL_EVENT_MOUSE_WHEEL:
         // Chromium's step: 100 px a notch (SDL's y is positive away from the player: up). A flipped wheel (natural
         // scrolling) stays flipped, as in the browser and the game's menu.
         ui_.wheel(-e.wheel.y * 100.0f);
-        break;
+        return true;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         ui_.input_at(static_cast<double>(e.button.timestamp - std::min(e.button.timestamp, start_ns_)) * 1e-9);
-        if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_down(e.button.x, e.button.y, e.button.which == SDL_TOUCH_MOUSEID);
-        break;
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            ui_.pointer_down(e.button.x / cs, e.button.y / cs, e.button.which == SDL_TOUCH_MOUSEID);
+            return true;
+        }
+        return false;
     case SDL_EVENT_MOUSE_BUTTON_UP:
         ui_.input_at(static_cast<double>(e.button.timestamp - std::min(e.button.timestamp, start_ns_)) * 1e-9);
-        if (e.button.button == SDL_BUTTON_LEFT) ui_.pointer_up(e.button.x, e.button.y, e.button.which == SDL_TOUCH_MOUSEID);
-        break;
-    case SDL_EVENT_WINDOW_MOUSE_LEAVE: ui_.pointer_leave(); break;
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            ui_.pointer_up(e.button.x / cs, e.button.y / cs, e.button.which == SDL_TOUCH_MOUSEID);
+            return true;
+        }
+        return false;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        ui_.pointer_leave();
+        return true;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         if (access_) access_->window_focus(e.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
-        break;
+        return false;
     case SDL_EVENT_WINDOW_MOVED:
+        if (access_) access_->window_moved();
+        return false;
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+        apply_min_size();
+        if (access_) access_->window_moved();
+        return true;
     case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_SHOWN:
     case SDL_EVENT_WINDOW_MAXIMIZED:
     case SDL_EVENT_WINDOW_RESTORED:
         if (access_) access_->window_moved();
-        break;
-    case SDL_EVENT_KEY_DOWN: key(e.key); break;
-    case SDL_EVENT_TEXT_INPUT: ui_.type(e.text.text); break;
+        return true;
+    case SDL_EVENT_KEY_DOWN: key(e.key); return true;
+    case SDL_EVENT_TEXT_INPUT: ui_.type(e.text.text); return true;
     case SDL_EVENT_GAMEPAD_ADDED:
         if (GamepadPtr pad(SDL_OpenGamepad(e.gdevice.which)); pad) pads_.push_back({std::move(pad), {}});
         ui_.pads = static_cast<int>(pads_.size());
-        break;
+        return true;
     case SDL_EVENT_GAMEPAD_REMOVED:
         std::erase_if(pads_, [&](const Pad &p) { return SDL_GetGamepadID(p.pad.get()) == e.gdevice.which; });
         ui_.pads = static_cast<int>(pads_.size());
-        break;
-    default: break;
+        return true;
+    default: return false;
     }
 }
 
@@ -322,10 +378,9 @@ int App::run() {
         // in between, only the backdrop moves under the page drawn last.
         bool page = ui_.animating();
         if (SDL_WaitEventTimeout(&e, wait)) {
-            page = true;
             do {
                 if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return 0;
-                handle(e);
+                page = handle(e) || page;
             } while (SDL_PollEvent(&e));
         }
         std::vector<std::function<void()>> work;
@@ -338,14 +393,15 @@ int App::run() {
         const double seconds = static_cast<double>(SDL_GetTicksNS() - start) * 1e-9;
         poll_pads(seconds * 1000.0, page);
         page = page || !work.empty() || seconds >= page_due;
-        int w = 0, h = 0;
-        SDL_GetWindowSize(window_.get(), &w, &h);
-        draw(renderer_.get(), page_texture_, w, h, SDL_GetWindowPixelDensity(window_.get()), seconds, page);
+        int pw = 0, ph = 0;
+        SDL_GetWindowSizeInPixels(window_.get(), &pw, &ph);
+        const float scale = ui_scale();
+        draw(renderer_.get(), page_texture_, pw, ph, scale, seconds, page);
         SDL_RenderPresent(renderer_.get());
         if (page) {
             page_due = seconds + 1.0; // clocks on the page (a countdown, "seen 2 minutes ago") tick in seconds
             if (ui_.redraw_time() > 0) page_due = std::min(page_due, ui_.redraw_time());
-            if (access_) access_->update(SDL_GetWindowPixelDensity(window_.get()));
+            if (access_) access_->update(scale);
         }
         // The text input method (and the on-screen keyboard) only while a field has the focus.
         if (ui_.editing() != text_input_) {
@@ -361,7 +417,8 @@ int App::run() {
 }
 
 bool App::screenshot(const std::filesystem::path &file, int width, int height, float density, double seconds) {
-    const int pw = static_cast<int>(static_cast<float>(width) * density), ph = static_cast<int>(static_cast<float>(height) * density);
+    const int pw = static_cast<int>(std::lround(static_cast<float>(width) * density));
+    const int ph = static_cast<int>(std::lround(static_cast<float>(height) * density));
     SurfacePtr surface(SDL_CreateSurface(pw, ph, SDL_PIXELFORMAT_XRGB8888));
     if (!surface) return false;
     RendererPtr renderer(SDL_CreateSoftwareRenderer(surface.get()));
@@ -370,7 +427,7 @@ bool App::screenshot(const std::filesystem::path &file, int width, int height, f
     Background background;
     std::swap(background, background_);
     TexturePtr texture;
-    draw(renderer.get(), texture, width, height, density, seconds);
+    draw(renderer.get(), texture, pw, ph, density, seconds);
     std::swap(background, background_);
     SDL_RenderPresent(renderer.get());
     return SDL_SaveBMP(surface.get(), file.string().c_str());

@@ -46,10 +46,18 @@ public:
 private:
     // Lays the page out at `width` x `height` CSS px.
     void build(float width, float height, double seconds);
-    // The backdrop, and the page over it: built and drawn again when `page` (else the last one, at the same size).
-    void draw(SDL_Renderer *renderer, TexturePtr &texture, int width, int height, float density, double seconds, bool page = true);
-    void handle(const SDL_Event &e);
+    // The backdrop, and the page over it at `pixel_w` x `pixel_h` device pixels and `scale` device pixels per CSS px:
+    // built and drawn again when `page` (else the last one, at the same size).
+    void draw(SDL_Renderer *renderer, TexturePtr &texture, int pixel_w, int pixel_h, float scale, double seconds,
+              bool page = true);
+    // Returns true when the event may change what the page shows.
+    bool handle(const SDL_Event &e);
     void key(const SDL_KeyboardEvent &k);
+    // Display scale (device pixels per CSS px) and window-coordinate scale (window coords per CSS px: 1 on Wayland/macOS,
+    // DPI scale on Windows/X11 where window coordinates are physical pixels).
+    [[nodiscard]] float ui_scale() const;
+    [[nodiscard]] float coord_scale() const;
+    void apply_min_size();
     // Reads the pads' directions, A and B (gamepad.ts's loop), at `now_ms`.
     void poll_pads(double now_ms, bool &acted);
 
