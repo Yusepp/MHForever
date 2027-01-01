@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MHForever VERSION 0.23.2 LANGUAGES C CXX)
+project(MHForever VERSION 0.23.3 LANGUAGES C CXX)
 
 # Windows executables carry the MHForever icon and a Per-Monitor V2 DPI manifest (merged by mt/llvm-mt).
 if(WIN32)
