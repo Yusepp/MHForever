@@ -113,8 +113,14 @@ public:
     // The mouse wheel: what was scrolled since the last take, CSS px down (positive).
     void wheel(float dy) { wheel_ += dy; }
     [[nodiscard]] float take_wheel() { return std::exchange(wheel_, 0.0f); }
-    [[nodiscard]] float pointer_x() const { return pointer_x_; }
-    [[nodiscard]] float pointer_y() const { return pointer_y_; }
+    [[nodiscard]] float pointer_x() const {
+        pointer_tracked_ = true;
+        return pointer_x_;
+    }
+    [[nodiscard]] float pointer_y() const {
+        pointer_tracked_ = true;
+        return pointer_y_;
+    }
     // Focuses `key`'s control once it is built (autoFocus), showing it.
     void focus_key(std::string_view key) { wanted_focus_ = id_of(key); }
 
@@ -134,7 +140,8 @@ public:
     // Input. Pointer coordinates are CSS px in the window. A finger (`touch`) taps controls as the mouse clicks them,
     // but once it moves more than a few pixels it scrolls what is under it instead (through the wheel, so whatever the
     // wheel scrolls), and a flick goes on scrolling and slows down. Nothing stays hovered under a lifted finger.
-    void pointer_move(float x, float y, bool touch = false);
+    // pointer_move returns true when the move can change what the page shows (hover, drag, pan or tracked parallax).
+    bool pointer_move(float x, float y, bool touch = false);
     void pointer_down(float x, float y, bool touch = false);
     void pointer_up(float x, float y, bool touch = false);
     // When the next input event happened, seconds on the clock of begin() (SDL's event time): flicks are measured with it.
@@ -220,6 +227,8 @@ private:
     int hover_ = -1, pressed_ = -1, focus_ = -1;
     bool focus_visible_ = false;
     float pointer_x_ = -1, pointer_y_ = -1;
+    mutable bool pointer_tracked_ = false;
+    mutable std::vector<int> pointer_watched_;
     std::vector<Target> targets_;
     // finish()'s scratch, kept between frames: each box's scope and layer, the targets with their layer.
     std::vector<int> scope_of_, layer_of_;

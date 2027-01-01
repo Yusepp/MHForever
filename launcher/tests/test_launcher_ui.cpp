@@ -712,6 +712,75 @@ void test_layers() {
     MHF_CHECK(submitted == 1 && u.editing());
 }
 
+// pointer_move reports whether the frame actually needs a redraw: hover changes, drags, pad->mouse transition, and
+// pointer-tracking surfaces (home hero parallax via pointer_in, library card shine via pointer_x/y) return true;
+// idle movement returns false.
+void test_pointer_move_dirty() {
+    ui::Canvas canvas = make_canvas();
+    ui::Ui u(canvas);
+    ui::Layout layout;
+    bool watch_hero = false;
+    bool read_pointer = false;
+    float vol = 50.0f;
+    const auto frame = [&](double now) {
+        layout.clear();
+        u.begin(now);
+        ui::Box root;
+        root.padding = 10;
+        root.gap = 10;
+        root.align = ui::Align::Start;
+        const int r = layout.add(-1, root);
+        ui::ghost_button(u, layout, r, "btn", "Button", [] {});
+        ui::slider(u, layout, r, "vol", vol, 0.0f, 100.0f, 5.0f,
+                   [](float v) { return std::to_string(static_cast<int>(v)); }, [&](float v) { vol = v; });
+        ui::Box hero;
+        hero.width = 120;
+        hero.height = 60;
+        hero.track = ui::Ui::id_of("hero");
+        layout.add(r, hero);
+        if (watch_hero) (void)u.pointer_in(ui::Ui::id_of("hero"));
+        if (read_pointer) (void)(u.pointer_x() + u.pointer_y());
+        layout.run({0, 0, 300, 300});
+        u.finish(layout);
+    };
+    frame(0.0);
+    const ui::Rect btn = u.rect_of(ui::Ui::id_of("btn"));
+    const ui::Rect sld = u.rect_of(ui::Ui::id_of("vol"));
+    const ui::Rect hero = u.rect_of(ui::Ui::id_of("hero"));
+
+    // Empty space: no redraw needed.
+    MHF_CHECK(!u.pointer_move(280, 280));
+    MHF_CHECK(!u.pointer_move(285, 285));
+    // Entering a button dirties once; moving inside it does not; leaving dirties once.
+    MHF_CHECK(u.pointer_move(btn.x + 5, btn.y + 5));
+    MHF_CHECK(!u.pointer_move(btn.x + 10, btn.y + 5));
+    MHF_CHECK(u.pointer_move(280, 280));
+    // Dragging a slider always dirties.
+    u.pointer_down(sld.x + 10, sld.y + sld.h * 0.5f);
+    MHF_CHECK(u.pointer_move(sld.x + 40, sld.y + sld.h * 0.5f));
+    u.pointer_up(sld.x + 40, sld.y + sld.h * 0.5f);
+    MHF_CHECK(u.pointer_move(280, 280));  // leaving slider
+    MHF_CHECK(!u.pointer_move(282, 282)); // idle again
+    // Leaving gamepad mode hides the pad hint -> dirty once.
+    u.navigate(ui::Dir::Down, true);
+    MHF_CHECK(u.pad_used());
+    MHF_CHECK(u.pointer_move(284, 284));
+    MHF_CHECK(!u.pointer_move(286, 286));
+    // Hero parallax (pointer_in): dirty inside the watched rect, idle outside.
+    watch_hero = true;
+    frame(0.1);
+    MHF_CHECK(!u.pointer_move(280, 280));
+    MHF_CHECK(u.pointer_move(hero.x + 10, hero.y + 10));
+    MHF_CHECK(u.pointer_move(hero.x + 20, hero.y + 15));
+    MHF_CHECK(u.pointer_move(280, 280));  // leaving the watched rect settles parallax
+    MHF_CHECK(!u.pointer_move(285, 285)); // already outside
+    // Card shine (pointer_x/pointer_y): dirty on move while active.
+    watch_hero = false;
+    read_pointer = true;
+    frame(0.2);
+    MHF_CHECK(u.pointer_move(270, 270));
+}
+
 } // namespace
 
 int main() {
@@ -730,5 +799,6 @@ int main() {
     test_widgets();
     test_text_input();
     test_layers();
+    test_pointer_move_dirty();
     return mhf::test::finish("launcher_ui");
 }

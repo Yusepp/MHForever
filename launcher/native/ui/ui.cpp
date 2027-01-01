@@ -42,6 +42,8 @@ void Ui::begin(double now) {
     animating_ = false;
     redraw_at_ = 0;
     actions_.clear();
+    pointer_tracked_ = false;
+    pointer_watched_.clear();
     back_ = nullptr;
     row_label_.clear();
     status_.clear();
@@ -108,6 +110,8 @@ Rect Ui::rect_of(int id) const {
 }
 
 bool Ui::pointer_in(int id) const {
+    if (std::find(pointer_watched_.begin(), pointer_watched_.end(), id) == pointer_watched_.end())
+        pointer_watched_.push_back(id);
     const auto it = rects_.find(id);
     return pointer_x_ >= 0 && it != rects_.end() && it->second.contains(pointer_x_, pointer_y_);
 }
@@ -228,7 +232,20 @@ void Ui::set_focus(int id, bool visible) {
     focus_visible_ = visible || (it != actions_.end() && it->second.text);
 }
 
-void Ui::pointer_move(float x, float y, bool touch) {
+bool Ui::pointer_move(float x, float y, bool touch) {
+    const float prev_x = pointer_x_, prev_y = pointer_y_;
+    const int prev_hover = hover_;
+    const bool prev_panning = panning_;
+    const bool prev_pad = pad_used_;
+    const float prev_wheel = wheel_;
+    bool watched_changed = false;
+    for (int id : pointer_watched_) {
+        const auto it = rects_.find(id);
+        if (it == rects_.end()) continue;
+        const bool was = prev_x >= 0 && it->second.contains(prev_x, prev_y);
+        const bool now = x >= 0 && it->second.contains(x, y);
+        if (was || now) watched_changed = true;
+    }
     const float moved_y = y - pointer_y_;
     pointer_x_ = x;
     pointer_y_ = y;
@@ -254,15 +271,24 @@ void Ui::pointer_move(float x, float y, bool touch) {
             fling_ = 0.6f * fling_ + 0.4f * static_cast<float>(dy / dt);
             last_y_ = y;
             last_move_ = input_now();
-            return;
+            return true;
         }
     }
     hover_ = hit(targets_, x, y);
+    bool dragged = false;
     if (pressed_ >= 0) {
         auto it = actions_.find(pressed_);
-        if (it != actions_.end() && it->second.drag) it->second.drag(x - it->second.rect.x, it->second.rect.w);
-        if (it != actions_.end() && it->second.pan && moved_y != 0) it->second.pan(moved_y);
+        if (it != actions_.end() && it->second.drag) {
+            it->second.drag(x - it->second.rect.x, it->second.rect.w);
+            dragged = true;
+        }
+        if (it != actions_.end() && it->second.pan && moved_y != 0) {
+            it->second.pan(moved_y);
+            dragged = true;
+        }
     }
+    return hover_ != prev_hover || dragged || panning_ != prev_panning || prev_pad || wheel_ != prev_wheel ||
+           pointer_tracked_ || watched_changed;
 }
 
 void Ui::pointer_down(float x, float y, bool touch) {
