@@ -8,11 +8,11 @@
 int main() {
     using mhf::psp::DynamicResolutionController;
 
-    // 1. Steady load inside deadband (74%..88%) stays rock-solid at 1.0 (zero oscillation).
+    // 1. Steady load inside deadband (82%..92%) stays rock-solid at 1.0 (zero oscillation).
     {
         DynamicResolutionController drs;
         for (int i = 0; i < 300; ++i) {
-            const bool changed = drs.update(6800.0, 8333.3, 1.0f / 120.0f, 0.50f); // ~81.6%
+            const bool changed = drs.update(7250.0, 8333.3, 1.0f / 120.0f, 0.50f); // ~87.0%
             MHF_CHECK(!changed);
             MHF_CHECK(drs.scale() == 1.0f);
         }
@@ -24,25 +24,25 @@ int main() {
     {
         DynamicResolutionController drs;
         // Establish baseline inside deadband.
-        for (int i = 0; i < 5; ++i) drs.update(6500.0, 8333.3, 1.0f / 120.0f, 0.50f);
+        for (int i = 0; i < 5; ++i) drs.update(7100.0, 8333.3, 1.0f / 120.0f, 0.50f);
         MHF_CHECK(drs.scale() == 1.0f);
 
-        // One mild over-threshold frame (~92%) should wait for confirmation.
-        MHF_CHECK(!drs.update(7700.0, 8333.3, 1.0f / 120.0f, 0.50f));
+        // One mild over-threshold frame (~95%) should wait for confirmation.
+        MHF_CHECK(!drs.update(7900.0, 8333.3, 1.0f / 120.0f, 0.50f));
         MHF_CHECK(drs.scale() == 1.0f);
 
         // Returning to deadband clears the streak.
-        MHF_CHECK(!drs.update(6500.0, 8333.3, 1.0f / 120.0f, 0.50f));
+        MHF_CHECK(!drs.update(7100.0, 8333.3, 1.0f / 120.0f, 0.50f));
         MHF_CHECK(drs.scale() == 1.0f);
 
         // Two consecutive mild over-threshold frames trigger a downscale.
-        MHF_CHECK(!drs.update(7700.0, 8333.3, 1.0f / 120.0f, 0.50f));
-        MHF_CHECK(drs.update(7700.0, 8333.3, 1.0f / 120.0f, 0.50f));
+        MHF_CHECK(!drs.update(7900.0, 8333.3, 1.0f / 120.0f, 0.50f));
+        MHF_CHECK(drs.update(7900.0, 8333.3, 1.0f / 120.0f, 0.50f));
         MHF_CHECK(drs.scale() < 1.0f);
         MHF_CHECK(drs.scale() >= 0.85f);
     }
 
-    // 3. Panic spike (>105% of frame budget) reacts immediately on the very first frame.
+    // 3. Panic spike (>102% of frame budget) reacts immediately on the very first frame.
     {
         DynamicResolutionController drs;
         drs.update(6000.0, 8333.3, 1.0f / 120.0f, 0.50f);
@@ -61,16 +61,16 @@ int main() {
         }
         MHF_CHECK(std::fabs(drs.scale() - kMin) < 1e-4f);
 
-        // Light load (<74%): must NOT step up immediately during the 1.25s dwell window.
-        for (int i = 0; i < 60; ++i) { // 1.0s at 60 Hz
+        // Light load (<82%): must NOT step up immediately during the 0.75s dwell window.
+        for (int i = 0; i < 36; ++i) { // 0.6s at 60 Hz
             drs.update(4000.0, 8333.3, 1.0f / 60.0f, kMin);
         }
         MHF_CHECK(std::fabs(drs.scale() - kMin) < 1e-4f);
 
-        // Continue light load for 5 seconds: should smoothly climb all the way back to 1.0 without overshooting.
+        // Continue light load for 4 seconds: should smoothly climb all the way back to 1.0 without overshooting.
         float prev = drs.scale();
         int step_ups = 0;
-        for (int i = 0; i < 360; ++i) {
+        for (int i = 0; i < 240; ++i) {
             if (drs.update(4000.0, 8333.3, 1.0f / 60.0f, kMin)) {
                 MHF_CHECK(drs.scale() > prev);
                 MHF_CHECK(drs.scale() - prev <= 0.03f); // gentle steps (2.5%)
@@ -82,19 +82,21 @@ int main() {
         MHF_CHECK(std::fabs(drs.scale() - 1.0f) < 1e-4f);
     }
 
-    // 5. Closed-loop convergence: quadratic pixel workload converges inside deadband with zero ping-pong.
+    // 5. Closed-loop convergence: quadratic pixel workload converges inside [82%, 92%] deadband with zero ping-pong,
+    //    maximizing resolution even with mild frame-to-frame jitter.
     {
         DynamicResolutionController drs;
         const double target_us = 8333.3;
-        // Workload: 1500 us fixed (BVH/froxels) + 10500 us * scale^2 (12000 us at 1.0x -> needs ~0.80x).
+        // Workload: 1500 us fixed (BVH/froxels) + 10500 us * scale^2 (12000 us at 1.0x -> ~0.74x..0.775x gives ~87%).
         int changes_in_steady_state = 0;
         for (int i = 0; i < 400; ++i) {
             const float s = drs.scale();
-            const double gpu_us = 1500.0 + 10500.0 * static_cast<double>(s) * static_cast<double>(s);
+            const double jitter = (i % 5 == 0) ? 250.0 : -60.0;
+            const double gpu_us = 1500.0 + 10500.0 * static_cast<double>(s) * static_cast<double>(s) + jitter;
             const bool changed = drs.update(gpu_us, target_us, 1.0f / 120.0f, 0.50f);
-            if (i >= 100 && changed) ++changes_in_steady_state;
+            if (i >= 160 && changed) ++changes_in_steady_state;
         }
-        MHF_CHECK(drs.scale() >= 0.72f && drs.scale() <= 0.85f);
+        MHF_CHECK(drs.scale() >= 0.725f && drs.scale() <= 0.825f);
         MHF_CHECK(changes_in_steady_state == 0);
     }
 

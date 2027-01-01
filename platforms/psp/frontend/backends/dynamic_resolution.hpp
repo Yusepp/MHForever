@@ -22,18 +22,18 @@ namespace mhf::psp {
 class DynamicResolutionController {
 public:
     struct Config {
-        float downscale_threshold = 0.88f; // GPU util fraction of frame budget to start scaling down
-        float panic_threshold = 1.05f;     // immediate single-frame downscale when GPU exceeds budget
-        float upscale_threshold = 0.74f;   // GPU util fraction of budget required to step back up
-        float target_utilization = 0.82f;  // target util inside deadband when solving proportional scale
+        float downscale_threshold = 0.92f; // GPU util fraction of frame budget to start scaling down
+        float panic_threshold = 1.02f;     // immediate single-frame downscale when GPU exceeds budget
+        float upscale_threshold = 0.82f;   // smoothed GPU util fraction of budget required to step back up
+        float target_utilization = 0.87f;  // target util inside deadband when solving proportional scale
         float fast_ema_alpha = 0.35f;      // fast tracker for spikes (~2 frames)
-        float slow_ema_alpha = 0.10f;      // smoothed baseline for conservative upscaling
+        float slow_ema_alpha = 0.12f;      // smoothed baseline for conservative upscaling
         float max_down_step = 0.12f;       // max scale drop per normal step
         float panic_down_step = 0.20f;     // max scale drop on a budget-exceeding spike
         float max_up_step = 0.025f;        // gentle step-up (+2.5%) to preserve temporal stability
         float step_quant = 0.025f;         // discrete notch size (2.5% = 40 clean levels)
-        float upscale_hold_sec = 1.25f;    // sustained headroom required after a downscale before stepping up
-        float upscale_cooldown_sec = 0.25f; // minimum interval between consecutive upscale steps
+        float upscale_hold_sec = 0.75f;    // sustained headroom required after a downscale before stepping up
+        float upscale_cooldown_sec = 0.20f; // minimum interval between consecutive upscale steps
         int downscale_confirm_frames = 2;  // consecutive over-threshold frames before normal downscale
         float downscale_damp = 0.75f;      // damping toward proportional target (accounts for fixed-cost passes)
     };
@@ -107,10 +107,12 @@ public:
                     scale_ = next;
                     since_downscale_sec_ = 0.0f;
                     over_budget_streak_ = 0;
-                    // Pull fast EMA down proportionally to the pixel reduction we just requested so we don't
+                    // Pull EMAs down proportionally to the pixel reduction we just requested so we don't
                     // double-react while the previous in-flight frame retires at the old resolution.
                     const float area_ratio = (scale_ * scale_) / std::max(prev_scale * prev_scale, 1e-4f);
-                    fast_util_ *= std::clamp(0.30f + 0.70f * area_ratio, 0.50f, 1.0f);
+                    const float pred_mul = std::clamp(0.30f + 0.70f * area_ratio, 0.50f, 1.0f);
+                    fast_util_ *= pred_mul;
+                    slow_util_ *= pred_mul;
                 }
             }
             return scale_ != prev_scale;
@@ -119,8 +121,8 @@ public:
         over_budget_streak_ = 0;
 
         // Inside deadband or still recovering from a spike: hold steady (zero oscillation).
-        if (util <= cfg_.upscale_threshold && fast_util_ <= cfg_.upscale_threshold &&
-            slow_util_ <= cfg_.upscale_threshold + 0.02f) {
+        // Gate upscaling on smoothed utilization so single-frame jitter does not stall climbing back to max res.
+        if (slow_util_ <= cfg_.upscale_threshold && fast_util_ <= cfg_.upscale_threshold + 0.03f) {
             under_budget_sec_ += dt;
             if (scale_ < 1.0f && under_budget_sec_ >= cfg_.upscale_hold_sec &&
                 since_downscale_sec_ >= cfg_.upscale_hold_sec &&
@@ -131,12 +133,14 @@ public:
                     since_upscale_sec_ = 0.0f;
                     // Anticipate the slight workload increase from stepping up.
                     const float area_ratio = (scale_ * scale_) / std::max(prev_scale * prev_scale, 1e-4f);
-                    fast_util_ *= std::clamp(0.30f + 0.70f * area_ratio, 1.0f, 1.25f);
+                    const float pred_mul = std::clamp(0.30f + 0.70f * area_ratio, 1.0f, 1.25f);
+                    fast_util_ *= pred_mul;
+                    slow_util_ *= pred_mul;
                 }
             }
         } else {
             // In deadband: gently decay under-budget timer instead of hard-resetting on a single noisy frame.
-            under_budget_sec_ = std::max(0.0f, under_budget_sec_ - dt * 2.0f);
+            under_budget_sec_ = std::max(0.0f, under_budget_sec_ - dt);
         }
 
         return scale_ != prev_scale;
