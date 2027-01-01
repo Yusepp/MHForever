@@ -214,8 +214,11 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
         float ow = win_w, oh = win_h;
         if (win_w / win_h > ov_aspect) ow = win_h * ov_aspect;
         else oh = win_w / ov_aspect;
-        const float ox = (win_w - ow) * 0.5f;
-        const float oy = (win_h - oh) * 0.5f;
+        // Snap overlay placement to whole pixels; sample nearest when 1:1 to avoid bilinear text blur.
+        ow = std::min(std::round(ow), win_w);
+        oh = std::min(std::round(oh), win_h);
+        const float ox = std::max(0.0f, std::floor((win_w - ow) * 0.5f));
+        const float oy = std::max(0.0f, std::floor((win_h - oh) * 0.5f));
         VkViewport ovp{ox, oy, ow, oh, 0.0f, 1.0f};
         VkRect2D osc{{static_cast<std::int32_t>(ox), static_cast<std::int32_t>(oy)},
                      {static_cast<std::uint32_t>(ow), static_cast<std::uint32_t>(oh)}};
@@ -225,8 +228,10 @@ void VkBackend::record_swapchain_blit(std::uint32_t img_idx, std::uint32_t tex_s
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines_.overlay_pipe);
         const float ft = std::clamp(static_cast<float>(SDL_GetTicks() - overlay_shown_at_ms_) / 150.0f, 0.0f, 1.0f);
         const float alpha = ft * (2.0f - ft); // smooth ease-out fade-in
+        const bool exact_1to1 = (static_cast<std::uint32_t>(ow) == overlay_tex_.width &&
+                                 static_cast<std::uint32_t>(oh) == overlay_tex_.height);
         vk::PresentPush op{{1.0f, 1.0f}, overlay_tex_.bindless_slot,
-                           vk::BindlessDescriptors::sampler_index(true, false, true, true, 1), alpha};
+                           vk::BindlessDescriptors::sampler_index(!exact_1to1, false, true, true, 1), alpha};
         vkCmdPushConstants(cmd, pipelines_.present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(op), &op);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -289,7 +294,7 @@ bool VkBackend::submit_swapchain_image(std::uint32_t swap_img_idx, PresentSource
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             std::fprintf(stderr, "[vk][gpu-stall] scheduled_ms=%d signal=%llu host_us=%lld\n", test_gpu_stall_ms_,
                          static_cast<unsigned long long>(sig), static_cast<long long>(host_us));
-            test_gpu_release_ = std::thread([device = ctx_.device, gate = test_gpu_gate_, delay] {
+            test_gpu_release_ = std::jthread([device = ctx_.device, gate = test_gpu_gate_, delay] {
                 std::this_thread::sleep_for(delay);
                 const VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, gate, 1};
                 const auto released = vkSignalSemaphore(device, &signal);

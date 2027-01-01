@@ -212,7 +212,6 @@ struct Frontend::Impl {
     std::vector<std::uint32_t> soft_overlay; // software path, 480x272
     std::uint64_t dialog_version{~0ull};
     std::atomic<bool> dialog_visible{false};
-    std::thread dialog_thread;
     std::mutex dialog_mutex;
     std::condition_variable dialog_cv;
     std::optional<DialogView> dialog_pending;
@@ -527,11 +526,12 @@ struct Frontend::Impl {
     }
     void ensure_dialog_thread(const Runtime &rt) {
         if (font_directory.empty()) font_directory = rt.options().font_directory;
-        if (!dialog_thread.joinable()) dialog_thread = std::thread([this] { dialog_worker(); });
+        if (!dialog_thread.joinable()) dialog_thread = std::jthread([this] { dialog_worker(); });
     }
     Runtime *runtime{};
     std::optional<PerfMonitor> perf_monitor; // after `live`, which it uses
     std::jthread relay_check;
+    std::jthread dialog_thread; // last: reads dialog_mutex, menu_renderer and overlay
 };
 
 Frontend::Frontend() : impl_(std::make_unique<Impl>()) {}
@@ -843,18 +843,19 @@ std::uint32_t expand(std::uint32_t v, unsigned bits) {
 void shown_size(const host::SdlHost &host, int &width, int &height) {
     int pixel_w = 0, pixel_h = 0;
     host.window_pixel_size(pixel_w, pixel_h);
-    width = pixel_w;
-    height = pixel_w * 272 / 480;
-    if (height > pixel_h) {
-        height = pixel_h;
-        width = pixel_h * 480 / 272;
-    }
-    if (width < 480 || height < 272) { // no window yet, or a tiny one
+    if (pixel_w <= 0 || pixel_h <= 0) {
         width = 1920;
         height = 1088;
+        return;
     }
-    width = std::min(width, 7680);
-    height = std::min(height, 4352);
+    constexpr float kAspect = 480.0f / 272.0f;
+    float fw = static_cast<float>(pixel_w), fh = static_cast<float>(pixel_h);
+    if (fw / fh > kAspect) fw = fh * kAspect;
+    else fh = fw / kAspect;
+    // Keep text readable in small windows (>= 725p) and cap CPU rasterization/staging at 1440p on 4K+ displays.
+    constexpr int kMinH = 725, kMaxH = 1440;
+    height = std::clamp(static_cast<int>(std::lround(fh)), kMinH, kMaxH);
+    width = static_cast<int>(std::lround(static_cast<float>(height) * kAspect));
 }
 
 void copy_frame(Runtime &rt, std::vector<std::uint32_t> &out) {
@@ -1009,12 +1010,11 @@ void show_songs(Frontend::Impl &impl, Runtime &rt) {
             int pixel_w = 0, pixel_h = 0;
             impl.host.window_pixel_size(pixel_w, pixel_h);
             if (pixel_w > 0 && pixel_h > 0) {
-                width = std::clamp(pixel_w, 480, 7680);
-                height = std::clamp(static_cast<int>(std::lround(static_cast<float>(width) / aspect)), 272, 4352);
-                if (height > pixel_h) {
-                    height = std::clamp(pixel_h, 272, 4352);
-                    width = std::clamp(static_cast<int>(std::lround(static_cast<float>(height) * aspect)), 480, 7680);
-                }
+                float fw = static_cast<float>(pixel_w), fh = static_cast<float>(pixel_h);
+                if (fw / fh > aspect) fw = fh * aspect;
+                else fh = fw / aspect;
+                height = std::clamp(static_cast<int>(std::lround(fh)), 725, 1440);
+                width = std::clamp(static_cast<int>(std::lround(static_cast<float>(height) * aspect)), 480, 5120);
             }
         }
     }

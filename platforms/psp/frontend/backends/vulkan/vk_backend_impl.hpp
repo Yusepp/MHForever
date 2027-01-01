@@ -1066,7 +1066,7 @@ private:
     std::uint32_t quest_presents_{};
     int test_gpu_stall_ms_{};
     VkSemaphore test_gpu_gate_{VK_NULL_HANDLE};
-    std::thread test_gpu_release_;
+    std::jthread test_gpu_release_;
     std::chrono::steady_clock::time_point stall_trace_until_{};
     std::uint32_t stall_batch_list_{};
     std::uint32_t stall_batch_command_{};
