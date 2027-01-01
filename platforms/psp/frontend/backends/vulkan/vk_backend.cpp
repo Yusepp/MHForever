@@ -3534,6 +3534,7 @@ void VkBackend::reset_resolution_history() noexcept {
     native_fsr_last_ = {};
     drs_.reset();
     drs_last_update_ = {};
+    native_gpu_sample_drs_scale_.fill(0.0f);
     reset_frame_gen();
     if (native_lighting_) native_lighting_->reset_display_history();
 }

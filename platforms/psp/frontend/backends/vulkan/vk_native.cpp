@@ -782,29 +782,36 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
                 native_gpu_busy_us_ = native_gpu_busy_us_ == 0.0 ? draw_us : native_gpu_busy_us_ * 0.9 + draw_us * 0.1;
                 note_native_render_cost(std::chrono::nanoseconds(
                     static_cast<std::int64_t>((native_cpu_busy_us_ + draw_us) * 1000.0)));
+                const float slot_scale = native_gpu_sample_drs_scale_[native_slot_];
                 const bool drs_on = live_->dynamic_res.load(std::memory_order_relaxed);
                 if (drs_on != drs_last_enabled_) {
                     drs_last_enabled_ = drs_on;
                     drs_.reset();
                     drs_last_update_ = {};
-                }
-                if (drs_on) {
-                    const double dt_sec = drs_last_update_.time_since_epoch().count() != 0
-                                              ? std::clamp(std::chrono::duration<double>(cpu_start - drs_last_update_).count(),
-                                                           0.0005, 0.25)
-                                              : 0.016;
-                    drs_last_update_ = cpu_start;
-                    const double total_gpu_us = draw_us + (frame_gen_active() ? fg_gpu_busy_us_ : 0.0);
-                    const double target_us = drs_target_frame_us();
-                    const float min_scale =
-                        static_cast<float>(LiveSettings::normalize_dynamic_res_min(
-                            live_->dynamic_res_min.load(std::memory_order_relaxed))) * 0.01f;
-                    const float prev_scale = drs_.scale();
-                    const float next_scale = drs_.update(total_gpu_us, target_us, dt_sec, min_scale);
-                    if ((pace_trace_ || frame_trace_) && std::fabs(next_scale - prev_scale) > 0.001f) {
-                        std::fprintf(stderr, "[vk][drs] scale=%.3f->%.3f gpu_us=%.0f target_us=%.0f util=%.2f\n",
-                                     prev_scale, next_scale, total_gpu_us, target_us,
-                                     target_us > 0.0 ? total_gpu_us / target_us : 0.0);
+                    native_gpu_sample_drs_scale_.fill(0.0f);
+                } else if (drs_on && slot_scale > 0.0f) {
+                    // Skip stale retiring frames rendered at a higher resolution than the current scale so in-flight
+                    // pipeline latency does not trigger cascading downscales before the new resolution finishes.
+                    if (slot_scale <= drs_.scale() + 0.001f) {
+                        const float dt_sec =
+                            drs_last_update_.time_since_epoch().count() != 0
+                                ? static_cast<float>(std::clamp(
+                                      std::chrono::duration<double>(cpu_start - drs_last_update_).count(),
+                                      0.0005, 0.25))
+                                : 0.016f;
+                        drs_last_update_ = cpu_start;
+                        const double total_gpu_us = draw_us + (frame_gen_active() ? fg_gpu_busy_us_ : 0.0);
+                        const double target_us = drs_target_frame_us();
+                        const float min_scale =
+                            static_cast<float>(LiveSettings::normalize_dynamic_res_min(
+                                live_->dynamic_res_min.load(std::memory_order_relaxed))) * 0.01f;
+                        const float prev_scale = drs_.scale();
+                        const bool changed = drs_.update(total_gpu_us, target_us, dt_sec, min_scale);
+                        if ((pace_trace_ || frame_trace_) && changed) {
+                            std::fprintf(stderr, "[vk][drs] scale=%.3f->%.3f gpu_us=%.0f target_us=%.0f util=%.2f\n",
+                                         prev_scale, drs_.scale(), total_gpu_us, target_us,
+                                         target_us > 0.0 ? total_gpu_us / target_us : 0.0);
+                        }
                     }
                 }
             }
@@ -1001,6 +1008,8 @@ void VkBackend::render_native_camera(std::chrono::steady_clock::time_point now) 
         }
         if (recording_on_native_worker_ && native_gpu_queries_) {
             native_gpu_sample_seq_[native_slot_] = submit_sequence_;
+            native_gpu_sample_drs_scale_[native_slot_] =
+                live_->dynamic_res.load(std::memory_order_relaxed) ? drs_.scale() : 1.0f;
             frame_work_.batches = static_cast<std::uint32_t>(blend_older_.batches.size());
             frame_work_.raw_verts = static_cast<std::uint32_t>(blend_older_.raw_verts.size());
             frame_work_.rt_triangles = rt_place_triangles_;
