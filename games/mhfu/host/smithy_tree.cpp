@@ -23,10 +23,13 @@ using namespace smithy_draw;
 // The smithy List* (lobby_task.ovl; the same in the four releases).
 constexpr std::uint32_t kListRows = 16u;     // u32: 16-byte rows, +10 type u8, +12 id u16
 constexpr std::uint32_t kListMode = 41u;     // u8: 4 for the 100-a-page lists (not the weapon lists)
+constexpr std::uint32_t kListModelFlag = 43u;  // u8: 1 pauses model display/load until reload triggers
+constexpr std::uint32_t kListModelState = 44u; // u8: 0 idle, 1 start async load, 2 finalize model
 constexpr std::uint32_t kListPage = 50u;     // s16: the page, 8 rows each
 constexpr std::uint32_t kListInfo = 0x22u;   // u8: Info level, 0 the list alone
 constexpr std::uint32_t kListCursor = 60u;   // s16: the highlighted row on the page
 constexpr std::uint32_t kListSelected = 64u; // u32: page * 8 + cursor, set by the game from the two above
+constexpr std::uint32_t kListModelLoaded = 0x9E1Au; // u8: 0 triggers auto-preview model reload (all 4 regions)
 constexpr std::uint32_t kListCount = 72u;    // u32: rows
 constexpr std::uint32_t kListSize = 80u;
 constexpr std::uint32_t kListPages = 52u;    // s16: pages, (rows + 7) / 8
@@ -182,6 +185,15 @@ void set_rows(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint32_t 
     memory.store32(list + kListCount, count);
     memory.store16(list + kListPages, static_cast<std::uint16_t>((count + kRowsPerPage - 1u) / kRowsPerPage));
 }
+
+// Resets the list's 3D model state (matching lobby_task.ovl on a row change) when a row's contents change at the same
+// index (extra-row reuse or armor part/class rebuild), where the game's prev_selected != new_selected check won't fire.
+void invalidate_model(psprecomp::GuestMemory &memory, std::uint32_t list) noexcept {
+    if (!memory.contains(list, kListModelState + 1u)) return;
+    memory.store8(list + kListModelFlag, 1u);
+    memory.store8(list + kListModelState, 0u);
+    if (memory.contains(list + kListModelLoaded, 1u)) memory.store8(list + kListModelLoaded, 0u);
+}
 } // namespace
 
 // The row goes after the game's rows (or over the extra row already there), as the builder writes its rows: price,
@@ -204,7 +216,9 @@ void SmithyTree::place_extra_row(psprecomp::GuestMemory &memory, std::uint32_t l
     set_rows(memory, list, index + 1u);
     memory.store16(list + kListPage, static_cast<std::uint16_t>(index / kRowsPerPage));
     memory.store16(list + kListCursor, static_cast<std::uint16_t>(index % kRowsPerPage));
-    memory.store32(list + kListSelected, index);
+    // Leave kListSelected for the game's list update so prev_selected != new_selected triggers a 3D model reload;
+    // when reusing the already-selected index in place, invalidate the model state explicitly.
+    if (memory.load32(list + kListSelected) == index) invalidate_model(memory, list);
     extra_list_ = list;
     extra_index_ = index;
 }
@@ -222,6 +236,7 @@ bool SmithyTree::aim_armor_list(psprecomp::GuestMemory &memory, std::uint32_t li
     memory.store16(list + kListCursor, 0u);
     memory.store32(list + kListSelected, 0u);
     memory.store8(list + kListRebuilt, 1u);
+    invalidate_model(memory, list); // the new part may also focus row 0
     extra_list_ = 0u; // the builder writes its rows over the extra one
     return true;
 }
@@ -235,7 +250,6 @@ bool SmithyTree::focus_list_row(psprecomp::GuestMemory &memory, std::uint32_t li
         if (memory.load8(row + 10u) != type || memory.load16(row + 12u) != id) continue;
         memory.store16(list + kListPage, static_cast<std::uint16_t>(i / kRowsPerPage));
         memory.store16(list + kListCursor, static_cast<std::uint16_t>(i % kRowsPerPage));
-        memory.store32(list + kListSelected, i);
         return true;
     }
     return false;
@@ -247,7 +261,6 @@ void SmithyTree::put_list_spot(psprecomp::GuestMemory &memory, std::uint32_t lis
     const bool fits = std::uint32_t{page} * kRowsPerPage + cursor < memory.load32(list + kListCount);
     memory.store16(list + kListPage, fits ? page : 0u);
     memory.store16(list + kListCursor, fits ? cursor : 0u);
-    memory.store32(list + kListSelected, fits ? std::uint32_t{page} * kRowsPerPage + cursor : 0u);
 }
 
 void SmithyTree::drop_extra_row(psprecomp::GuestMemory &memory, std::uint32_t list) noexcept {
@@ -811,14 +824,13 @@ std::optional<std::uint32_t> SmithyTree::list_row_of(const psprecomp::GuestMemor
     return std::nullopt;
 }
 
-// Highlights the row in the game's list (the game then shows its model and materials).
+// Highlights the row in the game's list (the game then updates kListSelected and reloads its model and materials).
 bool SmithyTree::show_list_row(psprecomp::GuestMemory &memory, const Pick &p) {
     const auto row = list_row_of(memory, p.type, p.id);
     if (!row) return false;
     const std::uint32_t list = list_.load(std::memory_order_relaxed);
     memory.store16(list + kListPage, static_cast<std::uint16_t>(*row / kRowsPerPage));
     memory.store16(list + kListCursor, static_cast<std::uint16_t>(*row % kRowsPerPage));
-    memory.store32(list + kListSelected, *row);
     return true;
 }
 
