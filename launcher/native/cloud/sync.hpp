@@ -173,7 +173,7 @@ private:
     std::chrono::steady_clock::time_point pending_since_{};
     bool has_pending_ = false;
     std::atomic<bool> uploading_{false};
-    std::thread worker_;
+    std::jthread worker_; // last: joined before config/paths are destroyed
 };
 
 } // namespace mhf::launcher::cloud

@@ -221,8 +221,6 @@ private:
     RuntimeOptions options_;
     psprecomp::GuestMemory memory_;
     std::unique_ptr<Kernel> kernel_;
-    std::thread ticker_;                 // raises abi::interrupt_pending every few milliseconds
-    std::atomic<bool> ticker_stop_{false};
     std::atomic<std::uint64_t> frames_{0};
     std::atomic<std::uint64_t> imports_{0};
     std::atomic<const char *> last_import_{nullptr};
@@ -257,6 +255,7 @@ private:
     std::unordered_map<std::string, bool, StringHash, std::equal_to<>> patches_;
     std::unordered_map<std::uint64_t, const HleFunction *> hle_;
     std::unordered_map<std::uint64_t, bool> reported_unimplemented_;
+    std::jthread ticker_; // last: raises abi::interrupt_pending and reads memory_/kernel_
 };
 
 // Room codes (docs/14-rooms-and-friends.md section 3): "k7qf-29xm" -> "K7QF29XM", "" when not a valid code; a new

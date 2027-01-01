@@ -86,9 +86,9 @@ struct GeState {
     int next_list{1};
     bool stop{};
     std::atomic<int> pending{0}; // lists queued or running
-    std::thread worker;
     bool synchronous{};
     bool pace_trace{};
+    std::jthread worker; // last: joined before mutex/queue/gpu are destroyed
 
     ~GeState() { shutdown(); }
 
@@ -236,7 +236,7 @@ struct GeState {
             }
             return;
         }
-        if (!worker.joinable()) worker = std::thread([this] { worker_main(); });
+        if (!worker.joinable()) worker = std::jthread([this] { worker_main(); });
         wake.notify_all();
     }
 

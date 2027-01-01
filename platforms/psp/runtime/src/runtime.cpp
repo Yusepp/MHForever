@@ -82,8 +82,7 @@ Runtime::Runtime(RuntimeOptions options)
 
 Runtime::~Runtime() {
     hle::ge_shutdown(*this);
-    ticker_stop_ = true;
-    if (ticker_.joinable()) ticker_.join();
+    ticker_ = {}; // stop and join before releasing HLE state and guest memory
     hle::ge_release(*this);
     hle::display_release(*this);
     hle::io_release(*this);
@@ -247,7 +246,7 @@ int Runtime::run(const Program &program, std::string_view boot_path) {
         throw std::runtime_error("cannot create the boot thread");
     }
     kernel_->start_thread(uid, static_cast<std::uint32_t>(path.size() + 1), args->address);
-    ticker_ = std::thread([this] {
+    ticker_ = std::jthread([this](std::stop_token stop) {
         // MHF_WATCHDOG=<seconds>: when the game presents no frame for that long, say what it was doing and what every PSP thread
         // waits for (then again after twice and three times as long). A diagnostic for hangs, off by default; the in-game menu
         // stops the frames too, so it reports there as well. The thread list is read while the game runs, which is fine for a
@@ -277,7 +276,7 @@ int Runtime::run(const Program &program, std::string_view boot_path) {
         }
         const auto watch_start = std::chrono::steady_clock::now();
         unsigned ticks = 0;
-        while (!ticker_stop_.load()) {
+        while (!stop.stop_requested()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             abi::interrupt_pending.store(true, std::memory_order_release);
             abi::interrupt_pending.notify_all(); // a guest busy wait sleeping in wait_for_interrupt

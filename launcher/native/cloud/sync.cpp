@@ -688,9 +688,7 @@ LiveSaveWatcher::LiveSaveWatcher(CloudConfig config, std::filesystem::path saves
     }
 }
 
-LiveSaveWatcher::~LiveSaveWatcher() {
-    if (worker_.joinable()) worker_.join();
-}
+LiveSaveWatcher::~LiveSaveWatcher() = default;
 
 std::string LiveSaveWatcher::snapshot_signature() const {
     const std::filesystem::path savedata_root = saves_dir_ / disc_id_ / "PSP" / "SAVEDATA";
@@ -742,7 +740,7 @@ void LiveSaveWatcher::poll() {
     last_sig_ = cur;
     has_pending_ = false;
     uploading_.store(true);
-    worker_ = std::thread([this] {
+    worker_ = std::jthread([this] {
         CloudClient client(config_);
         const SyncReport rep = client.sync_after_exit(saves_dir_, disc_id_, sfo_disc_id_);
         if (rep.uploaded > 0) {
