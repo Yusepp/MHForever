@@ -26,12 +26,23 @@ std::uint32_t next_codepoint(const std::string &s, std::size_t &i) {
     return cp;
 }
 
+// Exact (v + 127) / 255 for 0 <= v <= 65025 without integer division.
+inline std::uint32_t div255(std::uint32_t v) noexcept { return (v + 128u + ((v + 128u) >> 8u)) >> 8u; }
+
 // Premultiplied "over" in 8-bit integers: dst = src * a + dst * (1 - a), alpha included.
-void blend_px(std::uint32_t &d, std::uint32_t r, std::uint32_t g, std::uint32_t b, std::uint32_t a) {
-    if (a == 0) return;
+inline void blend_px(std::uint32_t &d, std::uint32_t r, std::uint32_t g, std::uint32_t b, std::uint32_t a) noexcept {
+    if (a == 0u) return;
+    if (a == 255u) {
+        d = r | (g << 8u) | (b << 16u) | (255u << 24u);
+        return;
+    }
+    if (d == 0u) {
+        d = div255(r * a) | (div255(g * a) << 8u) | (div255(b * a) << 16u) | (a << 24u);
+        return;
+    }
     const std::uint32_t inv = 255u - a;
     const auto mix = [&](std::uint32_t src, unsigned shift) {
-        const std::uint32_t v = (src * a + ((d >> shift) & 0xFFu) * inv + 127u) / 255u;
+        const std::uint32_t v = div255(src * a + ((d >> shift) & 0xFFu) * inv);
         return std::min(v, 255u) << shift;
     };
     d = mix(r, 0) | mix(g, 8) | mix(b, 16) | mix(255u, 24);
@@ -110,24 +121,29 @@ void Painter::rrect(float x, float y, float w, float h, float radius, Color top,
         // Rows clear of the top/bottom edges: the interior is fully covered (fill) or untouched (stroke).
         const bool middle = qy + R < -(B > 0.0f ? B : 0.0f) - 1.0f;
         const float edge = (B > 0.0f ? B : 0.0f) + 1.0f; // pixels from the left/right edge needing coverage
-        for (int pxx = x0; pxx < x1; ++pxx) {
-            const float fx = static_cast<float>(pxx) + 0.5f;
-            if (middle && fx > X + edge && fx < X + Wd - edge) {
-                if (B > 0.0f) {
-                    pxx = static_cast<int>(std::ceil(X + Wd - edge)) - 1; // jump to the right edge
-                    continue;
-                }
-                blend_px(row[pxx], r, g, b, full);
-                continue;
+        const int mid_l = std::clamp(static_cast<int>(std::floor(X + edge)) + 1, x0, x1);
+        const int mid_r = std::clamp(static_cast<int>(std::ceil(X + Wd - edge)), mid_l, x1);
+        const auto shade_span = [&](int from, int to) {
+            for (int pxx = from; pxx < to; ++pxx) {
+                const float fx = static_cast<float>(pxx) + 0.5f;
+                const float qx = std::fabs(fx - cx) - hx;
+                float d;
+                if (qx > 0.0f && qy > 0.0f) d = std::sqrt(qx * qx + qy * qy) - R;
+                else d = std::max(qx, qy) - R;
+                float cov;
+                if (B > 0.0f) cov = std::clamp(0.5f - (std::fabs(d + B * 0.5f) - B * 0.5f), 0.0f, 1.0f);
+                else cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (cov > 0.0f) blend_px(row[pxx], r, g, b, byte(alpha * cov));
             }
-            const float qx = std::fabs(fx - cx) - hx;
-            float d;
-            if (qx > 0.0f && qy > 0.0f) d = std::sqrt(qx * qx + qy * qy) - R;
-            else d = std::max(qx, qy) - R;
-            float cov;
-            if (B > 0.0f) cov = std::clamp(0.5f - (std::fabs(d + B * 0.5f) - B * 0.5f), 0.0f, 1.0f);
-            else cov = std::clamp(0.5f - d, 0.0f, 1.0f);
-            if (cov > 0.0f) blend_px(row[pxx], r, g, b, byte(alpha * cov));
+        };
+        if (middle && mid_l < mid_r) {
+            shade_span(x0, mid_l);
+            if (B <= 0.0f) {
+                for (int pxx = mid_l; pxx < mid_r; ++pxx) blend_px(row[pxx], r, g, b, full);
+            }
+            shade_span(mid_r, x1);
+        } else {
+            shade_span(x0, x1);
         }
     }
 }

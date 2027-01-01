@@ -654,5 +654,33 @@ int main() {
         MHF_CHECK(px[6] == 0xFF404060u && px[7] == 0xFF0000FFu);             // half over blue; opaque red
     }
 
+    // Fast div255 alpha blending and span-accelerated rounded rectangles preserve exact pixels and anti-aliased corners,
+    // and rendering the menu at the 1440p cap produces a crisp non-empty surface.
+    {
+        Painter painter(MHF_FONT_DIR);
+        std::vector<std::uint32_t> px;
+        painter.begin(px, 40, 40, 1.0f);
+        painter.rrect(4, 4, 32, 32, 6, Color{0x20 / 255.0f, 0x40 / 255.0f, 0x80 / 255.0f}, 1.0f);
+        painter.rrect(10, 10, 20, 20, 4, Color{1.0f, 0x80 / 255.0f, 0.0f}, 128.0f / 255.0f);
+        painter.end();
+        const auto at = [&](int x, int y) { return px[static_cast<std::size_t>(y) * 40u + static_cast<std::size_t>(x)]; };
+        MHF_CHECK(at(0, 0) == 0u);
+        MHF_CHECK((at(4, 4) >> 24u) < 128u);               // rounded corner outside radius
+        MHF_CHECK(at(20, 6) == 0xFF804020u);               // solid outer rrect interior (ABGR)
+        const std::uint32_t mid = at(20, 20);
+        // Exact source-over: a=128 over opaque (32,64,128): out_c = (src*128 + dst*127 + 127) / 255.
+        MHF_CHECK((mid >> 24u) == 0xFFu);
+        MHF_CHECK((mid & 0xFFu) == ((0xFFu * 128u + 0x20u * 127u + 127u) / 255u));
+        MHF_CHECK(((mid >> 8u) & 0xFFu) == ((0x80u * 128u + 0x40u * 127u + 127u) / 255u));
+        MHF_CHECK(((mid >> 16u) & 0xFFu) == ((0x00u * 128u + 0x80u * 127u + 127u) / 255u));
+
+        MenuRenderer hi_renderer(MHF_FONT_DIR);
+        std::vector<std::uint32_t> hi;
+        const int hi_w = 2541, hi_h = 1440;
+        MHF_CHECK(hi_renderer.render(sample(), hi_w, hi_h, hi, false));
+        MHF_CHECK(hi.size() == static_cast<std::size_t>(hi_w) * static_cast<std::size_t>(hi_h));
+        MHF_CHECK(std::any_of(hi.begin(), hi.end(), [](std::uint32_t p) { return (p >> 24u) != 0u; }));
+    }
+
     return mhf::test::finish("test_menu");
 }
