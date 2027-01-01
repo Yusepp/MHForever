@@ -73,6 +73,7 @@ struct TemporalHistory {
     std::array<Image, 2> images;
     std::array<VkDescriptorSet, 2> sets{};
     std::uint32_t cur = 0; // the image written next
+    std::uint32_t prev_w = 0, prev_h = 0; // active extent written into images[cur ^ 1]
     bool valid = false;    // images[cur ^ 1] holds the previous dispatch's result
 
     [[nodiscard]] Image &out() noexcept { return images[cur]; }
@@ -80,7 +81,12 @@ struct TemporalHistory {
     [[nodiscard]] VkDescriptorSet out_set() const noexcept { return sets[cur]; }
     bool ensure(const Context &ctx, BindlessDescriptors &desc, const char *name, std::uint32_t w, std::uint32_t h,
                 VkFormat format);
-    void advance() noexcept { valid = true; cur ^= 1u; }
+    void advance(std::uint32_t active_w, std::uint32_t active_h) noexcept {
+        valid = true;
+        prev_w = active_w;
+        prev_h = active_h;
+        cur ^= 1u;
+    }
     void destroy(const Context &ctx, BindlessDescriptors &desc);
 };
 
@@ -304,7 +310,8 @@ public:
                   float elapsed_sec = 0.0f, VkImageView mat_id_view = VK_NULL_HANDLE,
                   std::uint32_t soft_depth_slot = 0, bool has_water_draws = false,
                   LightingGpuTiming timing = {}, bool has_poison_water = false,
-                  VkFormat scene_color_format = VK_FORMAT_R8G8B8A8_UNORM);
+                  VkFormat scene_color_format = VK_FORMAT_R8G8B8A8_UNORM,
+                  std::uint32_t alloc_w = 0, std::uint32_t alloc_h = 0);
 
     // Standalone pre-HUD FXAA or SMAA pass (used when Enhanced Lighting is off for this frame).
     // Expects `scene_color` in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; leaves it in VK_IMAGE_LAYOUT_GENERAL.
@@ -313,7 +320,8 @@ public:
                           VkImage scene_color, VkImageView scene_color_view,
                           std::uint32_t scene_w, std::uint32_t scene_h,
                           void *params_cpu_ptr, VkDeviceAddress params_bda, LightingGpuTiming timing = {},
-                          VkFormat scene_color_format = VK_FORMAT_R8G8B8A8_UNORM);
+                          VkFormat scene_color_format = VK_FORMAT_R8G8B8A8_UNORM,
+                          std::uint32_t alloc_w = 0, std::uint32_t alloc_h = 0);
 
     // How many gathering spots `in` asks to show (0 with the cues off).
     [[nodiscard]] static std::uint32_t gathering_cue_spots(const LightingFrameInput &in) noexcept {

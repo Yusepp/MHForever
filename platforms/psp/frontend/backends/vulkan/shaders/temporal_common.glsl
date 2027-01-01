@@ -64,7 +64,7 @@ vec4 sample_history(LightingParams p, ivec2 gid, ivec2 gsize, float z, ivec2 ful
     if (p.history.y == 0u) return vec4(0.0);
     vec4 obj = vec4(0.0);
     if (p.history.z != 0u) {
-        ivec2 omax = textureSize(u_textures[p.history.z], 0) - ivec2(1);
+        ivec2 omax = max(ivec2(p.vz_and_size.zw) - ivec2(1), ivec2(0));
         obj = texelFetch(u_textures[p.history.z], clamp(full_px, ivec2(0), omax), 0);
         reactive = obj.w;
     }
@@ -75,11 +75,12 @@ vec4 sample_history(LightingParams p, ivec2 gid, ivec2 gsize, float z, ivec2 ful
     vec3 prev = vec3(dot(p.row0, view), dot(p.row1, view), dot(p.row2, view));
     float prev_z = max(-prev.z, 1e-4);
     vec2 prev_ndc = vec2(prev.x * p.prev_proj.x, prev.y * p.prev_proj.y) / prev_z;
-    vec2 prev_px = vec2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5) * vec2(gsize) - 0.5;
+    vec2 prev_gsize = (p.prev_proj.z > 0.5 && p.prev_proj.w > 0.5) ? p.prev_proj.zw : vec2(gsize);
+    vec2 prev_px = vec2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5) * prev_gsize - 0.5;
 
     ivec2 base = ivec2(floor(prev_px));
     vec2 f = prev_px - vec2(base);
-    ivec2 gmax = gsize - ivec2(1);
+    ivec2 gmax = max(ivec2(prev_gsize) - ivec2(1), ivec2(0));
     float wsum = 0.0;
     vec4 acc = vec4(0.0);
     for (int i = 0; i < 4; ++i) {

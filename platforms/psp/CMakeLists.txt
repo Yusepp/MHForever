@@ -204,4 +204,10 @@ if(MHF_BUILD_TESTS)
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends/vulkan)
     mhf_target_warnings(test_grading)
     add_test(NAME psp_grading COMMAND test_grading)
+
+    add_executable(test_dynamic_resolution tests/test_dynamic_resolution.cpp)
+    target_include_directories(test_dynamic_resolution PRIVATE ${PROJECT_SOURCE_DIR}/tests/support
+                                                               ${CMAKE_CURRENT_SOURCE_DIR}/frontend/backends)
+    mhf_target_warnings(test_dynamic_resolution)
+    add_test(NAME psp_dynamic_resolution COMMAND test_dynamic_resolution)
 endif()

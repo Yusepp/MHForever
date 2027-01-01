@@ -65,9 +65,9 @@ float linear_eye_z(LightingParams p, float d) {
     return depth_to_eye_z(d, p.vz_and_size, p.proj_info);
 }
 
-vec3 sample_scene(LightingParams p, vec2 uv) {
-    return textureLod(sampler2D(u_textures[p.tex_slots.x], u_samplers[p.aux_slots.y]),
-                      clamp(uv, vec2(0.001), vec2(0.999)), 0.0).rgb;
+vec3 sample_scene(LightingParams p, vec2 px_coord, vec2 inv_alloc, vec2 max_uv) {
+    vec2 uv = clamp(px_coord * inv_alloc, vec2(0.5) * inv_alloc, max_uv);
+    return textureLod(sampler2D(u_textures[p.tex_slots.x], u_samplers[p.aux_slots.y]), uv, 0.0).rgb;
 }
 
 void main() {
@@ -75,12 +75,14 @@ void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= int(p.aux_slots.z) || gid.y >= int(p.aux_slots.w)) return;
 
-    vec2 px = 1.0 / p.vz_and_size.zw;
-    vec2 o = vec2(gid * 4) * px;
-    vec3 c0 = sample_scene(p, o + vec2(1.0, 1.0) * px);
-    vec3 c1 = sample_scene(p, o + vec2(3.0, 1.0) * px);
-    vec3 c2 = sample_scene(p, o + vec2(1.0, 3.0) * px);
-    vec3 c3 = sample_scene(p, o + vec2(3.0, 3.0) * px);
+    vec2 alloc_sz = vec2(max(textureSize(u_textures[p.tex_slots.x], 0), ivec2(1)));
+    vec2 inv_alloc = 1.0 / alloc_sz;
+    vec2 max_uv = max(p.vz_and_size.zw - vec2(0.5), vec2(0.5)) * inv_alloc;
+    vec2 o = vec2(gid * 4);
+    vec3 c0 = sample_scene(p, o + vec2(1.0, 1.0), inv_alloc, max_uv);
+    vec3 c1 = sample_scene(p, o + vec2(3.0, 1.0), inv_alloc, max_uv);
+    vec3 c2 = sample_scene(p, o + vec2(1.0, 3.0), inv_alloc, max_uv);
+    vec3 c3 = sample_scene(p, o + vec2(3.0, 3.0), inv_alloc, max_uv);
 
     // 1. Karis-weighted selective emissive bloom extract (identical to bloom_extract.comp).
     float th = p.bloom_rim.x;

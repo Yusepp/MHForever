@@ -79,11 +79,16 @@ layout(push_constant) uniform FrameGenPush {
     uvec2 pre_slots;     // bindless slots for h.pre[0..1] (hardware bilinear in resolve)
     uint linear_sampler; // bindless linear clamp sampler
     uint separate_hud;   // 1 when 2D HUD is composited separately after frame gen (skip u_final diff)
+    uvec2 prev_render_size;
+    uvec2 prev_disp_size;
 } pc;
 
 const float kSky = 60000.0;
 
 uvec2 field_size() { return (pc.render_size + 1u) / 2u; }
+uvec2 slot_render_size(uint slot) { return slot == pc.cur ? pc.render_size : pc.prev_render_size; }
+uvec2 slot_disp_size(uint slot)   { return slot == pc.cur ? pc.disp_size   : pc.prev_disp_size; }
+uvec2 slot_field_size(uint slot)  { return (slot_render_size(slot) + 1u) / 2u; }
 
 uint g_k; // the generated frame this invocation works on
 float g_t;
@@ -183,20 +188,23 @@ bool same_motion(vec2 a, vec2 b) {
 // step forward.
 void splat(ivec2 ip, uint frame) {
     uint slot = frame == 0u ? pc.cur : 1u - pc.cur;
+    uvec2 src_fs = slot_field_size(slot);
+    if (any(greaterThanEqual(ip, ivec2(src_fs)))) return;
     uvec2 lo = imageLoad(u_lo[slot], ip).xy;
     float z = uintBitsToFloat(lo.y);
     if (z >= kSky) return; // the sky is drawn from the fill and resolve, not splatted over nearer surfaces
     vec2 v = unpackHalf2x16(lo.x);
-    vec2 uv = (vec2(ip) + 0.5) / vec2(field_size());
+    vec2 uv = (vec2(ip) + 0.5) / vec2(src_fs);
     // B shows where most of A's surfaces went; A only predicts it, and a second silhouette beside the real one where
     // it is wrong. So A adds just what B hides: not what B's motion leads back to, nor what B sees background behind.
     if (frame == 1u) {
         bool claimed;
-        float seen = load_claim(ip, claimed).z;
+        ivec2 claim_ip = clamp(ivec2(uv * vec2(field_size())), ivec2(0), ivec2(field_size()) - 1);
+        float seen = load_claim(claim_ip, claimed).z;
         if (claimed && abs(seen - z) <= 0.04 * z + 4.0) return;
         vec2 predicted = uv - v;
         if (all(greaterThanEqual(predicted, vec2(0.0))) && all(lessThan(predicted, vec2(1.0)))) {
-            ivec2 q = ivec2(predicted * vec2(field_size()));
+            ivec2 q = clamp(ivec2(predicted * vec2(field_size())), ivec2(0), ivec2(field_size()) - 1);
             float observed = uintBitsToFloat(imageLoad(u_lo[pc.cur], q).y);
             if (observed > z * 1.04 + 4.0) return;
         }
@@ -254,10 +262,17 @@ vec3 load_pre(uint slot, vec2 uv) {
 // Catmull-Rom from five bilinear taps (the corners weigh next to nothing). Moving a picture by part of a pixel with
 // bilinear alone softens it, and soft generated frames between sharp real ones flicker.
 vec3 load_sharp_pre(uint slot, vec2 uv) {
-    vec2 size = vec2(pc.disp_size), pos = uv * size, mid = floor(pos - 0.5) + 0.5, f = pos - mid;
+    vec2 size = vec2(slot_disp_size(slot));
+    vec2 alloc = vec2(max(textureSize(u_textures[pc.pre_slots[slot]], 0), ivec2(1)));
+    vec2 inv_alloc = 1.0 / alloc;
+    vec2 min_uv = vec2(0.5) * inv_alloc;
+    vec2 max_uv = max(size - vec2(0.5), vec2(0.5)) * inv_alloc;
+    vec2 pos = uv * size, mid = floor(pos - 0.5) + 0.5, f = pos - mid;
     vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
     vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w12 = 1.0 - w0 - w3, w2 = w12 - w1;
-    vec2 p0 = (mid - 1.0) / size, p12 = (mid + w2 / w12) / size, p3 = (mid + 2.0) / size;
+    vec2 p0 = clamp((mid - 1.0) * inv_alloc, min_uv, max_uv);
+    vec2 p12 = clamp((mid + w2 / w12) * inv_alloc, min_uv, max_uv);
+    vec2 p3 = clamp((mid + 2.0) * inv_alloc, min_uv, max_uv);
     float l = w0.x * w12.y, r = w3.x * w12.y, t = w12.x * w0.y, b = w12.x * w3.y, c = w12.x * w12.y;
     vec3 sum = load_pre(slot, p12) * c + load_pre(slot, vec2(p0.x, p12.y)) * l + load_pre(slot, vec2(p3.x, p12.y)) * r +
                load_pre(slot, vec2(p12.x, p0.y)) * t + load_pre(slot, vec2(p12.x, p3.y)) * b;
@@ -265,7 +280,8 @@ vec3 load_sharp_pre(uint slot, vec2 uv) {
 }
 
 float load_linz(uint slot, vec2 uv) {
-    ivec2 q = clamp(ivec2(uv * vec2(pc.render_size)), ivec2(0), ivec2(pc.render_size) - 1);
+    uvec2 rs = slot_render_size(slot);
+    ivec2 q = clamp(ivec2(uv * vec2(rs)), ivec2(0), ivec2(rs) - 1);
     return imageLoad(u_linz[slot], q).r;
 }
 
@@ -284,8 +300,10 @@ void resolve(ivec2 ip) {
         // How much of the scene a HUD pixel lets through: a HUD that stayed in place from A to B passes that share of the
         // scene's change, final_b - final_a = (pre_b - pre_a) * see. Unknown (the scene stayed) counts as opaque.
         if (hud) {
-            vec3 dp = pre_b.rgb - texelFetch(u_textures[pc.pre_slots[a]], ip, 0).rgb;
-            vec3 df = final_b.rgb - imageLoad(u_final[a], ip).rgb;
+            uvec2 da = slot_disp_size(a);
+            ivec2 ip_a = clamp(ivec2(((vec2(ip) + 0.5) / vec2(pc.disp_size)) * vec2(da)), ivec2(0), ivec2(da) - 1);
+            vec3 dp = pre_b.rgb - texelFetch(u_textures[pc.pre_slots[a]], ip_a, 0).rgb;
+            vec3 df = final_b.rgb - imageLoad(u_final[a], ip_a).rgb;
             float dd = dot(dp, dp);
             if (dd > 3.0 * (8.0 / 255.0) * (8.0 / 255.0)) see = clamp(dot(df, dp) / dd, 0.0, 1.0);
             if (see < 0.05) {
@@ -370,7 +388,9 @@ void main() {
     }
     bool display = pc.mode == kCaptureFinal || pc.mode == kResolve;
     bool field = (pc.mode >= kClear && pc.mode <= kFill) || pc.mode == kClaim;
-    uvec2 size = display ? pc.disp_size : field ? field_size() : pc.render_size;
+    uvec2 size = display ? pc.disp_size
+                 : pc.mode == kSplat ? max(field_size(), slot_field_size(1u - pc.cur))
+                 : field ? field_size() : pc.render_size;
     if (ip.x >= int(size.x) || ip.y >= int(size.y)) return;
     g_k = pc.mode == kSplat ? gl_GlobalInvocationID.z / 2u : gl_GlobalInvocationID.z;
     g_t = pc.phases[min(g_k, 3u)];

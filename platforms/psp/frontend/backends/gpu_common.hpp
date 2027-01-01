@@ -140,6 +140,14 @@ struct LiveSettings {
     std::atomic<int> fsr_quality{2};
     std::atomic<bool> fsr_plugin_loaded{false};             // any upscaler's DLLs are here
     std::atomic<std::uint32_t> upscalers_available{1u};     // bit n: upscaler_mode n's DLLs are here (Off always)
+    // Dynamic resolution scaling (GPU-timestamp-driven sub-rect scaling with zero target reallocation):
+    // dynamic_res: false = Off (fixed resolution), true = On.
+    // dynamic_res_min: minimum linear render scale in percent (50..90, default 70).
+    static constexpr int normalize_dynamic_res_min(int pct) noexcept {
+        return pct < 50 ? 50 : pct > 90 ? 90 : pct;
+    }
+    std::atomic<bool> dynamic_res{false};
+    std::atomic<int> dynamic_res_min{70};
     // Developer/testing aid: non-zero PSP frame number requests a full-resolution Vulkan PNG snapshot.
     std::atomic<std::uint64_t> snap_request_frame{0};
     // Optional game-supplied world-space dynamic lights (updated from the host poll, read by Vulkan).

@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 
@@ -37,10 +38,8 @@ layout(push_constant) uniform LightingPush {
     LightingParamsBuf buf;
 } pc;
 
-vec3 tap(uint slot, uint samp, vec2 uv) {
-    return texture(sampler2D(u_textures[slot],
-                             u_samplers[samp]),
-                   clamp(uv, vec2(0.001), vec2(0.999))).rgb;
+vec3 tap(uint slot, uint samp, vec2 uv, vec2 min_uv, vec2 max_uv) {
+    return texture(sampler2D(u_textures[slot], u_samplers[samp]), clamp(uv, min_uv, max_uv)).rgb;
 }
 
 void main() {
@@ -48,28 +47,31 @@ void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= int(p.aux_slots.z) || gid.y >= int(p.aux_slots.w)) return;
 
-    vec2 inv_sz = 1.0 / vec2(p.aux_slots.zw);
-    vec2 uv = (vec2(gid) + 0.5) * inv_sz;
     uint src = p.aux_slots.x;
     uint samp = p.aux_slots.y;
+    vec2 alloc_sz = vec2(max(textureSize(u_textures[src], 0), ivec2(1)));
+    vec2 inv_alloc = 1.0 / alloc_sz;
+    vec2 min_uv = vec2(0.5) * inv_alloc;
+    vec2 max_uv = max(vec2(p.aux_slots.zw) - vec2(0.5), vec2(0.5)) * inv_alloc;
+    vec2 uv = (vec2(gid) + 0.5) * inv_alloc;
 
     // 13-tap 3-ring Kawase tent (wide smooth fire/magma atmospheric halo in one pass, zero aliases).
-    vec2 d1 = inv_sz * 1.25;
-    vec2 d2 = inv_sz * 2.75;
-    vec2 d3 = inv_sz * 5.25;
-    vec3 sum = tap(src, samp, uv) * 0.20;
-    sum += tap(src, samp, uv + vec2(-d1.x, -d1.y)) * 0.09;
-    sum += tap(src, samp, uv + vec2( d1.x, -d1.y)) * 0.09;
-    sum += tap(src, samp, uv + vec2(-d1.x,  d1.y)) * 0.09;
-    sum += tap(src, samp, uv + vec2( d1.x,  d1.y)) * 0.09;
-    sum += tap(src, samp, uv + vec2(-d2.x,  0.0 )) * 0.065;
-    sum += tap(src, samp, uv + vec2( d2.x,  0.0 )) * 0.065;
-    sum += tap(src, samp, uv + vec2( 0.0,  -d2.y)) * 0.065;
-    sum += tap(src, samp, uv + vec2( 0.0,   d2.y)) * 0.065;
-    sum += tap(src, samp, uv + vec2(-d3.x, -d3.y)) * 0.045;
-    sum += tap(src, samp, uv + vec2( d3.x, -d3.y)) * 0.045;
-    sum += tap(src, samp, uv + vec2(-d3.x,  d3.y)) * 0.045;
-    sum += tap(src, samp, uv + vec2( d3.x,  d3.y)) * 0.045;
+    vec2 d1 = inv_alloc * 1.25;
+    vec2 d2 = inv_alloc * 2.75;
+    vec2 d3 = inv_alloc * 5.25;
+    vec3 sum = tap(src, samp, uv, min_uv, max_uv) * 0.20;
+    sum += tap(src, samp, uv + vec2(-d1.x, -d1.y), min_uv, max_uv) * 0.09;
+    sum += tap(src, samp, uv + vec2( d1.x, -d1.y), min_uv, max_uv) * 0.09;
+    sum += tap(src, samp, uv + vec2(-d1.x,  d1.y), min_uv, max_uv) * 0.09;
+    sum += tap(src, samp, uv + vec2( d1.x,  d1.y), min_uv, max_uv) * 0.09;
+    sum += tap(src, samp, uv + vec2(-d2.x,  0.0 ), min_uv, max_uv) * 0.065;
+    sum += tap(src, samp, uv + vec2( d2.x,  0.0 ), min_uv, max_uv) * 0.065;
+    sum += tap(src, samp, uv + vec2( 0.0,  -d2.y), min_uv, max_uv) * 0.065;
+    sum += tap(src, samp, uv + vec2( 0.0,   d2.y), min_uv, max_uv) * 0.065;
+    sum += tap(src, samp, uv + vec2(-d3.x, -d3.y), min_uv, max_uv) * 0.045;
+    sum += tap(src, samp, uv + vec2( d3.x, -d3.y), min_uv, max_uv) * 0.045;
+    sum += tap(src, samp, uv + vec2(-d3.x,  d3.y), min_uv, max_uv) * 0.045;
+    sum += tap(src, samp, uv + vec2( d3.x,  d3.y), min_uv, max_uv) * 0.045;
 
     imageStore(u_blur_out, gid, vec4(sum, 1.0));
 }

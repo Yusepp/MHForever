@@ -47,6 +47,10 @@ struct UpscalerDispatchInput {
 
     std::uint32_t render_w = 0;
     std::uint32_t render_h = 0;
+    // Allocated extent of color/depth/motion_vectors/reactive images (>= render_w/h under dynamic resolution).
+    // When 0, defaults to render_w/h.
+    std::uint32_t alloc_render_w = 0;
+    std::uint32_t alloc_render_h = 0;
     std::uint32_t display_w = 0;
     std::uint32_t display_h = 0;
 
@@ -122,8 +126,10 @@ public:
     // Generates un-jittered screen-space motion vectors (VK_FORMAT_R16G16_SFLOAT) from depth + camera delta, and the
     // reactive mask (R8, from the object motion target's .w), leaving `mv_image()` and `reactive_image()` in
     // VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL.
+    // `alloc_w`/`alloc_h` specify the ceiling allocation size (0 = use active params.slots[1..2]).
     bool dispatch_motion_vectors(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSet bindless_set,
-                                 const MotionVectorParams &params, void *params_cpu_ptr, VkDeviceAddress params_bda);
+                                 const MotionVectorParams &params, void *params_cpu_ptr, VkDeviceAddress params_bda,
+                                 std::uint32_t alloc_w = 0, std::uint32_t alloc_h = 0);
 
     // Returns the Halton sub-pixel jitter offset in pixels for `jitter_index` and advances internal phase count.
     void jitter_offset(std::uint32_t jitter_index, std::uint32_t render_w, std::uint32_t display_w,

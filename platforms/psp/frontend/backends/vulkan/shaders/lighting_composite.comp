@@ -185,10 +185,16 @@ vec3 linear_to_srgb(vec3 c) {
     return clamp(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * a, vec3(0.0), vec3(1.0));
 }
 
+vec2 subrect_uv(uint slot, vec2 uv, vec2 active_sz) {
+    vec2 alloc_sz = vec2(max(textureSize(u_textures[slot], 0), ivec2(1)));
+    return clamp(uv * active_sz, vec2(0.5), max(active_sz - vec2(0.5), vec2(0.5))) / alloc_sz;
+}
+
 // The ray-traced GI factor the ambient is multiplied by (p.rt_gi): the contact rays' temporal resolve holds it as is,
 // rt_shadows.comp's probe-only output as the weighted factor / 2.5.
-vec3 rt_gi_factor(LightingParams p, vec2 uv) {
-    vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]), uv);
+vec3 rt_gi_factor(LightingParams p, vec2 uv, vec2 half_active) {
+    vec4 gi = texture(sampler2D(u_textures[p.rt_gi.x], u_samplers[p.aux_slots.y]),
+                      subrect_uv(p.rt_gi.x, uv, half_active));
     return p.rt_gi.y != 0u ? gi.rgb : gi.rgb * 2.5;
 }
 
@@ -288,11 +294,12 @@ void main() {
     }
     // 0b. Cooperative 8x8 half-res LDS tile for the 5x5 RT bilateral upsample (also supplies depth to inner 6x6!).
     ivec2 full_max_t = sz - ivec2(1);
+    ivec2 half_active = max(sz / 2, ivec2(1));
+    ivec2 quarter_active = max(sz / 4, ivec2(1));
+    ivec2 half_max_t = half_active - ivec2(1);
     if (need_rt_tile) {
-        ivec2 rts = textureSize(u_textures[p.shadow_info.z], 0);
-        ivec2 rtmax = rts - ivec2(1);
         ivec2 lxy = ivec2(gl_LocalInvocationID.xy);
-        ivec2 rc = clamp(ivec2(gl_WorkGroupID.xy) * 4 - ivec2(2) + lxy, ivec2(0), rtmax);
+        ivec2 rc = clamp(ivec2(gl_WorkGroupID.xy) * 4 - ivec2(2) + lxy, ivec2(0), half_max_t);
         s_rt[lxy.y][lxy.x] = texelFetch(u_textures[p.shadow_info.z], rc, 0).rgb;
         float rd = texelFetch(u_textures[dslot], clamp(rc * 2, ivec2(0), full_max_t), 0).r;
         s_rtd[lxy.y][lxy.x] = !depth_is_sky(rd, p.vz_and_size) ? linear_eye_z(p, rd) : 0.0;
@@ -305,16 +312,14 @@ void main() {
         ivec2 txy = ivec2(lid % 6u, lid / 6u);
         ivec2 hc_raw = half_origin + txy;
         if (need_gtao_tile) {
-            ivec2 gmax_t = textureSize(u_textures[p.tex_slots.z], 0) - ivec2(1);
-            ivec2 gc = clamp(hc_raw, ivec2(0), gmax_t);
+            ivec2 gc = clamp(hc_raw, ivec2(0), half_max_t);
             s_half_gtao[txy.y][txy.x] = texelFetch(u_textures[p.tex_slots.z], gc, 0);
             if (!need_rt_tile) {
                 s_half_d[txy.y][txy.x] = texelFetch(u_textures[dslot], clamp(gc * 2, ivec2(0), full_max_t), 0).r;
             }
         }
         if (mist_slot_tile != 0u) {
-            ivec2 mmax_t = textureSize(u_textures[mist_slot_tile], 0) - ivec2(1);
-            ivec2 mc = clamp(hc_raw, ivec2(0), mmax_t);
+            ivec2 mc = clamp(hc_raw, ivec2(0), half_max_t);
             s_half_mist[txy.y][txy.x] = texelFetch(u_textures[mist_slot_tile], mc, 0);
             if (!need_gtao_tile && !need_rt_tile) {
                 s_half_d[txy.y][txy.x] = texelFetch(u_textures[dslot], clamp(mc * 2, ivec2(0), full_max_t), 0).r;
@@ -382,7 +387,7 @@ void main() {
         vec3 L = normalize(p.sun_dir_view.xyz);
         vec3 U = normalize(p.world_up_view.xyz);
 
-        ivec2 mat_max = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
+        ivec2 mat_max = max(sz - ivec2(1), ivec2(0));
         uint mat_raw = texelFetch(u_mat_id, clamp(ip, ivec2(0), mat_max), 0).r;
         uint mat_id = mat_raw & 0xFu;
         float mat_alpha = float(mat_raw >> 4u) / 15.0;
@@ -579,7 +584,7 @@ void main() {
         // lights. Water and non-surfaces (fire, lava, weather and haze cards) keep their look, as with AO.
         if (kSpecHasRt != 0u && p.rt_gi.x != 0u && !(mat_id >= 8u && mat_id <= 11u) && mat_id != 1u && mat_id != 2u && mat_id != 15u) {
             float sun_part = is_cave ? 0.0 : min(contact_mat, sun_shadow) * clamp(dot(N, L) * 1.5, 0.0, 1.0);
-            dbg_probe = rt_gi_factor(p, uv);
+            dbg_probe = rt_gi_factor(p, uv, vec2(half_active));
             attenuation *= mix(vec3(1.0), dbg_probe, 1.0 - 0.5 * sun_part);
         }
         // Retain some baked detail even where contact, sun, AO and GI all darken the same pixel.
@@ -785,7 +790,8 @@ void main() {
             vec3 env_col = eval_local_env(R, U, L, shadow_tint_lin, horizon_lin, ground_lin, sun_lin, sun_vis, is_cave);
             // Phase 7: Blend selective hardware RT off-screen reflections by hit confidence over Phase 5 fallback.
             if (kSpecHasRt != 0u && p.phase1_slots.x != 0u) {
-                vec4 rt_r = texture(sampler2D(u_textures[p.phase1_slots.x], u_samplers[p.aux_slots.y]), uv);
+                vec4 rt_r = texture(sampler2D(u_textures[p.phase1_slots.x], u_samplers[p.aux_slots.y]),
+                                    subrect_uv(p.phase1_slots.x, uv, vec2(half_active)));
                 env_col = mix(env_col, rt_r.rgb, clamp(rt_r.a, 0.0, 1.0));
             }
             dbg_refl = env_col;
@@ -842,7 +848,7 @@ void main() {
         if (p.ext_slots.x != 0u && p.world_up_view.w > 0.001) {
             vec3 ssgi = srgb_to_linear_hdr(texture(sampler2D(u_textures[p.ext_slots.x],
                                                              u_samplers[p.aux_slots.y]),
-                                                   uv).rgb);
+                                                   subrect_uv(p.ext_slots.x, uv, vec2(quarter_active))).rgb);
             dbg_ssgi = ssgi * (0.30 + 0.70 * albedo_est) * (p.world_up_view.w * (0.45 + 0.55 * ao));
             col_lin += dbg_ssgi;
         }
@@ -854,7 +860,7 @@ void main() {
     //     frame has poison water (8192).
     if ((p.ext_slots.w & (2048u | 8192u)) == (2048u | 8192u) && !is_sky && p.env_time.w > 0.5) {
         const float kHazeHeight = 180.0; // cm
-        ivec2 mmax = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
+        ivec2 mmax = max(sz - ivec2(1), ivec2(0));
         float px_per_cm = (float(sz.y) * 0.5) / max(abs(p.proj_info.y) * z_eye, 1e-3);
         float reach = min(kHazeHeight * px_per_cm, 220.0);
         float height = -1.0;
@@ -962,7 +968,7 @@ void main() {
     if (p.aux_slots.x != 0u && p.bloom_rim.y > 0.001) {
         vec3 bloom = texture(sampler2D(u_textures[p.aux_slots.x],
                                        u_samplers[p.aux_slots.y]),
-                             uv).rgb;
+                             subrect_uv(p.aux_slots.x, uv, vec2(quarter_active))).rgb;
         dbg_emission = srgb_to_linear_hdr(bloom) * (p.bloom_rim.y * 1.05);
         col_lin += dbg_emission;
     }
@@ -1039,7 +1045,7 @@ void main() {
 
     // 10. Optional MHF_VK_DEBUG_MAT=1 categorical MaterialClass audit overlay.
     if ((p.ext_slots.w & 64u) != 0u) {
-        ivec2 dm_max = max(textureSize(u_mat_id, 0) - ivec2(1), ivec2(0));
+        ivec2 dm_max = max(sz - ivec2(1), ivec2(0));
         uint dm = texelFetch(u_mat_id, clamp(ip, ivec2(0), dm_max), 0).r & 0xFu;
         vec3 dbg = vec3(0.35);
         if (dm == 1u)       dbg = vec3(0.10, 0.45, 1.00); // Water (blue)
@@ -1059,15 +1065,18 @@ void main() {
 
     // MHF_VK_DEBUG_RTALBEDO=1: the RT pass wrote its albedo view in place of its visibility terms; show it.
     if ((p.ext_slots.w & 4096u) != 0u && p.shadow_info.z != 0u) {
-        col = texture(sampler2D(u_textures[p.shadow_info.z], u_samplers[p.aux_slots.y]), uv).rgb;
+        col = texture(sampler2D(u_textures[p.shadow_info.z], u_samplers[p.aux_slots.y]),
+                      subrect_uv(p.shadow_info.z, uv, vec2(half_active))).rgb;
     }
 
     // MHF_VK_DEBUG_RTGI=4: the GI factor the ambient is multiplied by, as read here (grey 0.4 = unchanged).
-    if (p.rt_gi.z != 0u && p.rt_gi.x != 0u) col = rt_gi_factor(p, uv) * 0.4;
+    if (p.rt_gi.z != 0u && p.rt_gi.x != 0u) col = rt_gi_factor(p, uv, vec2(half_active)) * 0.4;
 
     // MHF_VK_DEBUG_TEMPORAL=1: the AO history length, red = just reset, green = full.
     if ((p.ext_slots.w & 512u) != 0u && p.mist_motion.z > 0.5) {
-        float len = texture(sampler2D(u_textures[uint(p.mist_motion.z)], u_samplers[p.aux_slots.y]), uv).b;
+        uint temp_slot = uint(p.mist_motion.z);
+        float len = texture(sampler2D(u_textures[temp_slot], u_samplers[p.aux_slots.y]),
+                            subrect_uv(temp_slot, uv, vec2(half_active))).b;
         col = mix(col, mix(vec3(1.0, 0.1, 0.05), vec3(0.1, 1.0, 0.2), clamp((len - 1.0) / 11.0, 0.0, 1.0)), 0.6);
     }
 

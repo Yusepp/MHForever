@@ -3532,6 +3532,8 @@ void VkBackend::reset_resolution_history() noexcept {
     fsr_jitter_idx_ = 0;
     fsr_need_reset_ = true;
     native_fsr_last_ = {};
+    drs_.reset();
+    drs_last_update_ = {};
     reset_frame_gen();
     if (native_lighting_) native_lighting_->reset_display_history();
 }

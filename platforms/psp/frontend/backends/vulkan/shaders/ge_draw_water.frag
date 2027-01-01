@@ -253,8 +253,8 @@ void main() {
     uint bg_col_slot = wf.slots.x;
     uint bg_dep_slot = wf.slots.y;
     ivec2 bg_sz = textureSize(u_textures[bg_col_slot], 0);
-    ivec2 bg_max = max(bg_sz - ivec2(1), ivec2(0));
-    vec2 bg_vp = (float(bg_sz.x) < vp_size.x * 0.75) ? (vp_size * 0.5) : vp_size;
+    vec2 bg_vp = max(floor(vp_size * 0.5), vec2(1.0));
+    ivec2 bg_max = max(min(ivec2(bg_vp), bg_sz) - ivec2(1), ivec2(0));
     float z_water = linear_eye_z(wf, gl_FragCoord.z);
     vec2 ndc = uv * 2.0 - 1.0;
     vec3 P = vec3(ndc.x * z_water * wf.proj_info.x, ndc.y * z_water * wf.proj_info.y, -z_water);
@@ -355,7 +355,9 @@ void main() {
     MirrorBuf mirror = MirrorBuf(wf.planar_mirror);
     if (poison < 0.5 && wf.planar.z != 0u && !cutout_puddle && mirror.depth.z > 0.5 &&
         abs(dot(mirror.plane.xyz, P) - mirror.plane.w) < 60.0) {
-        vec2 puv = clamp(uv + (N_water.xy - U.xy) * 0.05, vec2(0.001), vec2(0.999));
+        vec2 puv_active = clamp(uv + (N_water.xy - U.xy) * 0.05, vec2(0.001), vec2(0.999));
+        vec2 planar_alloc = vec2(max(textureSize(u_textures[wf.planar.x], 0), ivec2(1)));
+        vec2 puv = clamp(puv_active * bg_vp, vec2(0.5), max(bg_vp - vec2(0.5), vec2(0.5))) / planar_alloc;
         float pd = textureLod(sampler2D(u_textures[wf.planar.y], u_samplers[wf.slots.w]), puv, 0.0).r;
         if (!depth_is_sky_eps(pd, wf.vz_and_size, 0.00002)) {
             planar_hit = true;

@@ -32,6 +32,8 @@ Json make_default_settings() {
     for (const auto &[key, bit] : psp::kVulkanEffectSettings) s[key] = (psp::kVkEffectDefault & bit) != 0;
     s["upscaler"] = 0;   // 0 = Off (Native), 2 = FSR4 (HelixSR's)
     s["fsrQuality"] = 2; // 0 = Native AA, 1 = Ultra Quality, 2 = Quality, 3 = Balanced, 4 = Performance, 5 = Ultra Perf
+    s["dynamicRes"] = false;   // automatic GPU-driven 3D resolution scaling (HUD stays native resolution)
+    s["dynamicResMin"] = 70;   // minimum dynamic resolution scale (percent, 50..90)
     s["fullscreen"] = false;
     s["smoothTextures"] = false;
     s["packMipmaps"] = true; // texture packs: mip levels made for images that ship none (softer far away, no shimmer)
@@ -331,7 +333,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         s["anisotropy"] = std::exp2(std::round(std::log2(level)));
     }
     for (const char *key : {"fullscreen", "smoothTextures", "packMipmaps", "projectedShadows", "wholeMapShadows", "enhancedLighting",
-                            "widescreen", "perfOverlayKernelMetrics", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
+                            "dynamicRes", "widescreen", "perfOverlayKernelMetrics", "trueWeaponValues", "fastSupplyBox", "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout",
                             "analogCamera", "mouseCamera", "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "backwardRoll", "keyQuestMarkers", "betterSharpness",
                             "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
                             "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",
@@ -346,6 +348,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
     num("fucCamera", 1, 5);
     if (partial["upscaler"].is_number()) s["upscaler"] = std::round(partial["upscaler"].as_number()) > 0 ? 2 : 0;
     num("fsrQuality", 0, 5);
+    num("dynamicResMin", 50, 90);
     num("fdxDosBonus", 0, 2);
     num("fdxFov", 0, 255);
     num("fdxCamera", 1, 5);

@@ -28,8 +28,10 @@ void main() {
     blendingWeight /= dot(blendingWeight, vec2(1.0));
 
     const vec4 blendingCoord = fma(blendingOffset, vec4(g_smaa_rt_metrics.xy, -g_smaa_rt_metrics.xy), texcoord.xyxy);
-    vec3 rgb = blendingWeight.x * textureLod(SMAA_LINEAR(u_textures[p.slots.x]), blendingCoord.xy, 0.0).rgb;
-    rgb += blendingWeight.y * textureLod(SMAA_LINEAR(u_textures[p.slots.x]), blendingCoord.zw, 0.0).rgb;
+    const vec2 min_uv = vec2(0.5) * g_smaa_rt_metrics.xy;
+    const vec2 max_uv = max(vec2(p.size.xy) - vec2(0.5), vec2(0.5)) * g_smaa_rt_metrics.xy;
+    vec3 rgb = blendingWeight.x * textureLod(SMAA_LINEAR(u_textures[p.slots.x]), clamp(blendingCoord.xy, min_uv, max_uv), 0.0).rgb;
+    rgb += blendingWeight.y * textureLod(SMAA_LINEAR(u_textures[p.slots.x]), clamp(blendingCoord.zw, min_uv, max_uv), 0.0).rgb;
     // Alpha carries renderer data rather than coverage, so it stays the pixel's own value.
     const float alpha = texelFetch(u_textures[p.slots.x], ip, 0).a;
     imageStore(u_out, ip, vec4(rgb, alpha));

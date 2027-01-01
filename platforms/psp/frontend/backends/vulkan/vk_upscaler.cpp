@@ -350,11 +350,13 @@ bool VkUpscaler::ensure_mv_image(const Context &ctx, std::uint32_t w, std::uint3
 
 bool VkUpscaler::dispatch_motion_vectors(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSet bindless_set,
                                          const MotionVectorParams &params, void *params_cpu_ptr,
-                                         VkDeviceAddress params_bda) {
+                                         VkDeviceAddress params_bda, std::uint32_t alloc_w, std::uint32_t alloc_h) {
     if (mv_pipe_ == VK_NULL_HANDLE || !params_cpu_ptr || params_bda == 0) return false;
     const std::uint32_t w = params.slots[1];
     const std::uint32_t h = params.slots[2];
-    if (w == 0 || h == 0 || !ensure_mv_image(ctx, w, h)) return false;
+    const std::uint32_t aw = alloc_w >= w ? alloc_w : w;
+    const std::uint32_t ah = alloc_h >= h ? alloc_h : h;
+    if (w == 0 || h == 0 || !ensure_mv_image(ctx, aw, ah)) return false;
 
     std::memcpy(params_cpu_ptr, &params, sizeof(params));
 
@@ -638,12 +640,14 @@ bool VkUpscaler::dispatch(const UpscalerDispatchInput &in) {
         return ci;
     };
 
-    const auto color_ci = make_img_ci(in.color_format, in.render_w, in.render_h,
+    const std::uint32_t alloc_w = in.alloc_render_w >= in.render_w ? in.alloc_render_w : in.render_w;
+    const std::uint32_t alloc_h = in.alloc_render_h >= in.render_h ? in.alloc_render_h : in.render_h;
+    const auto color_ci = make_img_ci(in.color_format, alloc_w, alloc_h,
                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                           VK_IMAGE_USAGE_STORAGE_BIT);
-    const auto depth_ci = make_img_ci(in.depth_format, in.render_w, in.render_h,
+    const auto depth_ci = make_img_ci(in.depth_format, alloc_w, alloc_h,
                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    const auto mv_ci = make_img_ci(in.motion_format, in.render_w, in.render_h,
+    const auto mv_ci = make_img_ci(in.motion_format, alloc_w, alloc_h,
                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     const auto out_ci = make_img_ci(in.output_format, in.display_w, in.display_h,
                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -665,7 +669,7 @@ bool VkUpscaler::dispatch(const UpscalerDispatchInput &in) {
                                     ffxApiGetImageResourceDescriptionVK(in.output, out_ci, 0),
                                     FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
     if (in.reactive != VK_NULL_HANDLE) {
-        const auto reactive_ci = make_img_ci(in.reactive_format, in.render_w, in.render_h,
+        const auto reactive_ci = make_img_ci(in.reactive_format, alloc_w, alloc_h,
                                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         dd.reactive = ffxApiGetResourceVK(reinterpret_cast<void *>(in.reactive),
                                           ffxApiGetImageResourceDescriptionVK(in.reactive, reactive_ci, 0),

@@ -38,7 +38,7 @@ constexpr const char *kBoolSettings[] = {"fullscreen", "smoothTextures", "packMi
                                          "guildQuestScaling", "questAutoclear", "smithyBrowse", "smithyLayout", "analogCamera", "mouseCamera",
                                          "hornSongs", "gatheringAssistance", "infiniteGatheringTools", "questBoxIcons", "modernCarving", "invulnerableCarveQuest", "backwardRoll", "keyQuestMarkers", "betterSharpness",
                                          "skipQuestClearTimer", "itemPouchLoadouts", "smithyTrees", "capturableIndicator", "questStartTracker", "infiniteWhetstone", "damageNumbers", "radialMenu", "comboBooksFromBox", "infinitePaintballs",
-                                         "projectedShadows", "wholeMapShadows", "enhancedLighting", "widescreen",
+                                         "projectedShadows", "wholeMapShadows", "enhancedLighting", "dynamicRes", "widescreen",
                                          "perfOverlayKernelMetrics", "cloudSaveEnabled"};
 
 // A switch `--set` takes: those above and each Vulkan effect (vulkan_effects.hpp).
@@ -48,7 +48,7 @@ bool is_bool_setting(std::string_view name) {
 }
 constexpr const char *kNumberSettings[] = {"scale", "fps", "hudSize", "musicVolume", "sfxVolume",
                                            "analogCameraTurnSpeed", "analogCameraTiltSpeed", "mouseCameraSpeed", "rumble", "gatheringCues", "anisotropy",
-                                           "shadowQuality", "shadowDarkness", "aaMode", "upscaler", "fsrQuality", "frameGen",
+                                           "shadowQuality", "shadowDarkness", "aaMode", "upscaler", "fsrQuality", "dynamicResMin", "frameGen",
                                            "perfOverlay", "perfOverlayLevel", "perfOverlaySize", "perfOverlaySaturation", "perfOverlayOpacity"};
 
 void usage() {
@@ -66,12 +66,12 @@ void usage() {
                  "              enhancedLighting, vkAo, vkContactShadows, vkVolumetricFog, vkBloom, vkSsgi, vkSpecular,\n"
                  "              vkSoftParticles, vkFxaa, vkVignette, vkKillcamDof, vkSunShadows, vkDynamicLights,\n"
                  "              vkFroxelFog, vkRayTracing, vkWaterReflections, vkWeather, vkCombatVfx, vkTemporalFilter, vkSoftShadows, vkColorGrading,\n"
-                 "              vkRtGi, vkRtGiContact, vkTessellation, widescreen\n"
+                 "              vkRtGi, vkRtGiContact, vkTessellation, dynamicRes, widescreen\n"
                  "        num:  scale 1-11, fps 0 (Off), 1 (Auto) or 30-360, hudSize 50-100, musicVolume 0-100, sfxVolume 0-100,\n"
                  "              analogCameraTurnSpeed 50-200, analogCameraTiltSpeed 50-200, mouseCameraSpeed 25-300, rumble 0-3,\n"
                  "              gatheringCues 0-2,\n"
                  "              anisotropy 1/2/4/8/16, shadowQuality 0-2, shadowDarkness 0-100, upscaler 0/2, fsrQuality 0-5,\n"
-                 "              perfOverlay 0-6\n"
+                 "              dynamicResMin 50-90, perfOverlay 0-6\n"
                  "  --font <font file> | default [--disc <id>]    a copy's text font (.ttf or .otf), or the default\n"
                  "  --play [<disc id>]                            start the game and wait until it ends (friends show in\n"
                  "                                                its menu while it runs)\n"

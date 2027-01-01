@@ -412,7 +412,8 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
                          void *integ_cpu, VkDeviceAddress integ_bda,
                          void *fluid_cpu, VkDeviceAddress fluid_bda,
                          float out_ground_info[4], float out_hf_info[4], bool volume, bool run_fluid,
-                         VkDeviceAddress gi_params_bda, const float *gi_inv_view) {
+                         VkDeviceAddress gi_params_bda, const float *gi_inv_view,
+                         const float *rt_uv_scale) {
     if (!ready() || !view_mat || !inv_view || !inject_cpu || !integ_cpu || !fluid_cpu) return false;
     ensure_fallback(cmd);
 
@@ -775,6 +776,9 @@ bool FroxelFog::dispatch(VkCommandBuffer cmd, const Context &ctx, VkDescriptorSe
     if (gi_params_bda != 0u && gi_inv_view != nullptr) {
         ip.gi_params_bda = gi_params_bda;
         std::memcpy(ip.gi_inv_view, gi_inv_view, sizeof(ip.gi_inv_view));
+    }
+    if (rt_uv_scale != nullptr) {
+        std::memcpy(ip.rt_uv_scale, rt_uv_scale, sizeof(ip.rt_uv_scale));
     }
     std::memcpy(inject_cpu, &ip, sizeof(ip));
 

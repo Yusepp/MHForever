@@ -811,15 +811,18 @@ int RayTracedShadows::gi_debug_view() noexcept {
 bool RayTracedShadows::update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc,
                                  VkDescriptorSet bindless_set, int frame_slot, std::uint32_t full_w,
                                  std::uint32_t full_h, const float view_mat[16], const RtGiLight &light,
-                                 void *params_cpu, VkDeviceAddress params_bda) {
+                                 void *params_cpu, VkDeviceAddress params_bda,
+                                 std::uint32_t alloc_full_w, std::uint32_t alloc_full_h) {
     gi_params_for_trace_ = 0u;
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
     if (gi_pipe_ == VK_NULL_HANDLE || !tlas_valid_[fs] || tlas_[fs] == VK_NULL_HANDLE || params_cpu == nullptr ||
         params_bda == 0u) {
         return false;
     }
+    const std::uint32_t aw = alloc_full_w >= full_w ? alloc_full_w : full_w;
+    const std::uint32_t ah = alloc_full_h >= full_h ? alloc_full_h : full_h;
     // trace() uses the same set later in this command buffer: settle its image now so it is not rewritten then.
-    if (!ensure_output(ctx, desc, std::max(full_w / 2u, 1u), std::max(full_h / 2u, 1u))) return false;
+    if (!ensure_output(ctx, desc, std::max(aw / 2u, 1u), std::max(ah / 2u, 1u))) return false;
     refresh_rt_set(ctx, fs);
 
     const VkDeviceAddress irr_before = gi_irr_.address, depth_before = gi_depth_.address;
@@ -923,14 +926,19 @@ bool RayTracedShadows::trace(VkCommandBuffer cmd, const Context &ctx, BindlessDe
                              const float sun_dir_world[3], bool is_cave, bool want_godrays,
                              VkDeviceAddress lights_bda, std::uint32_t light_count,
                              void *params_cpu, VkDeviceAddress params_bda,
-                             bool defer_post_barrier, VkImageView mat_id_view, bool wet_outdoors) {
+                             bool defer_post_barrier, VkImageView mat_id_view, bool wet_outdoors,
+                             std::uint32_t alloc_full_w, std::uint32_t alloc_full_h) {
     const int fs = ((frame_slot % kRingSlots) + kRingSlots) % kRingSlots;
     if (!ready() || !tlas_valid_[fs] || tlas_[fs] == VK_NULL_HANDLE || depth_slot == 0u || !params_cpu || params_bda == 0) {
         return false;
     }
     const std::uint32_t hw = std::max(full_w / 2u, 1u);
     const std::uint32_t hh = std::max(full_h / 2u, 1u);
-    if (!ensure_output(ctx, desc, hw, hh)) return false;
+    const std::uint32_t aw = alloc_full_w >= full_w ? alloc_full_w : full_w;
+    const std::uint32_t ah = alloc_full_h >= full_h ? alloc_full_h : full_h;
+    if (!ensure_output(ctx, desc, std::max(aw / 2u, 1u), std::max(ah / 2u, 1u))) return false;
+    active_hw_ = hw;
+    active_hh_ = hh;
     const VkDescriptorSet mat_set = get_or_bind_mat_set(ctx, mat_id_view);
     if (mat_set == VK_NULL_HANDLE) return false; // the pipeline needs all three sets
 

@@ -188,19 +188,22 @@ public:
 
     // Updates this frame's share of the probe GI grid around the camera of `view_mat` (the probe trace; needs this
     // slot's TLAS from update_bvh). The next trace() in the frame can show the probes (MHF_VK_DEBUG_RTGI=1).
-    // `full_w` x `full_h` is the frame trace() will run at (its output must exist before the slot's set is used).
+    // `full_w` x `full_h` is the frame trace() will run at (alloc_full_* is the ceiling allocation under DRS).
     bool update_gi(VkCommandBuffer cmd, const Context &ctx, BindlessDescriptors &desc, VkDescriptorSet bindless_set,
                    int frame_slot, std::uint32_t full_w, std::uint32_t full_h, const float view_mat[16],
-                   const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda);
+                   const RtGiLight &light, void *params_cpu, VkDeviceAddress params_bda,
+                   std::uint32_t alloc_full_w = 0, std::uint32_t alloc_full_h = 0);
     // MHF_VK_DEBUG_RTGI: 0 off, 1 the probes' irradiance, 2 the ambient factor the composite applies, 3 probe states,
     // 4 the resolved factor, 5 the resolved factor with contact rays at every half-resolution texel.
     [[nodiscard]] static int gi_debug_view() noexcept;
     // The half-res probe GI output (lighting_composite's rt_gi) of the last trace(), 0 when it wrote none.
     [[nodiscard]] std::uint32_t gi_slot() const noexcept { return gi_written_ ? gi_out_.bindless_slot : 0u; }
-    // Whether that output holds per-pixel GI rays (one sample a frame, to accumulate), and its size.
+    // Whether that output holds per-pixel GI rays (one sample a frame, to accumulate), and its active/alloc size.
     [[nodiscard]] bool gi_rays() const noexcept { return gi_written_ && gi_rays_; }
-    [[nodiscard]] std::uint32_t gi_width() const noexcept { return gi_out_.width; }
-    [[nodiscard]] std::uint32_t gi_height() const noexcept { return gi_out_.height; }
+    [[nodiscard]] std::uint32_t gi_width() const noexcept { return active_hw_ != 0u ? active_hw_ : gi_out_.width; }
+    [[nodiscard]] std::uint32_t gi_height() const noexcept { return active_hh_ != 0u ? active_hh_ : gi_out_.height; }
+    [[nodiscard]] std::uint32_t alloc_gi_width() const noexcept { return gi_out_.width; }
+    [[nodiscard]] std::uint32_t alloc_gi_height() const noexcept { return gi_out_.height; }
     // Point lights the last update_gi gave the probes (trace logs).
     [[nodiscard]] std::uint32_t gi_light_count() const noexcept { return gi_lights_; }
     // BDA of the current frame's RtGiParams written by update_gi() and consumed by trace(), 0 when probe GI is off.
@@ -218,7 +221,8 @@ public:
                VkDeviceAddress lights_bda, std::uint32_t light_count,
                void *params_cpu, VkDeviceAddress params_bda,
                bool defer_post_barrier = false,
-               VkImageView mat_id_view = VK_NULL_HANDLE, bool wet_outdoors = false);
+               VkImageView mat_id_view = VK_NULL_HANDLE, bool wet_outdoors = false,
+               std::uint32_t alloc_full_w = 0, std::uint32_t alloc_full_h = 0);
 
 private:
     struct BlasSlot {
@@ -325,6 +329,7 @@ private:
     Image out_; // half-res RGBA8 result, shared by both slots; lighting samples its bindless slot
     Image gi_out_; // half-res RGBA8 probe GI ambient factor (rt_shadows.comp's u_rt_gi_out), as out_
     Image refl_out_; // half-res RGBA16F selective specular reflection (rt_shadows.comp's u_rt_refl_out)
+    std::uint32_t active_hw_ = 0u, active_hh_ = 0u;
     bool refl_written_ = false;
     VkDescriptorSetLayout mat_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool mat_pool_ = VK_NULL_HANDLE;

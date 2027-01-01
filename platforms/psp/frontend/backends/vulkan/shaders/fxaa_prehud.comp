@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 
@@ -49,6 +50,8 @@ const float kStep[kSearchSteps] = float[](1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0
 uint g_src;
 uint g_samp;
 ivec2 g_max;
+vec2 g_min_uv;
+vec2 g_max_uv;
 
 float luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
@@ -65,7 +68,7 @@ float fetch_luma(ivec2 p) {
 
 // Bilinear lookup for the edge search and the final resample.
 vec4 sample_bilinear(vec2 uv) {
-    return textureLod(sampler2D(u_textures[g_src], u_samplers[g_samp]), uv, 0.0);
+    return textureLod(sampler2D(u_textures[g_src], u_samplers[g_samp]), clamp(uv, g_min_uv, g_max_uv), 0.0);
 }
 
 void main() {
@@ -76,7 +79,10 @@ void main() {
     g_src = p.aux_slots.x;
     g_samp = p.aux_slots.y;
     g_max = sz - 1;
-    const vec2 rcp_frame = 1.0 / vec2(sz);
+    const vec2 alloc_sz = vec2(max(textureSize(u_textures[g_src], 0), ivec2(1)));
+    const vec2 rcp_frame = 1.0 / alloc_sz;
+    g_min_uv = vec2(0.5) * rcp_frame;
+    g_max_uv = max(vec2(sz) - vec2(0.5), vec2(0.5)) * rcp_frame;
 
     const vec4 rgbaM = fetch(ip);
     const float lumaM = luma(rgbaM.rgb);

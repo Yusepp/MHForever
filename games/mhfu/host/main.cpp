@@ -1960,6 +1960,8 @@ int main(int argc, char **argv) {
     bool projected_shadows = false, whole_map_shadows = true, enhanced_lighting = false;
     std::uint32_t vulkan_effects_mask = mhf::psp::kVkEffectDefault;
     int upscaler = 0, fsr_quality = 2;
+    bool dynamic_res = false;
+    int dynamic_res_min = 70;
     int aa_mode = 1; // 0=Off, 1=FXAA, 2=SMAA (3, formerly TAA, also selects SMAA)
     int shadow_quality = 0, shadow_darkness = 50;
     bool true_weapon_values = false; // --true-weapon-values: menus show attack and element without display multipliers
@@ -2037,6 +2039,12 @@ int main(int argc, char **argv) {
             upscaler = std::stoi(argv[++i]) != 0 ? 2 : 0;
         else if (a == "--fsr-quality" && i + 1 < argc)
             fsr_quality = std::clamp(std::stoi(argv[++i]), 0, 5);
+        else if (a == "--dynamic-res")
+            dynamic_res = true;
+        else if (a == "--no-dynamic-res")
+            dynamic_res = false;
+        else if (a == "--dynamic-res-min" && i + 1 < argc)
+            dynamic_res_min = std::clamp(std::stoi(argv[++i]), 50, 90);
         else if (a == "--aa-mode" && i + 1 < argc)
             aa_mode = std::clamp(std::stoi(argv[++i]), 0, 3);
         else if (a == "--no-whole-map-shadows") whole_map_shadows = false;
@@ -2443,6 +2451,7 @@ int main(int argc, char **argv) {
             frontend.set_vulkan_effects_mask(vulkan_effects_mask);
             frontend.set_aa_mode(aa_mode);
             frontend.set_upscaler(upscaler, fsr_quality);
+            frontend.set_dynamic_res(dynamic_res, dynamic_res_min);
             if (frame_gen != -2) frontend.set_frame_gen(frame_gen);
             if (perf_given) frontend.set_perf_overlay(perf);
             // The horn's songs over the quest HUD, read from the game a few times a second (horn_songs.hpp). The

@@ -41,8 +41,10 @@ struct FrameGenPush {
     std::uint32_t pre_slots[2];
     std::uint32_t linear_sampler;
     std::uint32_t separate_hud;
+    std::uint32_t prev_render_size[2];
+    std::uint32_t prev_disp_size[2];
 };
-static_assert(sizeof(FrameGenPush) == 80);
+static_assert(sizeof(FrameGenPush) == 96);
 
 constexpr std::uint32_t kFgBindings = 7u;
 constexpr std::uint32_t kFgOuts = 3u;
@@ -158,6 +160,11 @@ void VkBackend::release_frame_gen_images() {
     retirer_.retire(fg_keys_, vk::after_recording(ctx_));
     fg_set_ = VK_NULL_HANDLE;
     fg_disp_w_ = fg_disp_h_ = fg_render_w_ = fg_render_h_ = 0;
+    fg_active_disp_w_ = fg_active_disp_h_ = fg_active_render_w_ = fg_active_render_h_ = 0;
+    fg_slot_disp_w_ = {};
+    fg_slot_disp_h_ = {};
+    fg_slot_render_w_ = {};
+    fg_slot_render_h_ = {};
 }
 
 bool VkBackend::ensure_frame_gen_images(std::uint32_t disp_w, std::uint32_t disp_h, std::uint32_t render_w,
@@ -251,22 +258,35 @@ void VkBackend::fg_storage_layout() {
 void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint32_t src_slot, VkDeviceAddress params) {
     const bool display = mode == kFgCaptureFinal || mode == kFgResolve;
     const bool field = (mode >= kFgClear && mode <= kFgFill) || mode == kFgClaim; // the half-size motion field
+    const std::uint32_t active_rw = fg_active_render_w_ ? fg_active_render_w_ : fg_render_w_;
+    const std::uint32_t active_rh = fg_active_render_h_ ? fg_active_render_h_ : fg_render_h_;
+    const std::uint32_t active_dw = fg_active_disp_w_ ? fg_active_disp_w_ : fg_disp_w_;
+    const std::uint32_t active_dh = fg_active_disp_h_ ? fg_active_disp_h_ : fg_disp_h_;
+    const std::uint32_t prev_idx = fg_cur_ ^ 1u;
+    const std::uint32_t prev_rw = fg_slot_render_w_[prev_idx] ? fg_slot_render_w_[prev_idx] : active_rw;
+    const std::uint32_t prev_rh = fg_slot_render_h_[prev_idx] ? fg_slot_render_h_[prev_idx] : active_rh;
+    const std::uint32_t prev_dw = fg_slot_disp_w_[prev_idx] ? fg_slot_disp_w_[prev_idx] : active_dw;
+    const std::uint32_t prev_dh = fg_slot_disp_h_[prev_idx] ? fg_slot_disp_h_[prev_idx] : active_dh;
     // The capture covers both the render size (motion) and the display size (picture).
-    const std::uint32_t field_w = (fg_render_w_ + 1u) / 2u, field_h = (fg_render_h_ + 1u) / 2u;
-    const std::uint32_t w = display ? fg_disp_w_ : field ? field_w : std::max(fg_render_w_, fg_disp_w_);
-    const std::uint32_t h = display ? fg_disp_h_ : field ? field_h : std::max(fg_render_h_, fg_disp_h_);
+    // Splat iterates both cur and prev field domains so dispatch over max(cur, prev) field size.
+    const std::uint32_t field_w = mode == kFgSplat ? (std::max(active_rw, prev_rw) + 1u) / 2u : (active_rw + 1u) / 2u;
+    const std::uint32_t field_h = mode == kFgSplat ? (std::max(active_rh, prev_rh) + 1u) / 2u : (active_rh + 1u) / 2u;
+    const std::uint32_t w = display ? active_dw : field ? field_w : std::max(active_rw, active_dw);
+    const std::uint32_t h = display ? active_dh : field ? field_h : std::max(active_rh, active_dh);
     const FrameGenPush push{params,
                             fg_keys_.address,
                             mode,
                             fg_cur_,
                             src_slot,
                             fg_outs_,
-                            {fg_render_w_, fg_render_h_},
-                            {fg_disp_w_, fg_disp_h_},
+                            {active_rw, active_rh},
+                            {active_dw, active_dh},
                             {fg_phases_[0], fg_phases_[1], fg_phases_[2], fg_phases_[3]},
                             {fg_hist_[0].pre.bindless_slot, fg_hist_[1].pre.bindless_slot},
                             vk::BindlessDescriptors::sampler_index(true, false, true, true, 1),
-                            pending_hud_slot_ != 0u ? 1u : 0u};
+                            pending_hud_slot_ != 0u ? 1u : 0u,
+                            {prev_rw, prev_rh},
+                            {prev_dw, prev_dh}};
     VkCommandBuffer cmd = recording_cmd();
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fg_pipe_);
     const VkDescriptorSet sets[2] = {descriptors_.set(), fg_set_};
@@ -283,10 +303,11 @@ void VkBackend::fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint3
 }
 
 bool VkBackend::fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t disp_w,
-                               std::uint32_t disp_h, std::uint32_t render_w, std::uint32_t render_h, float jx,
-                               float jy) {
+                               std::uint32_t disp_h, std::uint32_t render_w, std::uint32_t render_h,
+                               std::uint32_t max_disp_w, std::uint32_t max_disp_h,
+                               std::uint32_t max_render_w, std::uint32_t max_render_h, float jx, float jy) {
     end_render_pass();
-    if (!ensure_frame_gen_images(disp_w, disp_h, render_w, render_h)) return false;
+    if (!ensure_frame_gen_images(max_disp_w, max_disp_h, max_render_w, max_render_h)) return false;
     auto slice = recording_frame().params.allocate(sizeof(vk::MotionVectorParams), 16);
     if (!slice.ptr) return false;
 
@@ -318,6 +339,14 @@ bool VkBackend::fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t
     fg_pair_valid_ = fg_cur_valid_ && native_prev_from_curr_.has_value() && fg_motion_known_;
     fg_cur_ ^= 1u;
     fg_cur_valid_ = false;
+    fg_active_disp_w_ = disp_w;
+    fg_active_disp_h_ = disp_h;
+    fg_active_render_w_ = render_w;
+    fg_active_render_h_ = render_h;
+    fg_slot_disp_w_[fg_cur_] = disp_w;
+    fg_slot_disp_h_[fg_cur_] = disp_h;
+    fg_slot_render_w_[fg_cur_] = render_w;
+    fg_slot_render_h_[fg_cur_] = render_h;
     transition_resource(color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     transition_resource(depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -598,6 +627,10 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         fail_graphics("vkBeginCommandBuffer", r);
         return false;
     }
+    const std::uint32_t active_dw = fg_active_disp_w_ ? fg_active_disp_w_ : fg_disp_w_;
+    const std::uint32_t active_dh = fg_active_disp_h_ ? fg_active_disp_h_ : fg_disp_h_;
+    const float fg_uv_x = fg_disp_w_ ? static_cast<float>(active_dw) / static_cast<float>(fg_disp_w_) : 1.0f;
+    const float fg_uv_y = fg_disp_h_ ? static_cast<float>(active_dh) / static_cast<float>(fg_disp_h_) : 1.0f;
     std::swap(slice.cmd, blits.cmd); // record_swapchain_blit records into recording_cmd()
     for (std::uint32_t k = 0; k < count; ++k) {
         if (k < generated && k > 0u && k % chunk == 0u) {
@@ -605,7 +638,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
             generate(k);
         }
         const auto slot = k < generated ? fg_out_[k % chunk].bindless_slot : final.bindless_slot;
-        record_swapchain_blit(images[k], slot, 1.0f, 1.0f, true);
+        record_swapchain_blit(images[k], slot, fg_uv_x, fg_uv_y, true);
     }
     pending_hud_slot_ = 0u;
     end_render_pass();
@@ -687,7 +720,7 @@ bool VkBackend::fg_present_bundle(std::uint64_t scene) {
         fg_queue_.push_back(image);
     }
     hand_timed_presents(); // xN frames go to the present worker now, which times them
-    if (generated > 0u) maybe_save_vk_snapshot(fg_out_[0], fg_disp_w_, fg_disp_h_);
+    if (generated > 0u) maybe_save_vk_snapshot(fg_out_[0], active_dw, active_dh);
     return true;
 }
 

@@ -51,7 +51,10 @@ void main() {
     LightingParams p = pc.buf.p;
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     if (gid.x >= int(p.aux_slots.z) || gid.y >= int(p.aux_slots.w)) return;
-    vec2 uv = (vec2(gid) + 0.5) / vec2(p.aux_slots.zw);
+    vec2 alloc_sz = vec2(max(textureSize(u_textures[p.tex_slots.x], 0), ivec2(1)));
+    vec2 inv_alloc = 1.0 / alloc_sz;
+    vec2 uv = clamp((vec2(gid) + 0.5) * 4.0 * inv_alloc, vec2(0.5) * inv_alloc,
+                    max(p.vz_and_size.zw - vec2(0.5), vec2(0.5)) * inv_alloc);
     vec3 c = textureLod(sampler2D(u_textures[p.tex_slots.x], u_samplers[p.aux_slots.y]), uv, 0.0).rgb;
     ivec2 ip = clamp(gid * 4 + ivec2(2), ivec2(0), ivec2(p.vz_and_size.zw) - ivec2(1));
     float d = texelFetch(u_textures[p.tex_slots.y], ip, 0).r;

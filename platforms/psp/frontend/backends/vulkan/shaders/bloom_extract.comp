@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 
@@ -58,10 +59,9 @@ float karis_weight(vec3 c) {
     return 1.0 / (1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722)));
 }
 
-vec3 sample_scene(LightingParams p, vec2 uv) {
-    return texture(sampler2D(u_textures[p.tex_slots.x],
-                             u_samplers[p.aux_slots.y]),
-                   clamp(uv, vec2(0.001), vec2(0.999))).rgb;
+vec3 sample_scene(LightingParams p, vec2 px_coord, vec2 inv_alloc, vec2 max_uv) {
+    vec2 uv = clamp(px_coord * inv_alloc, vec2(0.5) * inv_alloc, max_uv);
+    return texture(sampler2D(u_textures[p.tex_slots.x], u_samplers[p.aux_slots.y]), uv).rgb;
 }
 
 void main() {
@@ -73,13 +73,15 @@ void main() {
     // quads, Karis-weighted against single bright pixels (torches, embers, sparks). The read of the full-res HDR
     // picture is this pass's whole cost, and a wider pattern read it about 2.5 times over; the blur after this
     // pass gives the spread.
-    vec2 px = 1.0 / p.vz_and_size.zw;
-    vec2 o = vec2(gid * 4) * px;
+    vec2 alloc_sz = vec2(max(textureSize(u_textures[p.tex_slots.x], 0), ivec2(1)));
+    vec2 inv_alloc = 1.0 / alloc_sz;
+    vec2 max_uv = max(p.vz_and_size.zw - vec2(0.5), vec2(0.5)) * inv_alloc;
+    vec2 o = vec2(gid * 4);
     float th = p.bloom_rim.x;
-    vec3 q0 = soft_threshold(sample_scene(p, o + vec2(1.0, 1.0) * px), th);
-    vec3 q1 = soft_threshold(sample_scene(p, o + vec2(3.0, 1.0) * px), th);
-    vec3 q2 = soft_threshold(sample_scene(p, o + vec2(1.0, 3.0) * px), th);
-    vec3 q3 = soft_threshold(sample_scene(p, o + vec2(3.0, 3.0) * px), th);
+    vec3 q0 = soft_threshold(sample_scene(p, o + vec2(1.0, 1.0), inv_alloc, max_uv), th);
+    vec3 q1 = soft_threshold(sample_scene(p, o + vec2(3.0, 1.0), inv_alloc, max_uv), th);
+    vec3 q2 = soft_threshold(sample_scene(p, o + vec2(1.0, 3.0), inv_alloc, max_uv), th);
+    vec3 q3 = soft_threshold(sample_scene(p, o + vec2(3.0, 3.0), inv_alloc, max_uv), th);
     float w0 = karis_weight(q0);
     float w1 = karis_weight(q1);
     float w2 = karis_weight(q2);

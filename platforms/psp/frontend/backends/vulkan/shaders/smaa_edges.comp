@@ -7,7 +7,13 @@
 void main() {
     const SmaaParams p = pc.buf.p;
     const ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(uvec2(ip), p.size.xy))) return;
+    const ivec2 alloc_sz = textureSize(u_textures[p.slots.x], 0);
+    if (ip.x > int(p.size.x) || ip.y > int(p.size.y) || ip.x >= alloc_sz.x || ip.y >= alloc_sz.y) return;
+    // Clear the 1-px right/bottom border outside the active DRS sub-rect so stale edges never bleed into smaa_weights.
+    if (ip.x == int(p.size.x) || ip.y == int(p.size.y)) {
+        imageStore(u_out, ip, vec4(0.0));
+        return;
+    }
     const ivec2 max_ip = ivec2(p.size.xy) - ivec2(1);
     const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
 

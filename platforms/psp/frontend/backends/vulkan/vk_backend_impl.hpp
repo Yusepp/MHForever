@@ -5,6 +5,7 @@
 #include "base/resolution.hpp"
 #include "base/thread_name.hpp"
 #include "bone_slerp.hpp"
+#include "../dynamic_resolution.hpp"
 #include "frustum_cull.hpp"
 #include "mhf/psp/trace.hpp"
 #include "frame_gen_clock.hpp"
@@ -597,8 +598,10 @@ private:
         RenderTarget &rt, const vk::LightingFrameInput &in, bool use_hdr = false,
         const vk::ViewPointLight *view_lights = nullptr, std::uint32_t view_light_count = 0,
         const interpolation::Matrix *view_mat = nullptr, bool force_skip_aa = false,
-        vk::LightingGpuTiming lighting_timing = {}, vk::MappedRingBuffer::Slice reserved = {});
+        vk::LightingGpuTiming lighting_timing = {}, vk::MappedRingBuffer::Slice reserved = {},
+        std::uint32_t active_w = 0, std::uint32_t active_h = 0);
     bool run_fsr_upscale_pass(RenderTarget &rt, std::uint32_t render_w, std::uint32_t render_h,
+                              std::uint32_t alloc_w, std::uint32_t alloc_h,
                               std::uint32_t disp_w, std::uint32_t disp_h, float jx, float jy, bool reset_history);
     void fill_motion_projection(vk::MotionVectorParams &mvp, std::uint32_t render_w, std::uint32_t render_h, float jx,
                                 float jy) const;
@@ -610,8 +613,24 @@ private:
                                     const std::vector<SemanticPointLight> &vfx_lights,
                                     std::array<vk::ViewPointLight, vk::LightingFrameInput::kMaxViewLights> &out_lights,
                                     const SemanticSceneFrame *scene_lights = nullptr) const;
-    void snapshot_soft_depth(RenderTarget &rt);
-    bool snapshot_water_bg(RenderTarget &rt, bool use_hdr);
+    void snapshot_soft_depth(RenderTarget &rt, std::uint32_t active_w = 0, std::uint32_t active_h = 0);
+    bool snapshot_water_bg(RenderTarget &rt, bool use_hdr, std::uint32_t active_w = 0, std::uint32_t active_h = 0);
+    [[nodiscard]] double drs_target_frame_us() const noexcept {
+        if (!frame_gen_active()) {
+            const double cap = pacer_.cap_fps();
+            if (cap > 0.0) return 1e6 / cap;
+            return static_cast<double>(fg_refresh_ns()) / 1000.0;
+        }
+        if (native_fg_ >= 2) {
+            const double cap = pacer_.cap_fps();
+            const double shown_fps = cap > 0.0 ? cap : (1e9 / static_cast<double>(fg_refresh_ns()));
+            const double real_fps = std::max(shown_fps / static_cast<double>(native_fg_), 30.0);
+            return 1e6 / real_fps;
+        }
+        const double shown_fps = 1e9 / static_cast<double>(fg_shown_period_ns());
+        const double real_fps = std::max(shown_fps * 0.5, std::min(shown_fps, 60.0));
+        return 1e6 / real_fps;
+    }
     [[nodiscard]] bool enhanced_lighting_active() const noexcept {
         return live_->enhanced_lighting.load(std::memory_order_relaxed) && !active_lighting().active_is_ice_cave();
     }
@@ -1287,6 +1306,11 @@ private:
 
     std::array<vk::Image, 3> fg_out_{};
     std::uint32_t fg_disp_w_ = 0, fg_disp_h_ = 0, fg_render_w_ = 0, fg_render_h_ = 0;
+    std::uint32_t fg_active_disp_w_ = 0, fg_active_disp_h_ = 0, fg_active_render_w_ = 0, fg_active_render_h_ = 0;
+    std::array<std::uint32_t, 2> fg_slot_disp_w_{}, fg_slot_disp_h_{}, fg_slot_render_w_{}, fg_slot_render_h_{};
+    DynamicResolutionController drs_{};
+    std::chrono::steady_clock::time_point drs_last_update_{};
+    bool drs_last_enabled_ = false;
     std::uint32_t fg_cur_ = 0;
     bool fg_cur_valid_ = false;     // fg_hist_[fg_cur_] holds a whole real frame
     bool fg_pair_valid_ = false;    // ... and the other slot the real frame just before it
@@ -1377,7 +1401,9 @@ private:
     void fg_storage_layout();
     void fg_dispatch(std::uint32_t mode, std::uint32_t layers, std::uint32_t src_slot, VkDeviceAddress params);
     bool fg_capture_pre(vk::Image &color, vk::Image &depth, std::uint32_t disp_w, std::uint32_t disp_h,
-                        std::uint32_t render_w, std::uint32_t render_h, float jx, float jy);
+                        std::uint32_t render_w, std::uint32_t render_h,
+                        std::uint32_t max_disp_w, std::uint32_t max_disp_h,
+                        std::uint32_t max_render_w, std::uint32_t max_render_h, float jx, float jy);
     void fg_capture_final(vk::Image &color, bool separate_hud = false);
     void fg_generate(const float *phases, std::uint32_t outs);
     std::uint32_t fg_plan_bundle(std::array<float, kFgBundle> &phases);

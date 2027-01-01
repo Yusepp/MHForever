@@ -653,6 +653,12 @@ void Frontend::set_upscaler(int mode, int quality) {
     impl_->vulkan_lighting_known = true;
 }
 
+void Frontend::set_dynamic_res(bool enabled, int min_pct) {
+    impl_->live.dynamic_res.store(enabled, std::memory_order_relaxed);
+    impl_->live.dynamic_res_min.store(LiveSettings::normalize_dynamic_res_min(min_pct), std::memory_order_relaxed);
+    impl_->vulkan_lighting_known = true;
+}
+
 void Frontend::set_frame_gen(int mode) {
     const int norm = LiveSettings::normalize_frame_gen(mode);
     impl_->frame_gen = norm;
@@ -1095,7 +1101,7 @@ void update_dialogs(Frontend::Impl &impl, Runtime &rt) {
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFrameGen, kFps, kFullscreen, kSmooth, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kMenuKey, kMenuPad, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kWidescreen,
-    kVkPreset, kVkFsrMode, kVkFsrQuality, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
+    kVkPreset, kVkFsrMode, kVkFsrQuality, kVkDynamicRes, kVkDynamicResMin, kVkAaMode, kVkAo, kVkContactShadows, kVkVolumetricFog, kVkBloom, kVkSsgi, kVkSpecular, kVkSoftParticles, kVkFxaa, kVkVignette, kVkKillcamDof,
     kVkSunShadows, kVkDynamicLights,
     // These IDs follow effect bit positions. Bit 12 was retired.
     kVkFroxelFog = kVkAo + 13, kVkRayTracing, kVkWaterReflections, kVkWeather, kVkCombatVfx,
@@ -1224,6 +1230,7 @@ constexpr std::string_view kStickChoices[] = {"left", "right", ""};
 constexpr int kFrameGenChoices[] = {0, 1, 2, 3, 4}; // Off, Auto, x2..x4
 
 constexpr int kUpscalerChoices[] = {0, LiveSettings::kUpscalerFsr4}; // the menu's upscaler_mode values: Off, FSR4
+constexpr int kDynamicResMinChoices[] = {50, 60, 70, 80, 90};      // minimum dynamic resolution scale (percent)
 constexpr int kFpsChoices[] = {0, 1, 30, 60, 90, 120, 144, 180, 200, 240, 360}; // Off, Auto, or a cap on native frames
 constexpr int kHudSizes[] = {100, 90, 80, 70, 60, 50};      // percent of the size the game draws its HUD at
 constexpr int kAnisotropyLevels[] = {1, 2, 4, 8, 16};       // a texture pack's anisotropic filtering, 1 being off
@@ -1705,6 +1712,28 @@ overlay::MenuView menu_main(const Frontend::Impl &impl) {
             fq_item.detail = "Internal 3D render scale before upscaling to display resolution.";
             video.items.push_back(std::move(fq_item));
         }
+        const bool drs_on = impl.live.dynamic_res.load(std::memory_order_relaxed);
+        overlay::MenuItem drs_item = menu_item(Kind::Toggle, kVkDynamicRes, "Dynamic resolution", drs_on ? 1 : 0);
+        drs_item.detail =
+            "Scales 3D render resolution automatically to hold target FPS; 2D HUD and text stay native resolution.";
+        video.items.push_back(std::move(drs_item));
+        if (drs_on) {
+            const int min_pct = LiveSettings::normalize_dynamic_res_min(
+                impl.live.dynamic_res_min.load(std::memory_order_relaxed));
+            int min_idx = 2;
+            int best_diff = 1000;
+            for (int i = 0; i < 5; ++i) {
+                const int d = std::abs(kDynamicResMinChoices[i] - min_pct);
+                if (d < best_diff) {
+                    best_diff = d;
+                    min_idx = i;
+                }
+            }
+            overlay::MenuItem drs_min_item = menu_item(Kind::Choice, kVkDynamicResMin, "Min resolution scale", min_idx);
+            drs_min_item.options = {"50%", "60%", "70%", "80%", "90%"};
+            drs_min_item.detail = "Lowest scale Dynamic resolution can drop to under heavy GPU load.";
+            video.items.push_back(std::move(drs_min_item));
+        }
         static constexpr const char *kAaDetails[3] = {
             "No anti-aliasing (sharpest native pixels).",
             "FXAA: fast edge smoothing before the 2D HUD; slightly softens textures.",
@@ -1986,6 +2015,9 @@ void save_controls(const Frontend::Impl &impl) {
             out << "option.aaMode=" << impl.live.aa_mode.load(std::memory_order_relaxed) << "\n";
             out << "option.upscaler=" << impl.live.upscaler_mode.load(std::memory_order_relaxed) << "\n";
             out << "option.fsrQuality=" << impl.live.fsr_quality.load(std::memory_order_relaxed) << "\n";
+            out << "option.dynamicRes=" << (impl.live.dynamic_res.load(std::memory_order_relaxed) ? "true" : "false") << "\n";
+            out << "option.dynamicResMin=" << LiveSettings::normalize_dynamic_res_min(
+                impl.live.dynamic_res_min.load(std::memory_order_relaxed)) << "\n";
             out << "option.enhancedLighting=" << (impl.live.enhanced_lighting ? "true" : "false") << "\n";
             for (const auto &[key, bit] : kVulkanEffectSettings) {
                 out << "option." << key << "=" << ((m & bit) ? "true" : "false") << "\n";
@@ -2576,6 +2608,17 @@ bool menu_handle(Frontend::Impl &impl, Runtime &rt, const overlay::Menu::Event &
         }
         case kVkFsrQuality:
             impl.live.fsr_quality.store(std::clamp(e.value, 0, 5), std::memory_order_relaxed);
+            impl.vulkan_lighting_known = true;
+            save_controls(impl);
+            break;
+        case kVkDynamicRes:
+            impl.live.dynamic_res.store(e.value != 0, std::memory_order_relaxed);
+            impl.vulkan_lighting_known = true;
+            save_controls(impl);
+            refresh_menu(impl);
+            break;
+        case kVkDynamicResMin:
+            impl.live.dynamic_res_min.store(kDynamicResMinChoices[std::clamp(e.value, 0, 4)], std::memory_order_relaxed);
             impl.vulkan_lighting_known = true;
             save_controls(impl);
             break;

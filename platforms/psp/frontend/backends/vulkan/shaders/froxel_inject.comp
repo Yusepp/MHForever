@@ -47,6 +47,7 @@ struct FroxelParams {
     LightListBuf lights;
     uvec2 gi_params_bda;  // 64-bit BDA of RtGiParamsBuf (0 = probe GI unavailable/off)
     mat4 gi_inv_view;     // column-major: PSP view (+Y up) -> RT probe world space (cm)
+    vec4 rt_uv_scale;     // xy = active_rt / alloc_rt, zw = max safe UV inside active RT sub-rect
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer FroxelParamsBuf {
@@ -140,7 +141,8 @@ void main() {
     if (p.sun_dir_view.w < 0.5 && p.scatter_color.a > 0.001) {
         float sun_vis = 1.0;
         if (p.rt_and_flags.x != 0u) {
-            sun_vis = texture(sampler2D(u_textures[p.rt_and_flags.x], u_samplers[p.slots.y]), uv_jit).a;
+            vec2 rt_uv = clamp(uv_jit * p.rt_uv_scale.xy, vec2(0.0), p.rt_uv_scale.zw);
+            sun_vis = texture(sampler2D(u_textures[p.rt_and_flags.x], u_samplers[p.slots.y]), rt_uv).a;
         } else if (p.slots.z != 0u) {
             // Near map inside 0.9 of its half-size, else the far cascade, so the
             // shafts follow distant cliffs and trees too. One hardware-bilinear compare tap each.

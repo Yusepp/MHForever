@@ -103,6 +103,7 @@ public:
     void set_enhanced_lighting(bool on);
     void set_vulkan_effects_mask(std::uint32_t mask);
     void set_upscaler(int mode, int quality); // mode: LiveSettings::upscaler_mode
+    void set_dynamic_res(bool enabled, int min_pct);
     void set_frame_gen(int mode); // 0 = Off, 2..4 = x2..x4
     // The performance overlay as the launcher keeps it; the Display tab changes it while playing.
     void set_perf_overlay(const PerfOverlaySettings &settings);

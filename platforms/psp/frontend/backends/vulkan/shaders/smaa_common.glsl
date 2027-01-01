@@ -81,8 +81,8 @@ uint g_smaa_point;
 // Sets SMAA_RT_METRICS, the samplers and the pixel's texcoord; returns false for invocations outside the pass.
 bool smaa_begin(out ivec2 ip, out vec2 texcoord) {
     ip = ivec2(gl_GlobalInvocationID.xy);
-    const vec2 sz = vec2(pc.buf.p.size.xy);
-    g_smaa_rt_metrics = vec4(1.0 / sz, sz);
+    const vec2 alloc_sz = vec2(max(textureSize(u_textures[pc.buf.p.slots.x], 0), ivec2(1)));
+    g_smaa_rt_metrics = vec4(1.0 / alloc_sz, alloc_sz);
     g_smaa_linear = pc.buf.p.samplers.y;
     g_smaa_point = pc.buf.p.samplers.z;
     texcoord = (vec2(ip) + 0.5) * g_smaa_rt_metrics.xy;

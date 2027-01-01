@@ -117,8 +117,9 @@ float linear_eye_z(LightingParams p, float d) {
 void main() {
     LightingParams p = pc.buf.p;
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(gid, imageSize(u_mist_out)))) return;
     ivec2 sz = ivec2(p.vz_and_size.zw);
+    ivec2 msz = max(sz / 2, ivec2(1));
+    if (any(greaterThanEqual(gid, msz))) return;
     ivec2 ip = min(gid * 2, sz - ivec2(1));
     float d_here = texelFetch(u_textures[p.tex_slots.y], ip, 0).r;
     bool is_sky = depth_is_sky(d_here, p.vz_and_size);
@@ -179,7 +180,7 @@ void main() {
             // Mist lies on land: none past the map's edge / cliff-void borders or over lakes and pools.
             dens_scale *= 1.0 - smoothstep(0.0, 0.25, void_frac);
             if (!is_sky && dens_scale > 0.005) {
-                uint mist_mat = texelFetch(u_mat_id, clamp(ip, ivec2(0), textureSize(u_mat_id, 0) - ivec2(1)), 0).r & 0xFu;
+                uint mist_mat = texelFetch(u_mat_id, clamp(ip, ivec2(0), sz - ivec2(1)), 0).r & 0xFu;
                 if (mist_mat == 1u || mist_mat == 2u) dens_scale = 0.0;
             }
 
@@ -201,7 +202,10 @@ void main() {
                 float rt_sun = 1.0;
                 uint visibility_slot = p.rt_gi.w;
                 if (visibility_slot != 0u && !is_cave) {
-                    rt_sun = texture(sampler2D(u_textures[visibility_slot], u_samplers[p.aux_slots.y]), uv).a;
+                    vec2 vis_alloc = vec2(max(textureSize(u_textures[visibility_slot], 0), ivec2(1)));
+                    vec2 vis_active = vec2(msz);
+                    vec2 vis_uv = clamp(uv * vis_active, vec2(0.5), max(vis_active - vec2(0.5), vec2(0.5))) / vis_alloc;
+                    rt_sun = texture(sampler2D(u_textures[visibility_slot], u_samplers[p.aux_slots.y]), vis_uv).a;
                 }
                 float since = clamp(p.mist_motion.x, 0.0, 0.1);
                 vec2 wind_now = fog_wind_drift(p.env_time.x, kFogWindGround).xz;

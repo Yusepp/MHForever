@@ -952,7 +952,7 @@ void Launcher::import_game_controls() {
                                                                     "frameGen", "fps",
                                                                     "perfOverlay", "perfOverlayLevel", "perfOverlayKernelMetrics",
                                                                     "perfOverlaySize", "perfOverlaySaturation", "perfOverlayOpacity",
-                                                                    "upscaler", "fsrQuality",
+                                                                    "upscaler", "fsrQuality", "dynamicRes", "dynamicResMin",
                                                                     "shadowDarkness", "widescreen"};
                 const std::string setting = name == "horn-songs" ? "hornSongs" : name == "hud-size" ? "hudSize" : name.substr(7);
                 if (setting != "hornSongs" && setting != "hudSize" &&
@@ -1478,6 +1478,13 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
     if (s["fsrQuality"].is_number() && s["fsrQuality"].as_number() != 2) {
         plan.args.push_back("--fsr-quality");
         plan.args.push_back(num("fsrQuality"));
+    }
+    if (s["dynamicRes"].as_bool(false) && std::string_view(entry->game) == "mhfu") {
+        plan.args.push_back("--dynamic-res");
+        if (s["dynamicResMin"].is_number() && s["dynamicResMin"].as_number() != 70) {
+            plan.args.push_back("--dynamic-res-min");
+            plan.args.push_back(num("dynamicResMin"));
+        }
     }
     if (!s["wholeMapShadows"].as_bool(true)) plan.args.push_back("--no-whole-map-shadows");
     if (s["shadowQuality"].is_number() && s["shadowQuality"].as_number() != 0) {

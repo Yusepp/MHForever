@@ -363,6 +363,16 @@ void Shell::display_tab(Ui &ui, Layout &l, int parent, bool enhanced) {
                         {Json(4.0), "Perf"}, {Json(5.0), "Ultra P"}},
                        Json(2.0));
         }
+        toggle_row(ui, l, sec, "dynamicRes", "Dynamic resolution",
+                   "Automatically scales 3D render resolution under heavy GPU load to hold target FPS; 2D HUD and text stay "
+                   "at native resolution.");
+        if (s["dynamicRes"].as_bool(false)) {
+            choice_row(ui, l, sec, "dynamicResMin", "Min resolution scale",
+                       "Lowest scale Dynamic resolution can drop to before holding steady.",
+                       {{Json(50.0), "50%"}, {Json(60.0), "60%"}, {Json(70.0), "70%"}, {Json(80.0), "80%"},
+                        {Json(90.0), "90%"}},
+                       Json(70.0));
+        }
         const int aa = aa_mode(s);
         const char *aa_help = upscaler != 0 ? "The upscaler anti-aliases while it upscales — turn Upscaling off to choose a method."
                               : aa == 0     ? "Off — sharpest native pixels with zero smoothing."
