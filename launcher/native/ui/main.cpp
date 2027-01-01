@@ -52,13 +52,15 @@ std::vector<std::filesystem::path> font_dirs() {
 
 // The rail's logo (assets/branding/icon-128.png), premultiplied as the Canvas draws; also the window's icon.
 void load_logo(ui::Shell &shell, SDL_Window *window) {
+    struct StbiDeleter {
+        void operator()(stbi_uc *p) const noexcept { stbi_image_free(p); }
+    };
     int w = 0, h = 0, n = 0;
-    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgba(
-        stbi_load_from_memory(kLauncherLogoPng, static_cast<int>(kLauncherLogoPngSize), &w, &h, &n, 4), stbi_image_free);
+    std::unique_ptr<stbi_uc, StbiDeleter> rgba(
+        stbi_load_from_memory(kLauncherLogoPng, static_cast<int>(kLauncherLogoPngSize), &w, &h, &n, 4));
     if (!rgba) return;
     if (window != nullptr) {
-        const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> icon(
-            SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, rgba.get(), w * 4), SDL_DestroySurface);
+        const ui::SurfacePtr icon(SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, rgba.get(), w * 4));
         if (icon) SDL_SetWindowIcon(window, icon.get()); // SDL keeps its own copy
     }
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));

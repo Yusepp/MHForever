@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <random>
 
 #if defined(_WIN32)
@@ -122,49 +123,54 @@ void style_window(void *window) {
     }
 }
 
+struct HandleDeleter {
+    void operator()(HANDLE h) const noexcept {
+        if (h != nullptr && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+};
+using HandlePtr = std::unique_ptr<void, HandleDeleter>;
+
 std::optional<Process> Process::start(const fs::path &program, const std::vector<std::string> &args, const fs::path &cwd,
                                       const fs::path &log_file, std::string &error, bool own_group) {
     std::wstring cmd = quote(program.wstring());
     for (const auto &a : args) cmd += L" " + quote(widen(a));
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    HANDLE log = CreateFileW(log_file.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
-                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE raw_log = CreateFileW(log_file.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    HandlePtr log(raw_log != INVALID_HANDLE_VALUE ? raw_log : nullptr);
     STARTUPINFOW si{};
     si.cb = sizeof si;
-    if (log != INVALID_HANDLE_VALUE) {
+    if (log) {
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = log;
-        si.hStdError = log;
+        si.hStdOutput = log.get();
+        si.hStdError = log.get();
     }
     // (own_group: started suspended, put in a job that ends its processes when stopped or closed, then let run)
-    HANDLE job = own_group ? CreateJobObjectW(nullptr, nullptr) : nullptr;
-    if (job != nullptr) {
+    HandlePtr job(own_group ? CreateJobObjectW(nullptr, nullptr) : nullptr);
+    if (job) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
+        SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof limits);
     }
     PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, log != INVALID_HANDLE_VALUE,
-                                   CREATE_NO_WINDOW | (job != nullptr ? CREATE_SUSPENDED : 0), nullptr,
+    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, log != nullptr,
+                                   CREATE_NO_WINDOW | (job ? CREATE_SUSPENDED : 0), nullptr,
                                    cwd.wstring().c_str(), &si, &pi);
-    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    log.reset();
     if (!ok) {
         error = "Windows could not start " + to_utf8(program.filename()) + " (error " + std::to_string(GetLastError()) + ").";
-        if (job != nullptr) CloseHandle(job);
         return std::nullopt;
     }
-    if (job != nullptr) {
-        if (!AssignProcessToJobObject(job, pi.hProcess)) {
-            CloseHandle(job);
-            job = nullptr;
-        }
-        ResumeThread(pi.hThread);
+    HandlePtr proc(pi.hProcess);
+    HandlePtr thread(pi.hThread);
+    if (job) {
+        if (!AssignProcessToJobObject(job.get(), proc.get())) job.reset();
+        ResumeThread(thread.get());
     }
-    CloseHandle(pi.hThread);
     Process p;
-    p.handle_ = pi.hProcess;
-    p.job_ = job;
+    p.handle_ = proc.release();
+    p.job_ = job.release();
     return p;
 }
 

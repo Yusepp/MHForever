@@ -31,6 +31,21 @@ using RendererPtr = std::unique_ptr<SDL_Renderer, RendererDeleter>;
 using TexturePtr = std::unique_ptr<SDL_Texture, TextureDeleter>;
 using SurfacePtr = std::unique_ptr<SDL_Surface, SurfaceDeleter>;
 
+// SDL_PropertiesID owned for one scope.
+class PropertiesScope {
+public:
+    PropertiesScope() noexcept : id_(SDL_CreateProperties()) {}
+    ~PropertiesScope() noexcept {
+        if (id_ != 0) SDL_DestroyProperties(id_);
+    }
+    PropertiesScope(const PropertiesScope &) = delete;
+    PropertiesScope &operator=(const PropertiesScope &) = delete;
+    [[nodiscard]] SDL_PropertiesID get() const noexcept { return id_; }
+
+private:
+    SDL_PropertiesID id_ = 0;
+};
+
 // SDL_Init and SDL_Quit for one scope.
 class SdlScope {
 public:

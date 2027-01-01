@@ -128,25 +128,23 @@ void ServiceBackend::saves_folder(bool reset, std::function<void(Json)> done) {
 
 void ServiceBackend::open_folder(const char *title, Chosen chosen) {
     auto p = std::make_unique<Pending>(Pending{gate_, std::move(chosen), {}, {}});
-    SDL_PropertiesID props = SDL_CreateProperties();
-    SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, app_.window());
-    SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, title);
+    PropertiesScope props;
+    SDL_SetPointerProperty(props.get(), SDL_PROP_FILE_DIALOG_WINDOW_POINTER, app_.window());
+    SDL_SetStringProperty(props.get(), SDL_PROP_FILE_DIALOG_TITLE_STRING, title);
     Pending *raw = p.release(); // on_chosen takes it back
-    SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFOLDER, on_chosen, raw, props);
-    SDL_DestroyProperties(props);
+    SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFOLDER, on_chosen, raw, props.get());
 }
 
 void ServiceBackend::open_file(const char *title, const char *filter_name, const char *patterns, Chosen chosen) {
     auto p = std::make_unique<Pending>(Pending{gate_, std::move(chosen), filter_name, patterns});
     p->filter = {p->filter_name.c_str(), p->patterns.c_str()};
-    SDL_PropertiesID props = SDL_CreateProperties();
-    SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, app_.window());
-    SDL_SetStringProperty(props, SDL_PROP_FILE_DIALOG_TITLE_STRING, title);
-    SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, &p->filter);
-    SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 1);
+    PropertiesScope props;
+    SDL_SetPointerProperty(props.get(), SDL_PROP_FILE_DIALOG_WINDOW_POINTER, app_.window());
+    SDL_SetStringProperty(props.get(), SDL_PROP_FILE_DIALOG_TITLE_STRING, title);
+    SDL_SetPointerProperty(props.get(), SDL_PROP_FILE_DIALOG_FILTERS_POINTER, &p->filter);
+    SDL_SetNumberProperty(props.get(), SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 1);
     Pending *raw = p.release(); // on_chosen takes it back
-    SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, on_chosen, raw, props);
-    SDL_DestroyProperties(props);
+    SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, on_chosen, raw, props.get());
 }
 
 void ServiceBackend::save_file(const char *default_name, Chosen chosen) {
