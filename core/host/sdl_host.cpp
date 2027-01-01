@@ -45,6 +45,31 @@ using AudioStreamPtr = std::unique_ptr<SDL_AudioStream, AudioStreamDeleter>;
 using GamepadPtr = std::unique_ptr<SDL_Gamepad, GamepadDeleter>;
 template <typename T> using SdlMemPtr = std::unique_ptr<T, SdlMemDeleter>;
 
+// Scales a newly created window on platforms where window coordinates are physical pixels (Windows/X11) so it opens at
+// the same visual size on HiDPI displays (e.g. 4K at 150-200%) as on 1080p.
+void scale_window_for_dpi(SDL_Window *window, int base_w, int base_h) {
+    if (!window) return;
+    const float density = std::max(1.0f, SDL_GetWindowPixelDensity(window));
+    const float display = std::max(1.0f, SDL_GetWindowDisplayScale(window));
+    const float cs = std::max(1.0f, display / density);
+    if (cs <= 1.01f) return;
+    int w = static_cast<int>(std::lround(static_cast<float>(base_w) * cs));
+    int h = static_cast<int>(std::lround(static_cast<float>(base_h) * cs));
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &usable) && usable.w > 0 && usable.h > 0) {
+        const int max_w = std::max(base_w, usable.w - 32);
+        const int max_h = std::max(base_h, usable.h - 48);
+        if (w > max_w || h > max_h) {
+            const float fit = std::min(static_cast<float>(max_w) / static_cast<float>(w),
+                                       static_cast<float>(max_h) / static_cast<float>(h));
+            w = std::max(base_w, static_cast<int>(std::lround(static_cast<float>(w) * fit)));
+            h = std::max(base_h, static_cast<int>(std::lround(static_cast<float>(h) * fit)));
+        }
+    }
+    SDL_SetWindowSize(window, w, h);
+    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+}
+
 } // namespace
 
 struct SdlHost::Impl {
@@ -116,17 +141,19 @@ bool SdlHost::open(const HostOptions &options) {
     impl_->sdl.active = true;
     // Debugging: MHF_WINDOW_HIDDEN=1 keeps the window hidden (unattended runs that dump what it shows).
     const bool hidden = options.hidden || std::getenv("MHF_WINDOW_HIDDEN") != nullptr;
-    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | (hidden ? SDL_WINDOW_HIDDEN : 0);
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
+    bool custom_size = false;
+    int width = options.width * options.scale, height = options.height * options.scale;
     if (options.graphics_api == GraphicsApi::Vulkan) {
         flags |= SDL_WINDOW_VULKAN;
         // Debugging: MHF_WINDOW_SIZE=<width>x<height> opens the window at that size (a wide window, say, to see the
         // widescreen setting without a wide screen).
-        int width = options.width * options.scale, height = options.height * options.scale;
         if (const char *size = std::getenv("MHF_WINDOW_SIZE")) {
             int w = 0, h = 0;
             if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w >= 160 && h >= 90 && w <= 16384 && h <= 16384) {
                 width = w;
                 height = h;
+                custom_size = true;
             }
         }
         impl_->window.reset(SDL_CreateWindow(options.title, width, height, flags));
@@ -137,6 +164,8 @@ bool SdlHost::open(const HostOptions &options) {
     } else if (!create_renderer(flags)) {
         return false;
     }
+    if (!custom_size) scale_window_for_dpi(impl_->window.get(), width, height);
+    if (!hidden) SDL_ShowWindow(impl_->window.get());
 
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) std::fprintf(stderr, "[host] no audio: %s\n", SDL_GetError());
     SDL_AudioSpec spec{SDL_AUDIO_S16, 2, options.audio_rate};
