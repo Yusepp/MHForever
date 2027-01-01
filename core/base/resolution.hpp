@@ -29,6 +29,13 @@ inline constexpr int kResolutionOrder[kResolutionTierCount] = {1, 2, 3, 11, 4, 5
     return kResolutionOrder[std::clamp(index, 0, kResolutionTierCount - 1)];
 }
 
+// Integer PSP guest-target multiplier (480*k x 272*k) for scale tiers 1..11.
+// Tiers 1..10 use 1..10 directly; tier 11 (900p, 1600x900) sits between 720p (3x) and 1080p (4x) and uses 3x (1440x816).
+[[nodiscard]] inline int guest_scale(int scale) {
+    const int clamped = std::clamp(scale, 1, kResolutionTierCount);
+    return clamped == 11 ? 3 : clamped;
+}
+
 [[nodiscard]] inline Resolution native_resolution(int scale, float aspect = 0.0f) {
     static constexpr Resolution kTiers[kResolutionTierCount] = {
         {480, 272},   // 1: 272p (PSP native)

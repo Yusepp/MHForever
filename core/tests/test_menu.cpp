@@ -1,3 +1,4 @@
+#include "base/resolution.hpp"
 #include "overlay/menu.hpp"
 #include "overlay/painter.hpp"
 
@@ -680,6 +681,18 @@ int main() {
         MHF_CHECK(hi_renderer.render(sample(), hi_w, hi_h, hi, false));
         MHF_CHECK(hi.size() == static_cast<std::size_t>(hi_w) * static_cast<std::size_t>(hi_h));
         MHF_CHECK(std::any_of(hi.begin(), hi.end(), [](std::uint32_t p) { return (p >> 24u) != 0u; }));
+    }
+
+    // Resolution tier 11 (900p) must never clamp to tier 10 (5K) or multiply guest RTs by 11x.
+    {
+        const auto r900 = mhf::native_resolution(11);
+        const auto r5k = mhf::native_resolution(10);
+        MHF_CHECK(r900.width == 1600 && r900.height == 900);
+        MHF_CHECK(r5k.width == 5120 && r5k.height == 2880);
+        MHF_CHECK(mhf::guest_scale(11) == 3);
+        MHF_CHECK(mhf::guest_scale(10) == 10);
+        MHF_CHECK(mhf::guest_scale(4) == 4);
+        MHF_CHECK(mhf::guest_scale(0) == 1 && mhf::guest_scale(99) == 3);
     }
 
     return mhf::test::finish("test_menu");

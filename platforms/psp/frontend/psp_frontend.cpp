@@ -774,7 +774,10 @@ std::pair<int, int> Frontend::overlay_size() const {
     if (impl_->gpu_state != 1) return {480, 272};
     int w = 0, h = 0;
     impl_->host.window_pixel_size(w, h);
-    if (w <= 0 || h <= 0) return {480 * std::max(1, impl_->render_scale), 272 * std::max(1, impl_->render_scale)};
+    if (w <= 0 || h <= 0) {
+        const Resolution r = native_resolution(impl_->render_scale);
+        return {std::min(r.width, 1920), std::min(r.height, 1088)};
+    }
     // Match the 480:272 aspect at native window pixel resolution (up to 4x = 1920x1088 for crisp fast Painter redraws).
     const int fit_w = std::min(w, h * 480 / 272);
     const int target_w = std::clamp(fit_w, 480, 1920);

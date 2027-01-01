@@ -2,6 +2,7 @@
 #pragma once
 
 #include "vk_backend.hpp"
+#include "base/resolution.hpp"
 #include "base/thread_name.hpp"
 #include "bone_slerp.hpp"
 #include "frustum_cull.hpp"
@@ -321,7 +322,7 @@ class VkBackend final : public gpu::Backend {
 public:
     VkBackend(SDL_Window *window, int scale, psprecomp::GuestMemory &memory, bool smooth_textures,
               OverlayImage *overlay, int target_fps, LiveSettings *live)
-        : window_(window), scale_(std::clamp(scale, 1, 10)), memory_(memory), overlay_(overlay),
+        : window_(window), scale_(std::clamp(scale, 1, kResolutionTierCount)), memory_(memory), overlay_(overlay),
           target_fps_(target_fps), live_(live ? live : &own_live_) {
         if (!live) own_live_.smooth_textures = smooth_textures;
     }
@@ -1513,9 +1514,10 @@ private:
     [[nodiscard]] bool killcam_wanted() const noexcept {
         return killcam_quest_frame_ != 0u && frame_number_ - killcam_quest_frame_ <= kKillcamQuestGraceFrames;
     }
+    [[nodiscard]] int guest_scale() const noexcept { return mhf::guest_scale(scale_); }
     // Keep an extra scale step through 4x without growing the rolling images beyond 4x at 8x rendering.
     [[nodiscard]] std::uint32_t killcam_scale() const noexcept {
-        const auto scale = static_cast<std::uint32_t>(scale_);
+        const auto scale = static_cast<std::uint32_t>(guest_scale());
         return std::max(scale / 2u, std::min(4u, (scale * 3u + 2u) / 4u));
     }
     void release_killcam();

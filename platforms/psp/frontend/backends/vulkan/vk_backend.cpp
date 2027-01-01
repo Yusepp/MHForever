@@ -39,8 +39,9 @@ bool VkBackend::init() {
 
     auto [pw, ph] = window_size();
     if (pw <= 0 || ph <= 0) {
-        pw = 480 * scale_;
-        ph = 272 * scale_;
+        const Resolution nat = native_resolution(scale_);
+        pw = nat.width;
+        ph = nat.height;
     }
     swapchain_.prefer_mailbox = target_fps_ <= 0 || target_fps_ == FramePacer::kAutoFps; // Auto: until VRR is seen
     if (!swapchain_.create(ctx_, pw, ph)) return false;
@@ -221,8 +222,10 @@ bool VkBackend::init() {
     }
     pace_window_start_ = std::chrono::steady_clock::now();
     static constexpr const char *kFrameGenNames[] = {"off", "auto", "x2", "x3", "x4"};
-    std::fprintf(stderr, "[vk] ready, internal resolution %dx%d, frame-gen=%s, fps-limit=%d%s\n", 480 * scale_,
-                 272 * scale_, kFrameGenNames[std::clamp(native_fg_, 0, 4)], pacer_.fps_limit(),
+    const Resolution init_res = native_resolution(scale_);
+    std::fprintf(stderr, "[vk] ready, internal resolution %dx%d (%s, guest %dx), frame-gen=%s, fps-limit=%d%s\n",
+                 init_res.width, init_res.height, resolution_name(scale_).c_str(), guest_scale(),
+                 kFrameGenNames[std::clamp(native_fg_, 0, 4)], pacer_.fps_limit(),
                  pacer_.fps_limit() == 0 ? " (uncapped)" : pacer_.fps_limit() == FramePacer::kAutoFps ? " (auto)" : "");
     return true;
 }
@@ -566,8 +569,9 @@ RenderTarget &VkBackend::ensure_target(std::uint32_t address, std::uint32_t stri
     const std::uint32_t w = std::max(stride, 64u);
     const std::uint32_t h = std::max(min_h, 272u);
     auto &rt = targets_[address];
-    const std::uint32_t pw = w * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t ph = h * static_cast<std::uint32_t>(scale_);
+    const auto gs = static_cast<std::uint32_t>(guest_scale());
+    const std::uint32_t pw = w * gs;
+    const std::uint32_t ph = h * gs;
     if (rt.color.image == VK_NULL_HANDLE || rt.color.width != pw || rt.color.height != ph) {
         frame_tex_cache_.clear();
         retire_image(rt.color);
@@ -1433,13 +1437,15 @@ bool VkBackend::bind_ge_draw_state(VkCommandBuffer cmd, const DrawSetup &setup, 
             scissor.offset = {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)};
             scissor.extent = {edge(sx2 + 1u, fsr_extent.width, 480u) - x, edge(sy2 + 1u, fsr_extent.height, 272u) - y};
         } else if (reflection_replay) {
-            scissor.offset = {static_cast<std::int32_t>(sx1) * scale_ / 2, static_cast<std::int32_t>(sy1) * scale_ / 2};
-            scissor.extent = {std::max(1u, (sx2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_) / 2u),
-                              std::max(1u, (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(scale_) / 2u)};
+            const int gs = guest_scale();
+            scissor.offset = {static_cast<std::int32_t>(sx1) * gs / 2, static_cast<std::int32_t>(sy1) * gs / 2};
+            scissor.extent = {std::max(1u, (sx2 - sx1 + 1u) * static_cast<std::uint32_t>(gs) / 2u),
+                              std::max(1u, (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(gs) / 2u)};
         } else {
-            scissor.offset = {static_cast<std::int32_t>(sx1) * scale_, static_cast<std::int32_t>(sy1) * scale_};
-            scissor.extent = {(sx2 - sx1 + 1u) * static_cast<std::uint32_t>(scale_),
-                              (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(scale_)};
+            const int gs = guest_scale();
+            scissor.offset = {static_cast<std::int32_t>(sx1) * gs, static_cast<std::int32_t>(sy1) * gs};
+            scissor.extent = {(sx2 - sx1 + 1u) * static_cast<std::uint32_t>(gs),
+                              (sy2 - sy1 + 1u) * static_cast<std::uint32_t>(gs)};
         }
     }
     if (cache.area.extent.width != 0u) {
@@ -1692,8 +1698,9 @@ void VkBackend::draw_batch() {
                 auto wslice = params.allocate(sizeof(vk::WaterFrameParams), 16);
                 if (wslice.ptr) {
                     vk::WaterFrameParams wp{};
-                    const float vp_w = static_cast<float>(std::min(480u, rt.width) * static_cast<std::uint32_t>(scale_));
-                    const float vp_h = static_cast<float>(std::min(272u, rt.height) * static_cast<std::uint32_t>(scale_));
+                    const auto gs = static_cast<std::uint32_t>(guest_scale());
+                    const float vp_w = static_cast<float>(std::min(480u, rt.width) * gs);
+                    const float vp_h = static_cast<float>(std::min(272u, rt.height) * gs);
                     const float elapsed_sec = static_cast<float>(frame_number_) * (1.0f / 30.0f);
                     const vk::LightingFrameInput &lin = has_cur_view_mat_ ? cur_light_in_ : last_light_in_;
                     active_lighting().fill_water_frame_params(wp, lin, has_cur_view_mat_ ? cur_view_mat_.data() : nullptr,
@@ -2645,13 +2652,14 @@ void VkBackend::block_transfer(std::uint32_t src, std::uint32_t /*src_stride*/, 
         }
     }
 
+    const int gs = guest_scale();
     VkImageBlit region{};
     region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.srcOffsets[0] = {static_cast<std::int32_t>(sx) * scale_, static_cast<std::int32_t>(sy) * scale_, 0};
-    region.srcOffsets[1] = {static_cast<std::int32_t>(sx + width) * scale_, static_cast<std::int32_t>(sy + height) * scale_, 1};
+    region.srcOffsets[0] = {static_cast<std::int32_t>(sx) * gs, static_cast<std::int32_t>(sy) * gs, 0};
+    region.srcOffsets[1] = {static_cast<std::int32_t>(sx + width) * gs, static_cast<std::int32_t>(sy + height) * gs, 1};
     region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.dstOffsets[0] = {static_cast<std::int32_t>(dx) * scale_, static_cast<std::int32_t>(dy) * scale_, 0};
-    region.dstOffsets[1] = {static_cast<std::int32_t>(dx + width) * scale_, static_cast<std::int32_t>(dy + height) * scale_, 1};
+    region.dstOffsets[0] = {static_cast<std::int32_t>(dx) * gs, static_cast<std::int32_t>(dy) * gs, 0};
+    region.dstOffsets[1] = {static_cast<std::int32_t>(dx + width) * gs, static_cast<std::int32_t>(dy + height) * gs, 1};
     vkCmdBlitImage(recording_cmd(), src_rt.color.image, src_layout,
                    dst_rt.color.image, dst_layout, 1, &region, VK_FILTER_NEAREST);
     dst_rt.last_draw = frame_number_;
@@ -2668,7 +2676,8 @@ void VkBackend::trace_stalled_target_use(const char *kind, std::uint32_t source,
 
 void VkBackend::capture_clean_3d_snapshot(RenderTarget &rt) {
     if (rt.width < 480u || rt.height < 272u) return;
-    capture_killcam_image(rt.color, 480u * scale_, 272u * scale_, rt.address);
+    const auto gs = static_cast<std::uint32_t>(guest_scale());
+    capture_killcam_image(rt.color, 480u * gs, 272u * gs, rt.address);
 }
 
 bool VkBackend::capture_killcam_image(vk::Image &source, std::uint32_t sw, std::uint32_t sh, std::uint32_t target) {
@@ -2780,8 +2789,9 @@ void VkBackend::copy_shown_to_vram(RenderTarget *shown) {
     const bool use_clean = (captured_clean_3d_ || (guest_unlit_ && killcam_clean_native_ && killcam_clean_valid_)) &&
                            killcam_clean_.image != VK_NULL_HANDLE;
     vk::Image &src_img = use_clean ? killcam_clean_ : shown->color;
-    const std::uint32_t src_w = use_clean ? killcam_clean_.width : std::min(kW, shown->width) * static_cast<std::uint32_t>(scale_);
-    const std::uint32_t src_h = use_clean ? killcam_clean_.height : std::min(kH, shown->height) * static_cast<std::uint32_t>(scale_);
+    const auto gs = static_cast<std::uint32_t>(guest_scale());
+    const std::uint32_t src_w = use_clean ? killcam_clean_.width : std::min(kW, shown->width) * gs;
+    const std::uint32_t src_h = use_clean ? killcam_clean_.height : std::min(kH, shown->height) * gs;
 
     if (!ensure_recording()) return;
     end_render_pass();
@@ -2898,7 +2908,7 @@ void VkBackend::copy_target_to_ram(RenderTarget &from, std::uint32_t src, std::u
     // in a dedicated slot that the rolling VRAM readback ring can never evict during long post-quest countdowns.
     bool pinned_killcam = false;
     // The clean snapshot is already at the killcam scale; a guest target is scaled down to it.
-    const std::uint32_t src_scale = use_clean ? killcam_clean_.width / 480u : static_cast<std::uint32_t>(scale_);
+    const std::uint32_t src_scale = use_clean ? killcam_clean_.width / 480u : static_cast<std::uint32_t>(guest_scale());
     const std::uint32_t pin_w = 480u * killcam_scale();
     const std::uint32_t pin_h = 272u * killcam_scale();
     if (killcam_wanted() && is_shown_target(from.address) && fx == 0u && fy == 0u && (width >= 480u || height >= 256u) &&
@@ -3209,12 +3219,13 @@ void VkBackend::read_back() {
         vmaInvalidateAllocation(ctx_.allocator, rb_buf.alloc, 0, VK_WHOLE_SIZE);
         const auto *rgba = static_cast<const std::uint8_t *>(rb_buf.mapped);
         const std::uint32_t bpp = rt.bytes_per_pixel();
+        const auto gs = static_cast<std::size_t>(guest_scale());
         for (std::uint32_t y = 0; y < rt.height; ++y) {
             std::uint8_t *row = memory_.raw_pointer(0x04000000u + rt.address + y * rt.stride * bpp, rt.width * bpp);
             if (!row) continue;
             for (std::uint32_t x = 0; x < rt.width; ++x) {
-                const std::uint8_t *p = rgba + (static_cast<std::size_t>(y) * scale_ * rt.color.width +
-                                                static_cast<std::size_t>(x) * scale_) * 4u;
+                const std::uint8_t *p = rgba + (static_cast<std::size_t>(y) * gs * rt.color.width +
+                                                static_cast<std::size_t>(x) * gs) * 4u;
                 pack_pixel(p, rt.format, row + x * bpp);
             }
         }
@@ -3798,9 +3809,9 @@ void VkBackend::present(std::uint32_t address, std::uint32_t stride, std::uint32
     } else {
         unlit_holds_ = 0;
         if (it != targets_.end()) {
-            maybe_save_vk_snapshot(it->second.color,
-                                   std::min(480u, it->second.width) * static_cast<std::uint32_t>(scale_),
-                                   std::min(272u, it->second.height) * static_cast<std::uint32_t>(scale_));
+            const auto gs = static_cast<std::uint32_t>(guest_scale());
+            maybe_save_vk_snapshot(it->second.color, std::min(480u, it->second.width) * gs,
+                                   std::min(272u, it->second.height) * gs);
         }
         present_ordinary(last_shown_slot_, last_shown_uv_[0], last_shown_uv_[1], last_shown_linear_, shown_source);
     }

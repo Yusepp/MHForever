@@ -352,13 +352,12 @@ bool VkBackend::apply_post_3d(RenderTarget &rt, const vk::LightingFrameInput &in
     ScopedTimer prof_scope(prof_.enabled, prof_.light_ns);
 
     const bool has_stride_padding = (&rt != &interp_rt_);
-    const std::uint32_t w = (has_stride_padding && rt.width > 480u &&
-                             rt.color.width == rt.width * static_cast<std::uint32_t>(scale_))
-                                ? (480u * static_cast<std::uint32_t>(scale_))
+    const auto gs = static_cast<std::uint32_t>(guest_scale());
+    const std::uint32_t w = (has_stride_padding && rt.width > 480u && rt.color.width == rt.width * gs)
+                                ? (480u * gs)
                                 : rt.color.width;
-    const std::uint32_t h = (has_stride_padding && rt.height > 272u &&
-                             rt.color.height == rt.height * static_cast<std::uint32_t>(scale_))
-                                ? (272u * static_cast<std::uint32_t>(scale_))
+    const std::uint32_t h = (has_stride_padding && rt.height > 272u && rt.color.height == rt.height * gs)
+                                ? (272u * gs)
                                 : rt.color.height;
     if (w < 64u || h < 64u) return !use_hdr;
 
