@@ -32,6 +32,8 @@ struct SmithySymbols {
     std::optional<std::uint32_t> armor_forge_recipes;  // the same records for armor; optional (no armor sets)
     std::optional<std::uint32_t> skill_activations;    // 7 bytes per skill tree; optional (points only)
     std::optional<std::uint32_t> item_table;           // 24 bytes per item id; optional (icons only)
+    std::optional<std::uint32_t> armor_upgrade_spheres; // 7 x 28-byte sphere records; derived from model classes if unset
+    std::optional<std::uint32_t> armor_upgrade_costs;   // 7 x 8-byte {mult, add} floats; derived from sharpness rows if unset
 
     [[nodiscard]] constexpr bool complete() const noexcept {
         return game_sys && weapon_forge_recipes && blademaster_upgrades && gunner_upgrades && blademaster_weapons &&
@@ -58,7 +60,24 @@ struct Material {
 using Materials = std::array<Material, 4>;
 
 inline constexpr std::int16_t kNoNode = -1;
+inline constexpr std::uint16_t kNoBoxSlot = 0xFFFFu;
 inline constexpr std::uint8_t kForgeShowGRank = 2u; // ForgeRecipe::show
+inline constexpr std::size_t kArmorUpgradeTiers = 7u;
+
+struct ArmorUpgradeCost {
+    float mult{0.0f};
+    float add{0.0f};
+};
+
+struct ArmorUpgradeInfo {
+    std::uint8_t next_level{0}; // 0-based level after upgrading (display as next_level + 1)
+    std::uint8_t max_level{0};  // 0-based max level (display as max_level + 1)
+    std::uint8_t tier{0};       // 0..6 sphere tier
+    Material sphere{};
+    std::uint32_t cost{0};
+    std::uint16_t cur_defense{0};
+    std::uint16_t next_defense{0};
+};
 
 // A forge record (weapons, armor): what the create list needs to show the equipment and make it.
 struct ForgeRecipe {
@@ -110,6 +129,7 @@ struct ArmorPiece {
     std::uint8_t defense{0};
     std::array<std::int8_t, 5> resist{}; // fire, water, thunder, ice, dragon
     std::uint8_t slots{0};
+    std::array<std::uint8_t, kArmorUpgradeTiers> level_caps{}; // armor[20..26]: sphere-tier level thresholds
     std::array<SkillPoints, 5> skills{};
     ForgeRecipe forge;
 };
@@ -121,12 +141,20 @@ struct ArmorSet {
     std::uint8_t rarity{0};
 };
 
+struct OwnedArmor {
+    std::uint16_t box_slot{kNoBoxSlot};
+    std::uint16_t level{0}; // 0-based box level (0 = Lv 1)
+    bool equipped{false};
+};
+
 // What the hunter has, read once per visit.
 struct HunterProgress {
     std::vector<std::uint32_t> held;     // per item id: pouch + box
     std::vector<std::uint32_t> acquired; // bitfield per item id: obtained at least once
     std::vector<bool> owned;             // per node index: in the equipment box or equipped
     std::vector<bool> owned_armor;       // per armor index, the same way
+    std::vector<std::uint16_t> owned_weapon_slot; // per node index: equipment box slot (0..999) or kNoBoxSlot
+    std::vector<OwnedArmor> owned_armor_info;     // per armor index: best box copy for upgrading
     std::uint8_t gender{kArmorMale | kArmorFemale}; // owned one-gender pieces tell; the tree reads the game's own
     std::uint8_t weapon_type{kBlademasterType};       // of the equipped weapon
     bool g_rank{false};
@@ -139,9 +167,19 @@ struct HunterProgress {
         return item / 32u < acquired.size() && ((acquired[item / 32u] >> (item % 32u)) & 1u) != 0u;
     }
     [[nodiscard]] bool owns(std::size_t node) const noexcept { return node < owned.size() && owned[node]; }
+    [[nodiscard]] std::uint16_t weapon_box_slot(std::int16_t node) const noexcept {
+        return node >= 0 && static_cast<std::size_t>(node) < owned_weapon_slot.size()
+                   ? owned_weapon_slot[static_cast<std::size_t>(node)]
+                   : kNoBoxSlot;
+    }
     [[nodiscard]] bool owns_armor(std::int16_t piece) const noexcept {
         return piece >= 0 && static_cast<std::size_t>(piece) < owned_armor.size() &&
                owned_armor[static_cast<std::size_t>(piece)];
+    }
+    [[nodiscard]] const OwnedArmor *armor_in_box(std::int16_t piece) const noexcept {
+        if (piece < 0 || static_cast<std::size_t>(piece) >= owned_armor_info.size()) return nullptr;
+        const OwnedArmor &info = owned_armor_info[static_cast<std::size_t>(piece)];
+        return info.box_slot != kNoBoxSlot ? &info : nullptr;
     }
 };
 
@@ -181,16 +219,27 @@ public:
     [[nodiscard]] std::uint8_t skill(std::uint8_t tree, int points) const noexcept;
     [[nodiscard]] std::size_t skill_trees() const noexcept { return skills_.size(); }
 
+    // Armor upgrade rules (matches the game's own functions: max level, defense at level, next sphere & zenny cost).
+    [[nodiscard]] std::uint8_t armor_max_level(std::int16_t piece, bool g_rank) const noexcept;
+    [[nodiscard]] std::uint16_t armor_defense(std::int16_t piece, std::uint16_t level, bool g_rank) const noexcept;
+    [[nodiscard]] std::optional<ArmorUpgradeInfo> armor_next_upgrade(std::int16_t piece, std::uint16_t cur_level,
+                                                                     bool g_rank) const noexcept;
+
     // Tests build catalogs by hand.
 
     explicit SmithyCatalog(std::vector<WeaponNode> weapons, std::vector<ArmorPiece> armor = {},
-                           std::vector<SkillTiers> skills = {}) noexcept
-        : weapons_(std::move(weapons)), armor_(std::move(armor)), skills_(std::move(skills)) {}
+                           std::vector<SkillTiers> skills = {},
+                           std::array<Material, kArmorUpgradeTiers> armor_spheres = {},
+                           std::array<ArmorUpgradeCost, kArmorUpgradeTiers> armor_costs = {}) noexcept
+        : weapons_(std::move(weapons)), armor_(std::move(armor)), skills_(std::move(skills)),
+          armor_upgrade_spheres_(armor_spheres), armor_upgrade_costs_(armor_costs) {}
 
 private:
     std::vector<WeaponNode> weapons_;  // blademaster ids first, then gunner ids
     std::vector<ArmorPiece> armor_; // empty, or every part's table in ArmorPart order
     std::vector<SkillTiers> skills_; // by tree id; empty when the table is unknown
+    std::array<Material, kArmorUpgradeTiers> armor_upgrade_spheres_{};
+    std::array<ArmorUpgradeCost, kArmorUpgradeTiers> armor_upgrade_costs_{};
 };
 
 // Sets from the pieces' names (`names[i]` for armor[i]): pieces whose names match once each part's own words are

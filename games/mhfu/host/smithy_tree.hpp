@@ -56,9 +56,10 @@ public:
 
     // Game thread, from the smithy list hooks: the List* on screen, and whether it is the improve list.
     void mark_list(std::uint32_t list, bool improve, std::uint64_t now_us) noexcept;
-    // Game thread, each frame of the smithy's state machine (its List*). True when the caller presses the game's decide
-    // button this frame: through Create/Improve and the weapon type after a SELECT hold, and through a buy.
-    [[nodiscard]] bool menu_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint64_t now_us) noexcept;
+    // Game thread, each frame of the smithy's state machine (its List*). Returns a game pad button mask to press this
+    // frame (0 none, 0x2000 decide, 0x4000 cancel): through menus after a SELECT hold, and through cross-list buys.
+    [[nodiscard]] std::uint32_t menu_frame(psprecomp::GuestMemory &memory, std::uint32_t list,
+                                           std::uint64_t now_us) noexcept;
     // Game thread, from the smithy model's update (Model*), before it reads the game's Pad* (`pad`): while the tree is
     // up, its turn and zoom go to the model, and in model control its stick too.
     void drive_model(psprecomp::GuestMemory &memory, std::uint32_t model, std::uint32_t pad) noexcept;
@@ -120,6 +121,7 @@ public:
 
 private:
     enum class View : std::uint8_t { kTree, kModel, kConfirm };
+    enum class CraftMode : std::uint8_t { kForge, kUpgrade };
     enum class BuyResult : std::uint8_t { kRunning, kDone, kRefused, kLeft };
     struct BuyCheck {
         std::uint32_t cost{0}, zenny{0};
@@ -141,18 +143,40 @@ private:
         std::uint8_t type{0};
         std::uint16_t id{0};
     };
+    struct CraftOptions {
+        bool can_forge{false};
+        bool can_upgrade{false};
+        std::optional<ArmorUpgradeInfo> armor_upgrade;
+        std::uint16_t box_slot{kNoBoxSlot};
+        ListRow box_item{};
+    };
+    struct BuyRequest {
+        bool want_improve{false};
+        bool is_armor{false};
+        bool return_to_create{false};
+        std::uint8_t target_type{0};
+        std::uint16_t target_id{0};
+        std::uint16_t forge_recipe{0};
+        std::uint8_t box_type{0};
+        std::uint16_t box_id{0};
+        std::uint16_t box_slot{kNoBoxSlot};
+    };
 
     [[nodiscard]] std::optional<Pick> pick() const;
     [[nodiscard]] const std::string &pick_name() const;
-    [[nodiscard]] bool buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
-                                 std::uint64_t now_us) noexcept;
+    [[nodiscard]] CraftOptions craft_options(const Pick &p) const;
+    [[nodiscard]] std::uint32_t buy_frame(psprecomp::GuestMemory &memory, std::uint32_t list, std::uint8_t state,
+                                          std::uint64_t now_us) noexcept;
     void go_through_menu(std::uint64_t now_us) noexcept;
     [[nodiscard]] bool menu_live(std::uint64_t now_us) const noexcept;
     void poll_menu(std::uint32_t buttons, std::uint64_t now_us);
     void poll_buy(psprecomp::GuestMemory &memory, std::uint64_t now_us);
     void buy(psprecomp::GuestMemory &memory, std::uint64_t now_us);
-    [[nodiscard]] BuyCheck buy_check(const psprecomp::GuestMemory &memory, const Pick &p) const;
+    [[nodiscard]] BuyCheck buy_check(const psprecomp::GuestMemory &memory, const Pick &p, CraftMode mode,
+                                     const CraftOptions &opts) const;
     void draw_confirm(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory);
+    void draw_armor_upgrade(mhf::overlay::Painter &painter, const psprecomp::GuestMemory &memory, std::int16_t piece,
+                            float x, float y, float w);
     [[nodiscard]] std::uint64_t hold_steps(std::uint64_t now_us) const noexcept;
     // The list's highlighted row, when it is one the tree opens on (a weapon, or armor on the create list).
     [[nodiscard]] std::optional<ListRow> selected_row(const psprecomp::GuestMemory &memory) const noexcept;
@@ -168,7 +192,7 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> list_row_of(const psprecomp::GuestMemory &memory, std::uint8_t type,
                                                            std::uint16_t id) const noexcept;
     bool show_list_row(psprecomp::GuestMemory &memory, const Pick &p);
-    [[nodiscard]] bool extra_row_allowed(const Pick &p) const noexcept;
+    [[nodiscard]] bool extra_row_allowed(const psprecomp::GuestMemory &memory, const Pick &p) const noexcept;
     void want_extra_row(const Pick &p) noexcept;
     void jump(psprecomp::GuestMemory &memory, std::uint64_t now_us);
     // Square: a tap wishes for what is at the cursor (or takes it off), a hold for its whole line or set. True while
@@ -244,15 +268,17 @@ private:
     std::atomic<bool> menu_through_{false};      // and the weapon type menu after it too
     std::atomic<bool> menu_armor_{false};        // the menu up is the armor one
     std::atomic<bool> menu_no_tree_{false};      // and its choice leads to no tree (improving armor)
-    // A buy: kBuyValid | seq << 56 | weapon type << 40 | id << 24 | box weapon type << 16 | id (the box weapon is the
-    // one upgraded from, else the weapon again). The game thread drives the game's own buy and posts the result.
-    static constexpr std::uint64_t kBuyValid = 1ull << 63;
-    std::atomic<std::uint64_t> buy_want_{0};
-    std::atomic<std::uint8_t> buy_result_{0};      // BuyResult
+    // Frontend writes buy_req_ then publishes a non-zero sequence in buy_want_ (release); game thread consumes it
+    // (acquire), drives the game's smithy state machine to completion, and posts buy_result_ (release) before clearing.
+    BuyRequest buy_req_{};
+    std::atomic<std::uint32_t> buy_want_{0};
+    std::atomic<std::uint8_t> buy_result_{0}; // BuyResult
     // Game thread only: the buy being driven.
-    std::uint64_t g_buy_want_{0}, g_buy_decided_us_{0}, g_buy_since_us_{0};
+    std::uint32_t g_buy_seq_{0};
+    BuyRequest g_buy_req_{};
+    std::uint64_t g_buy_decided_us_{0}, g_buy_started_us_{0}, g_buy_seek_us_{0};
     std::uint32_t g_buy_decided_key_{0};
-    bool g_buy_asked_{false};
+    bool g_buy_asked_{false}, g_buy_extra_sent_{false};
 
     // The model's requests to the game thread.
     std::atomic<bool> model_open_{false};    // the tree is up
@@ -285,6 +311,11 @@ private:
     bool open_pending_{false}; // the menu took the choice: open on the list once it is up
     bool buying_{false};       // the game is making the weapon under the tree
     std::uint32_t buy_seq_{0};
+    CraftMode confirm_mode_{CraftMode::kForge};
+    bool confirm_can_switch_{false};
+    CraftMode buy_mode_{CraftMode::kForge};
+    std::uint16_t buy_armor_level_{0};
+    std::uint32_t buy_zenny_before_{0};
     std::uint32_t zenny_shown_{0}; // read when the tree opens
     bool reopen_back_{false};  // the pending open is the tree coming back after a buy
     bool buy_left_done_{false}; // BuyResult::kLeft succeeded: remove wish & toast once reopened
@@ -298,8 +329,8 @@ private:
     std::uint64_t last_poll_us_{0};
 
     // Where the game's list was when the tree opened: put back on closing.
-    std::uint16_t list_page_{0}, list_cursor_{0};
-    std::uint8_t list_part_{0}, list_class_{0}; // the armor list's part (an armor type) and class filter
+    std::uint16_t list_page_{0}, list_top_{0}, list_cursor_{0};
+    std::uint8_t list_part_{0}, list_class_{0}, list_mode_{0}, list_action_{0};
     bool model_shown_{false}; // the list's highlighted row is the weapon at the cursor, so the game draws it
     std::uint32_t previewed_{0}; // preview_key() of what the list shows
 

@@ -485,7 +485,7 @@ mhf::mhfu::SmithyTree g_smithy_tree{
     {region::mh_game_sys, region::mh_weapon_forge_recipes, region::mh_blademaster_upgrades, region::mh_gunner_upgrades,
      region::mh_blademaster_weapons, region::mh_gunner_weapons, region::mh_weapon_model_classes,
      region::mh_weapon_attack_multipliers, region::mh_sharpness_class_rows, region::mh_sharpness_rows,
-     region::mh_armor_forge_recipes, region::mh_skill_activations, region::mh_item_table},
+     region::mh_armor_forge_recipes, region::mh_skill_activations, region::mh_item_table, std::nullopt, std::nullopt},
     region::mh_resource_manager};
 
 // The hooked smithy functions start functions in other overlays too: only the village overlay's are the smithy's.
@@ -706,17 +706,16 @@ void on_smithy_improve_list_update(Runtime &rt, Context &ctx) {
 // Hook on mh_smithy_model_update(Model*): the left stick turns Info's pages while the layout is on, so the hidden weapon
 // model must not turn with it (it would come back turned): the stick reads as centred for the model.
 // Hook on mh_smithy_menu_update(List*), the smithy's state machine: the weapon tree follows it and presses the game's
-// decide button when it drives the game (into the list after a SELECT hold, through a buy).
+// decide/cancel buttons when it drives the game (into the list after a SELECT hold, and through cross-list buys).
 void on_smithy_menu_update(Runtime &rt, Context &ctx) {
     if constexpr (kSmithyBrowseMapped && region::mh_pad_pressed) {
         if (!g_smithy_trees.load(std::memory_order_relaxed) ||
             !village_overlay_at(rt, *region::mh_smithy_create_info_setup)) {
             return;
         }
-        constexpr std::uint32_t kDecide = 0x2000u;
         psprecomp::GuestMemory &memory = rt.memory();
-        if (g_smithy_tree.menu_frame(memory, ctx.gpr[4], rt.now_us())) {
-            memory.store32(*region::mh_pad_pressed, memory.load32(*region::mh_pad_pressed) | kDecide);
+        if (const std::uint32_t press = g_smithy_tree.menu_frame(memory, ctx.gpr[4], rt.now_us()); press != 0u) {
+            memory.store32(*region::mh_pad_pressed, memory.load32(*region::mh_pad_pressed) | press);
         }
     } else {
         (void)rt;

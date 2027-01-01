@@ -1,7 +1,9 @@
 #include "smithy_catalog.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
+#include <cmath>
 #include <functional>
 #include <map>
 
@@ -23,7 +25,12 @@ constexpr std::uint8_t kForgeEnd = 0xFFu;
 // Armor: five table pointers (ArmorPart order) sit just before the weapon model classes; 40-byte records.
 constexpr std::uint32_t kArmorTablesBefore = 20u, kArmorStride = 40u;
 constexpr std::uint32_t kArmorFlags = 4u, kArmorRarity = 5u, kArmorPrice = 8u, kArmorDefense = 12u,
-                        kArmorResist = 13u, kArmorSlots = 19u, kArmorSkills = 30u;
+                        kArmorResist = 13u, kArmorSlots = 19u, kArmorLevelCaps = 20u, kArmorSkills = 30u;
+// Fixed relative offsets across all 4 MHFU releases (ULJM05500, ULJM05500-FUC, ULES01213, ULUS10391).
+constexpr std::uint32_t kArmorSphereTableBeforeModelClasses = 0x1E580u;
+constexpr std::uint32_t kArmorCostTableAfterSharpnessClassRows = 0x4E4u;
+constexpr std::uint32_t kArmorSphereStride = 28u, kArmorCostStride = 8u;
+constexpr std::uint8_t kArmorMaxLevelCap = 63u;
 
 // GameSys offsets (the save's layout; the same in the four releases).
 constexpr std::uint32_t kEquipped = 0x4C0u;      // 6 x 12-byte pieces, the weapon first
@@ -152,6 +159,9 @@ std::vector<ArmorPiece> read_armor(const psprecomp::GuestMemory &memory, std::ui
                 p.resist[k] = static_cast<std::int8_t>(memory.load8(at + kArmorResist + k));
             }
             p.slots = memory.load8(at + kArmorSlots);
+            for (std::uint32_t k = 0; k < p.level_caps.size(); ++k) {
+                p.level_caps[k] = memory.load8(at + kArmorLevelCaps + k);
+            }
             for (std::uint32_t k = 0; k < p.skills.size(); ++k) {
                 p.skills[k] = {memory.load8(at + kArmorSkills + k * 2u),
                                static_cast<std::int8_t>(memory.load8(at + kArmorSkills + k * 2u + 1u))};
@@ -170,21 +180,63 @@ void add_slots(const psprecomp::GuestMemory &memory, std::uint32_t at, std::uint
     }
 }
 
-// A 12-byte equipment piece (+1 type, +2 id): a weapon node or an armor piece. Owned one-gender armor tells the
-// hunter's gender, as the forge only lists the hunter's own.
+struct EquippedSig {
+    std::uint8_t type{0};
+    std::uint16_t id{0};
+    std::uint16_t level{0};
+    std::array<std::uint16_t, 3> decos{};
+    bool matched{false};
+};
+
+// A 12-byte equipment piece (+1 type, +2 id, +4 level, +6..+10 decos): a weapon node or an armor piece. Owned
+// one-gender armor tells the hunter's gender, as the forge only lists the hunter's own.
 void mark_owned(const psprecomp::GuestMemory &memory, std::uint32_t piece, const SmithyCatalog &catalog,
-                HunterProgress &p) {
+                std::uint16_t box_slot, std::array<EquippedSig, kEquippedPieces> *equipped, HunterProgress &p) {
     const std::uint8_t type = memory.load8(piece + 1u);
     const std::uint16_t id = memory.load16(piece + 2u);
     if (const std::int16_t node = SmithyCatalog::node_index(type, id); node != kNoNode) {
-        p.owned[static_cast<std::size_t>(node)] = true;
+        const auto idx = static_cast<std::size_t>(node);
+        p.owned[idx] = true;
+        if (box_slot != kNoBoxSlot && idx < p.owned_weapon_slot.size() && p.owned_weapon_slot[idx] == kNoBoxSlot) {
+            p.owned_weapon_slot[idx] = box_slot;
+        }
         return;
     }
     const std::int16_t index = SmithyCatalog::armor_index(type, id);
     if (id == 0u || index == kNoNode || static_cast<std::size_t>(index) >= p.owned_armor.size()) return;
-    p.owned_armor[static_cast<std::size_t>(index)] = true;
-    const std::uint8_t gender = catalog.armor()[static_cast<std::size_t>(index)].flags & (kArmorMale | kArmorFemale);
+    const auto idx = static_cast<std::size_t>(index);
+    p.owned_armor[idx] = true;
+    const std::uint8_t gender = catalog.armor()[idx].flags & (kArmorMale | kArmorFemale);
     if (gender == kArmorMale || gender == kArmorFemale) p.gender = gender;
+    if (box_slot == kNoBoxSlot || idx >= p.owned_armor_info.size()) return;
+
+    const std::uint16_t level = memory.load16(piece + 4u);
+    bool is_equipped = false;
+    if (equipped != nullptr) {
+        const std::array<std::uint16_t, 3> decos{memory.load16(piece + 6u), memory.load16(piece + 8u),
+                                                 memory.load16(piece + 10u)};
+        for (EquippedSig &eq : *equipped) {
+            if (!eq.matched && eq.type == type && eq.id == id && eq.level == level && eq.decos == decos) {
+                eq.matched = true;
+                is_equipped = true;
+                break;
+            }
+        }
+    }
+    const std::uint8_t max_level = catalog.armor_max_level(index, p.g_rank);
+    const OwnedArmor candidate{box_slot, level, is_equipped};
+    const OwnedArmor &cur = p.owned_armor_info[idx];
+    if (cur.box_slot == kNoBoxSlot) {
+        p.owned_armor_info[idx] = candidate;
+        return;
+    }
+    // Prefer an upgradable copy over a maxed one, then an equipped copy, then higher level (the player's main piece).
+    const bool cand_up = candidate.level < max_level;
+    const bool cur_up = cur.level < max_level;
+    if (cand_up != cur_up ? cand_up
+                          : candidate.equipped != cur.equipped ? candidate.equipped : candidate.level > cur.level) {
+        p.owned_armor_info[idx] = candidate;
+    }
 }
 
 } // namespace
@@ -236,7 +288,84 @@ std::optional<SmithyCatalog> SmithyCatalog::read(const psprecomp::GuestMemory &m
             skills.push_back(tiers);
         }
     }
-    return SmithyCatalog(std::move(nodes), std::move(armor), std::move(skills));
+    std::array<Material, kArmorUpgradeTiers> armor_spheres{};
+    std::array<ArmorUpgradeCost, kArmorUpgradeTiers> armor_costs{};
+    if (!armor.empty()) {
+        const std::uint32_t sphere_table =
+            s.armor_upgrade_spheres.value_or(*s.weapon_model_classes >= kArmorSphereTableBeforeModelClasses
+                                                 ? *s.weapon_model_classes - kArmorSphereTableBeforeModelClasses
+                                                 : 0u);
+        if (sphere_table != 0u && memory.contains(sphere_table, kArmorUpgradeTiers * kArmorSphereStride)) {
+            for (std::size_t t = 0; t < kArmorUpgradeTiers; ++t) {
+                const std::uint32_t at = sphere_table + static_cast<std::uint32_t>(t) * kArmorSphereStride;
+                const auto count = static_cast<std::int16_t>(memory.load16(at + 2u));
+                armor_spheres[t] = {memory.load16(at), count > 0 ? static_cast<std::uint16_t>(count) : std::uint16_t{0u}};
+            }
+        }
+        const std::uint32_t cost_table =
+            s.armor_upgrade_costs.value_or(*s.sharpness_class_rows + kArmorCostTableAfterSharpnessClassRows);
+        if (cost_table != 0u && memory.contains(cost_table, kArmorUpgradeTiers * kArmorCostStride)) {
+            for (std::size_t t = 0; t < kArmorUpgradeTiers; ++t) {
+                const std::uint32_t at = cost_table + static_cast<std::uint32_t>(t) * kArmorCostStride;
+                const float mult = std::bit_cast<float>(memory.load32(at));
+                const float add = std::bit_cast<float>(memory.load32(at + 4u));
+                if (std::isfinite(mult) && std::isfinite(add) && mult >= 0.0f && add >= 0.0f) {
+                    armor_costs[t] = {mult, add};
+                }
+            }
+        }
+    }
+    return SmithyCatalog(std::move(nodes), std::move(armor), std::move(skills), armor_spheres, armor_costs);
+}
+
+std::uint8_t SmithyCatalog::armor_max_level(std::int16_t piece, bool g_rank) const noexcept {
+    if (piece < 0 || static_cast<std::size_t>(piece) >= armor_.size()) return 0u;
+    const auto &caps = armor_[static_cast<std::size_t>(piece)].level_caps;
+    std::uint8_t max_val = 0u;
+    const std::size_t count = g_rank ? kArmorUpgradeTiers : kArmorUpgradeTiers - 1u;
+    for (std::size_t i = 0; i < count; ++i) max_val = std::max(max_val, caps[i]);
+    if (max_val == 0u) return 0u;
+    return static_cast<std::uint8_t>(std::min<std::uint32_t>(max_val - 1u, kArmorMaxLevelCap));
+}
+
+std::uint16_t SmithyCatalog::armor_defense(std::int16_t piece, std::uint16_t level, bool g_rank) const noexcept {
+    if (piece < 0 || static_cast<std::size_t>(piece) >= armor_.size()) return 0u;
+    const ArmorPiece &a = armor_[static_cast<std::size_t>(piece)];
+    const std::uint8_t max_level = armor_max_level(piece, g_rank);
+    const std::uint16_t clamped = std::min<std::uint16_t>(level, max_level);
+    return static_cast<std::uint16_t>(a.defense + clamped * 2u);
+}
+
+std::optional<ArmorUpgradeInfo> SmithyCatalog::armor_next_upgrade(std::int16_t piece, std::uint16_t cur_level,
+                                                                  bool g_rank) const noexcept {
+    if (piece < 0 || static_cast<std::size_t>(piece) >= armor_.size()) return std::nullopt;
+    const ArmorPiece &a = armor_[static_cast<std::size_t>(piece)];
+    const std::uint8_t max_level = armor_max_level(piece, g_rank);
+    const std::uint32_t next_level = static_cast<std::uint32_t>(cur_level) + 1u;
+    if (max_level == 0u || next_level > max_level) return std::nullopt;
+    // Matches f_0885F060: first tier 0..4 with next_level < level_caps[tier], else tier 5 (or 6 if G-rank & >= cap[5]).
+    std::uint8_t tier = 5u;
+    for (std::uint8_t t = 0; t < 5u; ++t) {
+        if (next_level < a.level_caps[t]) {
+            tier = t;
+            break;
+        }
+    }
+    if (tier == 5u && g_rank && next_level >= a.level_caps[5]) tier = 6u;
+    const Material sphere = armor_upgrade_spheres_[tier];
+    if (sphere.item == 0u || sphere.count == 0u) return std::nullopt;
+    const ArmorUpgradeCost &c = armor_upgrade_costs_[tier];
+    const float raw_cost = static_cast<float>(a.price) * c.mult + c.add;
+    const auto cost = raw_cost > 0.0f ? static_cast<std::uint32_t>(raw_cost) : 0u;
+    return ArmorUpgradeInfo{
+        static_cast<std::uint8_t>(next_level),
+        max_level,
+        tier,
+        sphere,
+        cost,
+        armor_defense(piece, cur_level, g_rank),
+        armor_defense(piece, static_cast<std::uint16_t>(next_level), g_rank),
+    };
 }
 
 std::uint8_t SmithyCatalog::skill(std::uint8_t tree, int points) const noexcept {
@@ -368,15 +497,26 @@ std::optional<HunterProgress> read_hunter_progress(const psprecomp::GuestMemory 
     for (std::uint32_t w = 0; w < kAcquiredWords; ++w) p.acquired[w] = memory.load32(gs + kAcquired + w * 4u);
     p.owned.assign(catalog.weapons().size(), false);
     p.owned_armor.assign(catalog.armor().size(), false);
-    for (std::uint32_t i = 0; i < kEquippedPieces; ++i) mark_owned(memory, gs + kEquipped + i * kPieceSize, catalog, p);
+    p.owned_weapon_slot.assign(catalog.weapons().size(), kNoBoxSlot);
+    p.owned_armor_info.assign(catalog.armor().size(), {});
+    p.g_rank = memory.load16(gs + kProgress) >= kGRankProgress;
+    std::array<EquippedSig, kEquippedPieces> equipped{};
+    for (std::uint32_t i = 0; i < kEquippedPieces; ++i) {
+        const std::uint32_t piece = gs + kEquipped + i * kPieceSize;
+        equipped[i] = {memory.load8(piece + 1u),
+                       memory.load16(piece + 2u),
+                       memory.load16(piece + 4u),
+                       {memory.load16(piece + 6u), memory.load16(piece + 8u), memory.load16(piece + 10u)},
+                       false};
+        mark_owned(memory, piece, catalog, kNoBoxSlot, nullptr, p);
+    }
     bool has_empty_slot = false;
     for (std::uint32_t i = 0; i < kEquipBoxSlots; ++i) {
         const std::uint32_t piece = gs + kEquipBox + i * kPieceSize;
         if (memory.load8(piece + 1u) == 0u && memory.load16(piece + 2u) == 0u) has_empty_slot = true;
-        mark_owned(memory, piece, catalog, p);
+        mark_owned(memory, piece, catalog, static_cast<std::uint16_t>(i), &equipped, p);
     }
     p.box_full = !has_empty_slot;
-    p.g_rank = memory.load16(gs + kProgress) >= kGRankProgress;
     if (memory.load8(gs + kEquipped + 1u) == kGunnerType) p.weapon_type = kGunnerType;
     return p;
 }

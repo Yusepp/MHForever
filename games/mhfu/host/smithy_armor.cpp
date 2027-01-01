@@ -479,8 +479,15 @@ void SmithyTree::draw_armor(mhf::overlay::Painter &painter) {
             }
             constexpr float kBadge = 7.0f;
             if (owned) draw_owned_badge(painter, x + kCellW - kBadge - 1.0f, y + (kRowH - kBadge) * 0.5f, kBadge);
-            if (known && zenny_shown_ >= a.price &&
-                SmithyCatalog::forge_status(a.forge, progress_) == ForgeStatus::kReady) {
+            const bool forge_ready = !progress_.box_full && zenny_shown_ >= a.price &&
+                                     SmithyCatalog::forge_status(a.forge, progress_) == ForgeStatus::kReady;
+            bool upgrade_ready = false;
+            if (const auto *box_armor = progress_.armor_in_box(piece)) {
+                if (const auto up = catalog_->armor_next_upgrade(piece, box_armor->level, progress_.g_rank)) {
+                    upgrade_ready = zenny_shown_ >= up->cost && progress_.count(up->sphere.item) >= up->sphere.count;
+                }
+            }
+            if (known && (forge_ready || upgrade_ready)) {
                 painter.rect(x + kCellW - (owned ? kBadge + 5.0f : 5.0f), y + 2.0f, 3.0f, 3.0f, kMhArrowGreen, 1.0f);
             }
         }
@@ -544,16 +551,32 @@ void SmithyTree::draw_armor_info(mhf::overlay::Painter &painter) {
     painter.text(x, y, "Rare " + std::to_string(a.rarity + 1u), 6.8f, rarity_color(a.rarity), 0.95f);
     painter.text(x + 46.0f, y, std::to_string(a.price) + "z", 6.8f, kMhWhite, 0.95f);
     const bool owned = progress_.owns_armor(at);
+    const auto *box_armor = progress_.armor_in_box(at);
+    std::string owned_badge;
+    if (box_armor != nullptr) {
+        const std::uint8_t max_lv = catalog_->armor_max_level(at, progress_.g_rank);
+        owned_badge = "Lv " + std::to_string(box_armor->level + 1u) + "/" + std::to_string(max_lv + 1u);
+    } else if (owned) {
+        owned_badge = "Owned";
+    }
+    const float badge_w = owned_badge.empty() ? 0.0f : painter.measure(owned_badge, 6.8f, true) + 4.0f;
     painter.text(x + 96.0f, y,
                  fit_text(painter, "You have " + std::to_string(zenny_shown_) + "z", 6.8f,
-                          w - 96.0f - (owned ? 34.0f : 2.0f)),
+                          w - 96.0f - (badge_w > 0.0f ? badge_w + 2.0f : 2.0f)),
                  6.8f, kMhDimText, 0.95f);
-    if (owned) painter.text(x + w - 30.0f, y, "Owned", 6.8f, kMhBrassLight, 0.95f, true);
+    if (!owned_badge.empty()) {
+        painter.text(x + w - badge_w + 4.0f, y, owned_badge, 6.8f, kMhBrassLight, 0.95f, true);
+    }
 
     constexpr float kSize = 7.0f, kLine = 10.0f;
     y += kLine + 1.0f;
     const float dw = painter.text(x, y, "Defense", kSize, kMhDimText, 0.95f);
-    painter.text(x + dw + 3.0f, y, std::to_string(a.defense), kSize, kMhWhite, 1.0f, true);
+    const std::uint16_t cur_def =
+        box_armor ? catalog_->armor_defense(at, box_armor->level, progress_.g_rank) : std::uint16_t{a.defense};
+    const std::string def_txt =
+        box_armor && box_armor->level > 0u ? std::to_string(cur_def) + " (" + std::to_string(a.defense) + ")"
+                                           : std::to_string(cur_def);
+    painter.text(x + dw + 3.0f, y, def_txt, kSize, kMhWhite, 1.0f, true);
     const float sx = x + w * 0.5f;
     const float lw = painter.text(sx, y, "Slots", kSize, kMhDimText, 0.95f);
     for (int s = 0; s < 3; ++s) {

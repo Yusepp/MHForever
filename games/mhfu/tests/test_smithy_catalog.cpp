@@ -2,6 +2,7 @@
 #include "check.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -18,7 +19,7 @@ constexpr std::uint32_t kBladeWeapons = 0x09100000u, kGunWeapons = 0x09110000u, 
                         kSharpGroups = 0x09180000u, kSharpRows = 0x09190000u;
 constexpr mhf::mhfu::SmithySymbols kSymbols{kGameSysPtr,   kForge,     kBladeUpgrades, kGunUpgrades, kBladeWeapons,
                                             kGunWeapons,   kClasses,   kMultipliers,   kSharpGroups, kSharpRows,
-                                            std::nullopt,  std::nullopt,   std::nullopt};
+                                            std::nullopt,  std::nullopt,   std::nullopt, std::nullopt, std::nullopt};
 constexpr std::uint8_t kClassA = 3u, kClassB = 4u;
 constexpr std::uint16_t kModelA = 10u, kModelB = 11u;
 constexpr std::uint16_t kOre = 100u, kBone = 101u, kKeyScale = 102u;
@@ -352,6 +353,86 @@ void test_normalizes_armor_names() {
     }
 }
 
+void test_armor_upgrade_tables_and_box_tracking() {
+    using mhf::mhfu::ArmorPart;
+    psprecomp::GuestMemory mem;
+    (void)sample_catalog(mem);
+    for (std::uint32_t k = 0; k < mhf::mhfu::kArmorParts; ++k) {
+        mem.store32(kClasses - 20u + k * 4u, kArmorTables + k * kArmorTableSize);
+    }
+    constexpr std::uint32_t kSphereTable = 0x091D0000u, kCostTable = 0x091D1000u;
+    // Tiers 0..6: Armor Sphere .. Royal Armor Sphere
+    for (std::uint32_t t = 0; t < mhf::mhfu::kArmorUpgradeTiers; ++t) {
+        mem.store16(kSphereTable + t * 28u, static_cast<std::uint16_t>(500u + t));
+        mem.store16(kSphereTable + t * 28u + 2u, 1u);
+        const float mult = 0.2f * static_cast<float>(t + 1u);
+        const float add = 100.0f * static_cast<float>(t);
+        mem.store32(kCostTable + t * 8u, std::bit_cast<std::uint32_t>(mult));
+        mem.store32(kCostTable + t * 8u + 4u, std::bit_cast<std::uint32_t>(add));
+    }
+    // Head id 1: price 1000, base def 20, level caps {2, 4, 6, 8, 10, 12, 16}
+    const std::uint32_t at = kArmorTables + static_cast<std::uint32_t>(ArmorPart::kHead) * kArmorTableSize + 1u * 40u;
+    mem.store8(at + 4u, 15u);
+    mem.store8(at + 5u, 2u);
+    mem.store32(at + 8u, 1000u);
+    mem.store8(at + 12u, 20u);
+    const std::uint8_t caps[7] = {2u, 4u, 6u, 8u, 10u, 12u, 16u};
+    for (std::uint32_t k = 0; k < 7u; ++k) mem.store8(at + 20u + k, caps[k]);
+    mem.store8(kArmorForge, 0xFFu);
+
+    mhf::mhfu::SmithySymbols symbols = kSymbols;
+    symbols.armor_forge_recipes = kArmorForge;
+    symbols.armor_upgrade_spheres = kSphereTable;
+    symbols.armor_upgrade_costs = kCostTable;
+    const auto catalog = SmithyCatalog::read(mem, symbols);
+    MHF_CHECK(catalog.has_value());
+    if (!catalog) return;
+
+    const std::int16_t head = SmithyCatalog::armor_index(1u, 1u);
+    MHF_CHECK(catalog->armor_max_level(head, false) == 11u); // cap[5] - 1 (non-G)
+    MHF_CHECK(catalog->armor_max_level(head, true) == 15u);  // cap[6] - 1 (G rank)
+    MHF_CHECK(catalog->armor_defense(head, 0u, false) == 20u);
+    MHF_CHECK(catalog->armor_defense(head, 5u, false) == 30u);
+
+    // Lv 1 -> Lv 2 (level 0 -> 1): next_level=1 < cap[0]=2 -> tier 0, cost = 1000*0.2 + 0 = 200
+    const auto up0 = catalog->armor_next_upgrade(head, 0u, false);
+    MHF_CHECK(up0.has_value() && up0->next_level == 1u && up0->tier == 0u && up0->sphere.item == 500u &&
+              up0->sphere.count == 1u && up0->cost == 200u && up0->cur_defense == 20u && up0->next_defense == 22u);
+    // Lv 2 -> Lv 3 (level 1 -> 2): next_level=2 >= cap[0], < cap[1]=4 -> tier 1, cost = 1000*0.4 + 100 = 500
+    const auto up1 = catalog->armor_next_upgrade(head, 1u, false);
+    MHF_CHECK(up1.has_value() && up1->tier == 1u && up1->sphere.item == 501u && up1->cost == 500u);
+    // At non-G max level (11): cannot upgrade in non-G, can upgrade in G rank using tier 6 sphere.
+    MHF_CHECK(!catalog->armor_next_upgrade(head, 11u, false).has_value());
+    const auto up_g = catalog->armor_next_upgrade(head, 11u, true);
+    MHF_CHECK(up_g.has_value() && up_g->next_level == 12u && up_g->tier == 6u && up_g->sphere.item == 506u);
+    MHF_CHECK(!catalog->armor_next_upgrade(head, 15u, true).has_value());
+
+    // Box slot tracking: two copies in box (slot 3 maxed Lv 12, slot 7 equipped Lv 4) -> picks slot 7 (upgradable + equipped).
+    mem.store32(kGameSysPtr, kGameSys);
+    mem.store16(kGameSys + 0x4B8u, 5u); // non-G rank
+    // Equipped head: type=1, id=1, level=3
+    mem.store8(kGameSys + 0x4C0u + 12u + 1u, 1u);
+    mem.store16(kGameSys + 0x4C0u + 12u + 2u, 1u);
+    mem.store16(kGameSys + 0x4C0u + 12u + 4u, 3u);
+    // Box slot 3: maxed (level 11)
+    mem.store8(kGameSys + 0x548u + 3u * 12u + 1u, 1u);
+    mem.store16(kGameSys + 0x548u + 3u * 12u + 2u, 1u);
+    mem.store16(kGameSys + 0x548u + 3u * 12u + 4u, 11u);
+    // Box slot 7: equipped copy (level 3)
+    mem.store8(kGameSys + 0x548u + 7u * 12u + 1u, 1u);
+    mem.store16(kGameSys + 0x548u + 7u * 12u + 2u, 1u);
+    mem.store16(kGameSys + 0x548u + 7u * 12u + 4u, 3u);
+    // Box slot 12: weapon 1
+    own(mem, 12u, 1u);
+
+    const auto p = mhf::mhfu::read_hunter_progress(mem, symbols, *catalog);
+    MHF_CHECK(p.has_value());
+    if (!p) return;
+    MHF_CHECK(p->weapon_box_slot(1) == 12u && p->weapon_box_slot(2) == mhf::mhfu::kNoBoxSlot);
+    const auto *box = p->armor_in_box(head);
+    MHF_CHECK(box != nullptr && box->box_slot == 7u && box->level == 3u && box->equipped);
+}
+
 void test_missing_symbols() {
     psprecomp::GuestMemory mem;
     MHF_CHECK(!SmithyCatalog::read(mem, {}).has_value());
@@ -364,6 +445,7 @@ int main() {
     test_reads_stats();
     test_progress_and_spoilers();
     test_reads_armor();
+    test_armor_upgrade_tables_and_box_tracking();
     test_groups_armor_sets();
     test_normalizes_armor_names();
     test_missing_symbols();
